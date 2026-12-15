@@ -1,0 +1,218 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronRight, Repeat, X } from "lucide-react";
+import { api } from "../lib/api";
+import { cx } from "../lib/format";
+import { errorText } from "../lib/useAction";
+import { useNow } from "../lib/useNow";
+import { useServerEvents, type ServerEvent } from "../lib/events";
+import { fmtDuration } from "../lib/time";
+import { ciMark, commandMark, isErrorLine, logTail, openedCommand, runHead, runNote, type CiCommand, type CiRun, type CiRunBrief, type Tone } from "../lib/loftCi";
+
+const TONE: Record<Tone, string> = { muted: "text-fg-3", good: "text-good", bad: "text-bad", warn: "text-warn" };
+
+/** The live dot: `{colors.accent}`, 6px, pulsing. */
+const LiveDot = () => <span className="size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_3px_rgb(200_242_109/0.18)] motion-safe:animate-[pulse-soft_1.8s_ease-in-out_infinite]" aria-hidden />;
+
+/** A ticket's `loft-ci` verdict in its row: its CI run's state in a word or a mark, a button that opens the run under
+ *  the row. Above the title's whole-row link (`relative z-10`); running, its time runs. */
+export function LoftCiMark({ run, error, open, onToggle }: { run: CiRunBrief | null | undefined; error: string | null | undefined; open: boolean; onToggle: () => void }) {
+  const now = useNow(1000, run?.state === "running");
+  const m = ciMark(run, error, now);
+  if (!m) return null;
+  // Loft couldn't ask for a CI run: nothing to open.
+  if (!run) return <span className={cx("whitespace-nowrap", TONE[m.tone])} data-loft-ci-mark="error">{m.text}</span>;
+  return (
+    <button
+      type="button"
+      className={cx(
+        "hit-44 relative z-10 -mx-[5px] inline-flex items-center gap-[5px] rounded-full px-[5px] whitespace-nowrap",
+        TONE[m.tone],
+        open ? "bg-white/[0.06]" : "underline decoration-white/25 decoration-dotted underline-offset-[3px] hover:bg-white/[0.04]",
+      )}
+      aria-expanded={open}
+      title={open ? "Close the CI run" : "Open the CI run"}
+      onClick={onToggle}
+      data-loft-ci-mark={run.state}
+    >
+      {m.live && <LiveDot />}
+      <span className="tabular-nums">{m.text}</span>
+      {open && <ChevronDown className="size-3" aria-hidden />}
+    </button>
+  );
+}
+
+/** Keeps a CI run read while it's open: read again when the Delivery moves (an event, or `brief` changing), and every
+ *  few seconds while it runs, for the log of the command running. */
+function useCiRun(id: string, brief: CiRunBrief | null | undefined) {
+  const [run, setRun] = useState<CiRun | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const live = useRef(true);
+  const read = useCallback(() => {
+    api.loftCiRun(id).then(
+      (r) => live.current && (setRun(r.run), setFailed(null)),
+      (e) => live.current && setFailed(errorText(e)),
+    );
+  }, [id]);
+  useEffect(() => {
+    live.current = true;
+    read();
+    return () => {
+      live.current = false;
+    };
+  }, [read, brief?.state, brief?.ended_at]);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useServerEvents(useCallback((e: ServerEvent) => {
+    if (e.type !== "delivery" && e.type !== "resync") return;
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(read, 300);
+  }, [read]));
+  const running = (run?.state ?? brief?.state) === "running";
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(read, 3000);
+    return () => clearInterval(t);
+  }, [running, read]);
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current);
+  }, []);
+  const retry = () => {
+    setFailed(null);
+    setRun(null);
+    read();
+  };
+  return { run, failed, retry };
+}
+
+/** A ticket's CI run, open under its row: a line with its state, commit, duration and when; a note (why it waits,
+ *  reused, ran twice); then its commands under PREPARE and CHECK, each opening its log. The command that failed, or
+ *  the one running, opens its log by itself. Live while it's open. */
+export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | null | undefined }) {
+  const { run, failed, retry } = useCiRun(id, brief);
+  const now = useNow(1000, run?.state === "running");
+  // Which commands show their log: the user's choice, on top of the one the run opens by itself.
+  const [toggled, setToggled] = useState<Map<number, boolean>>(new Map());
+  const auto = run ? openedCommand(run) : null;
+  // A command that ends in a failure opens its log as the run ends: a fresh choice of the run, over a running one's.
+  const lastAuto = useRef<string>("");
+  useEffect(() => {
+    const key = `${run?.state}:${auto}`;
+    if (run && key !== lastAuto.current) {
+      lastAuto.current = key;
+      if (auto !== null) setToggled((m) => (m.has(auto) ? new Map([...m].filter(([i]) => i !== auto)) : m));
+    }
+  }, [run, auto]);
+  const isOpen = (i: number) => toggled.get(i) ?? i === auto;
+  const toggle = (i: number) => setToggled((m) => new Map(m).set(i, !isOpen(i)));
+
+  if (failed && !run)
+    return (
+      <div className="flex flex-wrap items-center gap-3 text-[12.5px]" data-loft-ci-run="error">
+        <span className="min-w-0 flex-1 text-bad">Couldn't read the CI run: {failed}</span>
+        <button type="button" className="btn text-[12.5px]" onClick={retry}>Try again</button>
+      </div>
+    );
+  if (!run)
+    return (
+      <div className="grid gap-2" aria-busy="true" aria-label="Loading the CI run" data-loft-ci-run="loading">
+        <div className="skeleton h-4 w-56 rounded-lg" />
+        {[0, 1, 2].map((n) => <div key={n} className="skeleton h-7 rounded-lg" />)}
+      </div>
+    );
+
+  const head = runHead(run, brief, now);
+  const note = runNote(run, brief, now);
+  const groups = (["prepare", "check"] as const).map((phase) => ({ phase, rows: run.commands.map((c, i) => ({ c, i })).filter(({ c }) => c.phase === phase) })).filter((g) => g.rows.length);
+  return (
+    <div data-loft-ci-run={run.state}>
+      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+        {head.tone === "live" ? (
+          <>
+            <LiveDot />
+            <span className="text-fg-2 tabular-nums">{head.word}</span>
+          </>
+        ) : (
+          <span className={cx("inline-flex items-center gap-1", TONE[head.tone])}>
+            {head.tone === "good" || head.tone === "warn" ? <Check className="size-3.5" aria-hidden /> : head.tone === "bad" ? <X className="size-3.5" aria-hidden /> : null}
+            {head.word}
+          </span>
+        )}
+        {head.rest && <span className="text-fg-3 tabular-nums">{head.rest}</span>}
+      </div>
+      {note && (
+        <div className={cx("mt-1 flex items-start gap-1.5", note.kind === "wait" ? "text-[12.5px] text-fg-2" : "text-[12px] text-fg-3")} data-loft-ci-note={note.kind}>
+          {(note.kind === "twice" || note.kind === "flaky" || note.kind === "reused") && <Repeat className="mt-0.5 size-3 shrink-0" aria-hidden />}
+          <span className="min-w-0 [overflow-wrap:anywhere]">{note.text.split("`").map((t, i) => (i % 2 ? <span key={i} className="font-mono text-fg-2">{t}</span> : t))}</span>
+        </div>
+      )}
+      {failed && <div className="mt-1 text-[12px] text-bad">Couldn't read the CI run again: {failed}</div>}
+      {groups.map((g) => (
+        <div key={g.phase}>
+          <div className="eyebrow mt-2.5 mb-0.5 ml-2">{g.phase}</div>
+          <ul className="grid grid-cols-[minmax(0,1fr)] gap-0.5">
+            {g.rows.map(({ c, i }) => (
+              <li key={i} className="min-w-0">
+                <CommandRow c={c} open={isOpen(i)} onToggle={() => toggle(i)} />
+                {isOpen(i) && <CommandLog c={c} live={c.state === "running"} />}
+              </li>
+            ))}
+          </ul>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function CommandRow({ c, open, onToggle }: { c: CiCommand; open: boolean; onToggle: () => void }) {
+  const mark = commandMark(c);
+  return (
+    <button
+      type="button"
+      className={cx("grid w-full grid-cols-[18px_minmax(0,1fr)_auto_14px] items-center gap-2 rounded-xl px-2 py-1.5 text-left text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[18px_70px_minmax(0,1fr)_auto_14px]", open && "bg-white/[0.025]")}
+      aria-expanded={open}
+      onClick={onToggle}
+      data-loft-ci-command={c.name}
+    >
+      <span className={cx("grid place-items-center", mark === "pass" ? "text-good" : mark === "fail" ? "text-bad" : "text-fg-3")} aria-label={c.state.replace("_", " ")}>
+        {mark === "pass" ? <Check className="size-3.5" /> : mark === "fail" ? <X className="size-3.5" /> : mark === "live" ? <LiveDot /> : <span className="size-2.5 rounded-full border-[1.5px] border-fg-3" />}
+      </span>
+      <span className="truncate text-fg">{c.name}</span>
+      <span className="hidden truncate font-mono text-[11.5px] text-fg-3 @min-[521px]:block" title={c.run}>{c.run}</span>
+      <span className="font-mono text-[11px] text-fg-2 tabular-nums">{c.duration_ms != null && mark !== "ring" ? fmtDuration(c.duration_ms) : c.state === "timed_out" ? "timed out" : ""}</span>
+      <span className="text-fg-3">{open ? <ChevronDown className="size-3" aria-hidden /> : <ChevronRight className="size-3" aria-hidden />}</span>
+    </button>
+  );
+}
+
+/** A command's log in a `code-block`: its last lines, error lines in the bad tone; Full log shows it all in place.
+ *  It scrolls sideways and never wraps. */
+function CommandLog({ c, live }: { c: CiCommand; live: boolean }) {
+  const [full, setFull] = useState(false);
+  const log = c.log ?? "";
+  const tail = logTail(log);
+  const lines = full ? log.replace(/\s+$/, "").split("\n") : tail.lines;
+  return (
+    <div className="code-block mt-1.5 mb-1 overflow-hidden rounded-xl border border-line bg-ink-950 @min-[521px]:ml-[34px]" data-loft-ci-log={c.name}>
+      <div className="flex h-8 items-center gap-2 border-b border-line pr-1.5 pl-3 font-mono text-[11px] text-fg-3">
+        <span className="min-w-0 truncate">
+          {c.name} · {live ? "live" : full ? `${lines.length} lines` : tail.lines.length === 1 ? "last line" : `last ${tail.lines.length} lines`}
+        </span>
+        {(tail.more || c.log_truncated) && !full && (
+          <button type="button" className="msg-act ml-auto shrink-0" onClick={() => setFull(true)}>Full log</button>
+        )}
+      </div>
+      <pre tabIndex={0} role="region" aria-label={`${c.name} log`} className="code-body overflow-x-auto px-3 py-2.5 font-mono text-[12px] leading-[1.6] whitespace-pre text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent">
+        {lines.length === 0 ? (
+          <span className="text-fg-3">{live ? "…" : "No output."}</span>
+        ) : (
+          <>
+            {full && c.log_truncated && <span className="block text-fg-3">… the log's start is cut: it shows its last 1 MB.</span>}
+            {lines.map((l, i) => (
+              <span key={i} className={cx("block", isErrorLine(l) && "-mx-3 bg-bad/[0.09] px-3 text-bad")}>{l || " "}</span>
+            ))}
+            {live && <span className="block text-fg-3">…</span>}
+          </>
+        )}
+      </pre>
+    </div>
+  );
+}

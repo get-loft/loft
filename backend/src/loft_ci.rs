@@ -499,11 +499,7 @@ async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf
             return Err(Refusal::NoRecipe(format!("{project} has no Loft CI: there's no {RECIPE_FILE} on `{branch}`.")));
         }
         let text = git_raw(&dir, &["cat-file", "blob", &file]).await.map_err(|e| Refusal::Failed(format!("Couldn't read {RECIPE_FILE} on `{branch}`: {e}")))?;
-        if text.len() > MAX_RECIPE {
-            return Err(Refusal::Invalid(format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: it is over {} KB.", MAX_RECIPE / 1024)));
-        }
-        let text = String::from_utf8(text).map_err(|_| Refusal::Invalid(format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: it isn't UTF-8 text.")))?;
-        let recipe = parse(&text).map_err(|e| Refusal::Invalid(format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: {e}")))?;
+        let (text, recipe) = base_recipe(&branch, text)?;
         Ok((branch, head, true, text, recipe))
     }
     .await;
@@ -518,6 +514,51 @@ async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf
             Err(e)
         }
     }
+}
+
+/// The recipe file `bytes` on the base branch `branch`, checked: its text and the recipe, or what's wrong with it.
+fn base_recipe(branch: &str, bytes: Vec<u8>) -> Result<(String, Recipe), Refusal> {
+    if bytes.len() > MAX_RECIPE {
+        return Err(too_big(branch));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| Refusal::Invalid(format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: it isn't UTF-8 text.")))?;
+    let recipe = parse(&text).map_err(|e| Refusal::Invalid(format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: {e}")))?;
+    Ok((text, recipe))
+}
+
+/// A recipe over [`MAX_RECIPE`] on `branch`.
+fn too_big(branch: &str) -> Refusal {
+    Refusal::Invalid(format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: it is over {} KB.", MAX_RECIPE / 1024))
+}
+
+/// The recipe on `project`'s base branch as the Project page shows it, with the branch: for a repo on GitHub read
+/// through GitHub's contents API, so looking at the page makes no checkout; for any other, read in Loft's checkout.
+async fn shown_recipe(state: &AppState, project: &str) -> Result<(String, Recipe), Refusal> {
+    let (project, remote, _) = checkout_of(state, project).await?;
+    let Some(slug) = crate::repos::github_slug(&remote.url) else {
+        return read_recipe(state, &project).await.map(|r| (r.branch, r.recipe));
+    };
+    let branch = match crate::project_settings::base_branch(state, &project) {
+        Some(b) => b,
+        None => {
+            let meta = crate::github::get(state, &format!("/repos/{slug}")).await.map_err(|e| Refusal::Failed(format!("Couldn't read {slug} on GitHub: {e}")))?;
+            meta["default_branch"].as_str().unwrap_or("main").to_string()
+        }
+    };
+    let f = match crate::github::get(state, &format!("/repos/{slug}/contents/{RECIPE_FILE}?ref={}", crate::workflows::encode(&branch))).await {
+        Ok(f) if f.is_object() => f,
+        Ok(_) => return Err(Refusal::NoRecipe(format!("{project} has no Loft CI: there's no {RECIPE_FILE} on `{branch}`."))),
+        Err(e) if crate::github::is_gone(&e) => return Err(Refusal::NoRecipe(format!("{project} has no Loft CI: there's no {RECIPE_FILE} on `{branch}`."))),
+        Err(e) => return Err(Refusal::Failed(format!("Couldn't read {RECIPE_FILE} of {slug} on GitHub: {e}"))),
+    };
+    // GitHub sends no content for a file over 1 MB: its size says it's too big.
+    if f["size"].as_u64().is_some_and(|size| size as usize > MAX_RECIPE) {
+        return Err(too_big(&branch));
+    }
+    use base64::Engine;
+    let raw: String = f["content"].as_str().unwrap_or("").chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD.decode(raw).map_err(|e| Refusal::Failed(format!("Couldn't read {RECIPE_FILE} of {slug} on GitHub: {e}")))?;
+    base_recipe(&branch, bytes).map(|(_, r)| (branch, r))
 }
 
 /// A CI run of `project` is queued or running, so its checkout stays (when Loft can't tell, it stays too).
@@ -1116,7 +1157,9 @@ fn load(row: anyhow::Result<Option<String>>) -> Result<Option<CiRun>, Refusal> {
 }
 
 fn save(state: &AppState, run: &CiRun) -> anyhow::Result<()> {
-    state.db.save_ci_run(&run.id, &run.project, &run.content, &run.state, &run.created_at, &serde_json::to_string(run)?)
+    state.db.save_ci_run(&run.id, &run.project, &run.content, &run.state, &run.created_at, &serde_json::to_string(run)?)?;
+    crate::delivery::ci_run_moved(state, &run.id);
+    Ok(())
 }
 
 /// The recorded CI run `id`.
@@ -1432,11 +1475,24 @@ pub async fn run_route(State(state): State<AppState>, Json(req): Json<RunRequest
     Ok(Json(json!({ "reused": reused, "run": run_json(&state, &run, false) })))
 }
 
-/// `GET /api/loft-ci/runs/{id}`: the CI run, with each command's result, duration and log.
+/// `GET /api/loft-ci/runs/{id}`: the CI run, with each command's result, duration and log. A queued one says which
+/// ticket's CI run it waits for (`waits_for`, like "#417", or "kiln #417" in another project): null when the one
+/// running isn't a ticket's, or none is yet.
 pub async fn get_route(State(state): State<AppState>, headers: HeaderMap, UrlPath(id): UrlPath<String>) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let run = get(&state, &id).ok_or_else(crate::api::not_found)?;
-    Ok(Json(json!({ "run": run_json(&state, &run, true) })))
+    let mut v = run_json(&state, &run, true);
+    if run.state == "queued" {
+        v["waits_for"] = json!(waits_for(&state, &run));
+    }
+    Ok(Json(json!({ "run": v })))
+}
+
+/// The ticket whose CI run is running while queued `run` waits: "#417", or "kiln #417" in another project.
+fn waits_for(state: &AppState, run: &CiRun) -> Option<String> {
+    let running = state.db.ci_runs_in(&["running"]).ok()?.iter().find_map(|d| serde_json::from_str::<CiRun>(d).ok())?;
+    let (d, n) = crate::delivery::on_ci_run(state, &running.id).into_iter().next()?;
+    Some(if d.project.trim() == run.project.trim() { format!("#{n}") } else { format!("{} #{n}", d.project.trim()) })
 }
 
 #[derive(Deserialize)]
@@ -1444,11 +1500,15 @@ pub struct ProjectQuery {
     project: String,
 }
 
-/// `GET /api/loft-ci/recipe?project=`: whether the project has Loft CI, and the recipe on its base branch. Without one,
-/// `ask_lead` is the project's Lead and what to send it to ask for a recipe (null without a Lead).
+/// `GET /api/loft-ci/recipe?project=`: whether the project has Loft CI, for its Project page: the recipe on its base
+/// branch, or `invalid` saying what's wrong with one that isn't valid, and whether its Deliveries also wait for GitHub's
+/// CI on every ticket (`github_ci_with_loft_ci`). Without one, `ask_lead` is the project's Lead and what to send it to
+/// ask for a recipe (null without a Lead). A repo on GitHub is read through GitHub, so the page makes no checkout.
 pub async fn recipe_route(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
-    match read_recipe(&state, &q.project).await {
-        Ok(r) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "branch": r.branch, "prepare": r.recipe.prepare, "check": r.recipe.check }))),
+    let github_too = crate::project_settings::github_ci_with_loft_ci(&state, &q.project);
+    match shown_recipe(&state, &q.project).await {
+        Ok((branch, r)) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "branch": branch, "prepare": r.prepare, "check": r.check, "github_ci_with_loft_ci": github_too }))),
+        Err(Refusal::Invalid(why)) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "invalid": why, "github_ci_with_loft_ci": github_too }))),
         Err(Refusal::NoRecipe(why)) => Ok(Json(json!({ "on": false, "file": RECIPE_FILE, "why": why, "ask_lead": ask_for_recipe(&state, &q.project) }))),
         Err(e) => Err(e.into()),
     }
@@ -1894,11 +1954,54 @@ pub(crate) mod tests {
         assert_eq!((v["branch"].as_str(), v["prepare"][0]["name"].as_str(), v["check"][0]["timeout_secs"].as_u64()), (Some("develop"), Some("install"), Some(120)));
 
         repo.commit(&[(RECIPE_FILE, "[[check]]\nname = \"test\"\nrun = \"true\"\n")], "Broken recipe");
-        let err = recipe_of(&st, "demo").await.unwrap_err();
-        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(err.1.starts_with("loft-ci.toml on `develop` isn't a valid CI recipe: ") && err.1.contains("missing field `timeout`"), "{}", err.1);
+        // The Project page says what's wrong with it, in place of its commands: Loft CI is still on.
+        let v = recipe_of(&st, "demo").await.unwrap();
+        let why = v["invalid"].as_str().unwrap();
+        assert_eq!((v["on"].as_bool(), v["check"].is_null()), (Some(true), true));
+        assert!(why.starts_with("loft-ci.toml on `develop` isn't a valid CI recipe: ") && why.contains("missing field `timeout`"), "{why}");
         let err = post(&st, "demo", &sh(&repo.work, &["rev-parse", "HEAD"])).await.unwrap_err();
         assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY, "a CI run needs a valid recipe");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_project_page_reads_a_github_repos_recipe_through_github_without_a_checkout() {
+        use base64::Engine;
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        let slug = "octo/lci-page";
+        Repo::new(&st, "page");
+        sh(&st.settings.boot().projects_dir.join("page"), &["remote", "set-url", "origin", &format!("https://github.com/{slug}.git")]);
+        let file = |text: &str| json!({ "type": "file", "size": text.len(), "content": base64::engine::general_purpose::STANDARD.encode(text) });
+        fake.route("GET", &format!("/repos/{slug}"), 200, json!({ "default_branch": "trunk" }));
+        let at = format!("/repos/{slug}/contents/{RECIPE_FILE}?ref=trunk");
+        fake.route("GET", &at, 200, file(&recipe(&[("install", "pnpm i")], &[("test", "pnpm test", "20m")])));
+
+        // On: the recipe on the repo's default branch, its commands with their timeouts, and GitHub's CI once.
+        let v = recipe_of(&st, "page").await.unwrap();
+        assert_eq!((v["on"].as_bool(), v["branch"].as_str(), v["file"].as_str()), (Some(true), Some("trunk"), Some(RECIPE_FILE)));
+        assert_eq!((&v["prepare"][0]["name"], &v["check"][0]["run"], &v["check"][0]["timeout"]), (&json!("install"), &json!("pnpm test"), &json!("20m")));
+        assert_eq!(v["github_ci_with_loft_ci"], false);
+        assert!(!checkout_dir(&st, "page").exists(), "looking at the page made no checkout");
+
+        // The project waits for GitHub's CI on every ticket too.
+        crate::project_settings::set(&st, "page", crate::project_settings::GITHUB_CI_WITH_LOFT_CI, &json!("on"), None).unwrap();
+        assert_eq!(recipe_of(&st, "page").await.unwrap()["github_ci_with_loft_ci"], true);
+
+        // Not valid: what's wrong with it, in place of its commands.
+        fake.route("GET", &at, 200, file("[[check]]\nname = \"test\"\n"));
+        let v = recipe_of(&st, "page").await.unwrap();
+        assert_eq!(v["on"], true);
+        assert!(v["invalid"].as_str().unwrap().starts_with("loft-ci.toml on `trunk` isn't a valid CI recipe: "), "{v}");
+
+        // None on the base branch: off, with why.
+        fake.route("GET", &at, 404, json!({ "message": "Not Found" }));
+        let v = recipe_of(&st, "page").await.unwrap();
+        assert_eq!((&v["on"], &v["why"]), (&json!(false), &json!("page has no Loft CI: there's no loft-ci.toml on `trunk`.")));
+        // A base branch of its own is read instead of the default one.
+        crate::project_settings::set(&st, "page", "base_branch", &json!("develop"), None).unwrap();
+        fake.route("GET", &format!("/repos/{slug}/contents/{RECIPE_FILE}?ref=develop"), 200, file(&recipe(&[], &[("lint", "true", "1m")])));
+        assert_eq!(recipe_of(&st, "page").await.unwrap()["check"][0]["name"], "lint");
+        assert!(!checkout_dir(&st, "page").exists());
     }
 
     #[tokio::test(flavor = "multi_thread")]

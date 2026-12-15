@@ -23,6 +23,7 @@ import { DesignWait } from "../components/DesignWait";
 import { StartWarning } from "../components/StartWarning";
 import { GroupChoice } from "../components/GroupChoice";
 import { WorkflowLine } from "../components/WorkflowWarnings";
+import { LoftCiMark, LoftCiRunPanel } from "../components/LoftCiRun";
 import { AgentLink, announceIssueDelivery, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
 
 /* Pieces shared by the Issues page's Specs board (./SpecBoard) and a spec's own page, which opens with its Delivery timeline (`SpecPanel`). */
@@ -288,6 +289,13 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   // Paused or stalled, the tickets in play don't move.
   const still = ["paused", "stalled"].includes(d?.state_line?.tone ?? d?.state ?? "");
   const who = new Map(ticketRows(d).map((r) => [r.ticket.number, r.who]));
+  // The tickets whose CI run is open under their row: each on its own, all closed when the page opens.
+  const [openCi, setOpenCi] = useState<Set<string>>(new Set());
+  const toggleCi = (key: string) => setOpenCi((s) => {
+    const next = new Set(s);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  });
   const rows = own.map((x, i): { x: BoardTicket; who: Who | { kind: "owner"; login: string }; l?: { text: string; tone: keyof typeof TONE_TEXT } } => {
     const g = gh?.rows[i];
     if (g) return { x, who: g.owner ? { kind: "owner", login: g.owner } : null, l: g };
@@ -407,12 +415,16 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       )}
       {!other && !reading && <MeasuresLine d={d} />}
       {rows.length > 0 && (
-        <ol className="ml-2 grid border-l border-line pl-4">
+        <ol className="ml-2 grid grid-cols-[minmax(0,1fr)] border-l border-line pl-4">
           {rows.map(({ x, who, l: onGithub }) => {
             const l = onGithub ?? ticketState(x);
-            const verdicts = Object.entries(x.verdicts);
+            // With a CI run, its mark stands for the `loft_ci` verdict, after the reviewers'.
+            const ci = !other && (!!x.loftCi || !!x.loftCiError);
+            const verdicts = Object.entries(x.verdicts).filter(([role]) => !(ci && role === "loft_ci"));
+            const ciOpen = ci && !!x.loftCi && openCi.has(x.key);
             return (
-              <li key={x.key} className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(10rem,1fr)_auto_auto_150px]">
+              <Fragment key={x.key}>
+              <li className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(10rem,1fr)_auto_auto_150px]">
                 <span className={cx("grid size-4 place-items-center rounded-full", TONE_BG[l.tone], l.tone === "muted" ? "text-fg-3" : "text-ink-950")}>
                   {reading ? null : x.state === "closed" ? <Check className="size-3" /> : x.current ? <CircleDot className="size-3" /> : null}
                 </span>
@@ -422,9 +434,10 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 ) : (
                   <span className={cx("col-[3/-1] truncate @min-[521px]:col-auto", x.state === "closed" ? "text-fg-3" : "text-fg")}>{x.title}</span>
                 )}
-                {verdicts.length > 0 && (
-                  <span className="col-[3/-1] flex flex-wrap gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
+                {(verdicts.length > 0 || ci) && (
+                  <span className="col-[3/-1] flex flex-wrap items-center gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
                     {verdicts.map(([role, v]) => { const c = verdictChip(v); return <span key={role} className={cx("whitespace-nowrap", CHIP_TEXT[c.tone])} title={`${verdictName(role)}: ${v}`}>{verdictName(role)} {c.mark}</span>; })}
+                    {ci && <LoftCiMark run={x.loftCi} error={x.loftCiError} open={ciOpen} onToggle={() => toggleCi(x.key)} />}
                   </span>
                 )}
                 <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
@@ -445,6 +458,12 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3">{elsewhereNote(x.skipped)}</span>}
                 {!other && x.change_rounds?.length ? <span className="col-[3/-1] text-[12px] text-fg-3" data-ticket-rounds>{roundsText(x.change_rounds)}</span> : null}
               </li>
+              {ciOpen && x.loftCi && (
+                <li className="mt-0.5 mb-2.5 -ml-[25px] min-w-0 rounded-xl border border-line bg-ink-900 p-2.5 @min-[521px]:ml-[52px] @min-[521px]:px-3.5 @min-[521px]:py-3" aria-label={`CI run of #${x.number}`}>
+                  <LoftCiRunPanel id={x.loftCi.id} brief={x.loftCi} />
+                </li>
+              )}
+              </Fragment>
             );
           })}
         </ol>

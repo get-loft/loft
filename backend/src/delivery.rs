@@ -7859,7 +7859,37 @@ fn reviewing_roles(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> Vec<St
 fn tickets_json(state: &AppState, d: &Delivery) -> Value {
     let f = DesignFacts::of(state, d);
     let agent = |t: &DeliveryTicket| state.db.get_agent(builder_id(d, t)).ok().flatten().filter(|_| matches!(t.state.as_str(), "started" | "review" | "changes" | "closing") && !waiting_for_ci(t));
-    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "waiting_for_loft_ci": waiting_for_loft_ci(t), "loft_ci": Some(t.loft_ci.as_str()).filter(|r| !r.is_empty()), "ci_since": ci_since(t), "step": ticket_step(state, d, t, &f), "rounds": t.rounds, "change_rounds": t.change_rounds, "reviewers": reviewing_roles(state, d, t), "log": t.log })).collect::<Vec<_>>())
+    json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "waiting_for_loft_ci": waiting_for_loft_ci(t), "loft_ci": Some(t.loft_ci.as_str()).filter(|r| !r.is_empty()), "loft_ci_run": loft_ci_run_json(state, t), "loft_ci_error": Some(t.loft_ci_error.as_str()).filter(|e| !e.is_empty()), "ci_since": ci_since(t), "step": ticket_step(state, d, t, &f), "rounds": t.rounds, "change_rounds": t.change_rounds, "reviewers": reviewing_roles(state, d, t), "log": t.log })).collect::<Vec<_>>())
+}
+
+/// Ticket `t`'s CI run as its row shows it, null without one: its state and times, the check commands that passed only
+/// when Loft ran it again from scratch (`flaky`), why it failed for the machine rather than the code (`environment`),
+/// and whether it is the run of another commit with the same content, reused (`reused`), with `commit` the ticket's
+/// own last commit.
+fn loft_ci_run_json(state: &AppState, t: &DeliveryTicket) -> Value {
+    let Some(run) = Some(t.loft_ci.as_str()).filter(|id| !id.is_empty()).and_then(|id| crate::loft_ci::get(state, id)) else { return Value::Null };
+    let same = |c: &String| c.starts_with(run.sha.as_str()) || run.sha.starts_with(c.as_str());
+    json!({
+        "id": run.id, "state": run.state, "sha": run.sha, "error": run.error,
+        "started_at": run.started_at, "ended_at": run.ended_at, "duration_ms": run.duration_ms,
+        "flaky": run.flaky(), "environment": run.environment().map(|(_, why)| why),
+        "reused": !t.commits.is_empty() && !t.commits.iter().any(same),
+        "commit": t.commits.last(),
+    })
+}
+
+/// The tickets whose CI run is `id`, each with its Delivery.
+pub(crate) fn on_ci_run(state: &AppState, id: &str) -> Vec<(Delivery, i64)> {
+    let all = state.db.all_deliveries().unwrap_or_default();
+    all.into_iter().flat_map(|d| d.tickets.iter().filter(|t| t.loft_ci == id).map(|t| t.number).collect::<Vec<_>>().into_iter().map(move |n| (d.clone(), n))).collect()
+}
+
+/// CI run `id` moved on (it started, a command started or ended, it ended): the clients showing a Delivery with a
+/// ticket on it are told, so the ticket's mark and its open CI run follow it live.
+pub(crate) fn ci_run_moved(state: &AppState, id: &str) {
+    for (d, _) in on_ci_run(state, id) {
+        changed(state, &d);
+    }
 }
 
 /// The open blockers outside `d`'s spec that its tickets wait on, each with the Delivery it belongs to

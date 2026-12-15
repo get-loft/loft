@@ -18,11 +18,17 @@ const posted: string[] = [];
 let refuse: string | null = null;
 // What the spec's own Delivery read adds (#739): the Follow-ups it left, which the board's summary never carries.
 let issueExtra: object = {};
+// The CI runs of Loft CI the fake has, by id.
+const ciRuns: Record<string, object> = {};
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (init?.method === "POST") {
     posted.push(url);
     if (refuse) return new Response(JSON.stringify({ error: refuse }), { status: 400 });
     return new Response(JSON.stringify({ ok: true, message: "Skipped.", state: "planned", started: false }), { status: 200 });
+  }
+  const run = url.match(/\/loft-ci\/runs\/([^/?]+)$/);
+  if (run) {
+    return new Response(JSON.stringify({ run: ciRuns[run[1]] }), { status: 200 });
   }
   const body = url.endsWith("/issues/spec-6/delivery") ? { state: "planned", started: false, ...owner, github_tickets: [], design_wait: designWait, ...issueExtra } : [];
   return new Response(JSON.stringify(body), { status: 200 });
@@ -176,6 +182,87 @@ test("a merged spec's page still lists the Follow-ups its Delivery left, from th
     assert.ok(box, `no "Follow-ups it left" on the merged spec's page: ${div.textContent}`);
     assert.match(box!.textContent!, /Follow-ups it left · 1/);
     assert.deepEqual([...box!.querySelectorAll("li a")].map((a) => a.getAttribute("href")), ["/issues/fu-m"]);
+  } finally {
+    unmount();
+  }
+});
+
+test("with Loft CI each ticket's row shows its CI run as a loft-ci mark; a click opens it under the row, with each command and the failure's log; running, its time and its live log run (#713)", async () => {
+  owner = { owner: "octo-me", owner_is_you: true };
+  const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
+  const cmd = (phase: string, name: string, state: string, ms: number | null, log = "") => ({ phase, name, run: `pnpm ${name}`, timeout: "10m", state, duration_ms: ms, log });
+  ciRuns.r1 = { id: "r1", project: "loft", state: "failed", sha: "a41c9e2ffff", ended_at: ago(360), duration_ms: 228_000, first: [], commands: [cmd("prepare", "install", "passed", 62_000, "ok"), cmd("check", "lint", "passed", 14_000), cmd("check", "test", "failed", 130_000, " ✓ src/queue.test.ts (12)\n ✗ src/retry.test.ts > backs off after a 503\n   AssertionError: expected 3 to be 4\n")] };
+  ciRuns.r2 = { id: "r2", project: "loft", state: "passed", sha: "7f2a9b4cccc", ended_at: ago(7200), duration_ms: 271_000, commands: [cmd("check", "test", "passed", 200_000, "ok")] };
+  const brief = (o: object) => ({ id: "r1", state: "failed", sha: "a41c9e2ffff", commit: "a41c9e2ffff", reused: false, flaky: [], environment: null, ...o });
+  const started = (t61: object) => ({
+    ...summary, state: "running", started: true, design_wait: null,
+    tickets: [
+      { number: 61, title: "Empty state", state: "changes", skipped: "", verdicts: { qa: "pass", loft_ci: "changes" }, ...t61 },
+      { number: 62, title: "Reused", state: "closed", skipped: "", verdicts: { qa: "pass", loft_ci: "pass" }, loft_ci_run: brief({ id: "r2", state: "passed", sha: "7f2a9b4cccc", commit: "c9e11d0dddd", reused: true }) },
+      { number: 63, title: "No Loft CI", state: "review", skipped: "", verdicts: { qa: "pass", ci: "pending" } },
+    ],
+  });
+  const { div, unmount } = await render(started({ loft_ci_run: brief({}) }));
+  try {
+    const row = (n: number) => [...div.querySelectorAll("li")].find((l) => l.textContent?.includes(`#${n}`))!;
+    const mark = (n: number) => row(n).querySelector<HTMLButtonElement>("button[data-loft-ci-mark]")!;
+    // The mark is a verdict after the reviewers', its own button above the row's link, closed at first, even red.
+    assert.equal(mark(61).textContent, "loft-ci ✗");
+    assert.match(mark(61).className, /\brelative\b.*\bz-10\b|\bz-10\b.*\brelative\b/);
+    assert.equal(mark(61).getAttribute("aria-expanded"), "false");
+    assert.equal(row(61).textContent?.match(/loft-ci/g)?.length, 1, "no loft_ci verdict beside the mark");
+    assert.ok(row(61).textContent!.indexOf("qa ✓") < row(61).textContent!.indexOf("loft-ci"), "after the reviewers");
+    assert.ok(!div.querySelector("[data-loft-ci-run]"), "every CI run starts closed");
+    // Without a CI run, GitHub's ci verdict as before.
+    assert.equal(row(63).querySelector("[data-loft-ci-mark]"), null);
+    assert.match(row(63).textContent!, /ci …/);
+
+    // Open: its line, the note, the commands under PREPARE and CHECK with their durations, the failure's log open.
+    await act(async () => mark(61).click());
+    await settle();
+    assert.equal(mark(61).getAttribute("aria-expanded"), "true");
+    const open = div.querySelector<HTMLElement>('[data-loft-ci-run="failed"]')!;
+    assert.match(open.textContent!, /failed.*a41c9e2 · 3m 48s · 6m ago/);
+    assert.match(open.textContent!, /Ran twice: the retry from scratch failed too\./);
+    assert.deepEqual([...open.querySelectorAll(".eyebrow")].map((e) => e.textContent), ["prepare", "check"]);
+    assert.deepEqual([...open.querySelectorAll("[data-loft-ci-command]")].map((c) => [c.getAttribute("data-loft-ci-command"), c.textContent]), [["install", "installpnpm install1m 2s"], ["lint", "lintpnpm lint14s"], ["test", "testpnpm test2m 10s"]]);
+    const log = open.querySelector('[data-loft-ci-log="test"]')!;
+    assert.match(log.textContent!, /test · last 3 lines/);
+    const errors = [...log.querySelectorAll("pre span.text-bad")].map((l) => l.textContent);
+    assert.deepEqual(errors, [" ✗ src/retry.test.ts > backs off after a 503", "   AssertionError: expected 3 to be 4"], "the failure stands out");
+    // Another command's log opens and closes on a click.
+    const lint = open.querySelector<HTMLButtonElement>('[data-loft-ci-command="lint"]')!;
+    await act(async () => lint.click());
+    assert.ok(open.querySelector('[data-loft-ci-log="lint"]'));
+    await act(async () => lint.click());
+    assert.ok(!open.querySelector('[data-loft-ci-log="lint"]'));
+
+    // Reused from another commit: says so; both open at once.
+    await act(async () => mark(62).click());
+    await settle();
+    const reused = div.querySelector<HTMLElement>('[data-loft-ci-run="passed"]')!;
+    assert.match(reused.textContent!, /passed.*c9e11d0 · 4m 31s/);
+    assert.match(reused.querySelector('[data-loft-ci-note="reused"]')!.textContent!, /^Reused: the same code passed on 7f2a9b4, 2h ago\. Nothing ran again\.$/);
+    assert.equal(mark(62).textContent, "loft-ci ✓");
+    assert.equal(div.querySelectorAll("[data-loft-ci-run]").length, 2);
+
+    // Running: the mark's time runs, and opened, the command running has its live log open; a second click closes it.
+    ciRuns.r3 = { id: "r3", project: "loft", state: "running", sha: "b7d03f1eeee", started_at: ago(72), commands: [cmd("check", "lint", "passed", 12_000), cmd("check", "test", "running", null, "> tsc --noEmit")] };
+    const live = await render(started({ state: "review", verdicts: { qa: "pass", loft_ci: "pending" }, loft_ci_run: brief({ id: "r3", state: "running", sha: "b7d03f1eeee", started_at: ago(72) }) }));
+    try {
+      const r = [...live.div.querySelectorAll("li")].find((l) => l.textContent?.includes("#61"))!;
+      const m = r.querySelector<HTMLButtonElement>("button[data-loft-ci-mark]")!;
+      assert.match(m.textContent!, /^loft-ci 1m 1\ds$/);
+      await act(async () => m.click());
+      await settle();
+      const running = live.div.querySelector<HTMLElement>('[data-loft-ci-run="running"]')!;
+      assert.match(running.textContent!, /running · 1m 1\ds/);
+      assert.match(running.querySelector('[data-loft-ci-log="test"]')!.textContent!, /test · live/, "the command running has its live log open");
+      await act(async () => m.click());
+      assert.ok(!live.div.querySelector("[data-loft-ci-run]"));
+    } finally {
+      live.unmount();
+    }
   } finally {
     unmount();
   }

@@ -9546,7 +9546,7 @@ pub(crate) mod tests {
         let shape: Vec<(i64, &str, Vec<i64>, Vec<String>)> = d.tickets.iter().map(|t| (t.number, t.state.as_str(), t.blocked_by.clone(), t.waiting_on.clone())).collect();
         assert_eq!(shape, vec![(41, "closed", vec![], vec![]), (42, "elsewhere", vec![], vec![]), (43, "open", vec![42], vec![]), (45, "started", vec![41], vec![]), (46, "open", vec![], vec!["octo/elsewhere#98".to_string()])]);
         assert_eq!(d.tickets.iter().filter(|t| t.ui).map(|t| t.number).collect::<Vec<_>>(), [43], "labelled `ui`: the Designer reviews it");
-        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "waiting_for_loft_ci": false, "loft_ci": null, "ci_since": null, "step": null, "rounds": 0, "change_rounds": [], "reviewers": [], "log": [] }));
+        assert_eq!(v["tickets"][1], json!({ "number": 42, "title": "Ticket 42", "state": "elsewhere", "skipped": "is labelled in-progress", "waiting_on": [], "agent_id": null, "agent_name": null, "waiting": null, "waiting_for_ci": false, "waiting_for_loft_ci": false, "loft_ci": null, "loft_ci_run": null, "loft_ci_error": null, "ci_since": null, "step": null, "rounds": 0, "change_rounds": [], "reviewers": [], "log": [] }));
         assert_eq!(v["current"], json!({ "number": 45, "title": "Ticket 45" }));
 
         // Again, or on another device: who has it, and nothing started twice.
@@ -15145,6 +15145,94 @@ pub(crate) mod tests {
         assert!(brief.contains("The end of its log:\n\n```\ntest store::total ... FAILED\n```"), "{brief}");
         assert_eq!(rounds_by(&delivery(&st, slug), 41), [vec!["qa".to_string(), "loft_ci".to_string()]]);
         assert!(delivery(&st, slug).flaky.is_empty(), "nothing flaky");
+    }
+
+    // ---- The CI run on the Delivery's page (#713) ----
+
+    /// Ticket #41's row as the Delivery's page reads it.
+    fn ci_row(st: &AppState, slug: &str) -> Value {
+        crate::delivery::delivery_json(st, &delivery(st, slug))["tickets"][0].clone()
+    }
+
+    /// Whether the clients showing the Delivery of `slug` were told it moved since `events` last looked.
+    fn told(events: &mut tokio::sync::broadcast::Receiver<crate::state::Event>, slug: &str) -> bool {
+        std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e, crate::state::Event::Delivery { repo, spec: 40 } if repo == slug)).count() > 0
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_tickets_row_shows_its_ci_run_live_queued_running_then_failed_and_opening_it_gives_each_commands_result_and_log() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-row", "octo/lci-row");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        let recipe = crate::loft_ci::tests::recipe(&[("deps", "true")], &[("wait", GATED, "1m"), ("test", FAILS_ON_TICKET, "1m")]);
+        let repo = loft_ci_project(&st, &fake, name, &recipe);
+        assert_eq!(ci_row(&st, slug)["loft_ci_run"], Value::Null, "no CI run before the submit: no mark");
+
+        // Another CI run runs first, not a ticket's: the ticket's is queued, and says it waits for another one.
+        let base = crate::loft_ci::tests::sh(&repo.work, &["rev-parse", "main"]).trim().to_string();
+        let (before, _) = crate::loft_ci::request(&st, name, &base, None).await.unwrap();
+        runs_a_command(&st, &before.id).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let row = ci_row(&st, slug);
+        let id = row["loft_ci"].as_str().unwrap().to_string();
+        let run = &row["loft_ci_run"];
+        assert_eq!((&run["id"], &run["state"], &run["sha"], &run["commit"], &run["reused"], &run["environment"]), (&json!(id), &json!("queued"), &json!(sha), &json!(sha), &json!(false), &json!(null)));
+        let open = async |id: &str| crate::loft_ci::get_route(axum::extract::State(st.clone()), axum::http::HeaderMap::new(), axum::extract::Path(id.to_string())).await.unwrap().0["run"].clone();
+        let v = open(&id).await;
+        assert_eq!((&v["state"], &v["waits_for"]), (&json!("queued"), &json!(null)));
+        assert!(v["commands"].as_array().unwrap().iter().all(|c| c["state"] == "waiting"), "{v}");
+
+        // Running, live: each move of the CI run tells the clients showing the Delivery, with no other change to it.
+        let mut events = st.events.subscribe();
+        std::fs::write(crate::loft_ci::checkout_dir(&st, name).join("gate"), "").unwrap();
+        // Its gated check runs: the prepare command before it passed. (Its checkout was cleaned, the gate with it.)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while crate::loft_ci::get(&st, &id).is_none_or(|r| r.commands[1].state != "running") {
+            assert!(std::time::Instant::now() < deadline, "the gated check never ran");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let run = ci_row(&st, slug)["loft_ci_run"].clone();
+        assert_eq!(run["state"], "running");
+        assert!(run["started_at"].is_string(), "the mark's time runs from its start: {run}");
+        assert!(told(&mut events, slug), "the CI run starting told the Delivery's clients");
+        let v = open(&id).await;
+        assert_eq!(v["commands"][0]["state"], "passed", "{v}");
+        assert!(v["commands"][0]["duration_ms"].is_u64());
+
+        // Failed, after the retry from scratch: each command's result and duration, and the log of the one that failed.
+        std::fs::write(crate::loft_ci::checkout_dir(&st, name).join("gate"), "").unwrap();
+        open_gate_again(&st, slug, name, 41).await;
+        assert_eq!(ci_run_done(&st, &id).await.state, "failed");
+        assert!(told(&mut events, slug), "the CI run ending told the Delivery's clients");
+        let run = ci_row(&st, slug)["loft_ci_run"].clone();
+        assert_eq!((&run["state"], &run["environment"], &run["flaky"]), (&json!("failed"), &json!(null), &json!([])));
+        assert!(run["duration_ms"].is_u64() && run["ended_at"].is_string(), "{run}");
+        let v = open(&id).await;
+        let test = &v["commands"][2];
+        assert_eq!((&test["name"], &test["state"], &test["exit_code"]), (&json!("test"), &json!("failed"), &json!(1)));
+        assert!(test["duration_ms"].is_u64() && test["log"].as_str().unwrap().contains("boom-output"), "{test}");
+        assert!(v["first"].is_array(), "it ran twice: {v}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tickets_ci_run_reused_from_another_commit_with_the_same_content_says_so() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-reused", "octo/lci-reused");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]));
+        let first = delivered(&fake, slug, &repo, "store.rs");
+        let (green, _) = crate::loft_ci::request(&st, name, &first, None).await.unwrap();
+        assert_eq!(ci_run_done(&st, &green.id).await.state, "passed");
+
+        // The same content on another commit: the ticket's CI run is that green one, and its row says it was reused.
+        crate::loft_ci::tests::sh(&repo.work, &["commit", "-q", "--allow-empty", "-m", "Same code"]);
+        crate::loft_ci::tests::sh(&repo.work, &["push", "-q", "origin", "HEAD"]);
+        let second = crate::loft_ci::tests::sh(&repo.work, &["rev-parse", "HEAD"]).trim().to_string();
+        fake.route("GET", &format!("/repos/{slug}/compare/{second}...{CI_HEAD}"), 200, json!({ "status": "ahead" }));
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [second] })).await.unwrap();
+        let run = ci_row(&st, slug)["loft_ci_run"].clone();
+        assert_eq!((&run["id"], &run["state"], &run["sha"], &run["commit"], &run["reused"]), (&json!(green.id), &json!("passed"), &json!(first), &json!(second), &json!(true)));
     }
 
     // ---- Loft CI's queue and disk (#708) ----
