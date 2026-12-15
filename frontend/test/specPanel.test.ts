@@ -230,6 +230,10 @@ test("with Loft CI each ticket's row shows its CI run as a loft-ci mark; a click
     assert.match(log.textContent!, /test · last 3 lines/);
     const errors = [...log.querySelectorAll("pre span.text-bad")].map((l) => l.textContent);
     assert.deepEqual(errors, [" ✗ src/retry.test.ts > backs off after a 503", "   AssertionError: expected 3 to be 4"], "the failure stands out");
+    // The lines sit in one block as wide as the longest, so a band runs under all of its line when the log scrolls sideways.
+    const lines = log.querySelector("pre > [data-log-lines]")!;
+    assert.ok(lines.classList.contains("w-max") && lines.classList.contains("min-w-full"), lines.className);
+    assert.equal(lines.querySelectorAll(":scope > span.text-bad").length, 2);
     // Another command's log opens and closes on a click.
     const lint = open.querySelector<HTMLButtonElement>('[data-loft-ci-command="lint"]')!;
     await act(async () => lint.click());

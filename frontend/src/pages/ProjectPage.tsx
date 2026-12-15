@@ -394,6 +394,18 @@ function CommitRow({ c, lit }: { c: Commit; lit: boolean | null }) {
   );
 }
 
+/** What's wrong with the CI recipe: its first line as a sentence, the lines after it (TOML's diagram, with its caret
+ *  under the column) as they are, in mono, scrolling sideways rather than wrapping. */
+function InvalidRecipe({ why }: { why: string }) {
+  const [lead, ...diagram] = why.split("\n");
+  return (
+    <div className="text-[12.5px] text-bad" data-loft-ci-invalid>
+      <p className="[overflow-wrap:anywhere]">{codeParts(lead).map((t, n) => (n % 2 ? <span key={n} className="font-mono">{t}</span> : t))}</p>
+      {diagram.length > 0 && <pre className="mt-1.5 overflow-x-auto whitespace-pre font-mono text-[11.5px] leading-[1.5]">{diagram.join("\n")}</pre>}
+    </div>
+  );
+}
+
 /** Whether the project has Loft CI: on, the CI recipe on its base branch, its commands under PREPARE and CHECK with
  *  their timeouts (what's wrong with it, in their place, when it isn't valid), and how its Deliveries wait for GitHub's
  *  CI, with Change to Project settings › Delivery; off, why, and the button that asks the Lead for a recipe. */
@@ -414,7 +426,7 @@ function LoftCiPanel({ index, project, read }: { index: number; project: string;
       <>
         <div className="mb-2.5 font-mono text-[11px] text-fg-3 [overflow-wrap:anywhere]">CI recipe{c.branch && ` on ${c.branch}`} · {c.file}</div>
         {c.invalid ? (
-          <p className="text-[12.5px] text-bad [overflow-wrap:anywhere]" data-loft-ci-invalid>{codeParts(c.invalid).map((t, n) => (n % 2 ? <span key={n} className="font-mono">{t}</span> : t))}</p>
+          <InvalidRecipe why={c.invalid} />
         ) : (
           groups.map((g, n) => (
             <div key={g.phase} className={n ? "mt-2" : undefined}>

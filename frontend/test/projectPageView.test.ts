@@ -123,6 +123,14 @@ test("the Loft CI panel shows it on, the recipe that counts with each command's 
   const bad = loftCiPanel(await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve(answer))));
   assert.match(bad.querySelector("[data-loft-ci-invalid]")?.textContent ?? "", /isn't a valid CI recipe: missing field timeout/);
   assert.equal(bad.querySelectorAll("[data-loft-ci-step]").length, 0);
+  // TOML's error is several lines, a caret under the column: they stay lines, and the branch stays on the top line.
+  const why = "loft-ci.toml on `main` isn't a valid CI recipe: TOML parse error at line 1, column 1\n  |\n1 | [[check]]\n  | ^^^^^^^^^\nmissing field `run`";
+  answer = { on: true, file: "loft-ci.toml", branch: "main", github_ci_with_loft_ci: false, invalid: why };
+  const toml = loftCiPanel(await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve(answer))));
+  assert.match(toml.textContent ?? "", /CI recipe on main · loft-ci\.toml/);
+  const shown = toml.querySelector("[data-loft-ci-invalid]")!;
+  assert.match(shown.querySelector("p")?.textContent ?? "", /^loft-ci\.toml on main isn't a valid CI recipe: TOML parse error at line 1, column 1$/);
+  assert.equal(shown.querySelector("pre")?.textContent, "  |\n1 | [[check]]\n  | ^^^^^^^^^\nmissing field `run`");
 });
 
 test("without a recipe the Loft CI panel says it's off and how to turn it on, and asks the Lead for a recipe", async () => {

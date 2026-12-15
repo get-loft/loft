@@ -335,6 +335,8 @@ pub enum Refusal {
     NoRecipe(String),
     /// Its recipe isn't one.
     Invalid(String),
+    /// The recipe on the base branch (the first) isn't one.
+    InvalidOn(String, String),
     /// What was asked for isn't right (no such project, no such commit).
     Bad(String),
     /// Loft couldn't do it (git failed, a folder couldn't be made).
@@ -345,7 +347,7 @@ impl Refusal {
     /// What it says.
     pub fn message(self) -> String {
         match self {
-            Refusal::NoRecipe(m) | Refusal::Invalid(m) | Refusal::Bad(m) | Refusal::Failed(m) => m,
+            Refusal::NoRecipe(m) | Refusal::Invalid(m) | Refusal::InvalidOn(_, m) | Refusal::Bad(m) | Refusal::Failed(m) => m,
         }
     }
 }
@@ -354,7 +356,7 @@ impl From<Refusal> for ApiError {
     fn from(r: Refusal) -> Self {
         match r {
             Refusal::NoRecipe(m) => ApiError(StatusCode::NOT_FOUND, m),
-            Refusal::Invalid(m) => ApiError(StatusCode::UNPROCESSABLE_ENTITY, m),
+            Refusal::Invalid(m) | Refusal::InvalidOn(_, m) => ApiError(StatusCode::UNPROCESSABLE_ENTITY, m),
             Refusal::Bad(m) => ApiError(StatusCode::BAD_REQUEST, m),
             Refusal::Failed(m) => ApiError(StatusCode::INTERNAL_SERVER_ERROR, m),
         }
@@ -412,7 +414,7 @@ pub async fn is_on(state: &AppState, project: &str) -> Result<bool, String> {
         };
     }
     match read_recipe(state, &project).await {
-        Ok(_) | Err(Refusal::Invalid(_)) => Ok(true),
+        Ok(_) | Err(Refusal::Invalid(_) | Refusal::InvalidOn(..)) => Ok(true),
         Err(Refusal::NoRecipe(_) | Refusal::Bad(_)) => Ok(false),
         Err(Refusal::Failed(e)) => Err(e),
     }
@@ -521,14 +523,15 @@ fn base_recipe(branch: &str, bytes: Vec<u8>) -> Result<(String, Recipe), Refusal
     if bytes.len() > MAX_RECIPE {
         return Err(too_big(branch));
     }
-    let text = String::from_utf8(bytes).map_err(|_| Refusal::Invalid(format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: it isn't UTF-8 text.")))?;
-    let recipe = parse(&text).map_err(|e| Refusal::Invalid(format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: {e}")))?;
+    let invalid = |why: String| Refusal::InvalidOn(branch.to_string(), format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: {why}"));
+    let text = String::from_utf8(bytes).map_err(|_| invalid("it isn't UTF-8 text.".into()))?;
+    let recipe = parse(&text).map_err(|e| invalid(e.to_string()))?;
     Ok((text, recipe))
 }
 
 /// A recipe over [`MAX_RECIPE`] on `branch`.
 fn too_big(branch: &str) -> Refusal {
-    Refusal::Invalid(format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: it is over {} KB.", MAX_RECIPE / 1024))
+    Refusal::InvalidOn(branch.to_string(), format!("{RECIPE_FILE} on `{branch}` isn't a valid CI recipe: it is over {} KB.", MAX_RECIPE / 1024))
 }
 
 /// The recipe on `project`'s base branch as the Project page shows it, with the branch: for a repo on GitHub read
@@ -1501,14 +1504,15 @@ pub struct ProjectQuery {
 }
 
 /// `GET /api/loft-ci/recipe?project=`: whether the project has Loft CI, for its Project page: the recipe on its base
-/// branch, or `invalid` saying what's wrong with one that isn't valid, and whether its Deliveries also wait for GitHub's
-/// CI on every ticket (`github_ci_with_loft_ci`). Without one, `ask_lead` is the project's Lead and what to send it to
-/// ask for a recipe (null without a Lead). A repo on GitHub is read through GitHub, so the page makes no checkout.
+/// branch, or `invalid` saying what's wrong with one that isn't valid (on `branch` too), and whether its Deliveries
+/// also wait for GitHub's CI on every ticket (`github_ci_with_loft_ci`). Without one, `ask_lead` is the project's Lead
+/// and what to send it to ask for a recipe (null without a Lead). A repo on GitHub is read through GitHub, so the page
+/// makes no checkout.
 pub async fn recipe_route(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
     let github_too = crate::project_settings::github_ci_with_loft_ci(&state, &q.project);
     match shown_recipe(&state, &q.project).await {
         Ok((branch, r)) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "branch": branch, "prepare": r.prepare, "check": r.check, "github_ci_with_loft_ci": github_too }))),
-        Err(Refusal::Invalid(why)) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "invalid": why, "github_ci_with_loft_ci": github_too }))),
+        Err(Refusal::InvalidOn(branch, why)) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "branch": branch, "invalid": why, "github_ci_with_loft_ci": github_too }))),
         Err(Refusal::NoRecipe(why)) => Ok(Json(json!({ "on": false, "file": RECIPE_FILE, "why": why, "ask_lead": ask_for_recipe(&state, &q.project) }))),
         Err(e) => Err(e.into()),
     }
@@ -1821,6 +1825,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_queued_run_names_the_ticket_whose_run_is_running_with_its_project_when_it_is_another() {
+        let st = crate::tasks::tests::state();
+        let run = |id: &str, project: &str, state: &str| CiRun {
+            id: id.into(),
+            project: project.into(),
+            sha: "a".repeat(40),
+            tree: String::new(),
+            content: id.into(),
+            branch: "main".into(),
+            tried: false,
+            approved: false,
+            state: state.into(),
+            error: None,
+            created_at: crate::db::now(),
+            started_at: None,
+            ended_at: None,
+            duration_ms: None,
+            commands: vec![],
+            first: None,
+        };
+        let queued = run("queued", "demo", "queued");
+        save(&st, &queued).unwrap();
+        assert_eq!(waits_for(&st, &queued), None, "nothing runs");
+        save(&st, &run("running", "kiln", "running")).unwrap();
+        assert_eq!(waits_for(&st, &queued), None, "the one running isn't a ticket's");
+
+        let delivery = |project: &str| {
+            let mut d: crate::db::Delivery = serde_json::from_value(json!({ "repo": format!("octo/{project}"), "project": project, "spec": 400, "state": "running", "created_at": "" })).unwrap();
+            let mut t = crate::db::DeliveryTicket::new(417, "Retry", vec![], "review");
+            t.loft_ci = "running".into();
+            d.tickets = vec![t];
+            st.db.save_delivery(&d).unwrap();
+        };
+        delivery("kiln");
+        assert_eq!(waits_for(&st, &queued).as_deref(), Some("kiln #417"), "a ticket of another project");
+        let mine = run("mine", "kiln", "queued");
+        assert_eq!(waits_for(&st, &mine).as_deref(), Some("#417"), "a ticket of its own project");
+    }
+
+    #[test]
     fn an_invalid_recipe_says_what_is_wrong() {
         let check = |body: &str| parse(body).unwrap_err();
         let one = "[[check]]\nname = \"test\"\nrun = \"make test\"\n";
@@ -1957,7 +2001,7 @@ pub(crate) mod tests {
         // The Project page says what's wrong with it, in place of its commands: Loft CI is still on.
         let v = recipe_of(&st, "demo").await.unwrap();
         let why = v["invalid"].as_str().unwrap();
-        assert_eq!((v["on"].as_bool(), v["check"].is_null()), (Some(true), true));
+        assert_eq!((v["on"].as_bool(), v["branch"].as_str(), v["check"].is_null()), (Some(true), Some("develop"), true));
         assert!(why.starts_with("loft-ci.toml on `develop` isn't a valid CI recipe: ") && why.contains("missing field `timeout`"), "{why}");
         let err = post(&st, "demo", &sh(&repo.work, &["rev-parse", "HEAD"])).await.unwrap_err();
         assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY, "a CI run needs a valid recipe");
@@ -1990,7 +2034,7 @@ pub(crate) mod tests {
         // Not valid: what's wrong with it, in place of its commands.
         fake.route("GET", &at, 200, file("[[check]]\nname = \"test\"\n"));
         let v = recipe_of(&st, "page").await.unwrap();
-        assert_eq!(v["on"], true);
+        assert_eq!((&v["on"], &v["branch"]), (&json!(true), &json!("trunk")));
         assert!(v["invalid"].as_str().unwrap().starts_with("loft-ci.toml on `trunk` isn't a valid CI recipe: "), "{v}");
 
         // None on the base branch: off, with why.

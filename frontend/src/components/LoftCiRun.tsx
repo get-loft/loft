@@ -204,13 +204,14 @@ function CommandLog({ c, live }: { c: CiCommand; live: boolean }) {
         {lines.length === 0 ? (
           <span className="text-fg-3">{live ? "…" : "No output."}</span>
         ) : (
-          <>
+          // As wide as its longest line, so an error line's band runs under all of it when the log scrolls sideways.
+          <span className="block w-max min-w-full" data-log-lines>
             {full && c.log_truncated && <span className="block text-fg-3">… the log's start is cut: it shows its last 1 MB.</span>}
             {lines.map((l, i) => (
               <span key={i} className={cx("block", isErrorLine(l) && "-mx-3 bg-bad/[0.09] px-3 text-bad")}>{l || " "}</span>
             ))}
             {live && <span className="block text-fg-3">…</span>}
-          </>
+          </span>
         )}
       </pre>
     </div>
