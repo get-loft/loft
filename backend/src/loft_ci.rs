@@ -1491,7 +1491,9 @@ impl Left {
     async fn end(self, run: &str) {
         #[cfg(unix)]
         for mut leader in self.leaders {
-            // Not reaped yet, its PID (the group's number) is still its own.
+            // Not reaped yet, its PID (the group's number) is still its own. A placeholder its command killed may still
+            // be dying here (Linux often hasn't ended it as bash exits): its group is ended then, which is safe, as no
+            // other program gets that number before Loft reaps it below.
             if matches!(leader.try_wait(), Ok(None))
                 && let Some(pid) = leader.id()
             {
