@@ -14987,8 +14987,9 @@ pub(crate) mod tests {
         let (name, slug) = ("lci-fix-run", "octo/lci-fix-run");
         let (dev, team) = building(&st, &fake, name, &["qa"]).await;
         fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
-        // Only a commit without the QA's test waits for the gate.
-        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", &format!("[ -f qa_test.go ] || {GATED}"), "1m")]));
+        // Every CI run waits for the gate, opened only once the ticket was seen waiting for the QA's run: the Dev's run is
+        // cancelled before it opens, and the QA's can't end (and close the ticket) before that check.
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", GATED, "1m")]));
         let sha = delivered(&fake, slug, &repo, "store.rs");
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
         let old = ci_running(&st, slug, 41).await;
@@ -15008,6 +15009,7 @@ pub(crate) mod tests {
         assert_eq!((crate::loft_ci::get(&st, &t.loft_ci).unwrap().sha, t.verdicts.get("loft_ci").map(String::as_str)), (mine.clone(), Some("pending")));
         crate::delivery::follow_all(&st).await;
         assert_eq!(standing(&st, slug, 41).0, "review", "it waits for the new run");
+        open_gate(&st, slug, name, 41).await;
         assert_eq!(ci_run_ended(&st, slug, 41).await.state, "passed");
         crate::delivery::follow_all(&st).await;
         assert_eq!(standing(&st, slug, 41).0, "closed");
