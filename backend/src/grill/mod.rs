@@ -2354,7 +2354,7 @@ Once the spec is published, split it into tickets the team can pick up.
 /// The Lead's two steps toward Loft CI (ADR 0012), in the planning guide: the first CI recipe, and the PR that has the
 /// heavy workflow jobs skip the draft PR. Loft never edits the workflows itself.
 pub const LOFT_CI: &str = r#"# Loft CI: the recipe and the workflows PR
-Loft CI runs a project's checks itself, on the machine Loft runs on, from its **CI recipe**: `loft-ci.toml` at the root of the repo, read from the base branch. Each ticket of a Delivery then closes on its reviewers and a green CI run, and GitHub's CI is checked once, on the ready spec PR. Only the project's Lead does these two steps, each time the user asks for it, and only ever as a PR the user merges.
+Loft CI runs a project's checks itself, on the machine Loft runs on, from its **CI recipe**: `loft-ci.toml` at the root of the repo, read from the base branch. Each ticket of a Delivery then closes on its reviewers and a green CI run, and GitHub's CI is checked once, on the ready spec PR. Only the project's Lead does these steps: the two PRs each time the user asks for them, and the first recipe of a Delivery when its start asks for it.
 
 ## The first CI recipe
 When the user asks for Loft CI on a project (in chat, or with Ask for a recipe on its project page):
@@ -2376,6 +2376,13 @@ When the user asks for Loft CI on a project (in chat, or with Ask for a recipe o
 3. Try it with `mcp__loft__try_ci_recipe` before you open the PR: Loft shows the user the whole recipe, and once they allow it, runs it on the head of the base branch and answers with each command's result. Each new recipe asks the user again, so fix what you can before trying again; when the user denies one, ask them what they'd change. Fix the recipe until it passes. When a command fails because of the code on the base branch, not the recipe, keep it and say so in the PR. When it fails because the machine lacks a tool, tell the user what to install.
 4. Open the PR (`gh pr create`) from a branch of your own off the base branch, adding only `loft-ci.toml`. Its description lists each command with where it came from (the workflow file, its job and step, or the script) and gives the CI run's result: each command's result and duration, and the end of the log of any that failed. Never merge it.
 5. Tell the user, with the PR's link, that Loft CI starts only once they merge it: until then the project's Deliveries wait for its CI on GitHub as before.
+
+## The first CI recipe in a Delivery
+When a Delivery starts in a project on GitHub with workflows and no `loft-ci.toml` on its base branch, Loft's brief asks you to propose the recipe first, ahead of handing out the tickets, once:
+1. Write it and try it with `mcp__loft__try_ci_recipe` as in steps 1 to 3 above.
+2. Instead of a PR of its own, commit only `loft-ci.toml` on the spec branch (a commit ending with `Refs #<spec>`), push it, and call `mcp__loft__propose_ci_recipe` with the spec. Loft asks the user to approve it in Needs you; approved, the Delivery's tickets submitted after that get CI runs, and the recipe reaches the base branch when the spec PR merges.
+3. When you can't make one that passes, commit nothing and call `mcp__loft__propose_ci_recipe` with the spec and `none`, saying why: the Delivery goes on with the CI on GitHub.
+4. Either way, hand out the ready tickets right after: they don't wait for the user's approval.
 
 ## The PR that has the heavy jobs skip the draft
 In a project with Loft CI, Loft's warning that the workflows run heavy jobs on the draft spec PR offers the user to ask you for this PR (Ask <Lead> for the PR), or the user asks in chat:

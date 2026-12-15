@@ -82,7 +82,7 @@ pub async fn record(state: &AppState, repo: &str, spec: i64) -> Option<Check> {
     };
     if let Some(c) = found.as_mut() {
         // When Loft can't tell, it keeps what it knew.
-        c.loft_ci = match crate::loft_ci::is_on(state, &d.project).await {
+        c.loft_ci = match crate::delivery::loft_ci_on(state, &d).await {
             Ok(on) => on,
             Err(e) => {
                 tracing::warn!("delivery {repo}#{spec}: couldn't tell whether it has Loft CI: {e}");

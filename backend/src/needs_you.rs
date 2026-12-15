@@ -1044,9 +1044,18 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             let id = format!("ci_recipe:{}:{}:{}", d.repo, d.spec, &c.version[..c.version.len().min(16)]);
             let issue = crate::delivery::delivery_task(state, &d);
             let what = if d.standalone { format!("#{}", d.spec) } else { format!("spec #{}", d.spec) };
-            let title = format!("Approve the CI recipe change: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str())));
             let whose = if d.standalone { "The ticket's branch" } else { "The spec branch" };
-            let reason = format!("{whose} changes the CI recipe. Until you approve it, CI runs keep using the version on {}.", c.branch);
+            // The first recipe of a Delivery whose base branch has none (#783): the Lead's, from the repo's workflows.
+            let (title, reason) = match c.base.is_empty() {
+                true => (
+                    format!("Approve the CI recipe: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()))),
+                    format!("{whose} adds a CI recipe, so Loft CI checks this Delivery's tickets. Until you approve it, they wait for the CI on GitHub."),
+                ),
+                false => (
+                    format!("Approve the CI recipe change: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()))),
+                    format!("{whose} changes the CI recipe. Until you approve it, CI runs keep using the version on {}.", c.branch),
+                ),
+            };
             let decide = |approve: bool| json!({ "repo": d.repo, "spec": d.spec, "version": c.version, "approve": approve });
             let mut actions = vec![
                 action("approve_recipe", "Approve", "POST", "/api/deliveries/ci-recipe".into(), decide(true)),
@@ -1080,6 +1089,49 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 id,
             });
         }
+    }
+
+    // Deliveries that went without the first CI recipe Loft asked their Lead for (#783): the Lead couldn't make one
+    // that passes, or it was refused. It holds nothing, and Done hides it for good.
+    for d in crate::delivery::IN_WORK.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        let refused = d.recipe_changes.iter().rev().find(|c| c.base.is_empty() && c.state == "refused" && c.why != crate::delivery::MOOT);
+        let why = match (d.recipe_step.as_str(), refused) {
+            ("none", _) => format!("The Lead couldn't make a CI recipe that passes: {}.", d.recipe_step_why.trim_end_matches('.')),
+            (_, Some(c)) if c.why.is_empty() => "You refused the CI recipe the Lead proposed.".to_string(),
+            (_, Some(c)) => format!("Loft couldn't ask you about the CI recipe the branch adds, since {}.", c.why),
+            _ => continue,
+        };
+        let id = format!("ci_recipe_none:{}:{}", d.repo, d.spec);
+        let issue = crate::delivery::delivery_task(state, &d);
+        let what = if d.standalone { format!("#{}", d.spec) } else { format!("spec #{}", d.spec) };
+        let title = format!("No Loft CI: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str())));
+        let reason = format!("{why} The Delivery waits for the CI on GitHub, and Loft doesn't ask again.");
+        let then = match refused {
+            Some(_) => format!(" Its {} comes off the branch before the PR is ready.", crate::loft_ci::RECIPE_FILE),
+            None => " Once that's fixed, ask the Lead for Loft CI: its PR turns it on for the next Deliveries.".to_string(),
+        };
+        let body = format!("{reason}{then}");
+        items.push(Item {
+            kind: "ci_recipe",
+            urgency: 1,
+            agent: None,
+            task_id: issue.as_ref().map(|t| t.id.clone()),
+            title: text(&title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: text(&body, MAX_TEXT),
+            created_at: if d.started_at.is_empty() { d.created_at.clone() } else { d.started_at.clone() },
+            links: issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
+            actions: vec![open_delivery(&d, issue.as_ref()), dismiss(&id)],
+            push: (title, why),
+            project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            severity: None,
+            diff: None,
+            id,
+        });
     }
 
     // Deliveries Loft marked done (the spec PR ready, or a plan kept in Loft ready to Merge), until the PR

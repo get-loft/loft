@@ -27,7 +27,32 @@ the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
 3. Opens a PR that adds only `loft-ci.toml`, saying which workflow step or script each command came from and how the
    CI run went. It never merges it.
 
-Loft CI reads the recipe from the base branch, so it starts only once the user merges that PR.
+Loft CI reads the recipe from the base branch, so it starts only once the user merges that PR, or, for one Delivery,
+once the user approves the recipe its Lead proposed as it started (below).
+
+## Turning it on: the first step of a Delivery
+
+Nobody needs to remember to ask, either. When a Delivery starts in a project on GitHub whose repo has workflows in
+`.github/workflows` on its base branch and no `loft-ci.toml` there, Loft wakes the Lead with the step of proposing the
+recipe first, ahead of handing out the tickets: once a Delivery (`recipe_step`), and only for a team with a Lead. A
+project with a recipe on its base branch, without workflows, or kept in Loft gets nothing.
+
+1. The Lead writes the recipe from the workflows and the scripts they call, and tries it with
+   `mcp__loft__try_ci_recipe`, as above. Then, instead of a PR of its own, it commits only `loft-ci.toml` on the spec
+   branch, pushes it, and calls `mcp__loft__propose_ci_recipe` with the spec. Loft reads the recipe on the branch's last
+   commit (one the user couldn't be asked about is refused there, for the Lead to fix) and records it as a change to no
+   recipe.
+2. You approve its diff in Needs you, as any change to the recipe (**Approve the CI recipe: spec #412 Offline sync**,
+   the whole recipe as added lines). Approved, Loft CI is on for that Delivery: each ticket submitted from then on gets a
+   CI run of that recipe, though the base branch still has none, and its commits carry the mark that spends no Actions
+   minutes. The recipe reaches the base branch when the spec PR merges, and the next Deliveries find it there.
+3. Refused, or when the Lead couldn't make a recipe that passes (it calls `propose_ci_recipe` with `none` and why), the
+   Delivery goes on with the CI on GitHub, as before, and Needs you says why (**No Loft CI: spec #412 Offline sync**,
+   with Done). Loft doesn't ask again in that Delivery: another recipe its branch adds is refused by Loft itself. A
+   refused recipe comes off the branch before the PR is ready: the Dev hears it in its next Change round, and the PR
+   stays a draft until its last commit has no `loft-ci.toml` (see [Before the PR is ready](#a-change-to-the-recipe)).
+4. The tickets don't wait for any of it: the Lead hands out the ready tickets right after, and those submitted before
+   your approval wait for the CI on GitHub, as before.
 
 With Loft CI on, a Delivery's draft spends no Actions minutes: Loft marks its commits so GitHub runs no workflow on
 them (see [No Actions minutes before the PR is ready](#no-actions-minutes-before-the-pr-is-ready)), without editing any
@@ -310,6 +335,8 @@ recipe to the branch's, whole), **Approve**, **Refuse** and the spec PR.
 - **Refuse**: the base branch's recipe stays, the thread says so, and the Dev hears it in its next Change round, once,
   with the reviewers' notes: put the recipe back as the base branch has it, and make the ticket pass with that one.
 - A new change after a decision is a new version, asked about again, and until then CI runs use the base branch's.
+- With no recipe on the base branch, the first recipe you approved for the Delivery stands in for the base branch's: a
+  later change to it is asked about the same way, as a change to that one.
 - A change Loft can't ask about, because you couldn't see all of it (invisible characters, something that looks like a
   secret the card would hide, a line the branch adds with a run of 4 or more spaces or tabs inside it, which could push its end out of
   sight; the base branch's own lines, aligned columns and all, are fine)

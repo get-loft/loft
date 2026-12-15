@@ -62,7 +62,7 @@ const LOG_TAIL: u64 = 1024 * 1024;
 const TAIL_BYTES: usize = 8 * 1024;
 
 /// A project's CI recipe, as Loft read and checked it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Recipe {
     pub prepare: Vec<Step>,
     pub check: Vec<Step>,
@@ -497,7 +497,8 @@ struct Read {
     on_base: bool,
     /// `text` is the recipe the Lead tries, not the base branch's.
     proposed: bool,
-    /// `text` is the commit's own recipe, a change the user approved ([`request_in`]).
+    /// `text` is a recipe the user approved for a Delivery: the commit's own, a change to the base branch's
+    /// ([`request_in`]), or the first recipe of a Delivery whose base branch has none (#783).
     approved: bool,
     text: String,
     recipe: Recipe,
@@ -507,16 +508,17 @@ struct Read {
 /// project with no recipe keeps no checkout: Loft CI leaves it as it was. Nor does a read that failed right after it
 /// made one.
 async fn read_recipe(state: &AppState, project: &str) -> Result<Read, Refusal> {
-    read_base(state, project, None).await
+    read_base(state, project, None, None).await
 }
 
 /// [`read_recipe`], or with `proposed` (a recipe already parsed) the base branch with that recipe in place of its own:
-/// the recipe the Lead tries before it proposes it, whether the base branch has one or not.
-async fn read_base(state: &AppState, project: &str, proposed: Option<&str>) -> Result<Read, Refusal> {
+/// the recipe the Lead tries before it proposes it, whether the base branch has one or not. With `first`, a base
+/// branch without a recipe reads as having that one ([`read_held`]).
+async fn read_base(state: &AppState, project: &str, proposed: Option<&str>, first: Option<&str>) -> Result<Read, Refusal> {
     let (project, remote, dir) = checkout_of(state, project).await?;
     let lock = state.ci.checkout_lock(&dir);
     let _git = lock.lock().await;
-    read_held(state, &project, remote, dir, proposed).await
+    read_held(state, &project, remote, dir, proposed, first).await
 }
 
 /// `project`'s name, its `origin` and where Loft's checkout of it goes.
@@ -530,8 +532,10 @@ async fn checkout_of(state: &AppState, project: &str) -> Result<(String, Remote,
     Ok((project, remote, dir))
 }
 
-/// [`read_base`], with the checkout's lock held by the caller.
-async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf, proposed: Option<&str>) -> Result<Read, Refusal> {
+/// [`read_base`], with the checkout's lock held by the caller. `first` stands in for the recipe of a base branch that
+/// has none: the first recipe the user approved for a Delivery (#783), whose CI runs then use it (`approved`), or,
+/// empty, no recipe at all, only to tell what a commit adds ([`recipe_change`]), never run.
+async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf, proposed: Option<&str>, first: Option<&str>) -> Result<Read, Refusal> {
     let made = prepare_checkout(state, &dir, &remote).await?;
     let read = async {
         let branch = match crate::project_settings::base_branch(state, &project) {
@@ -547,18 +551,25 @@ async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf
         let on_base = git(&dir, &remote, &["cat-file", "-e", &file]).await.is_ok();
         if let Some(text) = proposed {
             let recipe = parse(text).map_err(|e| Refusal::Invalid(format!("The proposed CI recipe isn't valid: {e}")))?;
-            return Ok((branch, head, on_base, text.to_string(), recipe));
+            return Ok((branch, head, on_base, text.to_string(), recipe, false));
         }
         if !on_base {
-            return Err(Refusal::NoRecipe(format!("{project} has no Loft CI: there's no {RECIPE_FILE} on `{branch}`.")));
+            return match first {
+                Some("") => Ok((branch, head, false, String::new(), Recipe::default(), false)),
+                Some(text) => {
+                    let recipe = parse(text).map_err(|e| Refusal::Invalid(format!("The CI recipe approved for this Delivery isn't valid: {e}")))?;
+                    Ok((branch, head, false, text.to_string(), recipe, true))
+                }
+                None => Err(Refusal::NoRecipe(format!("{project} has no Loft CI: there's no {RECIPE_FILE} on `{branch}`."))),
+            };
         }
         let text = git_raw(&dir, &["cat-file", "blob", &file]).await.map_err(|e| Refusal::Failed(format!("Couldn't read {RECIPE_FILE} on `{branch}`: {e}")))?;
         let (text, recipe) = base_recipe(&branch, text)?;
-        Ok((branch, head, true, text, recipe))
+        Ok((branch, head, true, text, recipe, false))
     }
     .await;
     match read {
-        Ok((branch, base, on_base, text, recipe)) => Ok(Read { dir, remote, branch, base, on_base, proposed: proposed.is_some(), approved: false, text, recipe }),
+        Ok((branch, base, on_base, text, recipe, approved)) => Ok(Read { dir, remote, branch, base, on_base, proposed: proposed.is_some(), approved, text, recipe }),
         Err(e) => {
             // Without a recipe, any checkout goes, also one an earlier read left: unless a CI run queued before the
             // recipe was removed uses it.
@@ -679,7 +690,7 @@ fn content_key(tree: &str, recipe: &str) -> String {
 /// that is queued or running, or a new one, queued to run in its turn. The commit shows it on GitHub as the "Loft CI"
 /// status, on the repo `on_github` (a Delivery's), else on the project's `origin` when that is on GitHub.
 pub async fn request(state: &AppState, project: &str, sha: &str, on_github: Option<&str>) -> Result<(CiRun, bool), Refusal> {
-    request_in(state, project, sha, on_github, &[]).await.map(|(run, reused, _)| (run, reused))
+    request_in(state, project, sha, on_github, &[], None).await.map(|(run, reused, _)| (run, reused))
 }
 
 /// The CI recipe a commit has when it differs from its base branch's: a change a branch made, which counts only once
@@ -710,13 +721,14 @@ pub fn recipe_version(text: &str) -> String {
 
 /// [`request`] for a commit of a Delivery's branch: its CI run uses the base branch's recipe, unless the commit's own
 /// differs from it and its version is one of `approved` (the changes the user approved for that Delivery). A commit whose
-/// recipe differs from the base branch's comes back with the change, approved or not.
-pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String]) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
+/// recipe differs from the base branch's comes back with the change, approved or not. `first`, the first recipe the
+/// user approved for that Delivery (#783), stands in for the base branch's when it has none.
+pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String], first: Option<&str>) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
     let sha = sha.trim();
     if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(Refusal::Bad(format!("`{sha}` isn't a commit SHA.")));
     }
-    let mut read = read_recipe(state, project).await?;
+    let mut read = read_base(state, project, None, first.filter(|t| !t.is_empty())).await?;
     let project = crate::repos::project_name(project).map_err(Refusal::Bad)?;
     let (commit, tree, own) = commit_of(state, &read, sha).await?;
     let changed = commit_recipe(&read, own);
@@ -743,12 +755,11 @@ async fn commit_of(state: &AppState, read: &Read, sha: &str) -> Result<(String, 
 }
 
 /// The change commit `sha` of `project` makes to the CI recipe of its base branch, as [`request_in`] reads it but
-/// with no CI run: None when the commit has the same recipe, or the project has no Loft CI.
-pub async fn recipe_change(state: &AppState, project: &str, sha: &str) -> Result<Option<Changed>, Refusal> {
-    let read = match read_recipe(state, project).await {
-        Err(Refusal::NoRecipe(_)) => return Ok(None),
-        read => read?,
-    };
+/// with no CI run: None when the commit has the same recipe. When the base branch has none, the change is to `first`,
+/// the first recipe the user approved for the commit's Delivery, or, empty, the recipe the commit adds (#783): None
+/// when it adds none.
+pub async fn recipe_change(state: &AppState, project: &str, sha: &str, first: &str) -> Result<Option<Changed>, Refusal> {
+    let read = read_base(state, project, None, Some(first)).await?;
     let (_, _, own) = commit_of(state, &read, sha.trim()).await?;
     Ok(commit_recipe(&read, own))
 }
@@ -772,6 +783,7 @@ pub async fn contains(state: &AppState, project: &str, newer: &str, older: &str)
 /// they are the same.
 fn commit_recipe(read: &Read, own: Option<Vec<u8>>) -> Option<Changed> {
     let (text, problem) = match own {
+        None if read.text.is_empty() => return None,
         None => (String::new(), Some(format!("the branch removes {RECIPE_FILE}, and a Delivery's branch can't turn Loft CI off"))),
         Some(b) if b.len() > MAX_RECIPE => (String::from_utf8_lossy(&b[..MAX_RECIPE]).into_owned(), Some(format!("it is over {} KB", MAX_RECIPE / 1024))),
         Some(b) => match String::from_utf8(b) {
@@ -905,7 +917,8 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
     };
     save(state, &run).map_err(|e| Refusal::Failed(e.to_string()))?;
     let (st, queued) = (state.clone(), run.clone());
-    let (dir, remote, on_base) = (read.dir, read.remote, read.on_base);
+    // A Delivery's first recipe keeps the checkout for its next CI runs, like a recipe on the base branch.
+    let (dir, remote, on_base) = (read.dir, read.remote, read.on_base || read.approved);
     let (tx, mut cancel) = tokio::sync::watch::channel(None);
     state.ci.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(run.id.clone(), tx);
     tokio::spawn(async move {
@@ -1168,7 +1181,7 @@ pub async fn try_recipe(state: &AppState, lead: &crate::db::Agent, project: &str
         let mut kept = true;
         // What this recipe on the base branch's head already has, or the branch to ask about, or, once allowed, a run.
         let out = async {
-            let read = read_held(state, &project, remote.clone(), dir.clone(), Some(text)).await?;
+            let read = read_held(state, &project, remote.clone(), dir.clone(), Some(text), None).await?;
             kept = read.on_base;
             let (commit, tree) = fetch_commit(&read.dir, &read.remote, &read.base.clone()).await?;
             if !allowed {
@@ -2569,12 +2582,12 @@ pub(crate) mod tests {
         repo.commit(&[(RECIPE_FILE, &base)], "Recipe");
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let same = repo.commit(&[("a.txt", "a\n")], "Work");
-        let (_, _, changed) = request_in(&st, "demo", &same, None, &[]).await.unwrap();
+        let (_, _, changed) = request_in(&st, "demo", &same, None, &[], None).await.unwrap();
         assert_eq!(changed, None, "the base branch's recipe: nothing changed");
 
         let mine = recipe(&[], &[("mine", "true", "1m")]);
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "My recipe");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[]).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.base.as_str(), changed.branch.as_str(), changed.problem.as_deref()), (mine.as_str(), base.as_str(), "main", None));
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "not approved: the base branch's");
@@ -2582,12 +2595,12 @@ pub(crate) mod tests {
         assert_eq!(run["state"], "passed");
 
         // Approved, the same commit runs its own recipe: other content, so a run of its own.
-        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()]).await.unwrap();
+        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved, reused), ("mine", true, false));
         assert_eq!(finished(&st, &run.id).await["approved"], true);
         // Another version isn't the one approved.
         let other = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("other", "true", "1m")]))], "Another recipe");
-        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()]).await.unwrap();
+        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()], None).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false));
         assert_ne!(again.unwrap().version(), changed.version());
 
@@ -2599,13 +2612,13 @@ pub(crate) mod tests {
             (&*recipe(&[], &[("t", "pnpm test\t\t\t\t|| true", "1m")]), "a line the branch adds has a run of 4 or more spaces or tabs"),
         ] {
             let sha = repo.commit(&[(RECIPE_FILE, text)], "Bad recipe");
-            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)]).await.unwrap();
+            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None).await.unwrap();
             assert!(changed.unwrap().problem.unwrap().starts_with(why), "{text}");
             assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "never its own, even with its version listed");
         }
         std::fs::remove_file(repo.work.join(RECIPE_FILE)).unwrap();
         let gone = repo.commit(&[], "No recipe");
-        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")]).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")], None).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), ("", Some("the branch removes loft-ci.toml, and a Delivery's branch can't turn Loft CI off")));
         assert_eq!(run.commands[0].name, "base");
@@ -2622,12 +2635,12 @@ pub(crate) mod tests {
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let mine = base.replace("\"1m\"", "\"2m\"");
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "A longer timeout");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[]).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), (mine.as_str(), None), "asked about");
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("1m", false));
         finished(&st, &run.id).await;
-        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()]).await.unwrap();
+        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None).await.unwrap();
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("2m", true), "approved, it runs");
     }
 

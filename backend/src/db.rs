@@ -191,6 +191,14 @@ pub struct Delivery {
     /// its CI runs keep the base branch's recipe until the user approves one in Needs you (`crate::loft_ci`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipe_changes: Vec<RecipeChange>,
+    /// The step of proposing the first CI recipe (#783), for a Delivery started in a project on GitHub with workflows
+    /// and no recipe on its base branch: `asked` (Loft woke the Lead for it, once), `proposed` (the Lead's recipe on the
+    /// branch is in `recipe_changes`, with an empty `base`) or `none` (the Lead couldn't make one that passes, saying
+    /// why in `recipe_step_why`). Empty when the Delivery never got the step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recipe_step: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recipe_step_why: String,
     /// The CI run Loft CI runs on the spec PR's last commit for the final Code Review (its id), the latest round's:
     /// pause and end cancel it with the tickets' runs, and a newer round's run cancels the one before. Empty until then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -2859,6 +2867,8 @@ impl Db {
                 ci_rerun: None,
                 flaky: vec![],
                 recipe_changes: vec![],
+                recipe_step: String::new(),
+                recipe_step_why: String::new(),
                 final_loft_ci: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
