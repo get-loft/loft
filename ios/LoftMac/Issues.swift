@@ -202,14 +202,14 @@ private struct FollowUpCard: View {
 }
 
 /// DESIGN.md `severity-chip`: a mono pill with a 6px dot and the word, high in `Theme.failure`, medium in
-/// `Theme.attention`, low neutral.
+/// `Theme.attention`, low neutral. The dot and border take the tint; the word its ink, so it reads on white in light mode.
 struct SeverityChip: View {
     let severity: FollowUps.Severity
 
     var body: some View {
         HStack(spacing: 5) {
             Circle().fill(severity.tint ?? WebTheme.fg3).frame(width: 6, height: 6)
-            Text(severity.word)
+            Text(severity.word).foregroundStyle(severity.ink ?? WebTheme.fg2)
         }
         .chip(severity.tint)
         .fixedSize()
