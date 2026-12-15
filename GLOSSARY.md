@@ -101,7 +101,7 @@ Loft running a project's checks itself, on the machine it runs on, for a Deliver
 _Avoid_: Local CI, native CI, runner, checks (alone)
 
 **CI recipe**:
-The commands of a project that the Loft CI runs (`loft-ci.toml`), read from the base branch. A Delivery whose branch changes it keeps running the base branch's until the user approves that change in Needs you, once per version of the recipe; refused, the base branch's stays and the Dev hears it in the next Change round.
+The commands of a project that the Loft CI runs (`loft-ci.toml`), read from the base branch. A Delivery whose branch changes it keeps running the base branch's until the user approves that change in Needs you, once per version of the recipe; refused, the base branch's stays and the Dev hears it in the next Change round. When the base branch has none and the repo has workflows, a Delivery's start has its Lead propose the first one, committed on the spec branch: approved in Needs you, it stands in for the base branch's in that Delivery until the PR merges it; refused, or with none that passes, the Delivery goes on with the CI on GitHub and Loft doesn't ask again.
 _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, script
 
 **CI run**:
