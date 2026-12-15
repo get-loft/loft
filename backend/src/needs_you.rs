@@ -847,6 +847,11 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             ),
             // A Billing block's (or an infrastructure failure's) reason is long: the item says what to do, and its text
             // has where it stopped too.
+            // Loft CI couldn't run a CI run: the command that failed and the end of its log.
+            None if d.stall_reason == "loft_ci" => {
+                let (reason, body) = crate::delivery::loft_ci_cant_run(state, &d);
+                (reason, body, title.clone())
+            }
             None if crate::db::ci_stall(&d.stall_reason) => {
                 let all = crate::delivery::stalled_reason(state, &d);
                 (all.split(" Stopped at:").next().unwrap_or_default().to_string(), all, title.clone())
@@ -871,6 +876,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // waits, and can re-run it too.
         let infra = d.stall_reason == "infra";
         let queued = d.stall_reason == "ci_queued";
+        let loft_ci = d.stall_reason == "loft_ci";
         if let Some(url) = crate::delivery::checks_url(&d).filter(|_| infra || queued) {
             links.push(json!({ "label": "Checks on GitHub", "url": url }));
         }
@@ -879,6 +885,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             Some(_) => (format!("GitHub Actions blocked by billing: {title}"), ("GitHub Actions blocked by billing".to_string(), title)),
             None if infra => (format!("CI failed for GitHub's infrastructure: {title}"), ("CI failed for GitHub's infrastructure".to_string(), title)),
             None if queued => (format!("CI queued, not started: {title}"), ("CI queued, not started".to_string(), title)),
+            None if loft_ci => (format!("Loft CI can't run: {title}"), ("Loft CI can't run".to_string(), title)),
             None => (format!("Delivery stalled: {title}"), ("Delivery stalled".to_string(), push)),
         };
         items.push(Item {

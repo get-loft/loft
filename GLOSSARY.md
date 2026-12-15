@@ -105,11 +105,11 @@ The commands of a project that the Loft CI runs.
 _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, script
 
 **CI run**:
-One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice. One runs at a time in a Loft, the others queued; one a newer submit of its ticket replaced, or whose Delivery paused or ended, is cancelled with every process it started. Its logs go 7 days after it ended, its record stays.
+One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice. One runs at a time in a Loft, the others queued; one a newer submit of its ticket replaced, or whose Delivery paused or ended, is cancelled with every process it started. A check that fails for the code is run again once from scratch (the build removed), at most once per content; a run that fails for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't, and stalls its Delivery for the user instead of opening a Change round. Its logs go 7 days after it ended, its record stays.
 _Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
 
 **Flaky CI job**:
-A CI job that failed on GitHub Actions and passed when Loft re-ran it. On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
+A CI job that failed on GitHub Actions and passed when Loft re-ran it, or a CI run's check that failed and passed when Loft ran the CI run again from scratch (recorded as `Loft CI: <name>`, with no link). On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
 _Avoid_: Retry, intermittent test, instability
 
 **Billing block**:

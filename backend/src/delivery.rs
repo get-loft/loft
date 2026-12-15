@@ -1922,6 +1922,36 @@ pub(crate) fn stalled_reason(state: &AppState, d: &Delivery) -> String {
     format!("{why}. Stopped at: {what}.")
 }
 
+/// The most of a command's log a Delivery stalled by Loft CI shows in Needs you, whose text is short.
+const LOFT_CI_CANT_LOG: usize = 1000;
+
+/// A Delivery Loft CI stalled (`stall_reason` "loft_ci"), for Needs you: what it couldn't run, short, and the text
+/// with, for each ticket whose CI run failed for the machine, the command that failed and the end of its log.
+pub(crate) fn loft_ci_cant_run(state: &AppState, d: &Delivery) -> (String, String) {
+    let tickets: Vec<&DeliveryTicket> = d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| waits_for_loft_ci(t) && !t.loft_ci_error.is_empty()).collect();
+    let cant = list_of(&tickets.iter().map(|t| format!("the CI run of {}: {}", tag(d, t), t.loft_ci_error.trim_end_matches('.'))).collect::<Vec<_>>());
+    let reason = if cant.is_empty() { stalled_reason(state, d) } else { format!("Loft CI couldn't run {cant}. Fix it, then Resume.") };
+    let logs: Vec<String> = tickets
+        .iter()
+        .filter_map(|t| {
+            let run = crate::loft_ci::get(state, &t.loft_ci)?;
+            let (i, _) = run.environment()?;
+            let c = &run.commands[i];
+            let mut tail = crate::loft_ci::log_tail(state, &run.id, i, 20);
+            if tail.len() > LOFT_CI_CANT_LOG {
+                let mut at = tail.len() - LOFT_CI_CANT_LOG;
+                while !tail.is_char_boundary(at) {
+                    at += 1;
+                }
+                tail = format!("… {}", &tail[at..]);
+            }
+            Some(format!("{} `{}` ({}):\n```sh\n{}\n```\nThe end of its log:\n```\n{tail}\n```", tag(d, t), c.name, c.phase, c.run.trim_end()))
+        })
+        .collect();
+    let text = if logs.is_empty() { stalled_reason(state, d) } else { format!("{reason}\n\n{}", logs.join("\n\n")) };
+    (reason, text)
+}
+
 /// "spec PR", or "PR" for a standalone ticket.
 pub(crate) fn pr_name(d: &Delivery) -> &'static str {
     if d.standalone { "PR" } else { "spec PR" }
@@ -5456,7 +5486,8 @@ fn loft_ci_cant(state: &AppState, d: &Delivery, n: i64, why: &str) -> String {
 }
 
 /// Follows the CI runs of `d`'s tickets that wait for one: a green one is the ticket's pass, a red one its part of the
-/// Change round, with each command that failed and the end of its log. One Loft stopped in the middle of (a restart),
+/// Change round, with each command that failed and the end of its log; one that failed for the machine (a prepare
+/// command, a command it doesn't have, a timeout) stalls the Delivery for the user. One Loft stopped in the middle of (a restart),
 /// cancelled (a pause), or whose record is gone, is asked for again; one Loft couldn't run stalls the Delivery for the user. The caller holds
 /// the repo's publish lock. The lines for the reply, empty when nothing changed.
 async fn follow_loft_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
@@ -5467,9 +5498,12 @@ async fn follow_loft_ci(state: &AppState, d: &Delivery) -> Result<String, String
         let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten().filter(|d| d.state == "running") else { break };
         let Some(t) = d.ticket(n).filter(|t| waits_for_loft_ci(t) && t.loft_ci_error.is_empty()) else { continue };
         let run = crate::loft_ci::get(state, &t.loft_ci);
+        let machine = run.as_ref().and_then(crate::loft_ci::CiRun::environment).map(|(_, why)| why);
         out += &match run {
             Some(r) if matches!(r.state.as_str(), "queued" | "running") => continue,
             Some(r) if r.state == "passed" => loft_ci_passed(state, &d, n, &r).await?,
+            // The machine's failure, not the code's: no Change round, the user sees what failed.
+            Some(_) if machine.is_some() => loft_ci_cant(state, &d, n, machine.as_deref().unwrap_or_default()),
             Some(r) if r.state == "failed" => loft_ci_failed(state, &d, n, &r).await?,
             // Cancelled while its Delivery was paused: asked for again now it runs.
             Some(r) if r.state != "cancelled" && r.error.as_deref() != Some(crate::loft_ci::INTERRUPTED) => loft_ci_cant(state, &d, n, r.error.as_deref().unwrap_or("its CI run ended in an error")),
@@ -5500,9 +5534,17 @@ async fn ask_loft_ci_again(state: &AppState, d: &Delivery, n: i64) -> Result<Str
 }
 
 /// Ticket #n's CI run `run` passed: it closes when its reviewers (and its CI on GitHub, when it waits for it too)
-/// passed. The lines for the reply.
+/// passed. A run that passed only when Loft ran it again from scratch marks the checks that failed first flaky, in the
+/// Delivery's record with the CI on GitHub's, once per commit. The lines for the reply.
 async fn loft_ci_passed(state: &AppState, d: &Delivery, n: i64, run: &crate::loft_ci::CiRun) -> Result<String, String> {
+    let at = crate::db::now();
+    let flaky: Vec<crate::db::Flaky> = run.flaky().iter().map(|c| crate::db::Flaky { at: at.clone(), head: run.sha.clone(), job: format!("Loft CI: {c}"), url: String::new(), tickets: vec![n] }).collect();
     let d = update(state, &d.repo, d.spec, |d| {
+        for f in &flaky {
+            if !d.flaky.iter().any(|k| k.head == f.head && k.job == f.job) {
+                d.flaky.push(f.clone());
+            }
+        }
         if let Some(t) = d.ticket_mut(n) {
             t.verdicts.insert(LOFT_CI.into(), "pass".into());
             if !waits_for_ci(t) {
@@ -5514,7 +5556,11 @@ async fn loft_ci_passed(state: &AppState, d: &Delivery, n: i64, run: &crate::lof
     .ok_or("The Delivery record couldn't be saved.")?;
     let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?;
     let name = tag(&d, t);
-    let why = format!("its CI run passed on `{}`", short(&run.sha));
+    let flaky = list_of(&run.flaky().iter().map(|c| format!("`{c}`")).collect::<Vec<_>>());
+    let why = match flaky.is_empty() {
+        true => format!("its CI run passed on `{}`", short(&run.sha)),
+        false => format!("its CI run passed on `{}` only when Loft ran it again from scratch: {flaky} failed first, so the Delivery marks it flaky", short(&run.sha)),
+    };
     if t.verdicts.values().any(|v| v != "pass") {
         return Ok(format!("\n{name}: {why}. It waits for {}.", still_waits(t)));
     }
@@ -5546,8 +5592,9 @@ async fn loft_ci_failed(state: &AppState, d: &Delivery, n: i64, run: &crate::lof
             format!("### `{}` ({how})\n\n```sh\n{}\n```\n\nThe end of its log:\n\n```\n{tail}\n```", c.name, c.run.trim_end())
         })
         .collect();
+    let again = if run.first.is_some() { " Loft ran it again from scratch, with the build removed, and it failed again." } else { "" };
     let notes = format!(
-        "Loft CI failed on `{}`, the ticket's commit: {checks}. Run the command in your clone to see it fail, fix it, and submit again.\n\n{}",
+        "Loft CI failed on `{}`, the ticket's commit: {checks}.{again} Run the command in your clone to see it fail, fix it, and submit again.\n\n{}",
         short(&run.sha),
         logs.join("\n\n")
     );

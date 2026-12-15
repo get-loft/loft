@@ -3015,6 +3015,14 @@ impl Db {
         Ok(c.query_row(sql, params![project, content, states], |r| r.get(0)).optional()?)
     }
 
+    /// Every CI run of `project` for `content`, as JSON.
+    pub fn ci_runs_for(&self, project: &str, content: &str) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 ORDER BY created_at, rowid")?;
+        let rows = st.query_map(params![project, content], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
     /// Every CI run in one of `states`, as JSON.
     pub fn ci_runs_in(&self, states: &[&str]) -> Result<Vec<String>> {
         let c = self.0.lock().unwrap();

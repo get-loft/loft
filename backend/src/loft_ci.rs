@@ -181,6 +181,41 @@ pub struct CiRun {
     pub ended_at: Option<String>,
     pub duration_ms: Option<u64>,
     pub commands: Vec<CommandRun>,
+    /// A run whose check failed on code Loft hadn't run again yet: its commands as they ended the first time, before
+    /// Loft ran the recipe again from scratch, the build removed ([`retries`]). Their logs are under `first/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first: Option<Vec<CommandRun>>,
+}
+
+/// The exit code bash gives a command it can't find.
+const NOT_FOUND: i32 = 127;
+
+impl CiRun {
+    /// A failed run that failed for the machine rather than the code: a prepare command that failed, a command this
+    /// machine doesn't have, one Loft couldn't start, or one past its timeout. The first such command and what
+    /// happened to it, like "`test` ran past its timeout of 10m". None for any other run.
+    pub fn environment(&self) -> Option<(usize, String)> {
+        if self.state != "failed" {
+            return None;
+        }
+        self.commands.iter().enumerate().find_map(|(i, c)| {
+            let what = if c.phase == "prepare" { format!("the prepare command `{}`", c.name) } else { format!("`{}`", c.name) };
+            let why = match (c.state.as_str(), c.exit_code) {
+                ("timed_out", _) => format!("{what} ran past its timeout of {}", c.timeout),
+                ("failed", Some(NOT_FOUND)) => format!("{what} ran a command this machine doesn't have"),
+                ("failed", None) => format!("{what} couldn't start"),
+                ("failed", Some(code)) if c.phase == "prepare" => format!("{what} exited with {code}"),
+                _ => return None,
+            };
+            Some((i, why))
+        })
+    }
+
+    /// The check commands of a run that passed only when Loft ran it again from scratch: those that failed first.
+    pub fn flaky(&self) -> Vec<&str> {
+        let first = self.first.as_deref().filter(|_| self.state == "passed").unwrap_or_default();
+        first.iter().filter(|c| c.phase == "check" && c.state == "failed").map(|c| c.name.as_str()).collect()
+    }
 }
 
 /// One command of a CI run.
@@ -599,6 +634,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
         ended_at: None,
         duration_ms: None,
         commands,
+        first: None,
     };
     save(state, &run).map_err(|e| Refusal::Failed(e.to_string()))?;
     let (st, queued) = (state.clone(), run.clone());
@@ -954,7 +990,8 @@ pub fn get(state: &AppState, id: &str) -> Option<CiRun> {
 
 /// Runs `run` in Loft's checkout `dir`, saving it as each command starts and ends. A tried recipe runs in a clone of
 /// `dir` of its own instead, removed once the run ends. Cancelled (`cancel`), the command running is stopped with
-/// every process it started, and the rest are skipped.
+/// every process it started, and the rest are skipped. A check that failed for the code is run again once from
+/// scratch ([`retries`]): the run's result is then the second one's.
 async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote, cancel: &mut tokio::sync::watch::Receiver<Option<String>>) {
     let started = Instant::now();
     run.state = "running".into();
@@ -985,35 +1022,13 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
         run.state = "error".into();
         run.error = Some(e);
     } else {
-        let mut prepared = true;
-        for i in 0..run.commands.len() {
-            // Prepare commands come first: once one failed, nothing after it runs; once the run is cancelled, nothing.
-            let stopped = cancel.borrow().clone();
-            if !prepared || stopped.is_some() {
-                run.commands[i].state = "skipped".into();
-                continue;
-            }
-            run.commands[i].state = "running".into();
-            let _ = save(state, &run);
-            let c = &run.commands[i];
-            let (outcome, exit_code, took) = run_command(&work, &logs, i, &c.run, Duration::from_secs(c.timeout_secs), cancel).await;
-            let c = &mut run.commands[i];
-            c.state = outcome.into();
-            c.exit_code = exit_code;
-            c.duration_ms = Some(took.as_millis() as u64);
-            if c.phase == "prepare" && outcome != "passed" {
-                prepared = false;
+        attempt(state, &mut run, &work, &logs, cancel).await;
+        if retries(state, &run) {
+            match from_scratch(state, &mut run, &dir, &work, &remote, &logs).await {
+                Ok(()) => attempt(state, &mut run, &work, &logs, cancel).await,
+                Err(e) => tracing::warn!("CI run {}: couldn't run it again from scratch, so its failure stands: {e}", run.id),
             }
         }
-        run.state = match cancel.borrow().clone() {
-            Some(why) => {
-                run.error = Some(why);
-                "cancelled"
-            }
-            None if run.commands.iter().all(|c| c.state == "passed") => "passed",
-            None => "failed",
-        }
-        .into();
     }
     if run.tried {
         remove_checkout(&work);
@@ -1024,6 +1039,78 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
         tracing::warn!("couldn't record the CI run {}: {e}", run.id);
     }
     post_later(state, &run.id);
+}
+
+/// Runs `run`'s commands in `work`, saving it as each starts and ends, and ends it `passed`, `failed` or `cancelled`.
+async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, cancel: &mut tokio::sync::watch::Receiver<Option<String>>) {
+    let mut prepared = true;
+    for i in 0..run.commands.len() {
+        // Prepare commands come first: once one failed, nothing after it runs; once the run is cancelled, nothing.
+        let stopped = cancel.borrow().clone();
+        if !prepared || stopped.is_some() {
+            run.commands[i].state = "skipped".into();
+            continue;
+        }
+        run.commands[i].state = "running".into();
+        let _ = save(state, run);
+        let c = &run.commands[i];
+        let (outcome, exit_code, took) = run_command(work, logs, i, &c.run, Duration::from_secs(c.timeout_secs), cancel).await;
+        let c = &mut run.commands[i];
+        c.state = outcome.into();
+        c.exit_code = exit_code;
+        c.duration_ms = Some(took.as_millis() as u64);
+        if c.phase == "prepare" && outcome != "passed" {
+            prepared = false;
+        }
+    }
+    run.state = match cancel.borrow().clone() {
+        Some(why) => {
+            run.error = Some(why);
+            "cancelled"
+        }
+        None if run.commands.iter().all(|c| c.state == "passed") => "passed",
+        None => "failed",
+    }
+    .into();
+}
+
+/// Whether Loft runs the failed `run` once more from scratch: a check failed for the code (not the machine:
+/// [`CiRun::environment`]), and no CI run of its content ran again before, so a content is run again at most once.
+/// A tried recipe's run isn't: the Lead reads its result as it is.
+fn retries(state: &AppState, run: &CiRun) -> bool {
+    if run.tried || run.state != "failed" || run.first.is_some() || run.environment().is_some() {
+        return false;
+    }
+    let runs = state.db.ci_runs_for(&run.project, &run.content).unwrap_or_default();
+    !runs.iter().filter_map(|r| serde_json::from_str::<CiRun>(r).ok()).any(|r| r.first.is_some())
+}
+
+/// Makes `run` start over from scratch: its first commands kept in `first` (their logs moved to `first/`), the
+/// checkout `work` back at its exact commit with every file the commit doesn't have removed, the ignored build
+/// output too.
+async fn from_scratch(state: &AppState, run: &mut CiRun, dir: &Path, work: &Path, remote: &Remote, logs: &Path) -> Result<(), String> {
+    {
+        let lock = state.ci.checkout_lock(dir);
+        let _git = lock.lock().await;
+        git(work, remote, &["checkout", "-q", "--force", "--detach", &run.sha]).await?;
+        git(work, remote, &["clean", "-q", "-ffdx"]).await?;
+    }
+    let first = logs.join("first");
+    crate::owner_only::create_dir(&first, true).map_err(|e| format!("Couldn't make {}: {e}", first.display()))?;
+    for i in 0..run.commands.len() {
+        let log = log_file(logs, i);
+        if log.exists() {
+            std::fs::rename(&log, log_file(&first, i)).map_err(|e| format!("Couldn't keep {}: {e}", log.display()))?;
+        }
+    }
+    run.first = Some(run.commands.clone());
+    for c in &mut run.commands {
+        (c.state, c.exit_code, c.duration_ms) = ("waiting".into(), None, None);
+    }
+    run.state = "running".into();
+    let _ = save(state, run);
+    post_later(state, &run.id);
+    Ok(())
 }
 
 /// Clones Loft's checkout `dir` into `to`, the checkout of its own a tried recipe runs in: from the local checkout, so
@@ -1128,10 +1215,10 @@ async fn run_command(dir: &Path, logs: &Path, i: usize, run: &str, timeout: Dura
     (if stopped.is_some() { "cancelled" } else { "timed_out" }, None, started.elapsed())
 }
 
-/// The end of command `i`'s log in CI run `id`, and whether there was more before it.
-fn read_log(state: &AppState, id: &str, i: usize) -> (String, bool) {
+/// The end of command `i`'s log in a run's `logs` folder, and whether there was more before it.
+fn read_log(logs: &Path, i: usize) -> (String, bool) {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(log_file(&logs_dir(state, id), i)) else { return (String::new(), false) };
+    let Ok(mut f) = std::fs::File::open(log_file(logs, i)) else { return (String::new(), false) };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let cut = len > LOG_TAIL;
     if cut {
@@ -1144,7 +1231,7 @@ fn read_log(state: &AppState, id: &str, i: usize) -> (String, bool) {
 
 /// The last `lines` lines of command `i`'s log in CI run `id`, and only the last [`TAIL_BYTES`] of them, after "… cut".
 pub fn log_tail(state: &AppState, id: &str, i: usize, lines: usize) -> String {
-    let (log, _) = read_log(state, id, i);
+    let (log, _) = read_log(&logs_dir(state, id), i);
     let all: Vec<&str> = log.trim_end().lines().collect();
     let tail = all[all.len().saturating_sub(lines)..].join("\n");
     if tail.len() <= TAIL_BYTES {
@@ -1161,11 +1248,15 @@ pub fn log_tail(state: &AppState, id: &str, i: usize, lines: usize) -> String {
 fn run_json(state: &AppState, run: &CiRun, logs: bool) -> Value {
     let mut v = json!(run);
     v["github_statuses"] = json!(state.db.ci_statuses(Some(&run.id), "", "").unwrap_or_default());
-    if logs && let Some(commands) = v["commands"].as_array_mut() {
-        for (i, c) in commands.iter_mut().enumerate() {
-            let (log, cut) = read_log(state, &run.id, i);
-            c["log"] = json!(log);
-            c["log_truncated"] = json!(cut);
+    v["environment"] = json!(run.environment().map(|(i, why)| json!({ "command": i, "why": why })));
+    v["flaky"] = json!(run.flaky());
+    if logs {
+        for (key, logs) in [("commands", logs_dir(state, &run.id)), ("first", logs_dir(state, &run.id).join("first"))] {
+            for (i, c) in v[key].as_array_mut().into_iter().flatten().enumerate() {
+                let (log, cut) = read_log(&logs, i);
+                c["log"] = json!(log);
+                c["log_truncated"] = json!(cut);
+            }
         }
     }
     v
@@ -1297,20 +1388,21 @@ pub async fn post_statuses(state: &AppState, run: Option<&str>) {
 fn status_of(run: &CiRun, sha: &str) -> (&'static str, String) {
     let (state, text) = match run.state.as_str() {
         "queued" => ("pending", "Waiting for its turn".to_string()),
+        "running" if run.first.is_some() => ("pending", "Running again from scratch".to_string()),
         "running" => ("pending", "Running".to_string()),
+        "passed" if run.first.is_some() => ("success", format!("Passed in {}, on a second run from scratch", took(run.duration_ms.unwrap_or(0)))),
         "passed" => ("success", format!("Passed in {}", took(run.duration_ms.unwrap_or(0)))),
-        "failed" => {
-            let failed: Vec<String> = run
-                .commands
-                .iter()
-                .filter_map(|c| match c.state.as_str() {
-                    "failed" => Some(c.name.clone()),
-                    "timed_out" => Some(format!("{} (timed out)", c.name)),
-                    _ => None,
-                })
-                .collect();
-            ("failure", format!("Failed: {}", failed.join(", ")))
-        }
+        "failed" => match run.environment() {
+            // The machine's failure, not the code's: which command, never its log.
+            Some((i, _)) => {
+                let c = &run.commands[i];
+                ("error", format!("Couldn't run on this machine: {} {}", c.name, if c.state == "timed_out" { "timed out" } else { "failed" }))
+            }
+            None => {
+                let failed: Vec<String> = run.commands.iter().filter(|c| c.state == "failed").map(|c| c.name.clone()).collect();
+                ("failure", format!("Failed: {}", failed.join(", ")))
+            }
+        },
         "cancelled" => ("error", format!("Cancelled: {}", run.error.as_deref().unwrap_or("stopped before it ended").trim_end_matches('.'))),
         _ if run.error.as_deref() == Some(INTERRUPTED) => ("error", INTERRUPTED.trim_end_matches('.').to_string()),
         _ => ("error", "Loft couldn't run the CI recipe: the Delivery in Loft says why".to_string()),
@@ -1782,7 +1874,8 @@ pub(crate) mod tests {
         }
         assert_eq!(count(), 1, "it didn't run again");
 
-        // Another content runs, and a red one runs again each time it's asked for.
+        // Another content runs, and a red one runs again each time it's asked for (the first time twice: once more
+        // from scratch).
         let red = repo.commit(&[("ok.txt", "no\n")], "Red");
         let v = post(&st, "demo", &red).await.unwrap();
         let first_red = v["run"]["id"].as_str().unwrap().to_string();
@@ -1791,7 +1884,7 @@ pub(crate) mod tests {
         assert_eq!(v["reused"], false);
         assert_ne!(v["run"]["id"].as_str(), Some(first_red.as_str()));
         finished(&st, v["run"]["id"].as_str().unwrap()).await;
-        assert_eq!(count(), 3);
+        assert_eq!(count(), 4);
 
         // The recipe is part of the content: the green code with a changed recipe runs again.
         let back = repo.commit(&[("ok.txt", "yes\n")], "Green again");
@@ -1802,7 +1895,7 @@ pub(crate) mod tests {
         let v = post(&st, "demo", &changed).await.unwrap();
         assert_eq!(v["reused"], false);
         assert_eq!(finished(&st, v["run"]["id"].as_str().unwrap()).await["state"], "passed");
-        assert_eq!(count(), 4);
+        assert_eq!(count(), 5);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2346,7 +2439,7 @@ pub(crate) mod tests {
         let slug = "octo/lci-status";
         let repo = Repo::new(&st, "demo");
         let gate = "while [ ! -f gate ]; do sleep 0.05; done";
-        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", gate, "1m"), ("lint", "true", "1m"), ("test", "! test -f broken", "1m"), ("slow", "test -f broken && sleep 5 || true", "1s")]))], "Recipe");
+        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", gate, "1m"), ("lint", "true", "1m"), ("test", "! test -f broken", "1m"), ("types", "! test -f broken", "1m")]))], "Recipe");
         let green = repo.commit(&[("a.txt", "a\n")], "Work");
         fake.route("POST", &format!("/repos/{slug}/statuses/{green}"), 201, json!({}));
 
@@ -2381,14 +2474,20 @@ pub(crate) mod tests {
         let (state, description) = status_reaches(&fake, slug, &green, "success").await.pop().unwrap();
         assert!(state == "success" && description.starts_with("Passed in "), "{description}");
 
-        // Red: the commands that failed, and the one that timed out.
+        // Red: the commands that failed, once Loft ran it again from scratch (the gate shut again).
         let red = repo.commit(&[("broken", "x\n")], "Break it");
         fake.route("POST", &format!("/repos/{slug}/statuses/{red}"), 201, json!({}));
         let (run, _) = request(&st, "demo", &red, Some(slug)).await.unwrap();
         open_gate(&run.id).await;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while get(&st, &run.id).is_none_or(|r| r.first.is_none() || r.commands[0].state != "running") {
+            assert!(Instant::now() < deadline, "never ran again from scratch");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::write(checkout_dir(&st, "demo").join("gate"), "").unwrap();
         assert_eq!(finished(&st, &run.id).await["state"], "failed");
         let all = status_reaches(&fake, slug, &red, "failure").await;
-        assert_eq!(all.last().unwrap().1, "Failed: test, slow (timed out)");
+        assert_eq!(all.last().unwrap().1, "Failed: test, types");
         assert_eq!(all.iter().filter(|(s, _)| s != "pending").count(), 1, "one end posted: {all:?}");
         // What GitHub was told stays with the run, recorded once GitHub has answered.
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -2398,7 +2497,7 @@ pub(crate) mod tests {
         }
         let Json(v) = get_route(State(st.clone()), HeaderMap::new(), UrlPath(run.id.clone())).await.unwrap();
         let shown = &v["run"]["github_statuses"][0];
-        assert_eq!((&shown["repo"], &shown["sha"], &shown["posted"], &shown["error"]), (&json!(slug), &json!(red), &json!("failure Failed: test, slow (timed out)"), &json!("")));
+        assert_eq!((&shown["repo"], &shown["sha"], &shown["posted"], &shown["error"]), (&json!(slug), &json!(red), &json!("failure Failed: test, types"), &json!("")));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2526,5 +2625,75 @@ pub(crate) mod tests {
         let (state, text) = status_of(&run, "abcdef0123");
         assert_eq!((state, text.chars().count()), ("failure", STATUS_DESCRIPTION));
         assert!(text.starts_with("Failed: check-0, check-1") && text.ends_with('…'), "{text}");
+    }
+
+    // ---- The machine's failure, and a failure run again from scratch (#709) ----
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_check_runs_again_once_from_scratch_with_the_build_removed_and_its_content_never_again() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let dir = crate::testdir::for_this_test("ci-scratch");
+        let file = |n: &str| crate::sys::bash_path(&dir.join(n));
+        let lines = |n: &str| std::fs::read_to_string(dir.join(n)).map(|s| s.lines().count()).unwrap_or(0);
+        // The first time, `test` fails and leaves build output git ignores; run again, it passes only without it.
+        let (installs, tests) = (file("installs"), file("tests"));
+        let test = format!(
+            "n=$(cat '{tests}' 2>/dev/null || echo 0)\necho $((n+1)) > '{tests}'\nif [ \"$n\" = 0 ]; then mkdir -p target; touch target/stale; echo 'test store::total ... FAILED'; exit 1; fi\ntest ! -e target/stale"
+        );
+        let r = recipe(&[("install", &format!("echo installed >> '{installs}'"))], &[("lint", "true", "1m"), ("test", &test, "1m")]);
+        let flaky = repo.commit(&[(".gitignore", "target/\n"), (RECIPE_FILE, &r)], "Flaky");
+        let v = post(&st, "demo", &flaky).await.unwrap();
+        let id = v["run"]["id"].as_str().unwrap().to_string();
+        let run = finished(&st, &id).await;
+        assert_eq!(run["state"], "passed", "{run}");
+        assert_eq!(lines("installs"), 2, "the whole recipe ran again, prepare commands too");
+        let first: Vec<_> = run["first"].as_array().unwrap().iter().map(|c| (c["name"].clone(), c["state"].clone())).collect();
+        assert_eq!(first, vec![(json!("install"), json!("passed")), (json!("lint"), json!("passed")), (json!("test"), json!("failed"))]);
+        assert_eq!((&run["flaky"], &run["environment"]), (&json!(["test"]), &Value::Null));
+        // Each attempt's logs: the first under `first`.
+        assert!(run["first"][2]["log"].as_str().unwrap().contains("FAILED"), "{run}");
+        assert!(!run["commands"][2]["log"].as_str().unwrap().contains("FAILED"), "{run}");
+        assert_eq!(status_of(&get(&st, &id).unwrap(), &flaky).1.split(" in ").next(), Some("Passed"));
+        assert!(status_of(&get(&st, &id).unwrap(), &flaky).1.ends_with(", on a second run from scratch"));
+
+        // A check that fails both times: the run is red, after one run from scratch.
+        let red = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &format!("echo ran >> '{}'\nexit 1", file("red")), "1m")]))], "Red");
+        let v = post(&st, "demo", &red).await.unwrap();
+        let run = finished(&st, v["run"]["id"].as_str().unwrap()).await;
+        assert_eq!((run["state"].as_str(), run["first"][0]["state"].as_str(), run["flaky"].clone()), (Some("failed"), Some("failed"), json!([])));
+        assert_eq!(lines("red"), 2);
+        // Asked again for the same content (a resubmit, another commit of it): it runs again, but not from scratch again.
+        for sha in [red.clone(), repo.commit(&[], "Same content")] {
+            let v = post(&st, "demo", &sha).await.unwrap();
+            let run = finished(&st, v["run"]["id"].as_str().unwrap()).await;
+            assert_eq!((run["state"].as_str(), &run["first"]), (Some("failed"), &Value::Null), "{run}");
+        }
+        assert_eq!(lines("red"), 4, "one more run each, never a second one from scratch");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_prepare_command_a_missing_command_or_a_timeout_is_the_machines_failure_never_run_again_from_scratch() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let cases = [
+            (recipe(&[("install", "echo offline; exit 7")], &[("test", "true", "1m")]), "the prepare command `install` exited with 7", "Couldn't run on this machine: install failed"),
+            (recipe(&[("install", "true")], &[("lint", "eslint-not-on-this-machine .", "1m"), ("test", "exit 1", "1m")]), "`lint` ran a command this machine doesn't have", "Couldn't run on this machine: lint failed"),
+            (recipe(&[], &[("test", "exit 1", "1m"), ("slow", "sleep 30", "1s")]), "`slow` ran past its timeout of 1s", "Couldn't run on this machine: slow timed out"),
+        ];
+        for (r, why, status) in cases {
+            let sha = repo.commit(&[(RECIPE_FILE, &r)], "Recipe");
+            let v = post(&st, "demo", &sha).await.unwrap();
+            let id = v["run"]["id"].as_str().unwrap().to_string();
+            let run = finished(&st, &id).await;
+            assert_eq!((run["state"].as_str(), run["environment"]["why"].as_str(), &run["first"]), (Some("failed"), Some(why), &Value::Null), "{run}");
+            assert_eq!(status_of(&get(&st, &id).unwrap(), &sha), ("error", status.to_string()), "never its log on GitHub");
+        }
+        // A check that fails for the code is no machine's failure.
+        let mut run = get(&st, &st.db.ci_runs_in(&["failed"]).unwrap().iter().map(|r| serde_json::from_str::<CiRun>(r).unwrap()).next().unwrap().id).unwrap();
+        for c in &mut run.commands {
+            (c.phase, c.state, c.exit_code) = ("check".into(), "failed".into(), Some(1));
+        }
+        assert_eq!(run.environment(), None);
     }
 }

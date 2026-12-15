@@ -88,6 +88,18 @@ A **CI run** runs the recipe on one commit:
 Each command runs with `CI=true` and `LOFT_CI=1`, and none of Loft's own `LOFT_*` variables. Its output and errors go
 to one log file, `loft-ci/logs/<run>/<n>.log`.
 
+**The machine's failure or the code's.** A run fails for the machine, not the code, when a prepare command fails, a
+command isn't on the machine (bash's exit code 127, `command not found`), Loft couldn't start a command, or a command
+ran past its timeout. It stays `failed`, with `environment` saying which command and what happened to it.
+
+**Once more from scratch.** When a check command fails for the code, Loft runs the whole recipe again, once, in the
+same run: back at the exact commit with every file the commit doesn't have removed, the ignored build output
+(`node_modules/`, `target/`) too, so a dirty checkout or a flaky test isn't taken for the code's failure. The run's
+result is the second one's: green, it is `passed` with `flaky` naming the checks that failed first; red, it is
+`failed`. The first attempt's commands stay in `first`, their logs in `loft-ci/logs/<run>/first/`. A content is run
+again from scratch at most once: asked for again (a resubmit with nothing changed), it runs once, and its result
+stands. The machine's failures and a tried recipe's runs are never run again.
+
 One CI run runs at a time in a Loft, so the checks don't fight the agents for the machine; the others wait their turn
 (`queued`) and start, oldest first, when the one running ends. A run Loft was in the middle of when it stopped is
 recorded as an `error`.
@@ -121,8 +133,10 @@ for content that is queued or running returns that run.
 
 Each commit Loft CI is asked about shows its CI run on GitHub as a commit status named **Loft CI**, so you and your
 colleagues see it on the PR: pending while the run waits its turn or runs, then green, or red with the commands that
-failed (`Failed: test, lint (timed out)`). A run Loft couldn't run is an error that says only that: never a path or a
-log of your machine. A commit whose content already has a green CI run gets the green status at once, without
+failed (`Failed: test, lint`). A run that failed for the machine is an error that names the command
+(`Couldn't run on this machine: install failed`, `… slow timed out`), and one Loft couldn't run is an error that says
+only that: never a path or a log of your machine. A run that passed from scratch says so (`Passed in 2m 3s, on a
+second run from scratch`). A commit whose content already has a green CI run gets the green status at once, without
 running again.
 
 The status is only for people to see. Loft never reads it back: a ticket closes on Loft's own record of the CI run,
@@ -146,7 +160,9 @@ when it is on GitHub.
   started and ended, `duration_ms`, and each command: its `phase` (`prepare` or `check`), `name`, `run`, `timeout`,
   `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms` and `log`
   (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far.
-  `github_statuses` lists the commits that show it on GitHub: each one's `repo`, `sha`, what GitHub was last told
+  `environment` is `{ "command": <index>, "why": "…" }` for a run that failed for the machine, else null; `first`,
+  for a run Loft ran again from scratch, is its first attempt's commands, each with its `log` too; `flaky` names the
+  checks that failed first in a run that then passed. `github_statuses` lists the commits that show it on GitHub: each one's `repo`, `sha`, what GitHub was last told
   (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
 - `GET /api/loft-ci/recipe?project=<project>` says whether the project has Loft CI (`on`), with the base branch and
   the recipe's commands, or `why` not.
@@ -166,9 +182,15 @@ repo's CI on GitHub, ticket by ticket:
 - The repo's CI on GitHub is followed once, on the ready PR, as with the CI mode `at the end`, whatever the project's
   CI mode. A project that turns on **GitHub CI with Loft CI** (`github_ci_with_loft_ci`, Project settings › Delivery)
   has each ticket wait for its CI on GitHub too.
-- A CI run Loft CI can't run (a recipe that isn't valid, a commit it can't fetch, a run that ended in an error) isn't
-  the code's failure: the Delivery stalls for the user, with what went wrong in Needs you, and Resume asks for the CI
+- A CI run Loft CI can't run (a recipe that isn't valid, a commit it can't fetch, a run that ended in an error) or
+  that failed for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't the code's
+  failure: no Change round opens and the Dev isn't woken. The Delivery stalls for the user, with **Loft CI can't run**
+  in Needs you: what went wrong, and for a failed command its script and the end of its log. Resume asks for the CI
   run again. A run Loft was in the middle of when it stopped is asked for again on its own.
+- A check that failed for the code was already run again once from scratch before the Delivery sees it. Green that
+  second time, the ticket goes on, and the Delivery records each check that failed first as flaky (`Loft CI: <name>`,
+  with the commit), with the flaky jobs of the CI on GitHub: in its done summary and its API (`measures.flaky`). Red
+  again, the failure joins the Change round's one list, saying Loft ran it again from scratch.
 - A new submit of a ticket cancels the CI run of the one before when it hasn't ended, and so do a reviewer's commits
   that get a CI run of their own. Pausing the Delivery cancels its tickets' CI runs, and Resume asks for them again;
   a Delivery that ends cancels them too.
