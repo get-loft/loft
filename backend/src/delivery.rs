@@ -202,12 +202,15 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
 }
 
 /// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. An ended one keeps no spec mockups and no
-/// design: also one attached while it ended, and, when it is reopened, one it kept from a build before this rule.
+/// design: also one attached while it ended, and, when it is reopened, one it kept from a build before this rule. One
+/// that pauses or stops being under way cancels its tickets' CI runs, and the last of its project to stop being under
+/// way has Loft CI's checkout of it removed.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
     let saved = locked(repo, spec, || {
         let mut d = state.db.get_delivery(repo, spec).ok()??;
         let ended = |d: &Delivery| matches!(d.state.as_str(), "settled" | "merged");
         let was = ended(&d);
+        let (was_on, was_paused) = (under_way(&d), d.state == "paused");
         f(&mut d);
         // The spec has ended (or had, before a reopen): its mockups are gone or go, and so does the design that names them.
         let now = ended(&d);
@@ -215,14 +218,39 @@ pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Deliv
             d.design = None;
         }
         state.db.save_delivery(&d).ok()?;
-        Some((d, now))
+        let stopped = was_on && !under_way(&d);
+        let halted = stopped || !was_paused && d.state == "paused";
+        Some((d, now, stopped, halted))
     });
-    let (d, now) = saved?;
+    let (d, now, stopped, halted) = saved?;
     if now {
         crate::design::forget_mockups(state, &d);
     }
+    if halted {
+        let why = if stopped { "its Delivery ended" } else { "its Delivery was paused" };
+        cancel_ci_runs(state, d.tickets.iter().map(|t| t.loft_ci.as_str()), why);
+    }
+    if stopped {
+        crate::loft_ci::delivery_ended(state, &d.project);
+    }
     changed(state, &d);
     Some(d)
+}
+
+/// Cancels the CI runs `ids` (`why`), but any a ticket of a Delivery running still waits for: the same content can be
+/// another ticket's run.
+fn cancel_ci_runs<'a>(state: &AppState, ids: impl Iterator<Item = &'a str>, why: &str) {
+    let ids: Vec<&str> = ids.filter(|id| !id.is_empty()).collect();
+    if ids.is_empty() {
+        return;
+    }
+    let all = state.db.all_deliveries().unwrap_or_default();
+    let wanted = |id: &str| all.iter().filter(|d| under_way(d) && d.state != "paused").any(|d| d.tickets.iter().any(|t| t.loft_ci == id && waits_for_loft_ci(t)));
+    for id in ids.into_iter().filter(|id| !wanted(id)) {
+        if crate::loft_ci::cancel(state, id, why) {
+            tracing::info!("loft ci: cancelled the CI run {id}: {why}");
+        }
+    }
 }
 
 /// Runs `body` (a read of the Delivery of spec #spec on `repo`, a change and its save) holding that Delivery's lock, so
@@ -3645,7 +3673,8 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let again = |s: &Vec<(String, crate::db::Agent)>| s.iter().filter(|(r, _)| !kept.contains(r)).cloned().collect::<Vec<_>>();
     let first = steps.iter().position(|s| !again(s).is_empty());
     let reviewers = first.map(|i| again(&steps[i])).unwrap_or_default();
-    // With Loft CI its CI run starts now, on the commit delivered, beside its reviews.
+    // With Loft CI its CI run starts now, on the commit delivered, beside its reviews; the one it had before is cancelled.
+    let replaced = t.loft_ci.clone();
     let loft = match commits.last().filter(|_| !d.local) {
         Some(sha) => ask_loft_ci(state, &d, sha).await,
         None => None,
@@ -3685,6 +3714,9 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         }
     })
     .ok_or("The Delivery record couldn't be saved.")?;
+    if d.ticket(n).is_some_and(|t| t.loft_ci != replaced) {
+        cancel_ci_runs(state, std::iter::once(replaced.as_str()), &format!("a newer submit of #{n} replaced it"));
+    }
     crate::follow_ups::save(state, &made).await;
     let mapped = post_map(state, &d, n, me, given.is_some(), &made).await + &crate::follow_ups::answer(&made);
     // Loft CI couldn't take the CI run: the user must see why, and Resume asks for it again.
@@ -4395,6 +4427,10 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         }
     })
     .ok_or("The Delivery record couldn't be saved.")?;
+    // The CI run before the reviewer's commits, when one of them replaced it, is cancelled.
+    if asked.is_some() && d.ticket(n).is_some_and(|now| now.loft_ci != t.loft_ci) {
+        cancel_ci_runs(state, std::iter::once(t.loft_ci.as_str()), &format!("{}'s commits on #{n} replaced it", me.name));
+    }
     let with = if mine.is_empty() { String::new() } else { format!(", with your commits {shown}") };
     let cant = match &asked {
         Some(Err(why)) => loft_ci_cant(state, &d, n, why),
@@ -5420,8 +5456,8 @@ fn loft_ci_cant(state: &AppState, d: &Delivery, n: i64, why: &str) -> String {
 }
 
 /// Follows the CI runs of `d`'s tickets that wait for one: a green one is the ticket's pass, a red one its part of the
-/// Change round, with each command that failed and the end of its log. One Loft stopped in the middle of (a restart), or
-/// whose record is gone, is asked for again; one Loft couldn't run stalls the Delivery for the user. The caller holds
+/// Change round, with each command that failed and the end of its log. One Loft stopped in the middle of (a restart),
+/// cancelled (a pause), or whose record is gone, is asked for again; one Loft couldn't run stalls the Delivery for the user. The caller holds
 /// the repo's publish lock. The lines for the reply, empty when nothing changed.
 async fn follow_loft_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
     let mut out = String::new();
@@ -5435,7 +5471,8 @@ async fn follow_loft_ci(state: &AppState, d: &Delivery) -> Result<String, String
             Some(r) if matches!(r.state.as_str(), "queued" | "running") => continue,
             Some(r) if r.state == "passed" => loft_ci_passed(state, &d, n, &r).await?,
             Some(r) if r.state == "failed" => loft_ci_failed(state, &d, n, &r).await?,
-            Some(r) if r.error.as_deref() != Some(crate::loft_ci::INTERRUPTED) => loft_ci_cant(state, &d, n, r.error.as_deref().unwrap_or("its CI run ended in an error")),
+            // Cancelled while its Delivery was paused: asked for again now it runs.
+            Some(r) if r.state != "cancelled" && r.error.as_deref() != Some(crate::loft_ci::INTERRUPTED) => loft_ci_cant(state, &d, n, r.error.as_deref().unwrap_or("its CI run ended in an error")),
             _ => ask_loft_ci_again(state, &d, n).await?,
         };
     }
@@ -7704,7 +7741,7 @@ pub(crate) fn on_team_under_way(state: &AppState, id: &str) -> bool {
 
 /// Whether `d` is under way, for the Home's Live work, Active projects and the Project page: started and not done. A ready PR whose CI Loft still follows
 /// (it must be green before the Delivery is done) counts.
-fn under_way(d: &Delivery) -> bool {
+pub(crate) fn under_way(d: &Delivery) -> bool {
     match d.state.as_str() {
         "planned" | "settled" | "merged" => false,
         "ready" => follows_ready_ci(d),

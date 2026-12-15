@@ -88,8 +88,29 @@ A **CI run** runs the recipe on one commit:
 Each command runs with `CI=true` and `LOFT_CI=1`, and none of Loft's own `LOFT_*` variables. Its output and errors go
 to one log file, `loft-ci/logs/<run>/<n>.log`.
 
-One CI run runs at a time in a Loft; the others wait their turn (`queued`). A run Loft was in the middle of when it
-stopped is recorded as an `error`.
+One CI run runs at a time in a Loft, so the checks don't fight the agents for the machine; the others wait their turn
+(`queued`) and start, oldest first, when the one running ends. A run Loft was in the middle of when it stopped is
+recorded as an `error`.
+
+A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket replaced it, or its Delivery
+was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on
+macOS and Linux, its job object on Windows), as on a timeout, the commands after it are skipped, and its log ends with
+why. A cancelled run is no result: its content runs again when asked for.
+
+## On disk
+
+Loft CI's checkout and logs are Disposable (ADR 0013): they hold no work, and Loft deletes them without asking.
+
+- **The checkout** of a project stays while a Delivery of that project is under way, so its CI runs reuse the
+  dependencies and builds of the ones before. When the project's last Delivery under way ends (its PR ready with a
+  green CI, merged or closed), the checkout is deleted, once no CI run uses it. A CI run asked for after that makes it again.
+- **Logs** of a CI run are deleted 7 days after it ended. Its record stays: each command's result and duration, and
+  whether its content is green.
+- **The daily Sweep** deletes a checkout left with no Delivery of its project under way (Loft stopped before it could),
+  never one during a Delivery, and the logs past their 7 days.
+- **Clean** (Clean all) lists each checkout as Loft's row, "Loft CI checkout of <project>", with its size: ticked when
+  no Delivery of its project is under way, unticked (but deletable) during one, and locked while a CI run uses it.
+  Settings → Disk counts them as **Loft CI**.
 
 **The same content never runs twice.** A CI run is recorded for its content, a hash of the commit's tree and the
 recipe's text, not for the commit. Asking for a commit whose content already has a green CI run returns that run
@@ -148,6 +169,9 @@ repo's CI on GitHub, ticket by ticket:
 - A CI run Loft CI can't run (a recipe that isn't valid, a commit it can't fetch, a run that ended in an error) isn't
   the code's failure: the Delivery stalls for the user, with what went wrong in Needs you, and Resume asks for the CI
   run again. A run Loft was in the middle of when it stopped is asked for again on its own.
+- A new submit of a ticket cancels the CI run of the one before when it hasn't ended, and so do a reviewer's commits
+  that get a CI run of their own. Pausing the Delivery cancels its tickets' CI runs, and Resume asks for them again;
+  a Delivery that ends cancels them too.
 
 A project whose repo is on GitHub is asked through GitHub's API whether it has the recipe, so a project without one
 gets no checkout. Without a recipe, a Delivery waits for the CI on GitHub as before.

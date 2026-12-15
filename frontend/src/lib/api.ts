@@ -869,7 +869,7 @@ export type WorkspaceSizes = {
 /** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
  * measured again (asked again once done, they show the new ones). */
 /** Settings → Disk's categories: the agents' Simulator devices and DerivedData only on the Mac. */
-export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "notes";
+export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "loft_ci" | "notes";
 export type LoftDisk = { total_bytes: number; categories: { key: DiskCategoryKey; bytes: number }[] };
 
 export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
@@ -888,8 +888,10 @@ export type CleanItem = {
   /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
    * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
    * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
-   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked. */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft";
+   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked.
+   * "loft_ci": Loft CI's checkout of a project, in Clean all only, owned by no agent: unticked while a Delivery of its
+   * project is under way, locked while a CI run uses it. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci";
   bytes: number;
   changed: string;
   command: string;

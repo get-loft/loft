@@ -105,7 +105,7 @@ The commands of a project that the Loft CI runs.
 _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, script
 
 **CI run**:
-One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice.
+One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice. One runs at a time in a Loft, the others queued; one a newer submit of its ticket replaced, or whose Delivery paused or ended, is cancelled with every process it started. Its logs go 7 days after it ended, its record stays.
 _Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
 
 **Flaky CI job**:
