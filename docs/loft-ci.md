@@ -18,7 +18,8 @@ the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
    before you're asked, since the card wouldn't show all of it. Allowed, Loft runs it as a CI run on the head of the
    base branch, with that recipe in place of the branch's, and answers with each command's result and the end of the
    log of each that failed (its last 40 lines, at most 8 KB). The run is recorded like any other (`tried: true`), so
-   the same recipe on the same code isn't run (or asked about) twice. It runs in a checkout of its own,
+   the same recipe on the same code isn't run (or asked about) again while that run is queued, running or green: a
+   red one is asked about and runs again when the Lead tries it again. It runs in a checkout of its own,
    `loft-ci/tries/<run>`, removed when it ends, so nothing it leaves reaches the checkout the project's CI runs use;
    without a recipe on the base branch, Loft's checkout goes too. Only a Lead can call it, for its own projects.
 3. Opens a PR that adds only `loft-ci.toml`, saying which workflow step or script each command came from and how the
