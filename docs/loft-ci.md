@@ -245,20 +245,26 @@ still run the repo's workflows on GitHub (`push`, and `pull_request` on the draf
 **GitHub CI with Loft CI** is off, from its start until its PR is ready (`backend/src/skip_checks.rs`):
 
 - **Every commit the Delivery pushes ends with GitHub's trailer `skip-checks: true`**, for which GitHub starts no
-  `push` or `pull_request` workflow. It doesn't depend on the agent remembering it: every agent's run gets two git
-  hooks through its environment (`GIT_CONFIG_*` entries for git's config-based hooks, git 2.54 or newer), which run
-  beside the repo's own. `commit-msg` adds the trailer to each commit made on the Delivery's branch, a merge of the
-  base included; `pre-push` refuses a push to it whose last commit lacks it (a rebase, a fast-forward, `--no-verify`),
-  saying how to add it. The hooks and the list of branches they mark live in `git-hooks/` beside the agents'
-  workspaces folder; Loft writes the list every minute and as a Delivery starts. The trailer, not `[skip ci]`: that
-  anywhere in a squash's message would skip the base's CI after the merge.
-- **As the PR goes ready**, its head carries the mark, so GitHub ran no CI on it: Loft marks the PR ready, then adds an
-  empty commit without the mark on top through GitHub's API ("Run the CI on the ready PR"), and follows the CI of that
-  commit before the Delivery is done. Last on the branch, it's also what a merge commit, a squash (its message ends with
+  `push` or `pull_request` workflow. It's written as [GitHub's docs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs)
+  ask: the last trailer, the trailers after two empty lines (`Store\n\nRefs #41\n\n\nskip-checks: true`). It
+  doesn't depend on the agent remembering it: every agent's run gets two git hooks through its environment
+  (`GIT_CONFIG_*` entries for git's config-based hooks, git 2.54 or newer), which run beside the repo's own.
+  `commit-msg` adds the trailer to each commit made on the Delivery's branch, a merge of the base included, after
+  git's usual cleanup of the message; `pre-push` refuses a push to it whose last commit doesn't end so (a rebase, a
+  fast-forward, `--no-verify`), saying how to fix it. Git would make the two empty lines one, so the same environment
+  includes a git config that sets `commit.cleanup=verbatim` on those branches only (`includeIf "onbranch:…"`). The
+  hooks, that config and the list of branches they mark live in `git-hooks/` beside the agents' workspaces folder;
+  Loft writes the list every minute and as a Delivery starts. The commits Loft makes itself on the branch during the
+  Delivery (a standalone ticket's "Start ticket" commit, a DESIGN.md from a UI grill) end the same way. The trailer,
+  not `[skip ci]`: that anywhere in a squash's message would skip the base's CI after the merge.
+- **As the PR goes ready**, GitHub ran no CI on its commits: Loft marks the PR ready, then adds an empty commit without
+  the mark on top through GitHub's API ("Run the CI on the ready PR"), whatever the head's message (one without the
+  mark had its runs cancelled), and follows the CI of that commit before the Delivery is done. Last on the branch, it's also what a merge commit, a squash (its message ends with
   that commit's) or a rebase leaves at the end of the base's push, so the base's CI runs after the merge.
 - **A workflow run GitHub still starts** on the branch for a push or a pull request (a commit without the mark: a git
   older than 2.54, a push from outside Loft) is cancelled by Loft within a minute. Runs of other events (a
-  `workflow_dispatch` someone started) are left alone, and so is the ready commit's.
+  `workflow_dispatch` someone started) are left alone, and so is the ready commit's: Loft reads the Delivery again before
+  each cancel, and records the ready commit before pushing it.
 
 Without Loft CI nothing is marked or cancelled, and neither is it with **GitHub CI with Loft CI** on: that project asked
 for GitHub's runs on every ticket. Once the PR is ready (and while the Dev fixes a red CI on it), commits aren't marked

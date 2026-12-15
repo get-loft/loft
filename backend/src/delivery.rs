@@ -2217,7 +2217,9 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
         .ok_or("The Delivery record couldn't be saved.")?
     } else if d.standalone && d.pr.is_none() {
         let title = d.tickets.first().map(|t| t.title.clone()).unwrap_or_default();
-        crate::planning::branch_and_pr(state, repo, spec, &title, "ticket", None).await.map_err(|e| format!("The Delivery didn't start: {e}."))?;
+        // With Loft CI, its "Start" commit skips GitHub's workflows like the Dev's (crate::skip_checks).
+        let mark = crate::skip_checks::starts_marked(state, &d).await;
+        crate::planning::branch_and_pr(state, repo, spec, &title, "ticket", None, mark).await.map_err(|e| format!("The Delivery didn't start: {e}."))?;
         state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or("The Delivery record is gone.")?
     } else {
         d
@@ -7609,8 +7611,9 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
             // A ticket taken off the spec on GitHub isn't the Delivery's any more.
             d.tickets.retain(|k| subs.iter().any(|x| x["number"].as_i64() == Some(k.number) && other(x).unwrap_or_default().eq_ignore_ascii_case(&k.repo)));
         });
-        if state.db.get_delivery(repo, spec)?.is_some_and(|d| d.pr.is_none()) {
-            crate::planning::branch_and_pr(state, repo, spec, &title, "spec", None).await.map_err(|e| bad(format!("The Delivery didn't start: {e}.")))?;
+        if let Some(d) = state.db.get_delivery(repo, spec)?.filter(|d| d.pr.is_none()) {
+            let mark = crate::skip_checks::starts_marked(state, &d).await;
+            crate::planning::branch_and_pr(state, repo, spec, &title, "spec", None, mark).await.map_err(|e| bad(format!("The Delivery didn't start: {e}.")))?;
         }
         if let Owner::Nobody(login) = owner {
             claim = Some(Claim { login, subs });

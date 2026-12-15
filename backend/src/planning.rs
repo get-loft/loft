@@ -669,7 +669,7 @@ async fn spec_pr(state: &AppState, slug: &str, n: i64, title: &str, docs: Option
         let to = crate::delivery::pr_base(state, &d).map_or_else(|| "the default branch".to_string(), |b| format!("`{b}`"));
         return Ok(format!("{}{}", line(pr, &to), docs_onto(state, slug, &branch, docs).await));
     }
-    let (pr, docs_note, chosen) = branch_and_pr(state, slug, n, title, "spec", docs).await?;
+    let (pr, docs_note, chosen) = branch_and_pr(state, slug, n, title, "spec", docs, false).await?;
     let to = chosen.map_or_else(|| "the default branch".to_string(), |b| format!("`{b}`, the project's base branch"));
     Ok(format!("{}{docs_note}", line(pr, &to)))
 }
@@ -677,12 +677,13 @@ async fn spec_pr(state: &AppState, slug: &str, n: i64, title: &str, docs: Option
 /// Makes issue #n's `<kind>/<N>-<slug>` branch (a spec's, or a standalone ticket's) and its draft PR to
 /// the project's base branch with `Closes #n`, keeping whatever is already there, and records the PR on the
 /// Delivery of #n. The base is the project's `base_branch` setting, or the repo's default branch when it has
-/// none. The PR, a line about the docs branch (see [`spec_pr`]) and the base when it came from the setting.
-pub(crate) async fn branch_and_pr(state: &AppState, slug: &str, n: i64, title: &str, kind: &str, docs: Option<&str>) -> Result<(i64, String, Option<String>), String> {
+/// none. `mark`: its Delivery's commits skip GitHub's workflows ([`make_branch`]). The PR, a line about the docs branch
+/// (see [`spec_pr`]) and the base when it came from the setting.
+pub(crate) async fn branch_and_pr(state: &AppState, slug: &str, n: i64, title: &str, kind: &str, docs: Option<&str>, mark: bool) -> Result<(i64, String, Option<String>), String> {
     let branch = branch_of(kind, n, title);
     let gh = |path: String| async move { crate::github::get(state, &format!("/repos/{slug}{path}")).await };
     let post = |path: &'static str, body: Value| async move { crate::github::request(state, reqwest::Method::POST, &format!("/repos/{slug}{path}"), Some(body)).await };
-    let (docs_note, chosen, base) = make_branch(state, slug, n, &branch, kind, docs).await?;
+    let (docs_note, chosen, base) = make_branch(state, slug, n, &branch, kind, docs, mark).await?;
     // Opened before but never recorded: adopt it rather than open a second one.
     let owner = slug.split('/').next().unwrap_or_default();
     let open = gh(format!("/pulls?head={owner}:{branch}&state=all")).await.map_err(|e| format!("couldn't check {slug} for the {kind} PR: {e}"))?;
@@ -703,9 +704,10 @@ pub(crate) async fn branch_and_pr(state: &AppState, slug: &str, n: i64, title: &
 
 /// Makes issue #n's `branch` (`kind`: a spec's, or a standalone ticket's) on `slug` unless it's there: from `docs` when
 /// given, else with an empty "Start <kind> #n" commit on the project's base branch. One already there gets `docs`
-/// merged in. A line about the docs branch (see [`spec_pr`]), the base when it came from the project's `base_branch`
-/// setting, and the base.
-pub(crate) async fn make_branch(state: &AppState, slug: &str, n: i64, branch: &str, kind: &str, docs: Option<&str>) -> Result<(String, Option<String>, String), String> {
+/// merged in. `mark`: the Delivery's commits skip GitHub's workflows, so the "Start" commit ends with `skip-checks: true`
+/// too ([`crate::skip_checks`]). A line about the docs branch (see [`spec_pr`]), the base when it came from the
+/// project's `base_branch` setting, and the base.
+pub(crate) async fn make_branch(state: &AppState, slug: &str, n: i64, branch: &str, kind: &str, docs: Option<&str>, mark: bool) -> Result<(String, Option<String>, String), String> {
     let gh = |path: String| async move { crate::github::get(state, &format!("/repos/{slug}{path}")).await };
     let post = |path: &'static str, body: Value| async move { crate::github::request(state, reqwest::Method::POST, &format!("/repos/{slug}{path}"), Some(body)).await };
     let project = state.db.get_delivery(slug, n).ok().flatten().map(|d| d.project).unwrap_or_default();
@@ -744,7 +746,9 @@ pub(crate) async fn make_branch(state: &AppState, slug: &str, n: i64, branch: &s
                     let sha = head["object"]["sha"].as_str().unwrap_or_default().to_string();
                     let commit = gh(format!("/git/commits/{sha}")).await.map_err(failed)?;
                     // An empty commit: the tree of the base branch, so the branch has something to open a PR for.
-                    let made = post("/git/commits", json!({ "message": format!("Start {kind} #{n}"), "tree": commit["tree"]["sha"], "parents": [sha] })).await.map_err(failed)?;
+                    let message = format!("Start {kind} #{n}");
+                    let message = if mark { crate::skip_checks::with_mark(&message) } else { message };
+                    let made = post("/git/commits", json!({ "message": message, "tree": commit["tree"]["sha"], "parents": [sha] })).await.map_err(failed)?;
                     made["sha"].clone()
                 }
             };
@@ -1003,17 +1007,16 @@ async fn mark_ready(state: &AppState, d: &crate::db::Delivery) -> Result<Option<
     // With Loft CI its commits skipped GitHub's workflows (crate::skip_checks): an empty commit without the mark on top
     // runs them once, now that the PR is ready, and is the commit Loft follows. Marked ready first, so the workflows
     // that skip drafts run too.
-    let ready_commit = match p["head"]["sha"].as_str().filter(|_| crate::delivery::used_loft_ci(d)) {
+    let marked = crate::delivery::used_loft_ci(d) && !crate::project_settings::github_ci_with_loft_ci(state, &d.project);
+    let ready_commit = match p["head"]["sha"].as_str().filter(|_| marked) {
         Some(head) => {
             let branch = p["head"]["ref"].as_str().filter(|b| !b.is_empty()).unwrap_or(&d.branch);
             let record = |sha: &str| {
                 crate::delivery::update(state, slug, spec, |d| d.final_ci_fix = sha.to_string());
             };
-            let made = crate::skip_checks::ready_commit(state, slug, branch, head, record).await.map_err(|e| format!("couldn't add the commit that runs the CI of spec PR #{pr}: {e}"))?;
-            if let Some(sha) = &made {
-                tracing::info!("delivery {slug}#{spec}: pushed `{}` to {branch}, an empty commit without `skip-checks: true`, so GitHub's CI runs on the ready PR", &sha[..sha.len().min(7)]);
-            }
-            made
+            let sha = crate::skip_checks::ready_commit(state, slug, branch, head, record).await.map_err(|e| format!("couldn't add the commit that runs the CI of spec PR #{pr}: {e}"))?;
+            tracing::info!("delivery {slug}#{spec}: pushed `{}` to {branch}, an empty commit without `skip-checks: true`, so GitHub's CI runs on the ready PR", &sha[..sha.len().min(7)]);
+            Some(sha)
         }
         None => None,
     };
@@ -3689,6 +3692,16 @@ pub(crate) mod tests {
         assert_eq!(patched(), before);
         let dir = crate::design::mockups_dir(&st, slug, 40);
         assert_eq!(files_in(dir.parent().unwrap()), [dir.file_name().unwrap().to_str().unwrap()], "no staged mockups left");
+
+        // In a Delivery under way whose commits skip GitHub's workflows, the project having Loft CI (#782), Loft's own
+        // commit ends with the mark too, as GitHub asks for it.
+        fake.route("PUT", &file, 201, json!({ "commit": { "sha": "md2234567890" } }));
+        fake.route("GET", &format!("/repos/{slug}/contents/{}", crate::loft_ci::RECIPE_FILE), 200, json!({ "type": "file", "sha": "r" }));
+        crate::delivery::update(&st, slug, 40, |d| d.state = "running".into());
+        attach(&st, &d, args(Some(&md.replace("Calm.", "Quiet.")))).await.unwrap();
+        let message = puts().last().unwrap()["message"].as_str().unwrap().to_string();
+        assert_eq!(message, "Update DESIGN.md from the UI grill of spec #40\n\n\nskip-checks: true");
+        assert!(crate::skip_checks::marked(&message));
     }
 
     #[tokio::test]
@@ -9398,6 +9411,19 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn with_loft_ci_the_start_commit_of_a_standalone_tickets_branch_carries_the_mark() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/solo-mark";
+        let (a, m, _team) = standalone(&st, &fake, "solo-mark", &["dev"]).await;
+        // The project has Loft CI (#782): the Delivery's commits skip GitHub's workflows from its first, which Loft makes.
+        fake.route("GET", &format!("/repos/{slug}/contents/{}", crate::loft_ci::RECIPE_FILE), 200, json!({ "type": "file", "sha": "r" }));
+        press(&st, &a, &m).await.unwrap();
+        assert_eq!(posts(&fake, slug, "git/commits"), [json!({ "message": "Start ticket #41\n\n\nskip-checks: true", "tree": "main-tree", "parents": ["main-sha"] })]);
+        assert!(crate::skip_checks::marked(posts(&fake, slug, "git/commits")[0]["message"].as_str().unwrap()));
+    }
+
+    #[tokio::test]
     async fn start_delivery_on_a_standalone_ticket_makes_its_branch_and_draft_pr() {
         let st = state();
         let fake = own_fake(&st);
@@ -14384,13 +14410,18 @@ pub(crate) mod tests {
     /// `name`'s project with Loft CI: its folder's `origin` is a repo of its own with this CI recipe on `main`, and the
     /// spec branch checked out to commit the tickets on. The CI on GitHub stays in progress on the branch head, so a
     /// ticket that waited for it would never close.
+    /// The commit that runs GitHub's CI on the ready PR of a Delivery with Loft CI (#782).
+    const READY_COMMIT: &str = "4ead4ead4e";
+
     fn loft_ci_project(st: &AppState, fake: &Fake, name: &str, recipe: &str) -> crate::loft_ci::tests::Repo {
         let repo = crate::loft_ci::tests::Repo::origin_of(st, name);
         repo.commit(&[(crate::loft_ci::RECIPE_FILE, recipe)], "Recipe");
         crate::loft_ci::tests::sh(&repo.work, &["checkout", "-q", "-b", "spec/40-rounds"]);
         ci_on(fake, &format!("octo/{name}"), "spec/40-rounds", json!([run("in_progress", None)]));
-        // The spec PR's head, without the mark (#782): Loft adds no commit as the PR goes ready.
+        // The spec PR's head, and the commit Loft pushes on top of it as the PR goes ready (#782).
         fake.route("GET", &format!("/repos/octo/{name}/git/commits/{CI_HEAD}"), 200, json!({ "sha": CI_HEAD, "message": "API", "tree": { "sha": "7ree" } }));
+        fake.route("POST", &format!("/repos/octo/{name}/git/commits"), 201, json!({ "sha": READY_COMMIT }));
+        fake.route("PATCH", &format!("/repos/octo/{name}/git/refs/heads/spec/40-rounds"), 200, json!({ "object": { "sha": READY_COMMIT } }));
         repo
     }
 
@@ -15072,12 +15103,11 @@ pub(crate) mod tests {
             assert_eq!(standing(&st, slug, n).0, "closed", "#{n} doesn't wait for GitHub");
         }
         assert_eq!(delivery(&st, slug).state, "final_review");
-        // The spec PR's head carries the mark (#782), so GitHub ran no CI on it: as it goes ready, Loft pushes an empty
-        // commit without the mark on top, through GitHub's API, and follows that commit's CI.
-        const READY: &str = "4ead4ead4e";
-        fake.route("GET", &format!("/repos/{slug}/git/commits/{CI_HEAD}"), 200, json!({ "sha": CI_HEAD, "message": "API\n\nRefs #42\n\nskip-checks: true", "tree": { "sha": "7ree" } }));
-        fake.route("POST", &format!("/repos/{slug}/git/commits"), 201, json!({ "sha": READY }));
-        fake.route("PATCH", &format!("/repos/{slug}/git/refs/heads/spec/40-rounds"), 200, json!({ "object": { "sha": READY } }));
+        // GitHub ran no CI on the spec PR's commits (#782): as it goes ready, Loft pushes an empty commit without the mark
+        // on top, through GitHub's API, and follows that commit's CI. Whatever the head's message: this one has no mark
+        // (its commit hook skipped, say), and the safety net cancelled its runs all the same.
+        const READY: &str = READY_COMMIT;
+        assert!(fake.seen(&format!("/repos/{slug}/git/commits")).iter().all(|s| s.method != "POST" || s.body["parents"] == json!(["main-sha"])), "no commit before ready");
         let out = tool(&st, &team[0], "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert!(out.ends_with("Spec PR #500 is ready for review now, and the user is told it can be merged once its CI is green."), "{out}");
         let made: Vec<Value> = fake.seen(&format!("/repos/{slug}/git/commits")).into_iter().filter(|s| s.method == "POST" && s.body["parents"] != json!(["main-sha"])).map(|s| s.body).collect();
@@ -16036,10 +16066,10 @@ pub(crate) mod tests {
         git(&work, &env, &["fetch", "-q", "origin"]).unwrap();
         git(&work, &env, &["merge", "-q", "--no-edit", "origin/main"]).unwrap();
         git(&work, &env, &["push", "-q", "origin", "spec/40-rounds"]).unwrap();
-        // Every commit that reached the spec branch ends with the mark.
+        // Every commit that reached the spec branch ends with the mark, after two empty lines as GitHub asks.
         let reached = git(&work, &[], &["rev-list", "origin/main..origin/spec/40-rounds"]).unwrap();
         let messages: Vec<String> = reached.lines().map(|c| message(&work, c)).collect();
-        assert_eq!(messages, ["Merge remote-tracking branch 'origin/main' into spec/40-rounds\n\nskip-checks: true", "Store\n\nRefs #41\n\nskip-checks: true"]);
+        assert_eq!(messages, ["Merge remote-tracking branch 'origin/main' into spec/40-rounds\n\n\nskip-checks: true", "Store\n\nRefs #41\n\n\nskip-checks: true"]);
         // One without it (the commit hook skipped) doesn't reach it: the push hook refuses it.
         git(&work, &env, &["commit", "-q", "--allow-empty", "--no-verify", "-m", "API"]).unwrap();
         let refused = git(&work, &env, &["push", "-q", "origin", "spec/40-rounds"]).unwrap_err();
@@ -16117,15 +16147,26 @@ pub(crate) mod tests {
         let want: Vec<String> = [901, 902, 905].iter().map(|id| format!("/repos/{slug}/actions/runs/{id}/cancel")).collect();
         assert_eq!(cancelled(&fake, slug), want);
 
+        // The PR goes ready while the safety net works from what it read before: it reads the Delivery again before each
+        // cancel, so it leaves the ready commit's runs alone (pushed once its SHA is recorded), and all of them once ready.
+        let read = delivery(&st, slug);
+        crate::delivery::update(&st, slug, 40, |d| d.final_ci_fix = "aaa1111".into());
+        crate::skip_checks::cancel_runs(&st, &read).await.unwrap();
+        assert_eq!(cancelled(&fake, slug)[3..], [format!("/repos/{slug}/actions/runs/905/cancel")]);
+        crate::delivery::update(&st, slug, 40, |d| (d.state, d.final_ci) = ("ready".into(), "following".into()));
+        crate::skip_checks::cancel_runs(&st, &read).await.unwrap();
+        assert_eq!(cancelled(&fake, slug).len(), 4, "none once ready");
+        crate::delivery::update(&st, slug, 40, |d| (d.state, d.final_ci, d.final_ci_fix) = (read.state.clone(), String::new(), String::new()));
+
         // With GitHub CI with Loft CI on, the project asked for those runs: none is cancelled.
         crate::project_settings::set(&st, name, "github_ci_with_loft_ci", &json!("on"), None).unwrap();
         crate::delivery::follow_all(&st).await;
-        assert_eq!(cancelled(&fake, slug).len(), 3, "no new cancel");
+        assert_eq!(cancelled(&fake, slug).len(), 4, "no new cancel");
         crate::project_settings::set(&st, name, "github_ci_with_loft_ci", &json!("off"), None).unwrap();
         // Ready, GitHub's CI is what Loft follows: none is cancelled either.
         crate::delivery::update(&st, slug, 40, |d| (d.state, d.final_ci) = ("ready".into(), "following".into()));
         crate::delivery::follow_all(&st).await;
-        assert_eq!(cancelled(&fake, slug).len(), 3, "no new cancel");
+        assert_eq!(cancelled(&fake, slug).len(), 4, "no new cancel");
     }
 
     // ---- CI after ready (#460) ----
