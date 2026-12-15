@@ -14814,6 +14814,75 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_loft_ci_checkout_stays_under_a_ci_run_that_runs_when_the_projects_last_delivery_ends_and_goes_after_it() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-busy", "octo/lci-busy");
+        let (dev, _team) = building(&st, &fake, name, &["qa"]).await;
+        // Only a commit with the file `slow` waits for the gate.
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", &format!("[ ! -f slow ] || {GATED}"), "1m")]));
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        assert_eq!(ci_run_ended(&st, slug, 41).await.state, "passed");
+        let dir = crate::loft_ci::checkout_dir(&st, name);
+
+        // A CI run of the project no Delivery asked for (as `POST /api/loft-ci/runs` asks one) runs its command.
+        let slow = repo.commit(&[("slow", "\n")], "Slow");
+        let (asked, _) = crate::loft_ci::request(&st, &delivery(&st, slug).project, &slow, None).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        while crate::loft_ci::get(&st, &asked.id).is_none_or(|r| r.commands.iter().all(|c| c.state != "running")) {
+            assert!(std::time::Instant::now() < deadline, "the CI run never ran");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // The project's last Delivery ends: nothing cancels that run, and its checkout stays under it.
+        crate::delivery::update(&st, slug, 40, |d| d.state = "settled".into()).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(dir.join(".git").is_dir(), "the checkout went under a running CI run");
+        assert_eq!(crate::loft_ci::get(&st, &asked.id).unwrap().state, "running");
+
+        // The run ends: the checkout goes then.
+        std::fs::write(dir.join("gate"), "").unwrap();
+        assert_eq!(ci_run_done(&st, &asked.id).await.state, "passed");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while dir.exists() {
+            assert!(std::time::Instant::now() < deadline, "the checkout stayed after the CI run ended");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reviewers_commits_on_a_ticket_whose_ci_run_still_runs_cancel_it_and_the_ticket_waits_for_their_run() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-fix-run", "octo/lci-fix-run");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        // Only a commit without the QA's test waits for the gate.
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", &format!("[ -f qa_test.go ] || {GATED}"), "1m")]));
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let old = ci_running(&st, slug, 41).await;
+
+        // The QA passes with a test of its own while the Dev's CI run still runs: that run is cancelled.
+        let mine = repo.commit(&[("qa_test.go", "passes\n")], "A test");
+        commit_files(&fake, slug, &mine, &["qa_test.go"]);
+        fake.route("GET", &format!("/repos/{slug}/compare/{mine}...{CI_HEAD}"), 200, json!({ "status": "ahead" }));
+        let qa = team[0].name.clone();
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "Added a test.", "commits": [mine] })).await.unwrap();
+        let cancelled = ci_run_done(&st, &old).await;
+        assert_eq!((cancelled.state.as_str(), cancelled.error.as_deref()), ("cancelled", Some(format!("{qa}'s commits on #41 replaced it").as_str())));
+
+        // The ticket waits for the CI run of the QA's commits, and closes once it is green.
+        let t = delivery(&st, slug).ticket(41).unwrap().clone();
+        assert_ne!(t.loft_ci, old, "a new CI run");
+        assert_eq!((crate::loft_ci::get(&st, &t.loft_ci).unwrap().sha, t.verdicts.get("loft_ci").map(String::as_str)), (mine.clone(), Some("pending")));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "review", "it waits for the new run");
+        assert_eq!(ci_run_ended(&st, slug, 41).await.state, "passed");
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_loft_ci_checkout_left_with_no_delivery_under_way_is_ticked_in_clean_and_the_daily_sweep_removes_it() {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("lci-left", "octo/lci-left");
