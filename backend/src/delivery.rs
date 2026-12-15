@@ -2416,7 +2416,7 @@ fn recipe_step_brief(state: &AppState, d: &Delivery) -> String {
     let base = pr_base(state, d).or_else(|| crate::project_settings::base_branch(state, &d.project)).map_or_else(|| "the base branch".to_string(), |b| format!("`{b}`"));
     format!(
         "- First, before you hand out the tickets, propose this project's first CI recipe, so Loft CI checks this Delivery's tickets: the repo has workflows in `.github/workflows` and no `{file}` on {base}. Write it and try it with `mcp__loft__try_ci_recipe` as the Loft CI steps of `mcp__loft__planning_guide` say, until it passes. Then, instead of a PR of its own, commit only `{file}` on the {bname} `{branch}` (pull it first; the message ending with `Refs #{spec}`), push it, and call `mcp__loft__propose_ci_recipe` with {spec}: Loft reads `{file}` on the branch's last commit and asks the user to approve it in Needs you. Approved, the tickets submitted after that get CI runs of Loft CI, and the recipe reaches {base} when the PR merges. When you can't make one that passes (the user denies the tries, the machine lacks a tool), commit nothing and call `mcp__loft__propose_ci_recipe` with {spec} and `none`, saying why. Loft asks for this step once a Delivery.\n\
-         - Then hand out the ready tickets at once: they don't wait for the user's approval, and those submitted before it wait for the CI on GitHub.\n",
+         - Then hand out the ready tickets at once: they don't wait for the user's approval, and those submitted before it get their CI runs once it's approved.\n",
         bname = branch_name(d),
         branch = d.branch,
         spec = d.spec,
@@ -6019,7 +6019,10 @@ pub(crate) async fn decide_recipe(state: &AppState, repo: &str, spec: i64, versi
         (true, true) => format!("You approved the CI recipe: this Delivery's tickets submitted from now on get CI runs of Loft CI, and the recipe reaches {branch} when its PR merges."),
         (false, true) => format!("You refused the CI recipe: this Delivery goes on with the CI on GitHub, and Loft doesn't ask again. Its {file} comes off the branch before the PR is ready."),
     };
+    let mut line = line;
     if approve && first {
+        // The tickets submitted before it get their CI runs first: the mark's safety net cancels their CI on GitHub.
+        line += &onto_first_recipe(state, &d).await;
         // Its commits carry the mark from now on, as in any project with Loft CI.
         crate::skip_checks::follow_soon(state);
     }
@@ -6036,6 +6039,55 @@ pub(crate) async fn decide_recipe(state: &AppState, repo: &str, spec: i64, versi
         }
     }
     Ok(line)
+}
+
+/// The user approved `d`'s first CI recipe (#783): each ticket still waiting for its CI on GitHub gets a CI run of it on
+/// its last commit, and no longer waits for the CI on GitHub (unless the project turned `github_ci_with_loft_ci` on), as
+/// if it had been submitted after. Its commits then carry the mark, so the CI on GitHub it waited for would be cancelled
+/// or never run. One Loft couldn't ask for stalls the Delivery for the user, as at a submit. What the user's line adds.
+async fn onto_first_recipe(state: &AppState, d: &Delivery) -> String {
+    if d.local {
+        return String::new();
+    }
+    let keep_ci = github_per_ticket(state, d, true);
+    let waiting: Vec<(i64, String)> = d.tickets.iter().filter(|t| waits_for_ci(t) && !has_loft_ci(t)).filter_map(|t| Some((t.number, t.commits.last()?.clone()))).collect();
+    let mut out = String::new();
+    for (n, sha) in waiting {
+        let asked = first_recipe_request(state, d, n, &sha).await;
+        let Some(d) = update(state, &d.repo, d.spec, |d| {
+            if let Some(t) = d.ticket_mut(n).filter(|t| waits_for_ci(t) && !has_loft_ci(t)) {
+                if !keep_ci {
+                    t.verdicts.remove("ci");
+                    t.no_ci.clear();
+                }
+                set_loft_ci(t, &asked);
+            }
+        }) else {
+            continue;
+        };
+        let name = d.ticket(n).map(|t| tag(&d, t)).unwrap_or_default();
+        out += &match &asked {
+            Ok(_) if keep_ci => format!(" {name}, submitted before, gets a CI run of it now, on `{}`, beside its CI on GitHub.", short(&sha)),
+            Ok(_) => format!(" {name}, submitted before, gets a CI run of it now, on `{}`, in place of its CI on GitHub.", short(&sha)),
+            Err(why) => {
+                loft_ci_cant(state, &d, n, why);
+                format!(" Loft couldn't run the CI run of {name}, submitted before: {}. The Delivery stalled for you: Resume asks for it again.", why.trim_end_matches('.'))
+            }
+        };
+    }
+    out
+}
+
+/// [`loft_ci_request`] for ticket #n of `d`, submitted before the user approved `d`'s first recipe: its commit `sha` may
+/// come before the Lead's recipe, and doesn't remove it from the branch, so a commit without one records no change.
+async fn first_recipe_request(state: &AppState, d: &Delivery, n: i64, sha: &str) -> Result<crate::loft_ci::CiRun, String> {
+    let changes = state.db.get_delivery(&d.repo, d.spec).ok().flatten().map_or_else(|| d.recipe_changes.clone(), |d| d.recipe_changes);
+    let approved: Vec<String> = changes.iter().filter(|c| c.state == "approved").map(|c| c.version.clone()).collect();
+    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved, first_of(&changes)).await.map_err(|e| e.message())?;
+    if let Some(c) = changed.filter(|c| !c.text.is_empty()) {
+        note_recipe(state, d, n, &run.sha, c);
+    }
+    Ok(run)
 }
 
 /// The GitHub repo where `d`'s CI runs show as the "Loft CI" status: its own, unless it is local.

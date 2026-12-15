@@ -52,7 +52,9 @@ project with a recipe on its base branch, without workflows, or kept in Loft get
    refused recipe comes off the branch before the PR is ready: the Dev hears it in its next Change round, and the PR
    stays a draft until its last commit has no `loft-ci.toml` (see [Before the PR is ready](#a-change-to-the-recipe)).
 4. The tickets don't wait for any of it: the Lead hands out the ready tickets right after, and those submitted before
-   your approval wait for the CI on GitHub, as before.
+   your approval wait for the CI on GitHub, as before. Approved, each one still waiting for that CI gets a CI run of the
+   recipe on its last commit in its place, as if submitted after (beside it, with **GitHub CI with Loft CI** on): its
+   commits now skip GitHub's workflows, so the CI on GitHub it waited for would never come.
 
 With Loft CI on, a Delivery's draft spends no Actions minutes: Loft marks its commits so GitHub runs no workflow on
 them (see [No Actions minutes before the PR is ready](#no-actions-minutes-before-the-pr-is-ready)), without editing any

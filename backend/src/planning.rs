@@ -15069,7 +15069,7 @@ pub(crate) mod tests {
         let w = woken(&st, &lead);
         assert_eq!(w.len(), 1, "{w:?}");
         let step = w[0].find("- First, before you hand out the tickets, propose this project's first CI recipe, so Loft CI checks this Delivery's tickets: the repo has workflows in `.github/workflows` and no `loft-ci.toml` on").expect(&w[0]);
-        let then = w[0].find("- Then hand out the ready tickets at once: they don't wait for the user's approval, and those submitted before it wait for the CI on GitHub.").expect(&w[0]);
+        let then = w[0].find("- Then hand out the ready tickets at once: they don't wait for the user's approval, and those submitted before it get their CI runs once it's approved.").expect(&w[0]);
         assert!(step < then && then < w[0].find("- Hand out the ready tickets with `mcp__loft__assign_ticket`").unwrap(), "{}", w[0]);
         for want in ["`mcp__loft__try_ci_recipe`", "commit only `loft-ci.toml` on the spec branch `spec/40-rounds`", "call `mcp__loft__propose_ci_recipe` with 40", "with 40 and `none`, saying why", "Loft asks for this step once a Delivery."] {
             assert!(w[0].contains(want), "{want}: {}", w[0]);
@@ -15109,12 +15109,37 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [store] })).await.unwrap();
         let t = delivery(&st, slug).ticket(41).unwrap().clone();
         assert!(t.loft_ci.is_empty() && !t.verdicts.contains_key("loft_ci"), "{t:?}");
+        // QA passed it, and its CI on GitHub still runs.
+        fake.route("GET", &format!("/repos/{slug}/commits/{CI_HEAD}/check-runs"), 200, json!({ "check_runs": [run("in_progress", None)] }));
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().verdicts.get("ci").map(String::as_str), Some("pending"));
+        // GitHub runs its CI on #41's commit, which carries no mark: nothing cancels it while the recipe waits.
+        let runs = format!("/repos/{slug}/actions/runs?branch=spec/40-rounds&per_page=50");
+        fake.route("GET", &runs, 200, json!({ "workflow_runs": [crate::skip_checks::tests::run(951, "in_progress", "push", "spec/40-rounds", &store)] }));
+        fake.route("POST", &format!("/repos/{slug}/actions/runs/951/cancel"), 202, json!({}));
+        crate::skip_checks::follow(&st).await;
+        assert!(posts(&fake, slug, "actions/runs/951/cancel").is_empty());
 
-        // Approved: Loft CI is on for this Delivery, though `main` still has no recipe and no PR apart was opened.
+        // Approved: Loft CI is on for this Delivery, though `main` still has no recipe and no PR apart was opened. #41,
+        // submitted before, gets a CI run of the recipe in place of the CI on GitHub its commits no longer get.
         let v = decide(&st, slug, &version, true).await.unwrap();
-        let line = "You approved the CI recipe: this Delivery's tickets submitted from now on get CI runs of Loft CI, and the recipe reaches main when its PR merges.";
+        let line = format!(
+            "You approved the CI recipe: this Delivery's tickets submitted from now on get CI runs of Loft CI, and the recipe reaches main when its PR merges. #41, submitted before, gets a CI run of it now, on `{}`, in place of its CI on GitHub.",
+            &store[..7]
+        );
         assert_eq!(v["message"], line);
-        assert!(spec_thread(&st, slug).contains(&("user".to_string(), line.to_string())));
+        assert!(spec_thread(&st, slug).contains(&("user".to_string(), line.clone())));
+        let t = delivery(&st, slug).ticket(41).unwrap().clone();
+        assert!(!t.loft_ci.is_empty() && !t.verdicts.contains_key("ci"), "{t:?}");
+        // The mark's safety net cancels its run on GitHub now, which nothing waits for; #41 closes on its CI run.
+        crate::skip_checks::follow(&st).await;
+        assert!(!posts(&fake, slug, "actions/runs/951/cancel").is_empty());
+        let run = ci_run_ended(&st, slug, 41).await;
+        assert_eq!((ran(&run), run.state.as_str(), run.sha.as_str()), (vec!["test"], "passed", store.as_str()));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+        let t = delivery(&st, slug).ticket(41).unwrap().clone();
+        assert!(t.no_ci.is_empty(), "closed on its CI run, not on no CI: {t:?}");
         assert!(recipe_items(&st).is_empty());
         assert_eq!(crate::loft_ci::is_on(&st, name).await, Ok(false), "the base branch still has no recipe");
         assert_eq!(posts(&fake, slug, "pulls").len(), pulls, "no PR apart");
