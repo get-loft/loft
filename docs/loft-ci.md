@@ -98,7 +98,7 @@ same run: back at the exact commit with every file the commit doesn't have remov
 result is the second one's: green, it is `passed` with `flaky` naming the checks that failed first; red, it is
 `failed`. The first attempt's commands stay in `first`, their logs in `loft-ci/logs/<run>/first/`. A content is run
 again from scratch at most once: asked for again (a resubmit with nothing changed), it runs once, and its result
-stands. The machine's failures and a tried recipe's runs are never run again.
+stands. A run from scratch stopped before its end (cancelled, or Loft stopped) gave no result, so it doesn't count. The machine's failures and a tried recipe's runs are never run again.
 
 One CI run runs at a time in a Loft, so the checks don't fight the agents for the machine; the others wait their turn
 (`queued`) and start, oldest first, when the one running ends. A run Loft was in the middle of when it stopped is

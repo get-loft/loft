@@ -1075,14 +1075,15 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
 }
 
 /// Whether Loft runs the failed `run` once more from scratch: a check failed for the code (not the machine:
-/// [`CiRun::environment`]), and no CI run of its content ran again before, so a content is run again at most once.
-/// A tried recipe's run isn't: the Lead reads its result as it is.
+/// [`CiRun::environment`]), and no CI run of its content ran again before to its end, so a content is run again at
+/// most once. One stopped while it ran again (cancelled, or Loft stopped) doesn't count: it gave no result. A tried
+/// recipe's run isn't run again: the Lead reads its result as it is.
 fn retries(state: &AppState, run: &CiRun) -> bool {
     if run.tried || run.state != "failed" || run.first.is_some() || run.environment().is_some() {
         return false;
     }
     let runs = state.db.ci_runs_for(&run.project, &run.content).unwrap_or_default();
-    !runs.iter().filter_map(|r| serde_json::from_str::<CiRun>(r).ok()).any(|r| r.first.is_some())
+    !runs.iter().filter_map(|r| serde_json::from_str::<CiRun>(r).ok()).any(|r| r.first.is_some() && matches!(r.state.as_str(), "passed" | "failed"))
 }
 
 /// Makes `run` start over from scratch: its first commands kept in `first` (their logs moved to `first/`), the
@@ -2670,6 +2671,43 @@ pub(crate) mod tests {
             assert_eq!((run["state"].as_str(), &run["first"]), (Some("failed"), &Value::Null), "{run}");
         }
         assert_eq!(lines("red"), 4, "one more run each, never a second one from scratch");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_from_scratch_stopped_before_its_end_leaves_the_content_its_one_run_from_scratch() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let calls = crate::testdir::for_this_test("ci-stopped").join("calls");
+        let count = || std::fs::read_to_string(&calls).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
+        // The first call fails, the second (its run from scratch) waits until it is stopped, the third fails, the fourth
+        // passes.
+        let c = crate::sys::bash_path(&calls);
+        let test = format!("n=$(cat '{c}' 2>/dev/null || echo 0)\necho $((n+1)) > '{c}'\ncase $n in\n  0|2) exit 1 ;;\n  1) while [ ! -f gate ]; do sleep 0.05; done ;;\nesac");
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &test, "1m")]))], "Flaky");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while get(&st, &id).is_none_or(|r| r.first.is_none()) || count() < 2 {
+            assert!(Instant::now() < deadline, "never ran again from scratch");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Its Delivery pauses while it runs again: cancelled, with no result.
+        assert!(cancel(&st, &id, "its Delivery paused"));
+        let stopped = finished(&st, &id).await;
+        assert_eq!((stopped["state"].as_str(), stopped["first"][0]["state"].as_str()), (Some("cancelled"), Some("failed")));
+
+        // Loft stopping in the middle of one (a restart) is no result either.
+        let mut lost = get(&st, &id).unwrap();
+        (lost.id, lost.state, lost.error) = ("lost".into(), "error".into(), Some(INTERRUPTED.into()));
+        save(&st, &lost).unwrap();
+        let mut red = lost.clone();
+        (red.id, red.state, red.error, red.first) = ("red".into(), "failed".into(), None, None);
+        assert!(retries(&st, &red), "a red run of the content still gets its run from scratch");
+
+        // Asked for again (Resume): its failure is run again from scratch, which passes.
+        let again = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        let run = finished(&st, &again).await;
+        assert_eq!((run["state"].as_str(), &run["flaky"]), (Some("passed"), &json!(["test"])), "{run}");
+        assert_eq!(count(), 4);
     }
 
     #[tokio::test(flavor = "multi_thread")]
