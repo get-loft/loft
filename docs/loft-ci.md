@@ -4,6 +4,29 @@ Loft can run a project's checks itself, on the machine it runs on, instead of wa
 (ADR 0012). It is optional: a project turns it on with a **CI recipe**, the file `loft-ci.toml` at the root of its
 repo. A project without one has no Loft CI, and nothing changes for it. The code is `backend/src/loft_ci.rs`.
 
+## Turning it on: the Lead's PRs
+
+Nobody writes the first recipe by hand. The user asks the project's Lead for Loft CI (in chat, or with **Ask <Lead> for
+a recipe** where the project shows Loft CI is off: `ask_lead` in `GET /api/loft-ci/recipe`), and the Lead, following
+the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
+
+1. Reads the repo's workflows and the scripts their jobs call, and writes `loft-ci.toml` from the commands that check
+   a pull request and those that prepare the machine for them.
+2. Tries it with `mcp__loft__try_ci_recipe`: Loft runs it as a CI run on the head of the base branch, with that
+   recipe in place of the branch's, and answers with each command's result and the end of the log of each that failed.
+   The run is recorded like any other (`tried: true`), so the same recipe on the same code isn't run twice, and Loft's
+   checkout goes once it ends: the project still has no recipe. Only a Lead can call it, for its own projects.
+3. Opens a PR that adds only `loft-ci.toml`, saying which workflow step or script each command came from and how the
+   CI run went. It never merges it.
+
+Loft CI reads the recipe from the base branch, so it starts only once the user merges that PR.
+
+To cut the Actions minutes too, the heavy jobs of the workflows have to stop running on every push to the draft spec
+PR. In a project with Loft CI, the workflow check's warning about heavy jobs on the draft (on the end-of-planning card
+and the Delivery card) offers **Ask <Lead> for the PR** (`workflows.ask_lead`: the Lead and the message to send it).
+The Lead's PR changes only when those jobs run (they skip a draft PR, and a `push` trigger is limited to the base
+branch), never what they check, and the user merges it. Loft never edits the workflows itself.
+
 ## The CI recipe
 
 ```toml

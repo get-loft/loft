@@ -487,7 +487,7 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
         .map(|p| {
             let delivery = delivery_of(p);
             // What the workflow check of a private repo found when the spec was published, when it warns.
-            let workflows = p.spec.as_ref().filter(|_| !p.repo.is_empty()).and_then(|sp| state.db.get_delivery(&p.repo, sp.number).ok().flatten()).and_then(|d| d.workflows);
+            let workflows = p.spec.as_ref().filter(|_| !p.repo.is_empty()).and_then(|sp| state.db.get_delivery(&p.repo, sp.number).ok().flatten()).and_then(|d| crate::workflows::json(state, &d));
             let mut entry = json!({
                 "repo": p.repo,
                 "spec": p.spec.as_ref().map(|i| link(p, i)),
@@ -495,7 +495,7 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
                 "delivery": delivery,
             });
             if let Some(w) = workflows {
-                entry["workflows"] = json!(w);
+                entry["workflows"] = w;
             }
             if let (Some(d), Some(sp)) = (designer.as_ref().filter(|_| has_ui(p)), &p.spec) {
                 let message = if p.repo.is_empty() {
@@ -566,7 +566,7 @@ fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
     let (delivery, workflows) = if sp.repo.is_empty() {
         (d.map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true })), None)
     } else {
-        (d.as_ref().map(|_| json!({ "repo": sp.repo, "spec": sp.number })), d.and_then(|d| d.workflows))
+        (d.as_ref().map(|_| json!({ "repo": sp.repo, "spec": sp.number })), d.and_then(|d| crate::workflows::json(state, &d)))
     };
     let mut card = json!({
         "kind": UI,
@@ -580,7 +580,7 @@ fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
     });
     // What the workflow check of a private repo found, when it warns, as on the Lead's card.
     if let Some(w) = workflows {
-        card["workflows"] = json!(w);
+        card["workflows"] = w;
     }
     Some(card)
 }
@@ -2195,7 +2195,8 @@ When the user asks for an issue or a plan without a grill ("create an issue for 
 - One slice (a color, a copy change, one small behaviour): publish it as a single standalone ticket with `mcp__loft__publish_tickets` and no `spec`, then reply with its link.
 - Several slices: write a spec from the conversation and show the tickets in chat (titles, what each delivers, blockers, and for a UI ticket whether it Needs design), then ask "Publish these N tickets?" with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Only after the user's yes, publish the spec with `mcp__loft__publish_spec`, then the tickets.
 - When the request looks big (many decisions still open), suggest a grill in one line ("This has a lot of open decisions: type `/grill <topic>` and I'll grill you on it."). Only the user starts a grill: Loft then sends you its instructions.
-- Work the user sends you as a task stays a task: don't open issues for it."###
+- Work the user sends you as a task stays a task: don't open issues for it.
+- Asked for Loft CI or the workflows' draft PR, a Lead follows the Loft CI steps of `mcp__loft__planning_guide`."###
 }
 
 /// What a grill needs the agent to know, sent with the first grill run in a context (see `with_brief`).
@@ -2349,6 +2350,39 @@ Once the spec is published, split it into tickets the team can pick up.
   ```
 
 - Publish them with `mcp__loft__publish_tickets`: the spec's number as `spec` (or the Loft issue id `publish_spec` gave, for a plan kept in Loft), and every ticket with `blocked_by` naming the titles of the tickets that block it (or `owner/repo#n` for one outside this list, which Loft links and the Delivery waits for) and, when it isn't the spec's repo, its `project`; a UI ticket also gets `ui: true`. A ticket in another repo is created there, still a sub-issue of the spec and linked to its blockers across repos. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a UI ticket) and assigned to the user, and links the blockers as GitHub dependencies. Under a spec with a spec PR it adds a `## Branch` section to each ticket naming the spec branch and PR, so don't write one yourself. Without a GitHub repo they become Loft issues under the spec, with the blockers as their dependencies. After a failure, tell the user what went wrong and call it again with the same tickets: what's published is skipped. Never create issues with `gh`."#;
+
+/// The Lead's two steps toward Loft CI (ADR 0012), in the planning guide: the first CI recipe, and the PR that has the
+/// heavy workflow jobs skip the draft PR. Loft never edits the workflows itself.
+pub const LOFT_CI: &str = r#"# Loft CI: the recipe and the workflows PR
+Loft CI runs a project's checks itself, on the machine Loft runs on, from its **CI recipe**: `loft-ci.toml` at the root of the repo, read from the base branch. Each ticket of a Delivery then closes on its reviewers and a green CI run, and GitHub's CI is checked once, on the ready spec PR. Only the project's Lead does these two steps, each time the user asks for it, and only ever as a PR the user merges.
+
+## The first CI recipe
+When the user asks for Loft CI on a project (in chat, or with Ask for a recipe on its project page):
+1. Read the repo's `.github/workflows/` and the scripts its jobs call (`package.json` scripts, a `Makefile`, `scripts/`): the commands that check the code on a pull request (lint, types, tests, a build that tests need), and the ones that prepare the machine for them (install dependencies, start a database or another service). Leave out deploys, releases, scheduled jobs, jobs only another operating system runs, and steps that need the repo's secrets.
+2. Write `loft-ci.toml`: `[[prepare]]` commands first, then `[[check]]` commands (at least one). Each has a unique `name`, the `run` script (bash, from the repo's root, stopping at its first line that fails; several lines are fine) and a `timeout` (`90s`, `10m`, `1h30m`) with room above what the job takes on GitHub. No other key is allowed.
+
+   ```toml
+   [[prepare]]
+   name = "install"
+   run = "npm ci"
+   timeout = "10m"
+
+   [[check]]
+   name = "test"
+   run = "npm test"
+   timeout = "20m"
+   ```
+
+3. Try it with `mcp__loft__try_ci_recipe` before you open the PR: Loft runs it on the head of the base branch and answers with each command's result. Fix the recipe until it passes. When a command fails because of the code on the base branch, not the recipe, keep it and say so in the PR. When it fails because the machine lacks a tool, tell the user what to install.
+4. Open the PR (`gh pr create`) from a branch of your own off the base branch, adding only `loft-ci.toml`. Its description lists each command with where it came from (the workflow file, its job and step, or the script) and gives the CI run's result: each command's result and duration, and the end of the log of any that failed. Never merge it.
+5. Tell the user, with the PR's link, that Loft CI starts only once they merge it: until then the project's Deliveries wait for its CI on GitHub as before.
+
+## The PR that has the heavy jobs skip the draft
+In a project with Loft CI, Loft's warning that the workflows run heavy jobs on the draft spec PR offers the user to ask you for this PR (Ask <Lead> for the PR), or the user asks in chat:
+1. Change only when the heavy jobs run, never what they check: each named job skips a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types so it runs once the PR is ready), and a `push` trigger that runs on every branch is limited to the base branch (a draft filter doesn't skip a `push` run). Never remove, rename or change a step, a command, a matrix entry or a job, and never let a job continue on an error.
+2. Open it as a PR (`gh pr create`) from a branch of your own off the base branch, saying which jobs now skip the draft, and that Loft CI checks every ticket while GitHub's CI still runs on the ready spec PR. Never merge it: the user does.
+
+Loft never edits the workflows by itself, and you change them only in this PR, when the user asks for it."#;
 
 /// The CI mode question, only in the instructions of a grill on a private repo, where GitHub bills every Actions
 /// minute: `{WHICH}` names the repo.

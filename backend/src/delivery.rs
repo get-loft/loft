@@ -1555,7 +1555,7 @@ fn role_on(agents: &[crate::db::Agent], group: &str, project: &str, role: &str) 
 /// The first agent (in list order) with `role` (the Lead, a Dev, QA, Security, Code reviewer, Designer) on `d`'s team,
 /// if any: its group's ([`on_team`]). A group without a reviewer role borrows the project's; without the Lead or a
 /// Dev, only an agent with no group that works in the project fills it in. With no group the rule is by project.
-fn team_role(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
+pub(crate) fn team_role(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
     let agents = state.db.list_agents().ok()?;
     role_on(&agents, &team_group(&agents, d), &d.project, role)
 }
@@ -7441,8 +7441,8 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         v["design_wait"] = w;
     }
     // The workflow check warns until the Delivery is done.
-    if let Some(w) = d.workflows.as_ref().filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {
-        v["workflows"] = json!(w);
+    if let Some(w) = crate::workflows::json(state, d).filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {
+        v["workflows"] = w;
     }
     if !d.standalone {
         v["spec"] = json!(true);

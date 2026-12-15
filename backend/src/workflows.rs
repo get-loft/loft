@@ -37,6 +37,11 @@ pub struct Check {
     /// The estimate's line, as the cards show it.
     pub text: String,
     pub checked_at: String,
+    /// The project has Loft CI (a CI recipe on its base branch), so its tickets close on CI runs: with heavy jobs on
+    /// the draft, the cards offer to ask the Lead for the PR that has them skip it ([`json`]). Only read when there
+    /// are heavy jobs on the draft.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loft_ci: bool,
 }
 
 /// One workflow's problem.
@@ -57,18 +62,57 @@ pub async fn record(state: &AppState, repo: &str, spec: i64) -> Option<Check> {
     if d.local || d.branch.is_empty() {
         return None;
     }
-    let found = match check(state, &d).await {
+    let mut found = match check(state, &d).await {
         Ok(found) => found,
         Err(e) => {
             tracing::warn!("delivery {repo}#{spec}: couldn't check the workflows: {e}");
             return d.workflows;
         }
     };
+    if let Some(c) = found.as_mut().filter(|c| c.warnings.iter().any(|w| w.kind == HEAVY_IN_DRAFT)) {
+        // When Loft can't tell, it keeps what it knew.
+        c.loft_ci = match crate::loft_ci::is_on(state, &d.project).await {
+            Ok(on) => on,
+            Err(e) => {
+                tracing::warn!("delivery {repo}#{spec}: couldn't tell whether it has Loft CI: {e}");
+                d.workflows.as_ref().is_some_and(|w| w.loft_ci)
+            }
+        };
+    }
     if d.workflows != found {
         let keep = found.clone();
         crate::delivery::update(state, repo, spec, |d| d.workflows = keep);
     }
     found
+}
+
+/// A warning's kind: heavy jobs run on the draft spec PR.
+const HEAVY_IN_DRAFT: &str = "heavy_in_draft";
+
+/// `d`'s workflow check as the cards show it. In a project with Loft CI whose workflows run heavy jobs on the draft,
+/// `ask_lead` is the team's Lead and the message that asks it for the PR making them skip the draft (null without a
+/// Lead): Loft never edits the workflows itself, and the user merges that PR (ADR 0012).
+pub(crate) fn json(state: &AppState, d: &Delivery) -> Option<Value> {
+    let c = d.workflows.as_ref()?;
+    let mut v = serde_json::json!(c);
+    if let Some(m) = draft_pr_message(d, c) {
+        v["ask_lead"] = crate::delivery::team_role(state, d, "lead").map_or(Value::Null, |a| serde_json::json!({ "agent_id": a.id, "agent_name": a.name, "message": m }));
+    }
+    Some(v)
+}
+
+/// What the user sends the Lead to ask for the PR that has `c`'s heavy jobs skip the draft PR: None without Loft CI
+/// or heavy jobs on the draft.
+fn draft_pr_message(d: &Delivery, c: &Check) -> Option<String> {
+    let heavy: Vec<String> = c.warnings.iter().filter(|w| w.kind == HEAVY_IN_DRAFT).map(|w| format!("`{}`", w.workflow)).collect();
+    if !c.loft_ci || heavy.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Propose a PR to {}'s workflows that has their heavy jobs skip the draft PR, now that Loft CI checks each ticket: {}. Change only when those jobs run, never what they check, and leave the merge to me.",
+        d.repo,
+        heavy.join(", ")
+    ))
 }
 
 /// The reply's lines about `c`, for the agent that published the spec.
@@ -263,7 +307,7 @@ fn judge(flows: &[Flow], measured: &Measured) -> Option<Check> {
                 (true, true) => format!("Limit `push` to the base branch and {SKIP}: a draft filter doesn't skip a `push` run."),
                 (true, false) => format!("Run it on `pull_request` instead of `push` and {SKIP}: a draft filter doesn't skip a `push` run."),
             };
-            warnings.push(Warning { kind: "heavy_in_draft".into(), workflow: f.path.clone(), text: format!("`{name}` runs heavy jobs on the draft PR, where every ticket pushes: {}. {fix}", heavy.join(", ")) });
+            warnings.push(Warning { kind: HEAVY_IN_DRAFT.into(), workflow: f.path.clone(), text: format!("`{name}` runs heavy jobs on the draft PR, where every ticket pushes: {}. {fix}", heavy.join(", ")) });
         }
     }
     if warnings.is_empty() {
@@ -277,6 +321,7 @@ fn judge(flows: &[Flow], measured: &Measured) -> Option<Check> {
         measured: any_measured,
         text: format!("Estimate: about {minutes_per_ticket} min of GitHub Actions per ticket ({PUSHES_PER_TICKET} pushes per ticket, {how})."),
         checked_at: crate::db::now(),
+        loft_ci: false,
     })
 }
 

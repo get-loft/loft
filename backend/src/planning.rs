@@ -99,7 +99,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["id"] }
     }), json!({
         "name": "planning_guide",
-        "description": "The templates and rules for a spec and its tickets. Call it before writing either outside a grill (a grill's instructions already include them).",
+        "description": "The templates and rules for a spec and its tickets, and the Lead's Loft CI steps (a project's first CI recipe, and the PR that has its heavy workflow jobs skip the draft PR). Call it before writing a spec or tickets outside a grill (a grill's instructions already include them), and as a Lead before either Loft CI step.",
         "inputSchema": { "type": "object", "properties": {} }
     })]
 }
@@ -107,7 +107,7 @@ pub fn mcp_tools() -> Vec<Value> {
 /// Handle the planning tools. None when `name` isn't one of them.
 pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Option<Result<String, String>> {
     if name == "planning_guide" {
-        return Some(Ok(format!("{}\n\n{}", crate::grill::SPEC, crate::grill::TICKETS)));
+        return Some(Ok(format!("{}\n\n{}\n\n{}", crate::grill::SPEC, crate::grill::TICKETS, crate::grill::LOFT_CI)));
     }
     if name == "publish_issue" {
         let id = args["id"].as_str().unwrap_or("").trim();
@@ -3019,6 +3019,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_planning_guide_and_the_leads_instructions_describe_both_loft_ci_steps() {
+        let st = state();
+        let a = crate::tasks::tests::agent(&st, "guide");
+        let g = mcp_call(&st, &a, "planning_guide", &json!({})).await.unwrap().unwrap();
+        for want in [
+            // The first recipe: from the workflows and scripts, tried on the base branch, in a PR the user merges.
+            "## The first CI recipe",
+            "Read the repo's `.github/workflows/` and the scripts its jobs call",
+            "Write `loft-ci.toml`",
+            "Try it with `mcp__loft__try_ci_recipe` before you open the PR",
+            "Its description lists each command with where it came from",
+            "and gives the CI run's result",
+            "Loft CI starts only once they merge it",
+            // The workflows PR: only when the heavy jobs run, never what they check, merged by the user.
+            "## The PR that has the heavy jobs skip the draft",
+            "offers the user to ask you for this PR",
+            "Change only when the heavy jobs run, never what they check",
+            "`if: github.event.pull_request.draft == false`",
+            "Never remove, rename or change a step, a command, a matrix entry or a job",
+            "Never merge it: the user does.",
+            "Loft never edits the workflows by itself",
+        ] {
+            assert!(g.contains(want), "the guide misses {want:?}");
+        }
+        let lead = crate::setup::TEMPLATES.iter().find(|t| t.key == "lead").unwrap().prompt;
+        for want in ["## Loft CI", "follow the Loft CI steps of `mcp__loft__planning_guide`", "`mcp__loft__try_ci_recipe`", "says where each command came from and how the CI run went", "Loft CI starts only once the user merges it", "change only when those jobs run, never what they check", "never merge them"] {
+            assert!(lead.contains(want), "the Lead's instructions miss {want:?}");
+        }
+        // Every agent's planning instructions point a Lead at them, so a Lead made before them knows too.
+        assert!(crate::grill::prompt_section().contains("Asked for Loft CI or the workflows' draft PR, a Lead follows the Loft CI steps of `mcp__loft__planning_guide`."));
+        assert!(crate::mcp::tools(&st).as_array().unwrap().iter().any(|t| t["name"] == "try_ci_recipe"));
+    }
+
+    #[tokio::test]
     async fn the_planning_guide_puts_a_walking_skeleton_first_for_a_new_project_only() {
         let st = state();
         let a = crate::tasks::tests::agent(&st, "guide");
@@ -3811,9 +3845,12 @@ pub(crate) mod tests {
         let (fake, st) = (fake_github(), state());
         let slug = "octo/wf-costly";
         let (a, m, reply) = planned_with(&st, &fake, "wf-costly", vec![ticket("Store", &[])], |f, s| workflow_on(f, s, true, COSTLY_CI)).await;
-        // Read on the spec branch.
+        // Read on the spec branch; with heavy jobs on the draft, whether the project has Loft CI too (its recipe).
         let read: Vec<String> = fake.seen(&format!("/repos/{slug}/contents/")).into_iter().map(|s| s.path).collect();
-        assert_eq!(read, [format!("/repos/{slug}/contents/.github/workflows?ref=spec/40-rounds"), format!("/repos/{slug}/contents/.github/workflows/ci.yml?ref=spec/40-rounds")]);
+        assert_eq!(
+            read,
+            [format!("/repos/{slug}/contents/.github/workflows?ref=spec/40-rounds"), format!("/repos/{slug}/contents/.github/workflows/ci.yml?ref=spec/40-rounds"), format!("/repos/{slug}/contents/loft-ci.toml")]
+        );
 
         // The planner hears it, to tell the user.
         for want in [
@@ -3833,6 +3870,8 @@ pub(crate) mod tests {
         assert_eq!((&card["workflows"]["minutes_per_ticket"], &card["workflows"]["measured"]), (&json!(29), &json!(true)));
         assert!(card["workflows"]["warnings"][1]["text"].as_str().unwrap().contains("cancel-in-progress: true"));
         assert_eq!(card["delivery"], json!({ "repo": slug, "spec": 40 }));
+        // Without Loft CI (no recipe on GitHub), skipping the draft would leave the tickets without CI: no offer.
+        assert_eq!(card["workflows"].get("ask_lead"), None);
         // A retry of publish_spec says it again without reading the workflows again.
         assert!(publish(&st, &a, "Rounds").await.unwrap().contains("- `ci.yml` runs twice on every push"));
         assert_eq!(fake.seen(&format!("/repos/{slug}/contents/.github/workflows?")).len(), 1);
@@ -3851,6 +3890,45 @@ pub(crate) mod tests {
         // Done: no more warning.
         crate::delivery::update(&st, slug, 40, |d| d.state = "ready".into());
         assert_eq!(crate::delivery::delivery_json(&st, &st.db.get_delivery(slug, 40).unwrap().unwrap()).get("workflows"), None);
+    }
+
+    #[tokio::test]
+    async fn with_loft_ci_the_heavy_jobs_warning_offers_to_ask_the_lead_for_the_pr_that_skips_the_draft() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("wf-loft-ci", "octo/wf-loft-ci");
+        let mut lead = crate::tasks::tests::agent(&st, "Lena");
+        (lead.role, lead.group, lead.project) = ("lead".into(), name.into(), name.into());
+        st.db.save_agent(&lead).unwrap();
+        // The repo has a CI recipe on its base branch: the project has Loft CI.
+        let (_, m, _) = planned_with(&st, &fake, name, vec![ticket("Store", &[])], |f, s| {
+            workflow_on(f, s, true, COSTLY_CI);
+            f.route("GET", &format!("/repos/{s}/contents/loft-ci.toml"), 200, json!({ "type": "file", "path": "loft-ci.toml" }));
+        })
+        .await;
+        let message = format!(
+            "Propose a PR to {slug}'s workflows that has their heavy jobs skip the draft PR, now that Loft CI checks each ticket: `.github/workflows/ci.yml`. Change only when those jobs run, never what they check, and leave the merge to me."
+        );
+        let ask = json!({ "agent_id": lead.id, "agent_name": "Lena", "message": message });
+        // The end-of-planning card's warning offers to ask the Lead for the PR, and so does the Delivery card's.
+        let card = &m.meta["grill"]["end_card"];
+        assert_eq!(warning_kinds(&card["workflows"]), ["push_and_pull_request", "no_cancel_in_progress", "heavy_in_draft"]);
+        assert_eq!(card["workflows"]["ask_lead"], ask);
+        let d = st.db.get_delivery(slug, 40).unwrap().unwrap();
+        assert!(d.workflows.as_ref().unwrap().loft_ci);
+        assert_eq!(crate::delivery::delivery_json(&st, &d)["workflows"]["ask_lead"], ask);
+
+        // With no Lead on the team there's no one to ask: the offer is null.
+        st.db.update_agent(&lead.id, |a| a.role = "dev".into()).unwrap();
+        assert_eq!(crate::delivery::delivery_json(&st, &d)["workflows"]["ask_lead"], Value::Null);
+        st.db.update_agent(&lead.id, |a| a.role = "lead".into()).unwrap();
+
+        // Workflows whose heavy jobs already skip the draft warn of the rest, with nothing to ask for.
+        let mut lean = d.workflows.clone().unwrap();
+        lean.warnings.retain(|w| w.kind != "heavy_in_draft");
+        crate::delivery::update(&st, slug, 40, |d| d.workflows = Some(lean.clone())).unwrap();
+        let shown = crate::delivery::delivery_json(&st, &st.db.get_delivery(slug, 40).unwrap().unwrap());
+        assert_eq!(warning_kinds(&shown["workflows"]), ["push_and_pull_request", "no_cancel_in_progress"]);
+        assert_eq!(shown["workflows"].get("ask_lead"), None);
     }
 
     #[tokio::test]

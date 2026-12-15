@@ -268,6 +268,10 @@ export type WorkflowCheck = {
   measured: boolean;
   text: string;
   checked_at: string;
+  /** In a project with Loft CI whose workflows run heavy jobs on the draft: the team's Lead and the message that asks
+   *  it for the PR making them skip the draft (null with no Lead). Loft never edits the workflows itself. Absent
+   *  otherwise, and from an older server. */
+  ask_lead?: { agent_id: string; agent_name: string; message: string } | null;
 };
 
 export type Task = {
