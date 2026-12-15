@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, ChevronRight, Repeat, X } from "lucide-react";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
 import { errorText } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
-import { useServerEvents, type ServerEvent } from "../lib/events";
 import { fmtDuration } from "../lib/time";
 import { ciMark, commandMark, isErrorLine, logTail, openedCommand, runHead, runNote, type CiCommand, type CiRun, type CiRunBrief, type Tone } from "../lib/loftCi";
 
@@ -41,16 +40,22 @@ export function LoftCiMark({ run, error, open, onToggle }: { run: CiRunBrief | n
   );
 }
 
-/** Keeps a CI run read while it's open: read again when the Delivery moves (an event, or `brief` changing), and every
- *  few seconds while it runs, for the log of the command running. */
-function useCiRun(id: string, brief: CiRunBrief | null | undefined) {
+/** Keeps a CI run read while it's open: read again when the Delivery moves (`brief` changing), and every few seconds
+ *  while it runs, for the log of the command running. `logs`: the commands whose logs it shows (null: every one's, the
+ *  first read, before it knows which open); a command shown with no log read yet reads the run again. Only the latest
+ *  read counts, so a late answer never shows an older state. */
+function useCiRun(id: string, brief: CiRunBrief | null | undefined, logs: number[] | null) {
   const [run, setRun] = useState<CiRun | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const live = useRef(true);
+  const latest = useRef(0);
+  const wanted = useRef(logs);
+  wanted.current = logs;
   const read = useCallback(() => {
-    api.loftCiRun(id).then(
-      (r) => live.current && (setRun(r.run), setFailed(null)),
-      (e) => live.current && setFailed(errorText(e)),
+    const n = ++latest.current;
+    api.loftCiRun(id, wanted.current).then(
+      (r) => live.current && n === latest.current && r.run.id === id && (setRun(r.run), setFailed(null)),
+      (e) => live.current && n === latest.current && setFailed(errorText(e)),
     );
   }, [id]);
   useEffect(() => {
@@ -60,21 +65,16 @@ function useCiRun(id: string, brief: CiRunBrief | null | undefined) {
       live.current = false;
     };
   }, [read, brief?.state, brief?.ended_at]);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useServerEvents(useCallback((e: ServerEvent) => {
-    if (e.type !== "delivery" && e.type !== "resync") return;
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(read, 300);
-  }, [read]));
+  const missing = run != null && (logs ?? []).some((i) => run.commands[i] && run.commands[i].log == null);
+  useEffect(() => {
+    if (missing) read();
+  }, [missing, read]);
   const running = (run?.state ?? brief?.state) === "running";
   useEffect(() => {
     if (!running) return;
     const t = setInterval(read, 3000);
     return () => clearInterval(t);
   }, [running, read]);
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current);
-  }, []);
   const retry = () => {
     setFailed(null);
     setRun(null);
@@ -87,10 +87,12 @@ function useCiRun(id: string, brief: CiRunBrief | null | undefined) {
  *  reused, ran twice); then its commands under PREPARE and CHECK, each opening its log. The command that failed, or
  *  the one running, opens its log by itself. Live while it's open. */
 export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | null | undefined }) {
-  const { run, failed, retry } = useCiRun(id, brief);
-  const now = useNow(1000, run?.state === "running");
-  // Which commands show their log: the user's choice, on top of the one the run opens by itself.
+  // Which commands show their log: the user's choice, on top of the one the run opens by itself. Only their logs are
+  // read again while it's open.
   const [toggled, setToggled] = useState<Map<number, boolean>>(new Map());
+  const [shown, setShown] = useState<number[] | null>(null);
+  const { run, failed, retry } = useCiRun(id, brief, shown);
+  const now = useNow(1000, run?.state === "running");
   const auto = run ? openedCommand(run) : null;
   // A command that ends in a failure opens its log as the run ends: a fresh choice of the run, over a running one's.
   const lastAuto = useRef<string>("");
@@ -103,6 +105,10 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
   }, [run, auto]);
   const isOpen = (i: number) => toggled.get(i) ?? i === auto;
   const toggle = (i: number) => setToggled((m) => new Map(m).set(i, !isOpen(i)));
+  const openKey = run ? run.commands.flatMap((_, i) => (isOpen(i) ? [i] : [])).join(",") : null;
+  useEffect(() => {
+    if (openKey !== null) setShown(openKey ? openKey.split(",").map(Number) : []);
+  }, [openKey]);
 
   if (failed && !run)
     return (
@@ -188,8 +194,10 @@ function CommandRow({ c, open, onToggle }: { c: CiCommand; open: boolean; onTogg
 function CommandLog({ c, live }: { c: CiCommand; live: boolean }) {
   const [full, setFull] = useState(false);
   const log = c.log ?? "";
-  const tail = logTail(log);
-  const lines = full ? log.replace(/\s+$/, "").split("\n") : tail.lines;
+  // Up to 1 MB each: split once a log, not on each second a running run re-renders.
+  const tail = useMemo(() => logTail(log), [log]);
+  const all = useMemo(() => (full ? log.replace(/\s+$/, "").split("\n") : null), [full, log]);
+  const lines = all ?? tail.lines;
   return (
     <div className="code-block mt-1.5 mb-1 overflow-hidden rounded-xl border border-line bg-ink-950 @min-[521px]:ml-[34px]" data-loft-ci-log={c.name}>
       <div className="flex h-8 items-center gap-2 border-b border-line pr-1.5 pl-3 font-mono text-[11px] text-fg-3">
@@ -202,7 +210,7 @@ function CommandLog({ c, live }: { c: CiCommand; live: boolean }) {
       </div>
       <pre tabIndex={0} role="region" aria-label={`${c.name} log`} className="code-body overflow-x-auto px-3 py-2.5 font-mono text-[12px] leading-[1.6] whitespace-pre text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent">
         {lines.length === 0 ? (
-          <span className="text-fg-3">{live ? "…" : "No output."}</span>
+          <span className="text-fg-3">{live || c.log == null ? "…" : "No output."}</span>
         ) : (
           // As wide as its longest line, so an error line's band runs under all of it when the log scrolls sideways.
           <span className="block w-max min-w-full" data-log-lines>

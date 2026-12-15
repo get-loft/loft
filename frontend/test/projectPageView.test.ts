@@ -24,11 +24,12 @@ const repo = {
   sites: [{ name: "harbor-preview", url: "http://box:20261", description: null, group: null, private: false }], error: null,
 };
 
-async function render(path: string, stub: (api: any) => void) {
+async function render(path: string, stub: (api: any) => void, go?: (to: (path: string) => Promise<void>) => void) {
   const { createRoot } = await import("react-dom/client");
   const { api } = await vite.ssrLoadModule("/src/lib/api.ts");
   for (const k of Object.keys(api)) api[k] = () => Promise.resolve(null);
-  api.repos = () => Promise.resolve([repo]);
+  // Another project too, for a page that moves to it: the list is shared by every page, so every test has it.
+  api.repos = () => Promise.resolve([repo, { ...repo, name: "kiln", path: "~/projects/kiln", github: "octo/kiln", remote: "git@github.com:octo/kiln.git" }]);
   api.tasks = () => Promise.resolve([]);
   api.deliverySummaries = () => Promise.resolve([]);
   api.github = () => Promise.resolve({ harbor: { slug: "octo/harbor", stars: 1, forks: 0, watchers: 0, default_branch: "main", description: "A small chat app with voice notes.", error: null,
@@ -36,14 +37,15 @@ async function render(path: string, stub: (api: any) => void) {
   api.projectActions = () => Promise.resolve({ project: "harbor", repo: null, why: "Not on GitHub." });
   api.loftCiRecipe = () => Promise.resolve({ on: false, file: "loft-ci.toml", why: "harbor has no Loft CI: there's no loft-ci.toml on `main`.", ask_lead: null });
   stub(api);
-  const { MemoryRouter, Routes, Route } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const { createMemoryRouter, RouterProvider } = await vite.ssrLoadModule("/test/withRouter.ts");
   const { default: ProjectPage } = await vite.ssrLoadModule("/src/pages/ProjectPage.tsx");
   const div = document.body.appendChild(document.createElement("div"));
-  await act(async () =>
-    createRoot(div).render(
-      h(MemoryRouter, { initialEntries: [path] }, h(Routes, null, h(Route, { path: "/projects/:name", element: h(ProjectPage) }))),
-    ),
-  );
+  const router = createMemoryRouter([{ path: "/projects/:name", element: h(ProjectPage) }], { initialEntries: [path] });
+  go?.(async (to) => {
+    await act(async () => router.navigate(to));
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+  });
+  await act(async () => createRoot(div).render(h(RouterProvider, { router })));
   await act(async () => new Promise((r) => setTimeout(r, 20)));
   return div;
 }
@@ -154,11 +156,34 @@ test("without a recipe the Loft CI panel says it's off and how to turn it on, an
   assert.match(panel.querySelector("[data-ask-lead-recipe]")?.className ?? "", /animate-breathe/, "it breathes while it sends");
   await act(async () => send());
   await act(async () => new Promise((r) => setTimeout(r, 20)));
-  assert.match(panel.textContent ?? "", /Sent to Harbor Lead\. Open chat/);
-  assert.equal([...panel.querySelectorAll("a")].find((a) => a.textContent === "Open chat")?.getAttribute("href"), "/agents/lead-1");
+  assert.match(panel.textContent ?? "", /Sent to Harbor Lead · open its chat/);
+  assert.equal([...panel.querySelectorAll("a")].find((a) => a.textContent === "Sent to Harbor Lead · open its chat")?.getAttribute("href"), "/agents/lead-1");
 
   // No Lead: what to add to turn it on, and no button.
   const none = loftCiPanel(await render("/projects/harbor", () => {}));
   assert.match(none.textContent ?? "", /Add loft-ci\.toml to the repo's base branch to turn Loft CI on/);
   assert.equal(none.querySelector("[data-ask-lead-recipe]"), null);
+});
+
+test("what was sent to one project's Lead never shows on another project's page (#703)", async () => {
+  const asks: Record<string, object> = {
+    harbor: { agent_id: "lead-1", agent_name: "Harbor Lead", message: "Set up Loft CI for harbor" },
+    kiln: { agent_id: "lead-2", agent_name: "Kiln Lead", message: "Set up Loft CI for kiln" },
+  };
+  let to!: (path: string) => Promise<void>;
+  const div = await render(
+    "/projects/harbor",
+    (api) => {
+      api.loftCiRecipe = (project: string) => Promise.resolve({ on: false, file: "loft-ci.toml", why: "no recipe", ask_lead: asks[project] });
+      api.send = () => Promise.resolve();
+    },
+    (go) => (to = go),
+  );
+  await act(async () => loftCiPanel(div).querySelector<HTMLButtonElement>("[data-ask-lead-recipe]")!.click());
+  await act(async () => new Promise((r) => setTimeout(r, 20)));
+  assert.match(loftCiPanel(div).textContent ?? "", /Sent to Harbor Lead/);
+  await to("/projects/kiln");
+  const panel = loftCiPanel(div);
+  assert.doesNotMatch(panel.textContent ?? "", /Sent to/);
+  assert.equal(panel.querySelector("[data-ask-lead-recipe]")?.textContent, "Ask Kiln Lead for a recipe");
 });

@@ -1390,8 +1390,10 @@ export const api = {
   /** The Home's Live work: the Deliveries under way in every project, the agents running outside one, the idle ones. */
   liveWork: () => req<import("./liveWork").LiveWork>("GET", "/deliveries/live"),
   issueDelivery: (id: string) => req<IssueDelivery | null>("GET", `/issues/${id}/delivery`),
-  /** A CI run of Loft CI, with each command's result, duration and log. */
-  loftCiRun: (id: string) => req<{ run: import("./loftCi").CiRun }>("GET", `/loft-ci/runs/${encodeURIComponent(id)}`),
+  /** A CI run of Loft CI, with each command's result and duration, and the logs of the commands `logs` lists by index
+   *  (every one's when null). */
+  loftCiRun: (id: string, logs: number[] | null = null) =>
+    req<{ run: import("./loftCi").CiRun }>("GET", `/loft-ci/runs/${encodeURIComponent(id)}${logs ? `?logs=${logs.join(",")}` : ""}`),
   /** Whether a project has Loft CI, and the CI recipe on its base branch. */
   loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. `group`: the

@@ -1,52 +1,28 @@
 import { useId, useState } from "react";
-import { Link } from "react-router";
 import { ChevronDown, GitPullRequest, TriangleAlert } from "lucide-react";
-import { api, type WorkflowCheck } from "../lib/api";
+import { type WorkflowCheck } from "../lib/api";
 import { codeParts } from "../lib/deliveryState";
 import { cx } from "../lib/format";
-import { useAction } from "../lib/useAction";
-import { ActionButton } from "./ActionButton";
-import { Callout, ErrorLine } from "./Callout";
+import { AskLead } from "./AskLead";
+import { Callout } from "./Callout";
 
 /** Text with `code` spans, as the server words a warning. */
 function Ticks({ text }: { text: string }) {
   return <>{text.split("`").map((part, i) => (i % 2 ? <code key={i} className="font-mono text-[11.5px] text-fg">{part}</code> : part))}</>;
 }
 
-/** In a project with Loft CI, the offer to ask the Lead for the PR that has the heavy jobs skip the draft PR: the
- *  user sends the Lead the server's message, then gets the link to its chat. The user merges that PR: Loft itself
- *  changes no workflow. */
-function AskLead({ ask }: { ask: NonNullable<WorkflowCheck["ask_lead"]> }) {
-  const send = useAction();
-  const [sent, setSent] = useState(false);
+/** In a project with Loft CI, the offer to ask the Lead for the PR that has the heavy jobs skip the draft PR. The user
+ *  merges that PR: Loft itself changes no workflow. */
+function AskForPr({ ask }: { ask: NonNullable<WorkflowCheck["ask_lead"]> }) {
   return (
-    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
-      {sent ? (
-        <Link to={`/agents/${ask.agent_id}`} className="text-[12.5px] text-accent hover:underline">
-          Sent to {ask.agent_name} · open its chat
-        </Link>
-      ) : (
-        <ActionButton
-          variant="secondary"
-          className="hit-44 text-[12.5px]"
-          icon={<GitPullRequest className="size-3.5" />}
-          pending={send.busy}
-          pendingLabel="Sending…"
-          title={ask.message}
-          onClick={() =>
-            send.run(async () => {
-              await api.send(ask.agent_id, ask.message);
-              setSent(true);
-            })
-          }
-          data-ask-lead-workflows
-        >
-          Ask {ask.agent_name} for the PR
-        </ActionButton>
-      )}
-      <span className="text-[12.5px] text-fg-3">Loft CI checks each ticket, so the heavy jobs can skip the draft. You merge the PR.</span>
-      <ErrorLine error={send.error} className="basis-full" />
-    </div>
+    <AskLead
+      ask={ask}
+      className="mt-2"
+      icon={<GitPullRequest className="size-3.5" />}
+      label={<>Ask {ask.agent_name} for the PR</>}
+      note="Loft CI checks each ticket, so the heavy jobs can skip the draft. You merge the PR."
+      data="ask-lead-workflows"
+    />
   );
 }
 
@@ -65,7 +41,7 @@ export function WorkflowWarnings({ check, className }: { check: WorkflowCheck; c
           ))}
         </ul>
         <div className="mt-1.5 text-fg-3">{check.text} Loft changes no workflow, and the Delivery runs either way.</div>
-        {check.ask_lead && <AskLead ask={check.ask_lead} />}
+        {check.ask_lead && <AskForPr ask={check.ask_lead} />}
       </div>
     </Callout>
   );
@@ -112,7 +88,7 @@ export function WorkflowLine({ check }: { check: WorkflowCheck }) {
           </div>
         ))}
         <p className="text-fg-3">{check.text} Loft changes no workflow; the Delivery runs either way.</p>
-        {check.ask_lead && <AskLead ask={check.ask_lead} />}
+        {check.ask_lead && <AskForPr ask={check.ask_lead} />}
       </div>
     </div>
   );

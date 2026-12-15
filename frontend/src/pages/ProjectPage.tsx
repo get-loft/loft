@@ -3,7 +3,7 @@ import { Link, useParams } from "react-router";
 import { ArrowUpRight, Globe, Lock, Settings as SettingsIcon } from "lucide-react";
 import { api, type Commit, type Contributor, type GithubInfo, type GithubItem, type ProjectActions, type Repo } from "../lib/api";
 import { cx, fmtNum } from "../lib/format";
-import { errorText, useAction } from "../lib/useAction";
+import { errorText } from "../lib/useAction";
 import { relTimeShort } from "../lib/time";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { useRepos, useTasks } from "../hooks/lists";
@@ -19,8 +19,7 @@ import { percentText, usagePercent, usageTone } from "../lib/includedUsage";
 import { ThumbScroll } from "../components/ScrollThumb";
 import { OPEN } from "../lib/openLabels";
 import { githubLine, offText, type CiRecipe } from "../lib/loftCi";
-import { ActionButton } from "../components/ActionButton";
-import { ErrorLine } from "../components/Callout";
+import { AskLead } from "../components/AskLead";
 
 /** A read a panel waits on: null while loading, then its value or why it failed. */
 type Read<T> = { value: T | null; failed: string | null };
@@ -233,7 +232,8 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
             </div>
           </Panel>
 
-          <LoftCiPanel index={next()} project={r.name} read={loftCi} />
+          {/* Keyed: what it sent to one project's Lead never shows on another's page. */}
+          <LoftCiPanel key={r.name} index={next()} project={r.name} read={loftCi} />
 
           <ActionsPanel index={next()} project={r.name} read={actions} />
 
@@ -411,8 +411,6 @@ function InvalidRecipe({ why }: { why: string }) {
  *  CI, with Change to Project settings › Delivery; off, why, and the button that asks the Lead for a recipe. */
 function LoftCiPanel({ index, project, read }: { index: number; project: string; read: ReturnType<typeof useRead<CiRecipe>> }) {
   const c = read.value;
-  const send = useAction();
-  const [sent, setSent] = useState(false);
   const chip = c && (
     <span className="chip" data-loft-ci={c.on ? "on" : "off"}>
       <span className={cx("size-[7px] rounded-full", c.on ? "bg-good" : "bg-fg-3")} aria-hidden />
@@ -454,33 +452,7 @@ function LoftCiPanel({ index, project, read }: { index: number; project: string;
       <>
         <p className="text-[12.5px] text-fg-2">{off}</p>
         <p className="mt-1.5 text-[12.5px] text-fg-3">{how}</p>
-        {ask && (
-          <div className="mt-3">
-            {sent ? (
-              <span className="text-[12.5px] text-fg-3">
-                Sent to {ask.agent_name}. <Link to={`/agents/${ask.agent_id}`} className="text-accent hover:underline">Open chat</Link>
-              </span>
-            ) : (
-              <ActionButton
-                variant="secondary"
-                className={cx("text-[12.5px]", send.busy && "animate-breathe")}
-                pending={send.busy}
-                pendingLabel="Sending…"
-                title={ask.message}
-                onClick={() =>
-                  send.run(async () => {
-                    await api.send(ask.agent_id, ask.message);
-                    setSent(true);
-                  })
-                }
-                data-ask-lead-recipe
-              >
-                Ask {ask.agent_name} for a recipe
-              </ActionButton>
-            )}
-            <ErrorLine error={send.error} className="mt-2" />
-          </div>
-        )}
+        {ask && <AskLead ask={ask} className="mt-3" label={<>Ask {ask.agent_name} for a recipe</>} data="ask-lead-recipe" />}
       </>
     );
   }

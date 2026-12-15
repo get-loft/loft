@@ -460,7 +460,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
               </li>
               {ciOpen && x.loftCi && (
                 <li className="mt-0.5 mb-2.5 -ml-[25px] min-w-0 rounded-xl border border-line bg-ink-900 p-2.5 @min-[521px]:ml-[52px] @min-[521px]:px-3.5 @min-[521px]:py-3" aria-label={`CI run of #${x.number}`}>
-                  <LoftCiRunPanel id={x.loftCi.id} brief={x.loftCi} />
+                  <LoftCiRunPanel key={x.loftCi.id} id={x.loftCi.id} brief={x.loftCi} />
                 </li>
               )}
               </Fragment>

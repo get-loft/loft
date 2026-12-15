@@ -18,17 +18,25 @@ const posted: string[] = [];
 let refuse: string | null = null;
 // What the spec's own Delivery read adds (#739): the Follow-ups it left, which the board's summary never carries.
 let issueExtra: object = {};
-// The CI runs of Loft CI the fake has, by id.
+// The CI runs of Loft CI the fake has, by id; the reads of them, as asked; and a read held until the test lets it go.
 const ciRuns: Record<string, object> = {};
+const ciReads: string[] = [];
+const ciHeld: Record<string, Promise<void>> = {};
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (init?.method === "POST") {
     posted.push(url);
     if (refuse) return new Response(JSON.stringify({ error: refuse }), { status: 400 });
     return new Response(JSON.stringify({ ok: true, message: "Skipped.", state: "planned", started: false }), { status: 200 });
   }
-  const run = url.match(/\/loft-ci\/runs\/([^/?]+)$/);
+  const run = url.match(/\/loft-ci\/runs\/([^/?]+)(?:\?logs=([\d,]*))?$/);
   if (run) {
-    return new Response(JSON.stringify({ run: ciRuns[run[1]] }), { status: 200 });
+    ciReads.push(url.slice(url.indexOf("/loft-ci/")));
+    const held = ciRuns[run[1]] as { commands?: { log?: string }[] } | undefined;
+    await ciHeld[run[1]];
+    // Only the logs asked for, as the server sends them.
+    const only = run[2]?.split(",").filter(Boolean).map(Number);
+    const sent = held && only ? { ...held, commands: held.commands?.map((c, i) => (only.includes(i) ? c : { ...c, log: undefined })) } : held;
+    return new Response(JSON.stringify({ run: sent }), { status: 200 });
   }
   const body = url.endsWith("/issues/spec-6/delivery") ? { state: "planned", started: false, ...owner, github_tickets: [], design_wait: designWait, ...issueExtra } : [];
   return new Response(JSON.stringify(body), { status: 200 });
@@ -262,6 +270,15 @@ test("with Loft CI each ticket's row shows its CI run as a loft-ci mark; a click
       const running = live.div.querySelector<HTMLElement>('[data-loft-ci-run="running"]')!;
       assert.match(running.textContent!, /running · 1m \d+s/);
       assert.match(running.querySelector('[data-loft-ci-log="test"]')!.textContent!, /test · live/, "the command running has its live log open");
+      // Read again every few seconds while it runs: only the log it shows.
+      ciReads.length = 0;
+      await act(() => new Promise((r) => setTimeout(r, 3300)));
+      assert.deepEqual(ciReads, ["/loft-ci/runs/r3?logs=1"]);
+      assert.match(running.querySelector('[data-loft-ci-log="test"]')!.textContent!, /tsc --noEmit/);
+      // Another command opened: its log is read then.
+      await act(async () => running.querySelector<HTMLButtonElement>('[data-loft-ci-command="lint"]')!.click());
+      await settle();
+      assert.equal(ciReads.at(-1), "/loft-ci/runs/r3?logs=0,1");
       await act(async () => m.click());
       assert.ok(!live.div.querySelector("[data-loft-ci-run]"));
     } finally {
@@ -269,5 +286,30 @@ test("with Loft CI each ticket's row shows its CI run as a loft-ci mark; a click
     }
   } finally {
     unmount();
+  }
+});
+
+test("a CI run's panel shows the run it's for: an answer about the run before comes too late to count (#703)", async () => {
+  const { LoftCiRunPanel } = await vite.ssrLoadModule("/src/components/LoftCiRun.tsx");
+  const cmd = (name: string, log: string) => ({ phase: "check", name, run: name, timeout: "1m", state: "passed", duration_ms: 1000, log });
+  ciRuns.old = { id: "old", project: "loft", state: "passed", sha: "0ld0000aaaa", commands: [cmd("old-check", "old")] };
+  ciRuns.new = { id: "new", project: "loft", state: "queued", sha: "4e40000bbbb", commands: [cmd("new-check", "")] };
+  let release!: () => void;
+  ciHeld.old = new Promise((r) => (release = r));
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  const show = (id: string) => act(() => root.render(h(LoftCiRunPanel as any, { id, brief: null })));
+  try {
+    await show("old");
+    // A round later the ticket has a new run, queued: the old run's read answers only now.
+    await show("new");
+    await settle();
+    await act(async () => release());
+    await settle();
+    assert.ok(div.querySelector('[data-loft-ci-command="new-check"]'), div.innerHTML);
+    assert.ok(!div.querySelector('[data-loft-ci-command="old-check"]'), "the old run never shows");
+  } finally {
+    delete ciHeld.old;
+    act(() => root.unmount());
   }
 });
