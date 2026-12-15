@@ -551,6 +551,17 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
             png(args.contains("-fixture-design-holds") ? "issue-design-holds" : "ticket-design-wait")
             nav.issuePath = []
         }
+        // Follow-ups (#744, `-fixture-follow-ups`): an open one's page, and the Lead rewriting it, asking, dismissed and
+        // closed by an agent.
+        if args.contains("-fixture-follow-ups") {
+            nav.section = .issues
+            for id in ["f1", "f5", "f6", "f7", "f8"] {
+                nav.issuePath = [id]
+                try? await Task.sleep(for: .seconds(2))
+                png("follow-up-\(id)")
+            }
+            nav.issuePath = []
+        }
         // Saved (spec #675): an item's page, its edit form and the Save form for a chat message.
         nav.section = .saved
         nav.savedPath = [1]
