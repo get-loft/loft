@@ -2390,7 +2390,12 @@ pub(crate) mod tests {
         let all = status_reaches(&fake, slug, &red, "failure").await;
         assert_eq!(all.last().unwrap().1, "Failed: test, slow (timed out)");
         assert_eq!(all.iter().filter(|(s, _)| s != "pending").count(), 1, "one end posted: {all:?}");
-        // What GitHub was told stays with the run.
+        // What GitHub was told stays with the run, recorded once GitHub has answered.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !st.db.ci_statuses(Some(&run.id), "", "").unwrap()[0].posted.starts_with("failure") {
+            assert!(Instant::now() < deadline, "the failure was never recorded");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let Json(v) = get_route(State(st.clone()), HeaderMap::new(), UrlPath(run.id.clone())).await.unwrap();
         let shown = &v["run"]["github_statuses"][0];
         assert_eq!((&shown["repo"], &shown["sha"], &shown["posted"], &shown["error"]), (&json!(slug), &json!(red), &json!("failure Failed: test, slow (timed out)"), &json!("")));
@@ -2458,6 +2463,49 @@ pub(crate) mod tests {
         let posts = statuses(&fake, slug, &sha).len();
         post_statuses(&st, None).await;
         assert_eq!(statuses(&fake, slug, &sha).len(), posts, "nothing more to post");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_whose_pending_github_took_but_whose_end_it_refused_posts_the_end_once_github_takes_it() {
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        let slug = "octo/lci-end-refused";
+        let repo = Repo::new(&st, "demo");
+        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", "while [ ! -f gate ]; do sleep 0.05; done", "1m")]))], "Recipe");
+        let sha = repo.commit(&[("a.txt", "a\n")], "Work");
+        let path = format!("/repos/{slug}/statuses/{sha}");
+        fake.route("POST", &path, 201, json!({}));
+
+        // GitHub takes the pending status while the CI run runs.
+        let (run, _) = request(&st, "demo", &sha, Some(slug)).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while get(&st, &run.id).unwrap().commands[0].state != "running" || st.db.ci_statuses(Some(&run.id), "", "").unwrap()[0].posted != "pending Running" {
+            assert!(Instant::now() < deadline, "never Running on GitHub: {:?}", statuses(&fake, slug, &sha));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // Then refuses the run's end: the pending it took doesn't settle the status.
+        fake.route("POST", &path, 503, json!({ "message": "Service Unavailable" }));
+        std::fs::write(checkout_dir(&st, "demo").join("gate"), "").unwrap();
+        assert_eq!(finished(&st, &run.id).await["state"], "passed");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let shown = loop {
+            let s = st.db.ci_statuses(Some(&run.id), "", "").unwrap().remove(0);
+            if !s.error.is_empty() {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "the refused end was never recorded: {s:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(shown.error.starts_with("GitHub 503") && shown.posted == "pending Running" && !shown.settled, "{shown:?}");
+
+        // GitHub takes it again: the next try posts the end, and only then the status settles.
+        fake.route("POST", &path, 201, json!({}));
+        post_statuses(&st, None).await;
+        let s = st.db.ci_statuses(Some(&run.id), "", "").unwrap().remove(0);
+        assert!(s.posted.starts_with("success Passed in ") && s.error.is_empty() && s.settled, "{s:?}");
+        let (state, description) = statuses(&fake, slug, &sha).pop().unwrap();
+        assert!(state == "success" && description.starts_with("Passed in "), "{description}");
     }
 
     #[test]
