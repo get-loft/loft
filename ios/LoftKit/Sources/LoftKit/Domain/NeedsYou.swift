@@ -55,6 +55,11 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// On a LoftFlow proposal: the group it's for and how many projects follow it (a group's), else none. The steps
     /// stay on the web card.
     public var loftflow: LoftFlowRef?
+    /// On a Follow-up (`follow_up`): its severity, "medium" or "high" (a low one doesn't interrupt). Else none.
+    public var severity: String?
+
+    /// The severity chip that leads a Follow-up's title (DESIGN.md `severity-chip`); nil on other items.
+    public var followUpSeverity: FollowUps.Severity? { severity.flatMap(FollowUps.Severity.init(rawValue:)) }
 
     public struct LoftFlowRef: Codable, Hashable {
         public var group: String?
@@ -182,6 +187,18 @@ public struct NeedsYouAction: Codable, Hashable {
 
     /// An HTTP action (anything but `open`).
     public var isRequest: Bool { method != nil && path != nil }
+
+    /// What a Follow-up's action asks before it runs, as on its page and the web: Dismiss asks why (maybe nothing), Fix
+    /// in this Delivery which spec (its body only names the server's first choice). Nil for an action that just runs.
+    public var followUpAsk: FollowUpAsk? {
+        switch kind {
+        case "dismiss_follow_up": .dismiss
+        case "fix_follow_up": .fix
+        default: nil
+        }
+    }
+
+    public enum FollowUpAsk: Equatable { case dismiss, fix }
 
     /// Answers an issue: the server delivers it to the issue's agent, or to `agentId` when nobody is on it.
     public var isIssueReply: Bool { kind == "answer" && path?.hasSuffix("/comments") == true }

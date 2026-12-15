@@ -16,13 +16,15 @@ let owner: { owner: string | null; owner_is_you: boolean } = { owner: "pedro", o
 const designWait = { tickets: ["octo/loft#61"], designer: { agent_id: "des", agent_name: "Designer" } };
 const posted: string[] = [];
 let refuse: string | null = null;
+// What the spec's own Delivery read adds (#739): the Follow-ups it left, which the board's summary never carries.
+let issueExtra: object = {};
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (init?.method === "POST") {
     posted.push(url);
     if (refuse) return new Response(JSON.stringify({ error: refuse }), { status: 400 });
     return new Response(JSON.stringify({ ok: true, message: "Skipped.", state: "planned", started: false }), { status: 200 });
   }
-  const body = url.endsWith("/issues/spec-6/delivery") ? { state: "planned", started: false, ...owner, github_tickets: [], design_wait: designWait } : [];
+  const body = url.endsWith("/issues/spec-6/delivery") ? { state: "planned", started: false, ...owner, github_tickets: [], design_wait: designWait, ...issueExtra } : [];
   return new Response(JSON.stringify(body), { status: 200 });
 }) as typeof fetch;
 
@@ -48,10 +50,10 @@ const summary = {
   tickets: [{ number: 61, title: "Empty state", state: "open", skipped: "" }],
 };
 const settle = () => act(() => new Promise((r) => setTimeout(r, 150)));
-async function render(s: object = summary) {
+async function render(s: object = summary, sp: object = spec) {
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
-  const props = (deliveries: object[]) => ({ spec, tasks: [], deliveries, agentById: new Map(), openTicket: () => {}, reload: () => reloads.push(rerender) });
+  const props = (deliveries: object[]) => ({ spec: sp, tasks: [], deliveries, agentById: new Map(), openTicket: () => {}, reload: () => reloads.push(rerender) });
   // The page's reload reads the summaries again: here, the Delivery as the fake now has it.
   const reloads: (() => void)[] = [];
   let now: object = s;
@@ -133,6 +135,47 @@ test("started and held only by the design, the page says so in warn with the wai
     assert.equal(wait.getAttribute("data-design-wait"), "buttons");
     assert.deepEqual([...wait.querySelectorAll("button")].map((b) => b.textContent), ["UI grill", "Skip design"]);
     assert.ok(reason!.compareDocumentPosition(wait) & Node.DOCUMENT_POSITION_FOLLOWING, "the buttons go under the reason");
+  } finally {
+    unmount();
+  }
+});
+
+test("a done Delivery's page lists the Follow-ups it left, which only the spec's own Delivery read carries (#739)", async () => {
+  owner = { owner: "octo-me", owner_is_you: true };
+  const measures = { started_at: "2026-12-14T12:00:00Z", ended_at: "2026-12-14T15:05:00Z", elapsed_secs: 11100, live: false, change_rounds: 2, by: { qa: 1, ci: 1 }, final: [], flaky: [] };
+  const follow_ups = [
+    { id: "fu-h", title: "Session token written in plain text to sync.log", severity: "high", role: "security", ticket: 61, ticket_title: "", state: "open" },
+    { id: "fu-l", title: "Settings sheet clips long project names", severity: "low", role: "designer", ticket: 0, ticket_title: "", state: "open" },
+  ];
+  // As the server answers: GET /api/issues/<spec>/delivery adds measures.follow_ups; GET /api/deliveries/summary doesn't.
+  issueExtra = { state: "ready", started: true, measures: { ...measures, follow_ups } };
+  const done = { ...summary, state: "ready", started: true, design_wait: null, measures, tickets: [{ number: 61, title: "Empty state", state: "closed", skipped: "" }] };
+  const { div, unmount } = await render(done);
+  try {
+    assert.match(div.textContent!, /Change rounds by who asked/);
+    const box = div.querySelector("[data-follow-ups-left]");
+    assert.ok(box, `no "Follow-ups it left" on the spec's page: ${div.textContent}`);
+    assert.match(box!.textContent!, /Follow-ups it left · 2/);
+    assert.deepEqual([...box!.querySelectorAll("li a")].map((a) => a.getAttribute("href")), ["/issues/fu-h", "/issues/fu-l"]);
+  } finally {
+    issueExtra = {};
+    unmount();
+  }
+});
+
+test("a merged spec's page still lists the Follow-ups its Delivery left, from the board's summary (#739)", async () => {
+  // Once its spec PR is merged the spec is closed on GitHub: the page no longer reads its own Delivery, so the
+  // Follow-ups come from GET /api/deliveries/summary, which carries them in measures.follow_ups.
+  const merged = { ...spec, state: "closed", status: "done", github: { ...spec.github, state: "closed" } };
+  const follow_ups = [{ id: "fu-m", title: "Retry test fails at midnight", severity: "medium", role: "qa", ticket: 61, ticket_title: "", state: "open" }];
+  const measures = { started_at: "2026-12-14T12:00:00Z", ended_at: "2026-12-14T15:05:00Z", elapsed_secs: 11100, live: false, change_rounds: 1, by: { qa: 1 }, final: [], flaky: [], follow_ups };
+  const shipped = { ...summary, state: "merged", started: true, design_wait: null, measures, tickets: [{ number: 61, title: "Empty state", state: "closed", skipped: "" }] };
+  const { div, unmount } = await render(shipped, merged);
+  try {
+    const box = div.querySelector("[data-follow-ups-left]");
+    assert.ok(box, `no "Follow-ups it left" on the merged spec's page: ${div.textContent}`);
+    assert.match(box!.textContent!, /Follow-ups it left · 1/);
+    assert.deepEqual([...box!.querySelectorAll("li a")].map((a) => a.getAttribute("href")), ["/issues/fu-m"]);
   } finally {
     unmount();
   }

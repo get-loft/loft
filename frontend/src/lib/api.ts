@@ -246,7 +246,13 @@ export type DeliveryMeasures = {
   by: Record<string, number>;
   final?: ChangeRound[];
   flaky?: FlakyJob[];
+  /** The Follow-ups it left, highest severity first: only on a spec's or standalone ticket's own page. */
+  follow_ups?: LeftFollowUp[];
 };
+
+/** A Follow-up a Delivery left: who found it (`role`) and on which ticket (0 in the final review; a plan kept in Loft
+ *  names it by `ticket_title`). */
+export type LeftFollowUp = { id: string; title: string; severity: string; role: string; ticket: number; ticket_title?: string; state?: string };
 
 /** A spec's ticket as GitHub has it, on someone else's spec. `repo`: set when it isn't in the spec's repo (Take over
  *  leaves its Owner as it is). */
@@ -294,7 +300,37 @@ export type Task = {
   updated_at: string;
   started_at: string | null;
   completed_at: string | null;
+  /** A Follow-up's record (an issue labelled `follow-up`): its severity, who found it and where. Absent on other issues. */
+  follow_up?: FollowUp;
 };
+
+/** A Follow-up found again: by which agent (its name then and its role), on which ticket (0: none numbered), and when. */
+export type Sighting = { by: string; by_name: string; role: string; ticket: number; ticket_title: string; at: string };
+
+/** What a Follow-up keeps: its severity (low | medium | high), the agent that found it (its id, its name then, its role
+ *  on the Delivery), the ticket it was found on (0: the final review, or a plan kept in Loft), the spec's Loft issue id
+ *  (empty for a standalone ticket), how many times it was seen and each time after the first, and how it was closed:
+ *  `by` "user" when the user dismissed it (with `reason`), an agent's id when it saw it no longer happen (at `commit`), or
+ *  the Lead's, with its `reason`, when the Lead found it no longer happens after Start delivery. */
+export type FollowUp = {
+  severity: string;
+  found_by: string;
+  found_by_name: string;
+  role: string;
+  ticket: number;
+  ticket_title: string;
+  spec_id: string;
+  seen: number;
+  seen_again: Sighting[];
+  closed?: { by: string; by_name: string; role: string; commit: string; reason: string; at: string } | null;
+  /** Start delivery (#740): the Lead the user handed it to, to rewrite it as a ticket, and when. After Fix in this Delivery
+   *  (#741), the spec it joins as one more ticket (`spec` 0 with Start delivery). */
+  rewrite?: { lead: string; lead_name: string; at: string; repo?: string; spec?: number; spec_title?: string } | null;
+};
+
+/** A spec Fix in this Delivery offers for a Follow-up (#741): its repo, number, title and spec PR, where its Delivery is
+ *  ("#412 · In Delivery · 3 of 5 tickets"), whether it's the Delivery that found it, and whether Loft reopens it. */
+export type FixChoice = { repo: string; spec: number; title: string; pr: number; line: string; found_it: boolean; reopens: boolean };
 
 /** One entry in a task's thread. */
 export type TaskComment = {
@@ -1321,6 +1357,17 @@ export const api = {
   createTask: (t: Partial<Task> & { title: string }) => req<Task>("POST", "/issues", { ...t, id: newId() }),
   updateTask: (id: string, p: Partial<Omit<Task, "owner">> & { owner?: string | null }) => req<Task>("PATCH", `/issues/${id}`, p),
   runTask: (id: string, agentId?: string, note = "") => req<{ task: Task; queued: boolean }>("POST", `/issues/${id}/execute`, { agent_id: agentId, note }),
+  /** A Follow-up's severity, from its page. */
+  setSeverity: (id: string, severity: string) => req<Task>("PATCH", `/issues/${id}`, { severity }),
+  /** Dismiss a Follow-up: it closes as not planned, with the reason given (maybe none). */
+  dismissFollowUp: (id: string, reason: string) => req<Task>("POST", `/issues/${id}/dismiss`, { reason }),
+  /** Start delivery on a Follow-up (#740): the project's Lead checks it and rewrites it as a ticket. Pressed again while the
+   *  Lead has it, `duplicate` and nobody else is woken. */
+  startFollowUp: (id: string) => req<{ ok: boolean; duplicate: boolean; rewriting: boolean; agent_id: string; agent_name: string; task: Task }>("POST", `/issues/${id}/start-delivery`),
+  /** The specs Fix in this Delivery offers for a Follow-up (#741): none when no spec of its project has its PR open. */
+  fixChoices: (id: string) => req<{ choices?: FixChoice[] }>("GET", `/issues/${id}/fix-choices`),
+  /** Fix in this Delivery (#741): the project's Lead checks it and adds it as one more ticket of spec #`spec`. */
+  fixFollowUp: (id: string, repo: string, spec: number) => req<{ ok: boolean; duplicate: boolean; rewriting: boolean; agent_id: string; agent_name: string; task: Task }>("POST", `/issues/${id}/fix-in-delivery`, { repo, spec }),
   cancelTask: (id: string, stopRun: boolean) => req<{ task: Task; stopped: boolean }>("POST", `/issues/${id}/cancel`, { stop_run: stopRun }),
   deleteTask: (id: string) => req<{ ok: boolean }>("DELETE", `/issues/${id}`),
   /** Publish to GitHub: creates the GitHub issue for a Loft-only issue and links them. */

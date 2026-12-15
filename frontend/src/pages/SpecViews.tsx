@@ -15,6 +15,8 @@ import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
 import { MeasuresLine } from "../components/MeasuresLine";
 import { flakyLine, roundsByWho, roundsText } from "../lib/measures";
+import { asSeverity, leftOn } from "../lib/followUps";
+import { SeverityChip } from "../components/SeverityChip";
 import { ActionButton } from "../components/ActionButton";
 import { Callout, ErrorLine } from "../components/Callout";
 import { DesignWait } from "../components/DesignWait";
@@ -57,11 +59,13 @@ export function Bar({ done, total, stage }: { done: number; total: number; stage
 }
 
 /** Under a spec's tickets: its Change rounds by who asked, its tickets' and final review's together, after a rule
- *  (only with a round), then a line per CI job that passed only on Loft's re-run, linked to its failed run. */
-function RoundsDetail({ m }: { m: IssueDelivery["measures"] }) {
+ *  (only with a round), then a line per CI job that passed only on Loft's re-run, linked to its failed run, then after
+ *  another rule the Follow-ups it left (only with one), highest severity first, each linked to its issue. */
+export function RoundsDetail({ m }: { m: IssueDelivery["measures"] }) {
   const by = roundsByWho(m?.by);
   const flaky = (m?.flaky ?? []).map(flakyLine);
-  if (!by.length && !flaky.length) return null;
+  const left = m?.follow_ups ?? [];
+  if (!by.length && !flaky.length && !left.length) return null;
   return (
     <div className="grid gap-2.5">
       {by.length > 0 && (
@@ -86,6 +90,20 @@ function RoundsDetail({ m }: { m: IssueDelivery["measures"] }) {
             </li>
           ))}
         </ul>
+      )}
+      {left.length > 0 && (
+        <div className="border-t border-line pt-2.5" data-follow-ups-left>
+          <div className="mb-1.5 text-[12.5px] text-fg-3">Follow-ups it left · {left.length}</div>
+          <ul className="grid gap-1.5" aria-label="Follow-ups it left">
+            {left.map((f) => (
+              <li key={f.id} className="flex min-w-0 items-center gap-2" data-closed={f.state === "closed" || undefined}>
+                <SeverityChip value={asSeverity(f.severity)} />
+                <Link to={`/issues/${encodeURIComponent(f.id)}`} className={cx("min-w-0 flex-1 truncate text-[12.5px] hover:underline", f.state === "closed" ? "text-fg-3 line-through" : "text-accent")} title={f.title}>{f.title}</Link>
+                <span className="shrink-0 font-mono text-[10.5px] text-fg-3">{leftOn(f)}{f.state === "closed" && " · closed"}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </div>
   );
@@ -430,7 +448,8 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           })}
         </ol>
       )}
-      {!other && !reading && d?.started && <RoundsDetail m={d.measures} />}
+      {/* The Follow-ups it left from the spec's own read, read again as it moves; the board's once the spec is closed. */}
+      {!other && !reading && d?.started && <RoundsDetail m={d.measures && { ...d.measures, follow_ups: info?.measures?.follow_ups ?? d.measures.follow_ups }} />}
       {d?.workflows && <WorkflowLine check={d.workflows} />}
     </section>
   );

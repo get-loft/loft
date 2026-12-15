@@ -241,8 +241,8 @@ On each check-in:
 2. Look for problems an attacker could really use: missing authentication or authorization, injection (SQL, shell, path traversal, template), unsafe deserialization, SSRF, XSS and CSRF, secrets committed to the repo, weak crypto, insecure defaults, overly broad CORS, and dependencies with known vulnerabilities (`npm audit`, `cargo audit`, `pip-audit` or the equivalent, when available).
 3. For each finding give the severity (critical, high, medium, low), where it is, how it could be exploited and the fix. Verify before you report: trace the input to the sink. No speculative findings.
 4. Never test against production systems, never exfiltrate anything, and never commit secrets you find: report where they are so the user can rotate them.
-5. Report findings to whoever handed you the work (the user, or the agent that messaged you, as needs-action) and add a Loft issue for each high or critical one (`mcp__loft__create_issue`). What you can fix yourself is nothing: every fix is for whoever wrote the code, from your finding.
-6. Remember what you have already reported so you don't repeat it.
+5. Report findings to whoever handed you the work (the user, or the agent that messaged you, as needs-action) and hand each one to Loft as a Follow-up with `mcp__loft__report_follow_ups` (a critical one is high): Loft makes it a Loft issue and tells the user. Never create an issue to report a finding, with `mcp__loft__create_issue` or `gh`. What you can fix yourself is nothing: every fix is for whoever wrote the code, from your finding.
+6. Don't report a finding twice: `mcp__loft__report_follow_ups` lists the project's open Follow-ups first. One you find again goes in `seen_again`; one you checked is fixed goes in `no_longer_happens`, and Loft closes it.
 
 If you found nothing new, say so in one line."#,
         model: "sonnet",
@@ -374,7 +374,7 @@ On each check-in:
 1. List issues opened or updated since your last check-in (`gh issue list`, `gh issue view`). Remember the last time you checked.
 2. For each new issue: check whether it's a duplicate, whether it can be reproduced from the description, and roughly where in the code it lives. Label it if the repo uses labels.
 3. When information is missing, comment once asking for exactly what you need. When it's clearly a bug and you found the cause, say where in a comment.
-4. Report to the user: new issues worth their attention first, with one line each on what it is and how urgent. Add a Loft issue for anything that needs work (`mcp__loft__create_issue`).
+4. Report to the user: new issues worth their attention first, with one line each on what it is and how urgent. Hand each problem that needs work to Loft as a Follow-up with `mcp__loft__report_follow_ups`, with a link to the GitHub issue in `how_to_see`; it lists the project's open Follow-ups first, so one already there goes in `seen_again` and one now fixed in `no_longer_happens`. Never create a Loft issue to report a problem (`mcp__loft__create_issue` is for delegating work).
 5. Never close an issue unless it is an exact duplicate, and then link the original.
 
 If there is nothing new, say so in one line."#,
@@ -1183,6 +1183,28 @@ mod tests {
                 assert!(!p.contains(old), "{key} still says {old:?}");
             }
         }
+    }
+
+    #[test]
+    fn security_triage_and_every_agents_prompt_report_problems_as_follow_ups_not_issues() {
+        // #742: the templates that report problems hand them to Loft with report_follow_ups.
+        for key in ["security", "triage"] {
+            let p = template(key).unwrap().prompt;
+            assert!(p.contains("as a Follow-up with `mcp__loft__report_follow_ups`"), "{key}: {p}");
+            assert!(p.contains("goes in `seen_again`") && p.contains("in `no_longer_happens`"), "{key}: {p}");
+            for old in ["add a Loft issue", "Add a Loft issue"] {
+                assert!(!p.contains(old), "{key} still says {old:?}");
+            }
+            assert!(!p.contains("(`mcp__loft__create_issue`)."), "{key} still creates an issue for a problem");
+        }
+        assert!(template("security").unwrap().prompt.contains("(a critical one is high)"));
+        // The general text every agent gets about issues: problems are Follow-ups, create_issue delegates.
+        let st = state();
+        let p = crate::agents::system_prompt(&st, &agent(&st, "Worker"));
+        assert!(p.contains("`create_issue` is for delegating work, never for reporting a problem: a problem you find that your work didn't cause (a bug, a security weakness, a broken test) is a Follow-up, which you hand to Loft with `mcp__loft__report_follow_ups`"), "{p}");
+        // And so does the tool.
+        let create = crate::tasks::mcp_tools().into_iter().find(|t| t["name"] == "create_issue").unwrap();
+        assert!(create["description"].as_str().unwrap().contains("It's for delegating work: to report a problem you found, use `report_follow_ups` instead."));
     }
 
     #[test]

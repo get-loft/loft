@@ -54,13 +54,18 @@ struct TaskDetailView: View {
     private func content(_ t: HBTask) -> some View {
         let children = store.subtasks(of: t.id)
         let agent = store.agent(t.agentId)
+        // A Follow-up (#744) has its own section, its badge in place of the priority one, and none of a task's actions.
+        let followUp = FollowUps.isFollowUp(t)
+        let labels = followUp ? FollowUps.otherLabels(t) : t.labels ?? []
         return List {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(t.title).font(.title3.weight(.semibold))
                     HStack {
                         StatusBadge(t.state)
-                        if t.priorityLevel != .normal {
+                        if followUp {
+                            StatusBadge(text: "Follow-up", symbol: "arrow.turn.down.right", color: .secondary).accessibilityIdentifier("followUpBadge")
+                        } else if t.priorityLevel != .normal {
                             StatusBadge(text: t.priorityLevel.label, symbol: t.priorityLevel.symbol ?? "arrow.down",
                                         color: t.priorityLevel.rank <= 1 ? Theme.failure : .secondary,
                                         ink: t.priorityLevel.rank <= 1 ? Theme.failureInk : nil)
@@ -69,7 +74,7 @@ struct TaskDetailView: View {
                             StatusBadge(text: "Personal", symbol: "person", color: .secondary)
                         }
                     }
-                    if let labels = t.labels, !labels.isEmpty {
+                    if !labels.isEmpty {
                         IssueLabels(labels: labels)
                     }
                     // A spec's project sits up here too, not only under Details.
@@ -87,6 +92,8 @@ struct TaskDetailView: View {
                     Label(notice, systemImage: "checkmark.circle").font(.footnote).foregroundStyle(Theme.workingInk)
                 }
             }
+
+            if followUp { FollowUpSection(task: t) }
 
             if t.hasDeliveryCard {
                 DeliveryCardSection(task: t)
@@ -149,7 +156,10 @@ struct TaskDetailView: View {
             if !t.summary.isEmpty {
                 Section("Summary") { CollapsibleText(text: t.summary).font(.subheadline) }
             }
-            if t.state.canSendAgain {
+            if followUp {
+                // Its section says why it waits (the Lead's question) and how it closed.
+                EmptyView()
+            } else if t.state.canSendAgain {
                 // Why it stopped, up front, with Send to… beside it.
                 Section(t.state == .failed ? "Failed" : "Blocked") {
                     Label(t.error.isEmpty ? "No reason given." : t.error, systemImage: "exclamationmark.triangle.fill")
@@ -169,7 +179,7 @@ struct TaskDetailView: View {
                 }
             }
 
-            Section { actions(t) }
+            if !followUp || !store.canWrite { Section { actions(t) } }
 
             Section("Assignment") {
                 if let agent {
@@ -282,7 +292,9 @@ struct TaskDetailView: View {
     @ViewBuilder private func actions(_ t: HBTask) -> some View {
         let writable = store.canWrite && !busy
         let agent = store.agent(t.agentId)
-        if t.state.canExecute {
+        // A Follow-up is started, dismissed and reopened from its own section, never run, done or cancelled as a task.
+        let tasky = !FollowUps.isFollowUp(t)
+        if tasky && t.state.canExecute {
             if let a = store.agent(t.agentId) {
                 Button { run(t, agentId: a.id) } label: {
                     Label(t.state == .failed ? "Retry with \(a.name)" : "Run with \(a.name)", systemImage: t.state == .failed ? "arrow.clockwise" : "play.fill")
@@ -303,7 +315,7 @@ struct TaskDetailView: View {
                 .accessibilityIdentifier("delegateTask")
             }
         }
-        if t.state.isActive {
+        if tasky && t.state.isActive {
             Button(role: .destructive) { confirmCancel = true } label: { Label("Cancel issue", systemImage: "xmark.circle").failureInkWhenEnabled() }
                 .disabled(!writable)
                 .confirmationDialog("Cancel this issue?", isPresented: $confirmCancel, titleVisibility: .visible) {
@@ -316,13 +328,13 @@ struct TaskDetailView: View {
                     Text(agent.map { "\($0.name) is told to drop it. Stopping the run also ends anything else it is doing right now." } ?? "")
                 }
         }
-        if !t.state.isActive && !t.state.isClosed {
+        if tasky && !t.state.isActive && !t.state.isClosed {
             Button { act { try await store.updateTask(t.id, ["status": "done"]) } } label: {
                 Label("Mark as done", systemImage: "checkmark.circle")
             }
             .disabled(!writable)
         }
-        if t.state.isClosed {
+        if tasky && t.state.isClosed {
             Button { act { try await store.updateTask(t.id, ["status": "inbox"]) } } label: {
                 Label("Reopen", systemImage: "arrow.uturn.backward.circle")
             }

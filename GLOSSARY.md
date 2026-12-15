@@ -282,6 +282,10 @@ _Avoid_: Task, story, sub-task
 A ticket with no spec, labelled `ready-for-agent`. Its Delivery builds it on its own branch, `ticket/<N>-<slug>`, and its own PR, and it closes when that PR merges. Once its Delivery starts it moves through the board's stages like a spec.
 _Avoid_: Loose issue, orphan ticket, single ticket
 
+**Follow-up**:
+An issue labelled `follow-up`: the report of a problem found while working on something else, which that work didn't cause (an older bug, a weakness in code the ticket didn't touch). It is a kind of issue, like a spec or a ticket, but it is never built as it is: no agent takes it and no Delivery builds it. Loft creates it from what an agent hands in (a reviewer with its verdict, the Dev with its submit, any agent on a check-in), with a severity (low, medium or high), who found it and on which ticket; agents never open an issue for one themselves. An agent that meets an open one again marks it seen again instead of handing in another, and one that notices it no longer happens tells Loft, which closes it. Medium and high ones show in Needs you at once; low ones in the Issues list and in the Delivery's done summary. Only the user decides what happens to it: Start delivery (the Lead checks it still happens and rewrites it as a standalone ticket: the same issue changes kind, and its Delivery starts), Fix in this Delivery (it becomes one more ticket of a spec whose PR isn't merged) or Dismiss. It lives only in Loft until then, whatever the project's publish setting. A problem in the code the ticket brought is never a Follow-up, however small: it is a change to ask for. A test that was already broken or flaky, when fixing it changes only test or docs files, is fixed on the spot by a reviewer whose agent can fix those, and isn't a Follow-up either.
+_Avoid_: Finding, tech debt, out-of-scope issue, pendência
+
 **Spec branch**:
 The one branch a spec is built on, `spec/<N>-<slug>`, which Loft creates when it publishes the spec on GitHub: from the grill's docs commits when there are any, otherwise from the base branch. Every ticket of the spec is one or more commits on it.
 _Avoid_: Feature branch, shared branch

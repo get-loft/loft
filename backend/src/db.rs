@@ -121,6 +121,10 @@ pub struct Delivery {
     /// done once. A close that failed leaves it false, so the next tick tries again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_closed: bool,
+    /// "merged" or "closed" once Loft read on GitHub that its spec PR ended, which its PR card may not know (a Delivery
+    /// with no agent to own the card has none): Fix in this Delivery no longer offers the spec (#741). Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pr_ended: String,
     /// Its tickets, blockers first.
     #[serde(default)]
     pub tickets: Vec<DeliveryTicket>,
@@ -153,8 +157,9 @@ pub struct Delivery {
     /// the minutes each took: what the Delivery spent on Actions so far. See `crate::actions`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub actions_runs: std::collections::BTreeMap<String, crate::actions::RunMinutes>,
-    /// After Reopen delivery: the spec branch's newest commit when it reopened. Its commits passed a final
-    /// review already, so the next one reviews only what came after. Empty before any reopen.
+    /// After Reopen delivery: the spec branch's newest commit when it reopened (or when its final review passed with a
+    /// ticket added meanwhile, #741). Its commits passed a final review already, so the next one reviews only what came
+    /// after. Empty before any reopen.
     #[serde(default)]
     pub reviewed_to: String,
     /// A ticket started while its spec PR was ready for review: whether Loft put the PR back to draft, and the
@@ -1079,6 +1084,91 @@ pub struct Task {
     pub completed_at: Option<String>,
     /// It was linked to a GitHub issue once: it may hold text edited there, even after the link is gone.
     pub was_on_github: bool,
+    /// A Follow-up's record (an issue labelled `follow-up`, spec #733): its severity and where it was found.
+    pub follow_up: Option<FollowUp>,
+}
+
+/// What a Follow-up keeps besides its issue: how much it hurts, and who found it on which ticket of which Delivery.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUp {
+    /// low | medium | high
+    pub severity: String,
+    /// The agent that found it, its name then and its role on the Delivery (qa, security, code_reviewer, designer, dev).
+    pub found_by: String,
+    pub found_by_name: String,
+    pub role: String,
+    /// The ticket it was found on: its number (0 in the final review of the spec PR, or a plan kept in Loft), its Loft
+    /// issue id, its title and its repo.
+    pub ticket: i64,
+    pub ticket_id: String,
+    pub ticket_title: String,
+    pub ticket_repo: String,
+    /// The Delivery it was found in: its repo and spec (as Deliveries are keyed), and the spec's Loft issue id.
+    pub delivery_repo: String,
+    pub delivery_spec: i64,
+    pub spec_id: String,
+    /// How many times agents found it, the first included (0 on a record kept before it was counted: once).
+    pub seen: u32,
+    /// Each time an agent found it again after it was handed in, oldest first.
+    pub seen_again: Vec<Sighting>,
+    /// How it was closed: the user dismissed it, or an agent saw it no longer happens. None while it's open, and
+    /// again once it's reopened.
+    pub closed: Option<FollowUpClosed>,
+    /// Start delivery (#740): the Lead the user handed it to, to check it still happens and rewrite it as a ticket.
+    /// None until the user presses it, and again once the Lead closes it or the user reopens it.
+    pub rewrite: Option<FollowUpRewrite>,
+}
+
+/// The Lead rewriting a Follow-up as a ticket: its id, its name then, and when the user pressed Start delivery. After
+/// Fix in this Delivery (#741), the spec it joins as one more ticket: its repo, number and title then; with Start
+/// delivery, `spec` is 0 and it becomes a Standalone ticket.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUpRewrite {
+    pub lead: String,
+    pub lead_name: String,
+    pub at: String,
+    pub repo: String,
+    pub spec: i64,
+    pub spec_title: String,
+}
+
+/// How a Follow-up was closed: by the user (`by` "user", with the reason they gave, maybe none) or by an agent saying
+/// it no longer happens (its id, name then and role, and the commit it checked at).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUpClosed {
+    pub by: String,
+    pub by_name: String,
+    pub role: String,
+    pub commit: String,
+    pub reason: String,
+    pub at: String,
+}
+
+impl FollowUp {
+    /// How many times agents found it, the first included.
+    pub fn times_seen(&self) -> u32 {
+        self.seen.max(1)
+    }
+}
+
+/// A Follow-up found again: by which agent (its name then and its role), on which ticket, and when.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Sighting {
+    pub by: String,
+    pub by_name: String,
+    pub role: String,
+    /// The ticket's number (0 in the final review of the spec PR, or a plan kept in Loft), Loft issue id, title and repo.
+    pub ticket: i64,
+    pub ticket_id: String,
+    pub ticket_title: String,
+    pub ticket_repo: String,
+    pub delivery_repo: String,
+    pub delivery_spec: i64,
+    pub at: String,
 }
 
 fn read_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
@@ -1152,6 +1242,14 @@ pub struct GithubLink {
     /// The login of who opened the issue on GitHub (Loft's token's user for one Loft published).
     /// Empty on a link saved before it was kept, until the issue is read again.
     pub author: String,
+    /// Why GitHub closed it (`completed`, `not_planned`), as GitHub last said; empty while it's open, and on a link
+    /// saved before it was kept.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub state_reason: String,
+    /// The user reopened it in Loft and the write to GitHub failed: the poll doesn't close it again for GitHub's old
+    /// close, until GitHub agrees (open) or changes the issue (GitHub wins).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reopening: bool,
 }
 
 impl Task {
@@ -1164,7 +1262,7 @@ impl Task {
 impl Serialize for Task {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut m = s.serialize_struct("Task", 27)?;
+        let mut m = s.serialize_struct("Task", 28)?;
         m.serialize_field("id", &self.id)?;
         m.serialize_field("title", &self.title)?;
         m.serialize_field("description", &self.description)?;
@@ -1189,6 +1287,9 @@ impl Serialize for Task {
         m.serialize_field("started_at", &self.started_at)?;
         m.serialize_field("completed_at", &self.completed_at)?;
         m.serialize_field("was_on_github", &self.was_on_github)?;
+        if self.follow_up.is_some() {
+            m.serialize_field("follow_up", &self.follow_up)?;
+        }
         m.end()
     }
 }
@@ -1299,6 +1400,11 @@ CREATE TABLE IF NOT EXISTS published_issues (
     number INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY(slug, kind, key)
+);
+-- One-time fixes of stored data that need more than SQL (the mirror's, mirror.rs): each runs once, then is marked here.
+CREATE TABLE IF NOT EXISTS done_once (
+    name TEXT PRIMARY KEY,
+    done_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS deliveries (
     repo TEXT NOT NULL,
@@ -2160,6 +2266,26 @@ impl Db {
         Ok(())
     }
 
+    /// Whether the one-time fix `name` already ran.
+    pub fn done_once(&self, name: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM done_once WHERE name = ?1)", [name], |r| r.get(0))?)
+    }
+
+    /// Marks the one-time fix `name` as done.
+    pub fn mark_done_once(&self, name: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR IGNORE INTO done_once (name, done_at) VALUES (?1, ?2)", params![name, now()])?;
+        Ok(())
+    }
+
+    /// Moves every comment of Loft issue `from` to `to`'s thread (merging a duplicate into it).
+    pub fn move_task_comments(&self, from: &str, to: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE task_comments SET task_id = ?2 WHERE task_id = ?1", params![from, to])?;
+        Ok(())
+    }
+
     /// The issue Loft already published on `slug` for this kind (`spec`, …) and key, if any.
     pub fn published_issue(&self, slug: &str, kind: &str, key: &str) -> Result<Option<i64>> {
         let c = self.0.lock().unwrap();
@@ -2631,6 +2757,7 @@ impl Db {
                 unchecked: vec![],
                 ready_retry: has(&retry),
                 merge_closed: false,
+                pr_ended: String::new(),
                 tickets,
                 current: None,
                 dev: String::new(),

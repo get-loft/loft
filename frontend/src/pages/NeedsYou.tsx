@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { ArrowRight, Check, ExternalLink, Inbox, Palette, Send, SkipForward } from "lucide-react";
+import { ArrowRight, Check, ExternalLink, Inbox, Palette, Play, Send, SkipForward, X } from "lucide-react";
 import { api } from "../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
@@ -16,6 +16,7 @@ import { useLiveWork } from "../hooks/useLiveWork";
 import { errorText, useAction } from "../lib/useAction";
 import { answerBody, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 import { ThumbScroll } from "../components/ScrollThumb";
+import { DismissDialog, FixDialog } from "./FollowUpPanel";
 
 
 /** One item: why it waits, its text, where to act and what can be sent from here. One seen before this visit is less
@@ -38,6 +39,9 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
   const [msg, setMsg] = useState<string | null>(null);
   const [answering, setAnswering] = useState(false);
   const [answer, setAnswer] = useState("");
+  // A Follow-up's Dismiss asks why first, and its Fix in this Delivery which spec, in the dialogs of its page.
+  const [dismissing, setDismissing] = useState(false);
+  const [fixing, setFixing] = useState(false);
 
   const send = (a: NeedsYouAction, body?: Record<string, unknown>, done?: string) => {
     setMsg(null);
@@ -91,7 +95,7 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
                 type="button"
                 variant={look.variant}
                 className={cx(look.icon && "hit-44", look.breathe && pending(a) && "animate-breathe")}
-                icon={look.icon === "palette" ? <Palette className="size-3.5" /> : look.icon === "skip" ? <SkipForward className="size-3.5" /> : undefined}
+                icon={look.icon === "palette" ? <Palette className="size-3.5" /> : look.icon === "skip" ? <SkipForward className="size-3.5" /> : look.icon === "play" ? <Play className="size-3.5" /> : undefined}
                 pending={pending(a)}
                 pendingLabel={look.pendingLabel}
                 disabled={busy}
@@ -102,6 +106,16 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
               </ActionButton>
             );
           })}
+          {view.fixFollowUp && item.task_id && (
+            <button type="button" className="btn" disabled={busy} data-needs-you-call={view.fixFollowUp.kind} onClick={() => setFixing(true)}>
+              {view.fixFollowUp.label}
+            </button>
+          )}
+          {view.dismissFollowUp && item.task_id && (
+            <button type="button" className="btn-ghost inline-flex items-center gap-1.5 text-[12.5px]" disabled={busy} data-needs-you-call={view.dismissFollowUp.kind} onClick={() => setDismissing(true)}>
+              <X className="size-3.5" /> {view.dismissFollowUp.label}
+            </button>
+          )}
           {view.answer && !answering && (
             <button type="button" className="btn" disabled={busy} onClick={() => setAnswering(true)}>
               {view.answer.label}
@@ -161,6 +175,8 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
         )}
         {msg && <p className="text-[12px] text-good">{msg}</p>}
         <ErrorLine error={act.error} />
+        {dismissing && item.task_id && <DismissDialog id={item.task_id} onClose={() => setDismissing(false)} onDismissed={onDone} />}
+        {fixing && item.task_id && <FixDialog id={item.task_id} onClose={() => setFixing(false)} onFixed={onDone} onRefused={onDone} />}
       </div>
     </li>
   );
