@@ -110,18 +110,28 @@ stands. A run from scratch stopped before its end (cancelled, or Loft stopped), 
 result about the code, so it doesn't count. The machine's failures and a tried recipe's runs are never run again.
 
 One CI run runs at a time in a Loft, so the checks don't fight the agents for the machine; the others wait their turn
-(`queued`) and start, oldest first, when the one running ends. A run Loft was in the middle of when it stopped is
-recorded as an `error` ("Loft stopped before this CI run ended."), and its command's processes never run on beside
-the next run in the checkout:
+(`queued`) and start, oldest first, when the one running ends.
+
+Nothing a run left running outlives it, on macOS, Linux and Windows. Each command runs in a process group of its own
+(a job object on Windows). What a command leaves running once it ends (`server &`, a watcher) keeps running while the
+run goes on, so a server a prepare command starts serves the checks after it. When the run ends (passed, failed,
+failed for the machine, or cancelled, and a recipe the Lead tries too), Loft ends every group its commands left,
+before the next run gets the checkout; before a run from scratch too. On macOS and Linux a placeholder process Loft
+starts leads each command's group until then, so the group stays the command's once the command ended: a group whose
+first process is no longer that placeholder (a command ended it) is left alone, since its number may be another
+program's by then.
+
+A run Loft was in the middle of when it stopped is recorded as an `error` ("Loft stopped before this CI run ended."),
+and its commands' processes never run on beside the next run in the checkout:
 
 - Stopped on purpose (a Restart, an update, SIGTERM, SIGINT or SIGHUP), Loft ends the CI command running, with every
-  process it started, before it exits. A restart that fails leaves Loft up with the run `cancelled`.
-- Stopped any other way (a crash, a kill), on macOS and Linux the run records its command's process group while it
-  runs, and the next Loft ends that group as it starts, before any CI run, only when the group's first process still
-  runs and started when the command did: a number another program has by now (after a reboot, say) is left alone,
-  and so is a group whose first process ended. On Windows each command's job ends its processes when Loft's handle
-  on it closes, however Loft stops; once a command ends, what it left running (a server a prepare command started)
-  stays, as on macOS and Linux.
+  process it started and what the commands before it left running, before it exits. A restart that fails leaves Loft
+  up with the run `cancelled`.
+- Stopped any other way (a crash, a kill), on macOS and Linux the run records each command's process group until the
+  run ends, and the next Loft ends those groups as it starts, before any CI run, only when a group's first process
+  still runs and started when the command did: a number another program has by now (after a reboot, say) is left
+  alone, and so is a group whose first process ended. On Windows each command's job ends its processes when Loft's
+  handle on it closes, however Loft stops.
 
 A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket (or, in the final Code
 Review, a newer round's commit of the spec PR) replaced it, or its Delivery was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on

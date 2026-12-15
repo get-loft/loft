@@ -236,15 +236,16 @@ pub struct CommandRun {
     pub state: String,
     pub exit_code: Option<i32>,
     pub duration_ms: Option<u64>,
-    /// While it runs on Unix: its process group, so a Loft that stopped before it ended ends it when it starts again
-    /// ([`interrupted`]). None on Windows, where its job ends with the Loft that holds it.
+    /// From its start to its run's end on Unix: its process group, so a Loft that stopped before the run ended ends it
+    /// when it starts again ([`interrupted`]), with what it left running. None on Windows, where its job ends with the
+    /// Loft that holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<Group>,
 }
 
-/// A running command's process group, as a Loft that started again finds it: its number, which is its first process's
-/// PID (the command's bash), and when that process started, which tells it from another program given the same PID
-/// later (after a reboot, say).
+/// A command's process group, as a Loft that started again finds it: its number, which is its first process's PID (the
+/// placeholder that leads it until its run ends, see [`run_command`]), and when that process started, which tells it
+/// from another program given the same PID later (after a reboot, say).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Group {
     pub id: i32,
@@ -264,8 +265,9 @@ pub struct Ci {
     checkouts: Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// The CI runs queued or running in this Loft, by id: what cancels each, with why.
     cancels: Mutex<HashMap<String, tokio::sync::watch::Sender<Option<String>>>>,
-    /// The process group of the command each CI run runs now, by the run's id (Unix only).
-    groups: Mutex<HashMap<String, Group>>,
+    /// The process groups of each CI run's commands, the one running and those that ended before it, until the run
+    /// ends, by the run's id (Unix only).
+    groups: Mutex<HashMap<String, Vec<Group>>>,
     /// The projects whose last Delivery ended: their checkout goes once no CI run uses it.
     ending: Mutex<std::collections::HashSet<String>>,
     /// Whether each project had Loft CI when [`is_on`] last could tell: its answer while GitHub can't.
@@ -1349,10 +1351,13 @@ fn stop_unrun(run: &mut CiRun, why: String) {
 
 /// Runs `run`'s commands in `work`, saving it as each starts and ends, and ends it `passed`, `failed` or `cancelled`:
 /// cancelled only when its cancel stopped or skipped a command, so one that came after the last command ended leaves
-/// the result as it was.
+/// the result as it was. What its commands left running (a server a prepare command started) runs on for the commands
+/// after them, and is ended once the last one ended, so nothing of it runs beside the next CI run or the run from
+/// scratch.
 async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, cancel: &mut tokio::sync::watch::Receiver<Option<String>>) {
     let mut prepared = true;
     let mut cut = None;
+    let mut left = Left::default();
     for i in 0..run.commands.len() {
         // Prepare commands come first: once one failed, nothing after it runs; once the run is cancelled, nothing.
         let stopped = cancel.borrow().clone();
@@ -1364,29 +1369,39 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
         run.commands[i].state = "running".into();
         let _ = save(state, run);
         let (script, timeout) = (run.commands[i].run.clone(), Duration::from_secs(run.commands[i].timeout_secs));
-        // Its process group, recorded as soon as it runs: a Loft that stops before it ends ends it when it starts
-        // again, and this one ends it when it stops on purpose ([`end_commands`]).
+        // Its process group, recorded as soon as it runs and kept until the run ends: a Loft that stops before then
+        // ends it when it starts again, and this one ends it when it stops on purpose ([`end_commands`]).
         let id = run.id.clone();
         let running = |group: Option<Group>| {
             if let Some(g) = &group {
-                state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), g.clone());
+                state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).entry(id.clone()).or_default().push(g.clone());
                 run.commands[i].group = group;
                 let _ = save(state, run);
             }
         };
-        let (outcome, exit_code, took) = run_command(work, logs, i, &script, timeout, cancel, running).await;
-        state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).remove(&run.id);
+        let (outcome, exit_code, took) = run_command(work, logs, i, &script, timeout, cancel, &mut left, running).await;
+        let c = &mut run.commands[i];
+        // Stopped, its group ended with it.
+        if matches!(outcome, "cancelled" | "timed_out")
+            && let Some(g) = c.group.take()
+            && let Some(groups) = state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&run.id)
+        {
+            groups.retain(|kept| *kept != g);
+        }
         if outcome == "cancelled" {
             cut = cancel.borrow().clone();
         }
-        let c = &mut run.commands[i];
-        c.group = None;
         c.state = outcome.into();
         c.exit_code = exit_code;
         c.duration_ms = Some(took.as_millis() as u64);
         if c.phase == "prepare" && outcome != "passed" {
             prepared = false;
         }
+    }
+    left.end(&run.id).await;
+    state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).remove(&run.id);
+    for c in &mut run.commands {
+        c.group = None;
     }
     run.state = match cut {
         Some(why) => {
@@ -1458,10 +1473,51 @@ fn log_file(logs: &Path, i: usize) -> PathBuf {
     logs.join(format!("{i}.log"))
 }
 
+/// What the commands of a CI run's attempt left running once they ended: a server a prepare command started serves
+/// the commands after it, then [`Left::end`] ends all of it as the attempt ends.
+#[derive(Default)]
+struct Left {
+    /// The placeholder process that leads each command's process group ([`run_command`]).
+    #[cfg(unix)]
+    leaders: Vec<tokio::process::Child>,
+    /// Each command's job.
+    #[cfg(windows)]
+    jobs: Vec<crate::job::Tree>,
+}
+
+impl Left {
+    /// Ends every process the commands of CI run `run` left running. On Unix each command's process group, only while
+    /// its placeholder still runs: ended (a command may end it), its number may be another program's by then.
+    async fn end(self, run: &str) {
+        #[cfg(unix)]
+        for mut leader in self.leaders {
+            // Not reaped yet, its PID (the group's number) is still its own.
+            if matches!(leader.try_wait(), Ok(None))
+                && let Some(pid) = leader.id()
+            {
+                // SAFETY: no pointers; the group this placeholder leads.
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            } else {
+                tracing::info!("CI run {run}: left a command's process group alone, its first process had ended");
+            }
+            let _ = leader.wait().await;
+        }
+        #[cfg(windows)]
+        {
+            let _ = run;
+            for job in self.jobs {
+                job.terminate();
+            }
+        }
+    }
+}
+
 /// Runs one command in `dir`, as a script in bash (Git Bash on Windows) that stops at the first line that fails,
 /// with its output and errors in its log: `passed`, `failed`, `timed_out` or `cancelled` (its run was, through
-/// `cancel`), its exit code and how long it took. On a timeout or a cancel every process it started is ended.
-/// `running` gets its process group (Unix) once it runs.
+/// `cancel`), its exit code and how long it took. On a timeout or a cancel every process it started is ended; once it
+/// ended by itself, what it left running goes in `left`, for its attempt to end. `running` gets its process group
+/// (Unix) once it runs.
+#[allow(clippy::too_many_arguments)]
 async fn run_command(
     dir: &Path,
     logs: &Path,
@@ -1469,6 +1525,7 @@ async fn run_command(
     run: &str,
     timeout: Duration,
     cancel: &mut tokio::sync::watch::Receiver<Option<String>>,
+    left: &mut Left,
     running: impl FnOnce(Option<Group>),
 ) -> (&'static str, Option<i32>, Duration) {
     let started = Instant::now();
@@ -1506,17 +1563,38 @@ async fn run_command(
             cmd.env_remove(k);
         }
     }
-    // Its processes in a group (a job on Windows) of their own, so a timeout ends all of them.
+    // Its processes in a group (a job on Windows) of their own, so a timeout ends all of them, and so does its
+    // attempt's end what it left running. On Unix a placeholder that only waits leads the group until then: the group
+    // stays the command's once its bash ended, and a Loft that started again tells it by its first process.
     #[cfg(unix)]
-    cmd.process_group(0);
+    let mut leader = match crate::sys::async_command("sleep")
+        .arg("2147483647")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return failed(format!("couldn't start its process group: {e}")),
+    };
+    #[cfg(unix)]
+    let pgid = leader.id().unwrap_or(0) as i32;
+    #[cfg(unix)]
+    cmd.process_group(pgid);
     #[cfg(windows)]
     cmd.creation_flags(crate::job::CREATION_FLAGS);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return failed(format!("couldn't run bash: {e}")),
+        Err(e) => {
+            #[cfg(unix)]
+            {
+                let _ = leader.kill().await;
+            }
+            return failed(format!("couldn't run bash: {e}"));
+        }
     };
-    // On Windows its job ends every process in it once Loft no longer holds it, however Loft stops, until the command
-    // ended: what it left running then (a server a prepare command started) stays, as on Unix.
+    // On Windows its job ends every process in it once Loft no longer holds it, however Loft stops.
     #[cfg(windows)]
     let tree = match crate::job::Tree::join(&child).await {
         Ok(t) => t,
@@ -1526,33 +1604,41 @@ async fn run_command(
         }
     };
     #[cfg(unix)]
-    running(child.id().and_then(|pid| group_of(pid as i32)));
+    running(group_of(pgid));
     #[cfg(windows)]
     running(None);
-    // None: it ran past its timeout; Some: its run was cancelled, and why. Its log is kept under LOG_MAX meanwhile.
+    // Ok: it ended by itself; Err(None): it ran past its timeout; Err(Some): its run was cancelled, and why. Its log is
+    // kept under LOG_MAX meanwhile.
     let deadline = tokio::time::Instant::now() + timeout;
     let mut check = tokio::time::interval(LOG_CHECK);
-    let stopped = loop {
+    let ended = loop {
         tokio::select! {
             biased;
-            why = cancelled(cancel) => break Some(why),
-            ended = child.wait() => match ended {
-                Ok(status) => {
-                    #[cfg(windows)]
-                    tree.release();
-                    cap_log(&log, LOG_MAX, LOG_TAIL);
-                    return (if status.success() { "passed" } else { "failed" }, status.code(), started.elapsed());
-                }
-                Err(e) => return failed(e.to_string()),
-            },
-            _ = tokio::time::sleep_until(deadline) => break None,
+            why = cancelled(cancel) => break Err(Some(why)),
+            ended = child.wait() => break Ok(ended),
+            _ = tokio::time::sleep_until(deadline) => break Err(None),
             _ = check.tick() => cap_log(&log, LOG_MAX, LOG_TAIL),
         }
     };
+    let stopped = match ended {
+        Ok(ended) => {
+            #[cfg(unix)]
+            left.leaders.push(leader);
+            #[cfg(windows)]
+            left.jobs.push(tree);
+            cap_log(&log, LOG_MAX, LOG_TAIL);
+            return match ended {
+                Ok(status) => (if status.success() { "passed" } else { "failed" }, status.code(), started.elapsed()),
+                Err(e) => failed(e.to_string()),
+            };
+        }
+        Err(stopped) => stopped,
+    };
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        // SAFETY: no pointers; the group is the command's own (process_group(0) above).
-        unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    {
+        // SAFETY: no pointers; the group its placeholder leads, which Loft hasn't reaped.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        let _ = leader.wait().await;
     }
     #[cfg(windows)]
     tree.terminate();
@@ -1660,8 +1746,8 @@ pub struct RunQuery {
 pub const INTERRUPTED: &str = "Loft stopped before this CI run ended.";
 
 /// The CI runs Loft was running or about to run when it stopped: they never end, so they are errors. The processes of
-/// a command still running are ended first, so that no run of the same content runs beside them in the checkout: Loft
-/// calls this as it starts, before any CI run.
+/// their commands, the one running and what those before it left running, are ended first, so that no run of the same
+/// content runs beside them in the checkout: Loft calls this as it starts, before any CI run.
 pub fn interrupted(state: &AppState) {
     // The checkouts of tried recipes whose runs never ended.
     remove_checkout(&root(state).join("tries"));
@@ -1670,19 +1756,21 @@ pub fn interrupted(state: &AppState) {
         let Ok(mut run) = serde_json::from_str::<CiRun>(&data) else { continue };
         run.state = "error".into();
         run.error = Some(INTERRUPTED.into());
-        for c in run.commands.iter_mut().filter(|c| matches!(c.state.as_str(), "waiting" | "running")) {
+        for c in &mut run.commands {
             if c.group.take().is_some_and(|g| end_group(&g)) {
                 tracing::info!("CI run {}: ended the processes `{}` left running when Loft stopped", run.id, c.name);
             }
-            c.state = "skipped".into();
+            if matches!(c.state.as_str(), "waiting" | "running") {
+                c.state = "skipped".into();
+            }
         }
         let _ = save(state, &run);
         post_later(state, &run.id);
     }
 }
 
-/// Process group `g` of a command a Loft before this one ran, ended (SIGKILL) when it is still that command's: its
-/// first process still runs, leads it, and started when the command did. A group whose first process ended is left
+/// Process group `g` of a CI command (one a Loft before this one ran, too), ended (SIGKILL) when it is still that
+/// command's: its first process still runs, leads it, and started when the command did. A group whose first process ended is left
 /// alone, since its number may be another program's by now. Whether it was ended.
 #[cfg(unix)]
 fn end_group(g: &Group) -> bool {
@@ -1737,21 +1825,18 @@ fn started_at(_: i32) -> Option<String> {
 /// failed): a Delivery asks for it again.
 const STOPPING: &str = "Loft stopped its commands to stop or restart";
 
-/// Ends the processes of every CI command running in this Loft, as Loft stops or restarts: its CI runs are cancelled,
-/// and on Unix each command's process group is ended now, before Loft exits. On Windows each command's job ends with
-/// Loft's handle on it, as Loft exits.
+/// Ends the processes of every CI run running in this Loft, as Loft stops or restarts: its CI runs are cancelled,
+/// and on Unix each of their commands' process groups (the one running, and those that ended and left processes
+/// running) is ended now, before Loft exits. On Windows each command's job ends with Loft's handle on it, as Loft exits.
 pub fn end_commands(state: &AppState) {
-    let groups: Vec<(String, Group)> = state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
-    for (id, group) in groups {
+    let groups: Vec<(String, Vec<Group>)> = state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+    for (id, groups) in groups {
         // Cancelled first: a run whose Loft stays up after all records it so, not as a command that failed.
         cancel(state, &id, STOPPING);
-        #[cfg(unix)]
-        {
-            // SAFETY: no pointers; the group of a command this Loft started and hasn't seen end.
-            unsafe { libc::kill(-group.id, libc::SIGKILL) };
+        for g in groups {
+            // Only while its placeholder still leads it: a command may have ended it.
+            end_group(&g);
         }
-        #[cfg(windows)]
-        let _ = group;
     }
 }
 
@@ -2339,9 +2424,11 @@ pub(crate) mod tests {
     pub(crate) fn end_commands_with_the_test(st: &AppState) {
         let ci = st.ci.clone();
         crate::testdir::on_end(move || {
-            for (_, g) in ci.groups.lock().unwrap_or_else(|e| e.into_inner()).drain() {
-                // Only while it is still the command's: it may have ended on its own since.
-                end_group(&g);
+            for (_, groups) in ci.groups.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+                for g in groups {
+                    // Only while it is still the command's: it may have ended on its own since.
+                    end_group(&g);
+                }
             }
         });
     }
@@ -2900,15 +2987,15 @@ pub(crate) mod tests {
         beats(marks) == before
     }
 
-    /// A CI run of project `demo` (a repo of its own) whose command, the first time it runs, writes its process group's
-    /// number in `marks` (`group`) and starts a process of its own in the background that writes a beat there every
+    /// A CI run of project `demo` (a repo of its own) whose command, the first time it runs, writes its bash's PID in
+    /// `marks` (`pid`) and starts a process of its own in the background that writes a beat there every
     /// 50 ms, then waits ([`LOOP_SECS`] at most); any time after, it passes. Its id and commit, once the background
     /// process beat 3 times.
     pub(crate) async fn beating(st: &AppState, marks: &Path) -> (String, String) {
         let repo = Repo::new(st, "demo");
         let m = crate::sys::bash_path(marks);
         let run = format!(
-            "if [ -f '{m}/started' ]; then exit 0; fi\ntouch '{m}/started'\necho $$ > '{m}/group'\n({}) &\n{}",
+            "if [ -f '{m}/started' ]; then exit 0; fi\ntouch '{m}/started'\necho $$ > '{m}/pid'\n({}) &\n{}",
             looping("true", &format!("echo beat >> '{m}/beats'; sleep 0.05")),
             looping("true", "sleep 0.05")
         );
@@ -3051,8 +3138,8 @@ pub(crate) mod tests {
 
     /// A Loft of its own (a copy of this test binary, see [`a_loft_stopped_by_sigterm_or_sigint_ends_its_ci_commands_before_it_exits`])
     /// that runs a [`beating`] command, for a test. Dropped (the test ended, passed or failed), it is killed, and then
-    /// its command's process group, whose number the command wrote in `marks`: a Loft stopped by a signal runs no
-    /// guard of its own.
+    /// its command's process group, the one of the bash whose PID the command wrote in `marks`: a Loft stopped by a
+    /// signal runs no guard of its own.
     #[cfg(unix)]
     struct ChildLoft {
         child: std::process::Child,
@@ -3096,10 +3183,11 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            let Some(id) = std::fs::read_to_string(self.marks.join("group")).ok().and_then(|s| s.trim().parse::<i32>().ok()) else { return };
-            // SAFETY: no pointers; the group the command leads, while it still leads one.
-            if id > 1 && unsafe { libc::getpgid(id) } == id {
-                unsafe { libc::kill(-id, libc::SIGKILL) };
+            let Some(pid) = std::fs::read_to_string(self.marks.join("pid")).ok().and_then(|s| s.trim().parse::<i32>().ok()) else { return };
+            // SAFETY: no pointers; the group of the command's bash, while it runs, when it isn't this test's.
+            let group = unsafe { libc::getpgid(pid) };
+            if group > 1 && group != unsafe { libc::getpgid(0) } {
+                unsafe { libc::kill(-group, libc::SIGKILL) };
             }
         }
     }
@@ -3954,7 +4042,9 @@ pub(crate) mod tests {
         let (_tx, mut rx) = tokio::sync::watch::channel(None);
         // Writes ~40 MB, then ends: its log is cut while it runs, and keeps the end.
         let run = "head -c 41943040 /dev/zero | tr '\\0' 'x'\necho\necho done";
-        let (outcome, _, _) = run_command(&logs, &logs, 0, run, Duration::from_secs(60), &mut rx, |_| {}).await;
+        let mut left = Left::default();
+        let (outcome, _, _) = run_command(&logs, &logs, 0, run, Duration::from_secs(60), &mut rx, &mut left, |_| {}).await;
+        left.end("loud").await;
         assert_eq!(outcome, "passed");
         let len = std::fs::metadata(log_file(&logs, 0)).unwrap().len();
         assert!(len <= LOG_MAX, "{len}");
@@ -3962,5 +4052,151 @@ pub(crate) mod tests {
         assert!(tail.ends_with("done\n"), "{}", &tail[tail.len().saturating_sub(40)..]);
         let head = std::fs::read_to_string(log_file(&logs, 0)).unwrap();
         assert!(head.starts_with("[Loft CI cut the first "), "{}", &head[..80]);
+    }
+
+    // ---- What a CI run left running ends with it (#778) ----
+
+    /// A bash line that starts, in the background, a server of `marks` (a bash word): until its command's run ends, it
+    /// beats there every 50 ms ([`beats`]) and answers each `ping` file there with a `pong` one. On Unix it writes its
+    /// process group's number there first (`pgid`).
+    fn serving(m: &str) -> String {
+        let group = if cfg!(unix) { format!("ps -o pgid= -p $$ | tr -d ' ' > '{m}/pgid'\n") } else { String::new() };
+        format!("{group}({}) &", looping("true", &format!("if [ -f '{m}/ping' ]; then mv '{m}/ping' '{m}/pong'; fi; echo beat >> '{m}/beats'; sleep 0.05")))
+    }
+
+    /// A check that asks the server of `marks` ([`serving`]) for a pong, and fails when none comes in 20 s.
+    fn pinging(m: &str) -> String {
+        format!("touch '{m}/ping'\n{}\nrm '{m}/pong'", looping_for(20, &format!("[ ! -f '{m}/pong' ]"), "sleep 0.05"))
+    }
+
+    /// Checks nothing that a CI run's commands started in `marks` still runs: their beats stopped, and on Unix the
+    /// process group whose number a command wrote there (`pgid`) has no process left.
+    fn nothing_left(marks: &Path) {
+        assert!(beats(marks) > 0, "the background process beat");
+        assert!(beats_stopped(marks), "what the run's command left running ended with the run");
+        #[cfg(unix)]
+        {
+            let pgid: i32 = std::fs::read_to_string(marks.join("pgid")).unwrap().trim().parse().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // SAFETY: no pointers; signal 0 only checks the group has a process.
+            while unsafe { libc::kill(-pgid, 0) } == 0 {
+                assert!(Instant::now() < deadline, "a process of group {pgid} still runs");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_passed_ci_runs_command_left_running_ends_with_the_run() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-left-behind");
+        let m = crate::sys::bash_path(&marks);
+        let group = if cfg!(unix) { format!("ps -o pgid= -p $$ | tr -d ' ' > '{m}/pgid'\n") } else { String::new() };
+        let check = format!("{group}({}) & true", looping("true", &format!("echo beat >> '{m}/beats'; sleep 0.2")));
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &check, "1m")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        let run = finished(&st, &id).await;
+        assert_eq!(run["state"], "passed", "{run}");
+        assert_eq!(run["commands"][0]["group"], Value::Null, "no group recorded once the run ended");
+        nothing_left(&marks);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_a_prepare_command_starts_serves_the_runs_checks_and_ends_with_the_run_however_it_ends() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let lead = lead_of(&st, "Lena", "demo");
+        for end in ["passed", "failed", "environment", "cancelled", "tried"] {
+            let marks = crate::testdir::for_this_test(&format!("ci-serving-{end}"));
+            let m = crate::sys::bash_path(&marks);
+            let (serve, ping) = (serving(&m), pinging(&m));
+            let last = match end {
+                "failed" => format!("{ping}\nexit 1"),
+                "environment" => format!("{ping}\nnot-a-command-on-this-machine"),
+                "cancelled" => format!("{ping}\ntouch '{m}/pinged'\n{}", gated("never")),
+                _ => ping.clone(),
+            };
+            let r = recipe(&[("server", &serve)], &[("one", &ping, "1m"), ("two", &last, "1m")]);
+            let run = if end == "tried" {
+                let out = try_it(&st, &lead, &r).await.unwrap();
+                assert!(out.contains("- check `two`: passed in "), "{out}");
+                runs(&st).into_iter().find(|r| r.tried).unwrap()
+            } else {
+                let sha = repo.commit(&[(RECIPE_FILE, &r)], end);
+                let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+                if end == "cancelled" {
+                    until(&st, &id, "pinged twice", |_| marks.join("pinged").exists()).await;
+                    assert!(cancel(&st, &id, "its Delivery was paused"));
+                }
+                until(&st, &id, "ended", |r| !matches!(r.state.as_str(), "queued" | "running")).await
+            };
+            // The server answered both checks (both attempts, for the failed one), then ended with the run.
+            let states: Vec<&str> = run.commands.iter().map(|c| c.state.as_str()).collect();
+            let want = match end {
+                "failed" | "environment" => ["passed", "passed", "failed"],
+                "cancelled" => ["passed", "passed", "cancelled"],
+                _ => ["passed", "passed", "passed"],
+            };
+            assert_eq!(states, want, "{end}: {run:?}");
+            match end {
+                "failed" => assert!(run.first.is_some() && run.environment().is_none(), "{run:?}"),
+                "environment" => assert!(run.environment().is_some(), "{run:?}"),
+                _ => {}
+            }
+            assert!(run.commands.iter().all(|c| c.group.is_none()), "{end}: {run:?}");
+            nothing_left(&marks);
+        }
+    }
+
+    /// A command that ended its process group's first process (the placeholder Loft started to lead it): the group's
+    /// number may be another program's by the run's end, so Loft leaves it alone.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_group_whose_first_process_isnt_the_commands_any_more_is_never_ended_with_its_run() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-leader-gone");
+        let m = crate::sys::bash_path(&marks);
+        let check = format!("{}\nkill -9 \"$(cat '{m}/pgid')\"", serving(&m));
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &check, "1m")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        assert_eq!(finished(&st, &id).await["state"], "passed");
+        let pgid: i32 = std::fs::read_to_string(marks.join("pgid")).unwrap().trim().parse().unwrap();
+        let alive = !beats_stopped(&marks);
+        // SAFETY: no pointers; the group this test's command left.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        assert!(alive, "the group was left alone");
+        assert!(beats_stopped(&marks));
+    }
+
+    /// Loft stops in the middle of a CI run (a crash, a kill) while a server its prepare command started runs: as Loft
+    /// starts again, the server ends too. On Windows its job ends with Loft's handle on it.
+    #[test]
+    fn a_server_a_prepare_command_left_is_ended_as_loft_starts_again() {
+        let old = tokio::runtime::Runtime::new().unwrap();
+        let st = crate::tasks::tests::state();
+        let marks = crate::testdir::for_this_test("ci-left-server");
+        let m = crate::sys::bash_path(&marks);
+        let id = old.block_on(async {
+            let repo = Repo::new(&st, "demo");
+            let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[("server", &serving(&m))], &[("wait", &gated("never"), "10m")]))], "Recipe");
+            let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+            until(&st, &id, "ran its check", |r| r.commands[1].state == "running").await;
+            id
+        });
+        #[cfg(unix)]
+        assert!(get(&st, &id).unwrap().commands[0].group.is_some(), "the prepare command's group stays recorded while the run runs");
+        old.shutdown_timeout(Duration::from_secs(10));
+        #[cfg(unix)]
+        assert!(!beats_stopped(&marks), "with no Loft, the server still runs");
+
+        let new = tokio::runtime::Runtime::new().unwrap();
+        let st = AppState { ci: Default::default(), ..st };
+        end_commands_with_the_test(&st);
+        new.block_on(async { interrupted(&st) });
+        let r = get(&st, &id).unwrap();
+        assert_eq!(r.commands.iter().map(|c| (c.state.as_str(), c.group.is_none())).collect::<Vec<_>>(), [("passed", true), ("skipped", true)]);
+        nothing_left(&marks);
     }
 }

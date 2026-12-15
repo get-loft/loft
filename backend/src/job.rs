@@ -213,8 +213,9 @@ fn resume(process: &Handle) -> std::io::Result<()> {
 }
 
 /// A job of its own for a process tree that is no agent's (a Loft CI command, loft_ci.rs), held only by this value:
-/// [`Tree::terminate`] ends every process in it, and so does dropping it, until [`Tree::release`]: Windows ends a job's
-/// processes once its last handle closes, so they end with Loft, however it stops (a restart, an update, a crash).
+/// [`Tree::terminate`] ends every process in it, and so does dropping it: Windows ends a job's processes once its last
+/// handle closes, so they end with Loft, however it stops (a restart, an update, a crash). Loft CI holds it until the
+/// CI run ends, so what the command left running (a server a prepare command started) serves the commands after it.
 pub struct Tree(Handle);
 
 impl Tree {
@@ -248,14 +249,6 @@ impl Tree {
     pub fn terminate(&self) {
         // SAFETY: the job's open handle.
         unsafe { TerminateJobObject(self.0.0, STOPPED) };
-    }
-
-    /// Lets the job's processes outlive this value, once its command ended: what it left running (a server a prepare
-    /// command started) keeps running for the commands after it, as on Unix.
-    pub fn release(&self) {
-        if let Err(e) = limit(&self.0, 0) {
-            tracing::warn!("couldn't let a Loft CI command's processes outlive it: {e}");
-        }
     }
 }
 
