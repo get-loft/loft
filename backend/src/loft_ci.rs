@@ -2291,6 +2291,35 @@ pub(crate) mod tests {
         s
     }
 
+    /// How long a test's looping CI command runs at most: past it, the loop fails by itself (exit 124), even when nothing
+    /// ends it. Well past every test's deadline (90 s), so no test sees it.
+    pub(crate) const LOOP_SECS: u32 = 300;
+
+    /// The bash loop `while {cond}; do {body}; done` of a test's CI command, which fails once its command has run
+    /// [`LOOP_SECS`]: `$SECONDS` counts from the command's start, in a subshell it puts in the background too.
+    pub(crate) fn looping(cond: &str, body: &str) -> String {
+        format!("while {cond}; do [ $SECONDS -lt {LOOP_SECS} ] || exit 124; {body}; done")
+    }
+
+    /// A command that waits until the file `file` (a bash word) is in its folder, [`LOOP_SECS`] at most.
+    pub(crate) fn gated(file: &str) -> String {
+        looping(&format!("[ ! -f {file} ]"), "sleep 0.05")
+    }
+
+    /// Ends, once this test's thread ends (passed or failed, a panic in the middle too), every CI command `st`'s Loft
+    /// still runs, with every process it started: [`crate::tasks::tests::state`] calls it. On Unix each command's
+    /// process group; on Windows its job already ends as the test's runtime drops the CI run, which closes Loft's
+    /// handle on it.
+    pub(crate) fn end_commands_with_the_test(st: &AppState) {
+        let ci = st.ci.clone();
+        crate::testdir::on_end(move || {
+            for (_, g) in ci.groups.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+                // Only while it is still the command's: it may have ended on its own since.
+                end_group(&g);
+            }
+        });
+    }
+
     async fn post(st: &AppState, project: &str, sha: &str) -> Result<Value, ApiError> {
         let req = RunRequest { project: project.into(), sha: sha.into() };
         run_route(State(st.clone()), Json(req)).await.map(|Json(v)| v)
@@ -2709,7 +2738,7 @@ pub(crate) mod tests {
     async fn a_second_ci_run_waits_queued_while_the_first_runs_and_starts_once_it_ends() {
         let st = crate::tasks::tests::state();
         let repo = Repo::new(&st, "demo");
-        let r = recipe(&[], &[("test", "while [ ! -f \"gate-$(cat n.txt)\" ]; do sleep 0.05; done", "1m")]);
+        let r = recipe(&[], &[("test", &gated("\"gate-$(cat n.txt)\""), "1m")]);
         let one = repo.commit(&[(RECIPE_FILE, &r), ("n.txt", "1\n")], "One");
         let two = repo.commit(&[("n.txt", "2\n")], "Two");
 
@@ -2738,7 +2767,7 @@ pub(crate) mod tests {
         let marks = crate::testdir::for_this_test("ci-cancel");
         let m = crate::sys::bash_path(&marks);
         // The command starts a process of its own in the background that writes a beat every 50 ms, then waits.
-        let run = format!("(while true; do echo beat >> '{m}/'\"$(cat n.txt)\".beats; sleep 0.05; done) &\nwhile true; do sleep 0.05; done");
+        let run = format!("({}) &\n{}", looping("true", &format!("echo beat >> '{m}/'\"$(cat n.txt)\".beats; sleep 0.05")), looping("true", "sleep 0.05"));
         let r = recipe(&[], &[("test", &run, "10m"), ("after", &format!("touch '{m}/after'"), "1m")]);
         let one = repo.commit(&[(RECIPE_FILE, &r), ("n.txt", "1\n")], "One");
         let two = repo.commit(&[("n.txt", "2\n")], "Two");
@@ -2845,13 +2874,18 @@ pub(crate) mod tests {
         beats(marks) == before
     }
 
-    /// A CI run of project `demo` (a repo of its own) whose command, the first time it runs, starts a process of its
-    /// own in the background that writes a beat in `marks` every 50 ms, then waits; any time after, it passes. Its
-    /// id and commit, once the background process beat 3 times.
+    /// A CI run of project `demo` (a repo of its own) whose command, the first time it runs, writes its process group's
+    /// number in `marks` (`group`) and starts a process of its own in the background that writes a beat there every
+    /// 50 ms, then waits ([`LOOP_SECS`] at most); any time after, it passes. Its id and commit, once the background
+    /// process beat 3 times.
     pub(crate) async fn beating(st: &AppState, marks: &Path) -> (String, String) {
         let repo = Repo::new(st, "demo");
         let m = crate::sys::bash_path(marks);
-        let run = format!("if [ -f '{m}/started' ]; then exit 0; fi\ntouch '{m}/started'\n(while true; do echo beat >> '{m}/beats'; sleep 0.05; done) &\nwhile true; do sleep 0.05; done");
+        let run = format!(
+            "if [ -f '{m}/started' ]; then exit 0; fi\ntouch '{m}/started'\necho $$ > '{m}/group'\n({}) &\n{}",
+            looping("true", &format!("echo beat >> '{m}/beats'; sleep 0.05")),
+            looping("true", "sleep 0.05")
+        );
         let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &run, "10m")]))], "Recipe");
         let (run, _) = request(st, "demo", &sha, None).await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -2882,6 +2916,7 @@ pub(crate) mod tests {
         // Loft starts again, with nothing of the last one in memory: what the run left is ended before it is an error.
         let new = tokio::runtime::Runtime::new().unwrap();
         let st = AppState { ci: Default::default(), ..st };
+        end_commands_with_the_test(&st);
         new.block_on(async { interrupted(&st) });
         let r = get(&st, &id).unwrap();
         assert_eq!((r.state.as_str(), r.error.as_deref(), r.commands[0].state.as_str()), ("error", Some(INTERRUPTED), "skipped"));
@@ -2970,8 +3005,81 @@ pub(crate) mod tests {
         member.wait().unwrap();
     }
 
-    /// Runs a Loft (a copy of this test binary) that runs a [`beating`] command and waits for the signals that stop
-    /// Loft; sends it `signal` once the command beats, and checks Loft stopped as that signal stops it, its command's
+    /// A test whose CI command still runs when it fails (here a panic in the middle, as a failed assert) leaves none of
+    /// its processes running once it ended.
+    #[test]
+    fn a_test_that_fails_while_its_ci_command_runs_leaves_none_of_its_processes() {
+        let marks = crate::testdir::for_this_test("ci-failed-test");
+        let m = marks.clone();
+        let failed = std::thread::spawn(move || {
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let st = crate::tasks::tests::state();
+                beating(&st, &m).await;
+                panic!("an assert fails while the CI command runs");
+            })
+        })
+        .join();
+        assert!(failed.is_err());
+        assert!(beats_stopped(&marks), "no process of its CI command outlived the test");
+    }
+
+    /// A Loft of its own (a copy of this test binary, see [`a_loft_stopped_by_sigterm_or_sigint_ends_its_ci_commands_before_it_exits`])
+    /// that runs a [`beating`] command, for a test. Dropped (the test ended, passed or failed), it is killed, and then
+    /// its command's process group, whose number the command wrote in `marks`: a Loft stopped by a signal runs no
+    /// guard of its own.
+    #[cfg(unix)]
+    struct ChildLoft {
+        child: std::process::Child,
+        marks: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl ChildLoft {
+        /// Starts it, ending its CI commands on SIGTERM and SIGINT as Loft does when `ends_commands`; returns once its
+        /// command beats.
+        fn start(marks: &Path, ends_commands: bool) -> ChildLoft {
+            use std::os::unix::process::CommandExt;
+            let mut cmd = crate::sys::command(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "loft_ci::tests::a_loft_stopped_by_sigterm_or_sigint_ends_its_ci_commands_before_it_exits", "--test-threads=1"])
+                .env("LOFT_TEST_CI_STOP", marks)
+                .stdout(std::process::Stdio::null());
+            if !ends_commands {
+                cmd.env("LOFT_TEST_CI_STOP_BARE", "1");
+            }
+            // At their defaults, as from a terminal: a test run started as a background job (`cargo test &`) ignores
+            // SIGINT, which Loft then leaves ignored. Only async-signal-safe calls between fork and exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::signal(libc::SIGINT, libc::SIG_DFL);
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    Ok(())
+                });
+            }
+            let mut loft = ChildLoft { child: cmd.spawn().unwrap(), marks: marks.to_path_buf() };
+            let deadline = Instant::now() + Duration::from_secs(90);
+            while !marks.join("ready").exists() {
+                assert!(Instant::now() < deadline && loft.child.try_wait().unwrap().is_none(), "the Loft never ran its command");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            loft
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ChildLoft {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let Some(id) = std::fs::read_to_string(self.marks.join("group")).ok().and_then(|s| s.trim().parse::<i32>().ok()) else { return };
+            // SAFETY: no pointers; the group the command leads, while it still leads one.
+            if id > 1 && unsafe { libc::getpgid(id) } == id {
+                unsafe { libc::kill(-id, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// Runs a Loft of its own ([`ChildLoft`]) that runs a [`beating`] command and waits for the signals that stop Loft;
+    /// sends it `signal` once the command beats, and checks Loft stopped as that signal stops it, its command's
     /// processes ended.
     #[cfg(unix)]
     #[test]
@@ -2982,39 +3090,39 @@ pub(crate) mod tests {
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 let st = crate::tasks::tests::state();
                 beating(&st, &marks).await;
-                tokio::spawn(stop_on_signals(st.clone()));
+                if std::env::var_os("LOFT_TEST_CI_STOP_BARE").is_none() {
+                    tokio::spawn(stop_on_signals(st.clone()));
+                }
                 std::fs::write(marks.join("ready"), "").unwrap();
                 tokio::time::sleep(Duration::from_secs(60)).await;
             });
             std::process::exit(1);
         }
         for signal in [libc::SIGTERM, libc::SIGINT] {
-            use std::os::unix::process::CommandExt;
             let marks = crate::testdir::for_this_test(&format!("ci-stop-{signal}"));
-            let mut cmd = crate::sys::command(std::env::current_exe().unwrap());
-            cmd.args(["--exact", "loft_ci::tests::a_loft_stopped_by_sigterm_or_sigint_ends_its_ci_commands_before_it_exits", "--test-threads=1"])
-                .env("LOFT_TEST_CI_STOP", &marks)
-                .stdout(std::process::Stdio::null());
-            // At their defaults, as from a terminal: a test run started as a background job (`cargo test &`) ignores
-            // SIGINT, which Loft then leaves ignored. Only async-signal-safe calls between fork and exec.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::signal(libc::SIGINT, libc::SIG_DFL);
-                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
-                    Ok(())
-                });
-            }
-            let mut child = cmd.spawn().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(90);
-            while !marks.join("ready").exists() {
-                assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none(), "the Loft never ran its command");
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            let mut loft = ChildLoft::start(&marks, true);
             // SAFETY: no pointers; the child this test started.
-            unsafe { libc::kill(child.id() as i32, signal) };
-            assert_eq!(child.wait().unwrap().signal(), Some(signal), "Loft stops as the signal stops it");
+            unsafe { libc::kill(loft.child.id() as i32, signal) };
+            assert_eq!(loft.child.wait().unwrap().signal(), Some(signal), "Loft stops as the signal stops it");
             assert!(beats_stopped(&marks), "signal {signal}: no process of its CI command outlived Loft");
         }
+    }
+
+    /// A test whose Loft of its own leaves its CI command running (here one that doesn't end its commands as it stops)
+    /// leaves none of its processes running once it ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_test_whose_child_loft_leaves_its_ci_command_running_leaves_none_of_its_processes() {
+        use std::os::unix::process::ExitStatusExt;
+        let marks = crate::testdir::for_this_test("ci-stop-bare");
+        let mut loft = ChildLoft::start(&marks, false);
+        // SAFETY: no pointers; the child this test started.
+        unsafe { libc::kill(loft.child.id() as i32, libc::SIGTERM) };
+        assert_eq!(loft.child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        assert!(!beats_stopped(&marks), "with that Loft gone, what its command started still runs");
+        // The test ends.
+        drop(loft);
+        assert!(beats_stopped(&marks), "no process of its CI command outlived the test");
     }
 
     #[test]
@@ -3183,7 +3291,7 @@ pub(crate) mod tests {
         let st = crate::tasks::tests::state();
         Repo::new(&st, "demo");
         let lead = lead_of(&st, "Lena", "demo");
-        let gated = recipe(&[], &[("wait", "while [ ! -f gate ]; do sleep 0.05; done", "1m")]);
+        let gated = recipe(&[], &[("wait", &gated("gate"), "1m")]);
         let (st2, lead2, args) = (st.clone(), lead.clone(), json!({ "recipe": gated }));
         let (out, _) = asking(&st, Some("allow_once"), async move { try_tool(&st2, &lead2, &args, Duration::from_millis(200)).await }).await;
         let out = out.unwrap();
@@ -3392,8 +3500,7 @@ pub(crate) mod tests {
         let fake = crate::github::tests::own_fake(&st);
         let slug = "octo/lci-status";
         let repo = Repo::new(&st, "demo");
-        let gate = "while [ ! -f gate ]; do sleep 0.05; done";
-        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", gate, "1m"), ("lint", "true", "1m"), ("test", "! test -f broken", "1m"), ("types", "! test -f broken", "1m")]))], "Recipe");
+        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", &gated("gate"), "1m"), ("lint", "true", "1m"), ("test", "! test -f broken", "1m"), ("types", "! test -f broken", "1m")]))], "Recipe");
         let green = repo.commit(&[("a.txt", "a\n")], "Work");
         fake.route("POST", &format!("/repos/{slug}/statuses/{green}"), 201, json!({}));
 
@@ -3524,7 +3631,7 @@ pub(crate) mod tests {
         let fake = crate::github::tests::own_fake(&st);
         let slug = "octo/lci-end-refused";
         let repo = Repo::new(&st, "demo");
-        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", "while [ ! -f gate ]; do sleep 0.05; done", "1m")]))], "Recipe");
+        repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", &gated("gate"), "1m")]))], "Recipe");
         let sha = repo.commit(&[("a.txt", "a\n")], "Work");
         let path = format!("/repos/{slug}/statuses/{sha}");
         fake.route("POST", &path, 201, json!({}));
@@ -3635,7 +3742,7 @@ pub(crate) mod tests {
         // The first call fails, the second (its run from scratch) waits until it is stopped, the third fails, the fourth
         // passes.
         let c = crate::sys::bash_path(&calls);
-        let test = format!("n=$(cat '{c}' 2>/dev/null || echo 0)\necho $((n+1)) > '{c}'\ncase $n in\n  0|2) exit 1 ;;\n  1) while [ ! -f gate ]; do sleep 0.05; done ;;\nesac");
+        let test = format!("n=$(cat '{c}' 2>/dev/null || echo 0)\necho $((n+1)) > '{c}'\ncase $n in\n  0|2) exit 1 ;;\n  1) {} ;;\nesac", gated("gate"));
         let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &test, "1m")]))], "Flaky");
         let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
         let deadline = Instant::now() + Duration::from_secs(90);
@@ -3708,7 +3815,7 @@ pub(crate) mod tests {
         Repo::new(&st, "demo");
         let lead = lead_of(&st, "Lena", "demo");
         // A recipe whose command never ends (a watch mode), with a long timeout: tried, it holds the CI turn 30m at most.
-        let endless = recipe(&[], &[("watch", "while true; do sleep 0.05; done", "2h")]);
+        let endless = recipe(&[], &[("watch", &looping("true", "sleep 0.05"), "2h")]);
         let (st2, lead2, args) = (st.clone(), lead.clone(), json!({ "recipe": endless }));
         let (out, _) = asking(&st, Some("allow_once"), async move { try_tool(&st2, &lead2, &args, Duration::from_millis(200)).await }).await;
         assert!(out.unwrap().contains("is still "), "not done yet");
@@ -3731,7 +3838,7 @@ pub(crate) mod tests {
     async fn the_user_cancels_a_ci_run_that_is_queued_or_running_and_only_then() {
         let st = crate::tasks::tests::state();
         let repo = Repo::new(&st, "demo");
-        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", "while [ ! -f gate ]; do sleep 0.05; done", "1m")]))], "Recipe");
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("wait", &gated("gate"), "1m")]))], "Recipe");
         let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
         let cancel_it = |id: &str| cancel_route(State(st.clone()), UrlPath(id.to_string()));
         assert_eq!(cancel_it(&id).await.unwrap().0, json!({ "ok": true }));
