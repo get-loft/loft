@@ -4106,6 +4106,18 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_writes_its_output_and_errors_logs_both_and_ends_with_its_own_exit_code() {
+        // On Windows Git Bash can't write to a handle opened only to append (#785): it failed with 1 and an empty log.
+        let logs = crate::testdir::for_this_test("ci-writes");
+        let (_tx, mut rx) = tokio::sync::watch::channel(None);
+        let mut left = Left::default();
+        let (outcome, code, _) = run_command(&logs, &logs, 0, "echo linted\necho 'not ok' >&2\nexit 7", Duration::from_secs(60), &mut rx, &mut left, |_| {}).await;
+        left.end("writes").await;
+        assert_eq!((outcome, code), ("failed", Some(7)));
+        assert_eq!(std::fs::read_to_string(log_file(&logs, 0)).unwrap(), "linted\nnot ok\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_command_that_writes_without_end_keeps_a_capped_log() {
         let logs = crate::testdir::for_this_test("ci-loud");
         let (_tx, mut rx) = tokio::sync::watch::channel(None);
