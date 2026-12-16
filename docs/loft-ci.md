@@ -249,6 +249,10 @@ repo's CI on GitHub, ticket by ticket:
 - The repo's CI on GitHub is followed once, on the ready PR, as with the CI mode `at the end`, whatever the project's
   CI mode. A project that turns on **GitHub CI with Loft CI** (`github_ci_with_loft_ci`, Project settings › Delivery)
   has each ticket wait for its CI on GitHub too.
+- So a grill on a private repo with a recipe on its base branch (told as the Delivery tells it) doesn't ask the CI
+  mode: when it matters, it says in a line that the tickets close on Loft CI and GitHub's CI runs on the ready spec PR,
+  and still suggests having the heavy jobs skip the draft. Without a recipe, or when Loft can't tell, it asks the CI
+  mode, and says that once the user approves the first recipe the Delivery's Lead proposes, the CI mode stops counting.
 - A CI run Loft CI can't run (a recipe that isn't valid, a commit it can't fetch, a run that ended in an error) or
   that failed for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't the code's
   failure: no Change round opens and the Dev isn't woken. The Delivery stalls for the user, with **Loft CI can't run**
