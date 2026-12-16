@@ -15708,6 +15708,53 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_delivery_started_per_ticket_keeps_waiting_for_each_tickets_ci_when_the_ci_mode_goes_at_the_end() {
+        use crate::db::CiMode;
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("keep-per", "octo/keep-per");
+        let (dev, qa, repo) = started_with(&st, &fake, name, false, |_| {}).await;
+        assert_eq!(delivery(&st, slug).ci_mode, Some(CiMode { loft_ci: false, github_too: false, at_the_end: false }));
+
+        // The user picks At the end meanwhile: this Delivery still waits for each ticket's CI on GitHub.
+        ci_write(&st, name, "ci_mode", "at_the_end").await.unwrap();
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_ne!(standing(&st, slug, 41).0, "closed", "still waits for its CI on GitHub, in progress");
+        assert!(!woken(&st, &dev).iter().any(|w| w.contains("build ticket #42")), "#42 not handed out yet");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delivery_that_couldnt_tell_whether_it_has_a_recipe_as_it_started_records_no_ci_mode_and_reads_its_projects_settings_now() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("keep-unsure", "octo/keep-unsure");
+        // A recipe on `main`, but Loft just started and can't reach the repo as the Delivery starts.
+        let origin = std::cell::RefCell::new(String::new());
+        let (dev, qa, repo) = started_with(&st, &fake, name, true, |st| {
+            let folder = st.settings.boot().projects_dir.join(name);
+            *origin.borrow_mut() = crate::loft_ci::tests::sh(&folder, &["remote", "get-url", "origin"]);
+            crate::loft_ci::tests::sh(&folder, &["remote", "set-url", "origin", "/nowhere/keep-unsure.git"]);
+            crate::loft_ci::tests::forget_on(st);
+        })
+        .await;
+        assert_eq!(delivery(&st, slug).ci_mode, None, "nothing recorded rather than a guess without Loft CI");
+
+        // Reachable again, it goes by its project now: the recipe turns Loft CI on for its tickets.
+        let folder = st.settings.boot().projects_dir.join(name);
+        crate::loft_ci::tests::sh(&folder, &["remote", "set-url", "origin", origin.borrow().trim()]);
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let t = delivery(&st, slug).ticket(41).unwrap().clone();
+        assert!(!t.loft_ci.is_empty(), "a CI run: {t:?}");
+        tool(&st, &qa, "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(ci_run_ended(&st, slug, 41).await.state, "passed");
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+        assert_eq!(delivery(&st, slug).ci_mode, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_delivery_started_before_its_ci_mode_was_recorded_reads_its_projects_settings_now() {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("keep-old", "octo/keep-old");
