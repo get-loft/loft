@@ -18,7 +18,8 @@ import { byContributor, initial, monthOnly, projectDeliveries, projectSettingsHr
 import { percentText, usagePercent, usageTone } from "../lib/includedUsage";
 import { ThumbScroll } from "../components/ScrollThumb";
 import { OPEN } from "../lib/openLabels";
-import { githubLine, offText, type CiRecipe } from "../lib/loftCi";
+import { type CiRecipe } from "../lib/loftCi";
+import { modeLine, PANEL_CHIP, panelOff, panelState, panelWaiting } from "../lib/ciMode";
 import { AskLead } from "../components/AskLead";
 
 /** A read a panel waits on: null while loading, then its value or why it failed. */
@@ -406,19 +407,25 @@ function InvalidRecipe({ why }: { why: string }) {
   );
 }
 
-/** Whether the project has Loft CI: on, the CI recipe on its base branch, its commands under PREPARE and CHECK with
- *  their timeouts (what's wrong with it, in their place, when it isn't valid), and how its Deliveries wait for GitHub's
- *  CI, with Change to Project settings › Delivery; off, why, and the button that asks the Lead for a recipe. */
+/** The project's Loft CI, in one of three states. On: the CI recipe on its base branch, its commands under PREPARE and
+ *  CHECK with their timeouts (what's wrong with it, in their place, when it isn't valid). Waiting for a recipe: what that
+ *  means, and the button that asks the Lead for one. Off: that Loft runs no recipe, turned on in the CI mode. Each ends
+ *  on the project's CI mode and what it does, with Change to Project settings › Delivery. */
 function LoftCiPanel({ index, project, read }: { index: number; project: string; read: ReturnType<typeof useRead<CiRecipe>> }) {
   const c = read.value;
-  const chip = c && (
-    <span className="chip" data-loft-ci={c.on ? "on" : "off"}>
-      <span className={cx("size-[7px] rounded-full", c.on ? "bg-good" : "bg-fg-3")} aria-hidden />
-      {c.on ? "on" : "off"}
+  const state = c && panelState(c);
+  const chip = state && (
+    <span className="chip" data-loft-ci={state}>
+      {state === "waiting" ? (
+        <span className="size-2 rounded-full border-[1.5px] border-warn" aria-hidden />
+      ) : (
+        <span className={cx("size-[7px] rounded-full", state === "on" ? "bg-good" : "bg-fg-3")} aria-hidden />
+      )}
+      {PANEL_CHIP[state]}
     </span>
   );
   let body: React.ReactNode = null;
-  if (c?.on) {
+  if (c && state === "on") {
     const groups = [{ phase: "Prepare", steps: c.prepare ?? [] }, { phase: "Check", steps: c.check ?? [] }].filter((g) => g.steps.length);
     body = (
       <>
@@ -439,29 +446,36 @@ function LoftCiPanel({ index, project, read }: { index: number; project: string;
             </div>
           ))
         )}
-        <div className="-mx-5 mt-3 border-t border-line px-5 pt-3 text-[12.5px] text-fg-2">
-          {githubLine(c.github_ci_with_loft_ci)}{" "}
-          <Link to={projectSettingsHref(project, "delivery")} className="text-accent hover:underline">Change</Link>
-        </div>
+      </>
+    );
+  } else if (c && state === "waiting") {
+    const ask = c.ask_lead;
+    const [what, who] = panelWaiting(project, ask?.agent_name);
+    body = (
+      <>
+        <p className="text-[12.5px] text-fg-2">{what}</p>
+        <p className="mt-1.5 text-[12.5px] text-fg-3">{who}</p>
+        {ask && <AskLead ask={ask} className="mt-3" label={<>Ask {ask.agent_name} now</>} data="ask-lead-recipe" />}
       </>
     );
   } else if (c) {
-    const ask = c.ask_lead;
-    const [off, how] = offText(project, c.file, ask?.agent_name);
-    body = (
-      <>
-        <p className="text-[12.5px] text-fg-2">{off}</p>
-        <p className="mt-1.5 text-[12.5px] text-fg-3">{how}</p>
-        {ask && <AskLead ask={ask} className="mt-3" label={<>Ask {ask.agent_name} for a recipe</>} data="ask-lead-recipe" />}
-      </>
-    );
+    body = panelOff(project, c.has_recipe).map((t, n) => (
+      <p key={n} className={cx("text-[12.5px]", n ? "mt-1.5 text-fg-3" : "text-fg-2")}>{t}</p>
+    ));
   }
+  const line = c && modeLine(c.mode);
   return (
     <Panel index={index} eyebrow="Loft CI" aside={chip} className="pb-5">
       {read.failed || !c ? (
         <Body busy="Loading Loft CI" loading={!c && !read.failed} failed={read.failed && `Couldn't read the CI recipe: ${read.failed}`} onRetry={read.retry} empty={false}>{null}</Body>
       ) : (
-        <div className="px-5">{body}</div>
+        <div className="px-5">
+          {body}
+          <div className="-mx-5 mt-3 border-t border-line px-5 pt-3 text-[12.5px] text-fg-2" data-ci-mode-line>
+            <span className="text-fg">{line!.mode}</span> {line!.does}{" "}
+            <Link to={projectSettingsHref(project, "delivery")} className="text-accent hover:underline">Change</Link>
+          </div>
+        </div>
       )}
     </Panel>
   );

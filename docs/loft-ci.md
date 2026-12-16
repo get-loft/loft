@@ -17,7 +17,9 @@ The settings page shows it with the rest as one **CI mode** of four, derived fro
 and `ci_mode`: `loft_ci` (Loft CI on, GitHub CI with Loft CI off), `loft_ci_and_github` (both on), `per_ticket` and
 `at_the_end` (Loft CI off, the `ci_mode`). `GET /api/project-settings` gives it in `ci`, with `has_recipe`,
 `waiting_for_recipe` (on without a recipe) and `ask_lead`; `PUT /api/project-settings` with `ci_mode` and one of the
-four saves the settings it's made of (`per_ticket` and `at_the_end` turn Loft CI off).
+four saves the settings it's made of (`per_ticket` and `at_the_end` turn Loft CI off). The page shows the four as one row
+of radios (#803), each with what it does and its cost; a chosen Loft CI mode without a recipe shows it waits for one,
+with **Ask <Lead> now**.
 
 A Delivery keeps the CI mode it started with (#801): its Start records `ci_mode` on the Delivery (`loft_ci` as saved,
 else whether the base branch has a recipe; `github_too`; `at_the_end`), and its submits, the mark, the Dev's brief and
@@ -27,8 +29,8 @@ project's settings as they are now.
 
 ## Turning it on: the Lead's PRs
 
-Nobody writes the first recipe by hand. The user asks the project's Lead for Loft CI (in chat, or with **Ask <Lead> for
-a recipe** where the project shows Loft CI is off: `ask_lead` in `GET /api/loft-ci/recipe`), and the Lead, following
+Nobody writes the first recipe by hand. The user asks the project's Lead for Loft CI (in chat, or with **Ask <Lead> now**
+where the project shows Loft CI waits for its recipe: `ask_lead` in `GET /api/loft-ci/recipe`), and the Lead, following
 the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
 
 1. Reads the repo's workflows and the scripts their jobs call, and writes `loft-ci.toml` from the commands that check
@@ -252,8 +254,9 @@ when it is on GitHub.
   (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
 - `POST /api/loft-ci/runs/<id>/cancel` cancels a run that is queued or running (a 409 for one that isn't). A ticket's
   run is asked for again when its Delivery follows it.
-- `GET /api/loft-ci/recipe?project=<project>` says whether the project has Loft CI (`on`), with the base branch and
-  the recipe's commands, or `why` not.
+- `GET /api/loft-ci/recipe?project=<project>` says whether the base branch has a recipe (`has_recipe`), with the base
+  branch and the recipe's commands, or `why` not; whether Loft CI is on (`loft_ci`) and the CI mode (`mode`), for the
+  Project page's Loft CI panel; and, on without a recipe, the Lead to ask for one (`ask_lead`).
 
 ## In a Delivery
 

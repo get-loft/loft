@@ -1976,19 +1976,25 @@ pub struct ProjectQuery {
     project: String,
 }
 
-/// `GET /api/loft-ci/recipe?project=`: whether the project has Loft CI, for its Project page: the recipe on its base
-/// branch, or `invalid` saying what's wrong with one that isn't valid (on `branch` too), and whether its Deliveries
-/// also wait for GitHub's CI on every ticket (`github_ci_with_loft_ci`). Without one, `ask_lead` is the project's Lead
-/// and what to send it to ask for a recipe (null without a Lead). A repo on GitHub is read through GitHub, so the page
-/// makes no checkout.
+/// `GET /api/loft-ci/recipe?project=`: the project's Loft CI, for its Project page: whether it has a CI recipe on its
+/// base branch (`has_recipe`) and that recipe, or `invalid` saying what's wrong with one that isn't valid (on `branch`
+/// too); whether Loft CI is on (`loft_ci`, as [`crate::project_settings::LOFT_CI`] says) and the CI mode its next
+/// Delivery starts with (`mode`, one of [`crate::project_settings::CI_MODES`]). On without a recipe, `ask_lead` is the
+/// project's Lead and what to send it to ask for one (null without a Lead). A repo on GitHub is read through GitHub,
+/// so the page makes no checkout.
 pub async fn recipe_route(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
-    let github_too = crate::project_settings::github_ci_with_loft_ci(&state, &q.project);
-    match shown_recipe(&state, &q.project).await {
-        Ok((branch, r)) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "branch": branch, "prepare": r.prepare, "check": r.check, "github_ci_with_loft_ci": github_too }))),
-        Err(Refusal::InvalidOn(branch, why)) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "branch": branch, "invalid": why, "github_ci_with_loft_ci": github_too }))),
-        Err(Refusal::NoRecipe(why)) => Ok(Json(json!({ "on": false, "file": RECIPE_FILE, "why": why, "ask_lead": ask_for_recipe(&state, &q.project) }))),
-        Err(e) => Err(e.into()),
+    let (mut v, has) = match shown_recipe(&state, &q.project).await {
+        Ok((branch, r)) => (json!({ "file": RECIPE_FILE, "branch": branch, "prepare": r.prepare, "check": r.check }), true),
+        Err(Refusal::InvalidOn(branch, why)) => (json!({ "file": RECIPE_FILE, "branch": branch, "invalid": why }), true),
+        Err(Refusal::NoRecipe(why)) => (json!({ "file": RECIPE_FILE, "why": why }), false),
+        Err(e) => return Err(e.into()),
+    };
+    let on = crate::project_settings::loft_ci_saved(&state, &q.project).unwrap_or(has);
+    (v["has_recipe"], v["loft_ci"], v["mode"]) = (json!(has), json!(on), json!(crate::project_settings::ci_mode_of(&state, &q.project, on)));
+    if on && !has {
+        v["ask_lead"] = json!(ask_for_recipe(&state, &q.project));
     }
+    Ok(Json(v))
 }
 
 // ---- the "Loft CI" status on GitHub ------------------------------------------
@@ -2519,7 +2525,7 @@ pub(crate) mod tests {
         repo.commit(&[(RECIPE_FILE, &recipe(&[("install", "true")], &[("on-develop", "true", "2m")]))], "Recipe on develop");
 
         let v = recipe_of(&st, "demo").await.unwrap();
-        assert_eq!((v["on"].as_bool(), v["branch"].as_str(), v["file"].as_str()), (Some(true), Some("main"), Some(RECIPE_FILE)));
+        assert_eq!((v["has_recipe"].as_bool(), v["branch"].as_str(), v["file"].as_str()), (Some(true), Some("main"), Some(RECIPE_FILE)));
         assert_eq!(v["check"][0]["name"], "on-main");
         assert_eq!(v["prepare"], json!([]));
 
@@ -2531,7 +2537,7 @@ pub(crate) mod tests {
         // The Project page says what's wrong with it, in place of its commands: Loft CI is still on.
         let v = recipe_of(&st, "demo").await.unwrap();
         let why = v["invalid"].as_str().unwrap();
-        assert_eq!((v["on"].as_bool(), v["branch"].as_str(), v["check"].is_null()), (Some(true), Some("develop"), true));
+        assert_eq!((v["has_recipe"].as_bool(), v["branch"].as_str(), v["check"].is_null()), (Some(true), Some("develop"), true));
         assert!(why.starts_with("loft-ci.toml on `develop` isn't a valid CI recipe: ") && why.contains("missing field `timeout`"), "{why}");
         let err = post(&st, "demo", &sh(&repo.work, &["rev-parse", "HEAD"])).await.unwrap_err();
         assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY, "a CI run needs a valid recipe");
@@ -2550,27 +2556,37 @@ pub(crate) mod tests {
         let at = format!("/repos/{slug}/contents/{RECIPE_FILE}?ref=trunk");
         fake.route("GET", &at, 200, file(&recipe(&[("install", "pnpm i")], &[("test", "pnpm test", "20m")])));
 
-        // On: the recipe on the repo's default branch, its commands with their timeouts, and GitHub's CI once.
+        // On: the recipe on the repo's default branch, its commands with their timeouts, and the CI mode Loft CI.
         let v = recipe_of(&st, "page").await.unwrap();
-        assert_eq!((v["on"].as_bool(), v["branch"].as_str(), v["file"].as_str()), (Some(true), Some("trunk"), Some(RECIPE_FILE)));
+        assert_eq!((v["has_recipe"].as_bool(), v["branch"].as_str(), v["file"].as_str()), (Some(true), Some("trunk"), Some(RECIPE_FILE)));
         assert_eq!((&v["prepare"][0]["name"], &v["check"][0]["run"], &v["check"][0]["timeout"]), (&json!("install"), &json!("pnpm test"), &json!("20m")));
-        assert_eq!(v["github_ci_with_loft_ci"], false);
+        assert_eq!((&v["loft_ci"], &v["mode"]), (&json!(true), &json!("loft_ci")));
         assert!(!checkout_dir(&st, "page").exists(), "looking at the page made no checkout");
 
         // The project waits for GitHub's CI on every ticket too.
         crate::project_settings::set(&st, "page", crate::project_settings::GITHUB_CI_WITH_LOFT_CI, &json!("on"), None).unwrap();
-        assert_eq!(recipe_of(&st, "page").await.unwrap()["github_ci_with_loft_ci"], true);
+        assert_eq!(recipe_of(&st, "page").await.unwrap()["mode"], "loft_ci_and_github");
+        // Turned off, the recipe stays in the repo: the page shows the CI mode the project has now (#803).
+        crate::project_settings::set(&st, "page", crate::project_settings::LOFT_CI, &json!("off"), None).unwrap();
+        crate::project_settings::set(&st, "page", crate::project_settings::CI_MODE, &json!("at_the_end"), None).unwrap();
+        let v = recipe_of(&st, "page").await.unwrap();
+        assert_eq!((&v["has_recipe"], &v["loft_ci"], &v["mode"], &v["ask_lead"]), (&json!(true), &json!(false), &json!("at_the_end"), &Value::Null));
+        crate::project_settings::set(&st, "page", crate::project_settings::LOFT_CI, &json!("on"), None).unwrap();
 
         // Not valid: what's wrong with it, in place of its commands.
         fake.route("GET", &at, 200, file("[[check]]\nname = \"test\"\n"));
         let v = recipe_of(&st, "page").await.unwrap();
-        assert_eq!((&v["on"], &v["branch"]), (&json!(true), &json!("trunk")));
+        assert_eq!((&v["has_recipe"], &v["branch"]), (&json!(true), &json!("trunk")));
         assert!(v["invalid"].as_str().unwrap().starts_with("loft-ci.toml on `trunk` isn't a valid CI recipe: "), "{v}");
 
-        // None on the base branch: off, with why.
+        // None on the base branch, with Loft CI turned on: it waits for its recipe, which the Lead can be asked for.
         fake.route("GET", &at, 404, json!({ "message": "Not Found" }));
         let v = recipe_of(&st, "page").await.unwrap();
-        assert_eq!((&v["on"], &v["why"]), (&json!(false), &json!("page has no Loft CI: there's no loft-ci.toml on `trunk`.")));
+        assert_eq!((&v["has_recipe"], &v["why"]), (&json!(false), &json!("page has no Loft CI: there's no loft-ci.toml on `trunk`.")));
+        assert_eq!((&v["loft_ci"], &v["mode"], &v["ask_lead"]), (&json!(true), &json!("loft_ci_and_github"), &Value::Null), "no Lead to ask");
+        let lead = lead_of(&st, "Page Lead", "page");
+        let v = recipe_of(&st, "page").await.unwrap();
+        assert_eq!((&v["ask_lead"]["agent_id"], &v["ask_lead"]["agent_name"]), (&json!(lead.id), &json!("Page Lead")));
         // A base branch of its own is read instead of the default one.
         crate::project_settings::set(&st, "page", "base_branch", &json!("develop"), None).unwrap();
         fake.route("GET", &format!("/repos/{slug}/contents/{RECIPE_FILE}?ref=develop"), 200, file(&recipe(&[], &[("lint", "true", "1m")])));
@@ -2587,8 +2603,10 @@ pub(crate) mod tests {
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("t", "true", "1m")]))], "Recipe on a spec branch");
 
+        // Never changed, Loft CI is off without a recipe, so the CI mode is GitHub's and no Lead is asked for one.
+        lead_of(&st, "Plain Lead", "plain");
         let v = recipe_of(&st, "plain").await.unwrap();
-        assert_eq!(v["on"], false);
+        assert_eq!((&v["has_recipe"], &v["loft_ci"], &v["mode"], &v["ask_lead"]), (&json!(false), &json!(false), &json!("per_ticket"), &Value::Null));
         assert_eq!(v["why"], "plain has no Loft CI: there's no loft-ci.toml on `main`.");
         let err = post(&st, "plain", &sha).await.unwrap_err();
         assert_eq!((err.0, err.1.as_str()), (StatusCode::NOT_FOUND, "plain has no Loft CI: there's no loft-ci.toml on `main`."));
@@ -2731,7 +2749,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
         sh(dir.parent().unwrap(), &["init", "-q", dir.to_str().unwrap()]);
         sh(&dir, &["remote", "add", "origin", &origin]);
-        assert_eq!(recipe_of(&st, "plain").await.unwrap()["on"], false);
+        assert_eq!(recipe_of(&st, "plain").await.unwrap()["has_recipe"], false);
         assert!(!dir.exists(), "no checkout was kept");
     }
 
@@ -3428,7 +3446,7 @@ pub(crate) mod tests {
         checkout_gone(&st, "demo").await;
 
         // Nothing changed: the project has no Loft CI, a commit gets no CI run, and the repo has only what it had.
-        assert_eq!(recipe_of(&st, "demo").await.unwrap()["on"], false);
+        assert_eq!(recipe_of(&st, "demo").await.unwrap()["has_recipe"], false);
         assert_eq!(post(&st, "demo", &base).await.unwrap_err().0, StatusCode::NOT_FOUND);
         assert_eq!(sh(&repo.work, &["ls-remote", "--heads", "origin"]), format!("{base}\trefs/heads/main"));
         assert!(sh(&st.settings.boot().projects_dir.join("demo"), &["status", "--porcelain"]).is_empty(), "the project folder is untouched");
@@ -3444,7 +3462,7 @@ pub(crate) mod tests {
         // Once the user merges the PR that adds it, Loft CI is on, with that recipe.
         let merged = repo.commit(&[(RECIPE_FILE, &proposed)], "Merge pull request #7: Loft CI recipe");
         let v = recipe_of(&st, "demo").await.unwrap();
-        assert_eq!((v["on"].as_bool(), v["check"][0]["name"].as_str()), (Some(true), Some("test")));
+        assert_eq!((v["has_recipe"].as_bool(), v["check"][0]["name"].as_str()), (Some(true), Some("test")));
         let v = post(&st, "demo", &merged).await.unwrap();
         let run = finished(&st, v["run"]["id"].as_str().unwrap()).await;
         assert_eq!((run["state"].as_str(), run["tried"].as_bool()), (Some("passed"), Some(false)));
@@ -3514,11 +3532,12 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_project_without_loft_ci_says_which_lead_to_ask_for_a_recipe_and_what_to_send() {
+    async fn a_project_waiting_for_its_recipe_says_which_lead_to_ask_for_one_and_what_to_send() {
         let st = crate::tasks::tests::state();
         let repo = Repo::new(&st, "plain");
-        assert_eq!(recipe_of(&st, "plain").await.unwrap()["ask_lead"], Value::Null, "no Lead to ask");
         let lead = lead_of(&st, "Lena", "plain");
+        assert_eq!(recipe_of(&st, "plain").await.unwrap().get("ask_lead"), None, "Loft CI is off: no one is asked");
+        crate::project_settings::set(&st, "plain", crate::project_settings::LOFT_CI, &json!("on"), None).unwrap();
         assert_eq!(
             recipe_of(&st, "plain").await.unwrap()["ask_lead"],
             json!({

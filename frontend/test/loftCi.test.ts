@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciMark, commandMark, githubLine, isErrorLine, logTail, offText, openedCommand, runHead, runNote, type CiCommand, type CiRun, type CiRunBrief } from "../src/lib/loftCi.ts";
+import { ciMark, commandMark, isErrorLine, logTail, openedCommand, runHead, runNote, type CiCommand, type CiRun, type CiRunBrief } from "../src/lib/loftCi.ts";
 import { ticketsOf, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 
@@ -74,11 +74,4 @@ test("a command's log shows its last lines, with Full log when there are more, a
   assert.deepEqual(logTail(""), { lines: [], more: false });
   for (const l of [" ✗ src/retry.test.ts > backs off after a 503", "   AssertionError: expected 3 to be 4", " Test Files  1 failed | 11 passed (12)", "error[E0308]: mismatched types", "thread 'x' panicked at src/a.rs"]) assert.ok(isErrorLine(l), l);
   for (const l of [" ✓ src/queue.test.ts (12)", "test result: ok. 12 passed; 0 failed", "   Duration  2m 08s"]) assert.ok(!isErrorLine(l), l);
-});
-
-test("the Project page says how GitHub's CI is waited for, and how to turn Loft CI on without a recipe", () => {
-  assert.equal(githubLine(false), "GitHub's CI: checked once, on the ready PR.");
-  assert.equal(githubLine(true), "GitHub's CI: also waited for on every ticket.");
-  assert.deepEqual(offText("kiln", "loft-ci.toml", "Kiln Lead"), ["Off: kiln has no CI recipe, so its Deliveries wait for GitHub's CI on every ticket.", "Kiln Lead can propose one from the repo's workflows, in a PR. Loft CI turns on when you merge it."]);
-  assert.equal(offText("kiln", "loft-ci.toml", null)[1], "Add loft-ci.toml to the repo's base branch to turn Loft CI on: docs/loft-ci.md has its format.");
 });

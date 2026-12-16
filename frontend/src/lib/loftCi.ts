@@ -51,10 +51,21 @@ export type CiRun = Omit<CiRunBrief, "flaky" | "environment" | "reused" | "commi
 /** A step of the recipe on the base branch (`GET /api/loft-ci/recipe`). */
 export type RecipeStep = { name: string; run: string; timeout: string };
 
-/** The project's Loft CI as its Project page shows it. */
-export type CiRecipe =
-  | { on: true; file: string; branch?: string; prepare?: RecipeStep[]; check?: RecipeStep[]; invalid?: string; github_ci_with_loft_ci?: boolean }
-  | { on: false; file: string; why: string; ask_lead?: { agent_id: string; agent_name: string; message: string } | null };
+/** The project's Loft CI as its Project page shows it: whether its base branch has a CI recipe, and that recipe (or
+ *  what's wrong with it); whether Loft CI is on, and the CI mode the next Delivery starts with. On without a recipe,
+ *  `ask_lead` is the Lead to ask for one (null without a Lead). */
+export type CiRecipe = {
+  file: string;
+  has_recipe: boolean;
+  loft_ci: boolean;
+  mode: string;
+  branch?: string;
+  prepare?: RecipeStep[];
+  check?: RecipeStep[];
+  invalid?: string;
+  why?: string;
+  ask_lead?: { agent_id: string; agent_name: string; message: string } | null;
+};
 
 export type Tone = "muted" | "good" | "bad" | "warn";
 
@@ -156,15 +167,4 @@ export function logTail(log: string, n = TAIL_LINES): { lines: string[]; more: b
 /** A log line that reads as an error: shown in the bad tone. */
 export function isErrorLine(line: string): boolean {
   return /\b(error|errors|failed|failure|fail|panicked|panic|exception)\b|✗|✘|×\s|AssertionError|FAILED|ERR!/i.test(line) && !/\b0 (failed|errors?)\b/i.test(line);
-}
-
-/** The Project page's line on GitHub's CI with Loft CI on. */
-export const githubLine = (alsoEachTicket: boolean | undefined) => (alsoEachTicket ? "GitHub's CI: also waited for on every ticket." : "GitHub's CI: checked once, on the ready PR.");
-
-/** The Project page's text without a recipe: that Loft CI is off, and how to turn it on. */
-export function offText(project: string, file: string, lead: string | null | undefined): [string, string] {
-  return [
-    `Off: ${project} has no CI recipe, so its Deliveries wait for GitHub's CI on every ticket.`,
-    lead ? `${lead} can propose one from the repo's workflows, in a PR. Loft CI turns on when you merge it.` : `Add ${file} to the repo's base branch to turn Loft CI on: docs/loft-ci.md has its format.`,
-  ];
 }

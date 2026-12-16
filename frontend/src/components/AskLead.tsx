@@ -11,8 +11,8 @@ export type LeadAsk = { agent_id: string; agent_name: string; message: string };
 
 /** The offer to send the project's Lead the server's message (`ask.message`, its title): `label` on the button,
  *  breathing while it sends, then the link to the Lead's chat in its place. `data` marks the button for tests; `note`
- *  goes beside it. The user merges whatever the Lead opens: Loft itself changes nothing. */
-export function AskLead({ ask, label, icon, note, data, className }: { ask: LeadAsk; label: ReactNode; icon?: ReactNode; note?: ReactNode; data: string; className?: string }) {
+ *  goes beside it; `buttonClassName` adds to the button's classes. The user merges whatever the Lead opens: Loft itself changes nothing. */
+export function AskLead({ ask, label, icon, note, data, className, buttonClassName }: { ask: LeadAsk; label: ReactNode; icon?: ReactNode; note?: ReactNode; data: string; className?: string; buttonClassName?: string }) {
   const send = useAction();
   const [sent, setSent] = useState(false);
   return (
@@ -24,7 +24,7 @@ export function AskLead({ ask, label, icon, note, data, className }: { ask: Lead
       ) : (
         <ActionButton
           variant="secondary"
-          className={cx("hit-44 text-[12.5px]", send.busy && "animate-breathe")}
+          className={cx("hit-44 text-[12.5px]", send.busy && "animate-breathe", buttonClassName)}
           icon={icon}
           pending={send.busy}
           pendingLabel="Sending…"

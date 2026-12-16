@@ -411,7 +411,7 @@ pub fn loft_ci_saved(state: &AppState, project: &str) -> Option<bool> {
 }
 
 /// The CI mode the page shows (one of [`CI_MODES`]) for a project whose Loft CI is `loft_ci`.
-fn ci_mode_of(state: &AppState, project: &str, loft_ci: bool) -> &'static str {
+pub fn ci_mode_of(state: &AppState, project: &str, loft_ci: bool) -> &'static str {
     match (loft_ci, github_ci_with_loft_ci(state, project)) {
         (true, true) => MODE_LOFT_CI_AND_GITHUB,
         (true, false) => MODE_LOFT_CI,
