@@ -14,8 +14,8 @@ the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
    a pull request and those that prepare the machine for them.
 2. Tries it with `mcp__loft__try_ci_recipe`. Every `run` in a recipe runs as you, so Loft first shows you the whole
    recipe (**Lena wants to try a Loft CI recipe**) and runs it only once you allow it. Each new recipe is asked about;
-   there's no Always allow. A recipe with invisible characters or something that looks like a secret is refused
-   before you're asked, since the card wouldn't show all of it. Allowed, Loft runs it as a CI run on the head of the
+   there's no Always allow. A recipe with invisible characters, something that looks like a secret, or a `name` or
+   `run` a TOML escape (`\n`, `\u007c`) changes is refused before you're asked, since the card wouldn't show what runs. Allowed, Loft runs it as a CI run on the head of the
    base branch, with that recipe in place of the branch's, and answers with each command's result and the end of the
    log of each that failed (its last 40 lines, at most 8 KB). The run is recorded like any other (`tried: true`), so
    the same recipe on the same code isn't run (or asked about) again while that run is queued, running or green: a
@@ -357,7 +357,8 @@ recipe to the branch's, whole), **Approve**, **Refuse** and the spec PR.
   later change to it is asked about the same way, as a change to that one.
 - A change Loft can't ask about, because you couldn't see all of it (invisible characters, something that looks like a
   secret the card would hide, a line the branch adds with a run of 4 or more spaces or tabs inside it, which could push its end out of
-  sight; the base branch's own lines, aligned columns and all, are fine)
+  sight; the base branch's own lines, aligned columns and all, are fine; a command's `name` or `run` that a TOML
+  escape such as `\n` or `\u007c` changes, so what runs isn't what the card shows)
   or it can't count (it isn't a valid recipe, or the branch removes the file: a branch
   can't turn Loft CI off), is refused by Loft itself; the Dev hears why in its next Change round.
 - Only you decide, from your own apps (`POST /api/deliveries/ci-recipe`): no agent tool approves a recipe.

