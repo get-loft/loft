@@ -7,8 +7,9 @@
 //!   `timeout`. A project without the file has no Loft CI. docs/loft-ci.md documents the format.
 //! - **The checkout** is Loft's own clone of the project, in `loft-ci/checkouts/` next to the agents' workspaces
 //!   folder: never inside the user's projects or an agent's workspace ([`place_problem`]). It is fetched from the
-//!   project folder's `origin` (with Loft's GitHub token for a GitHub repo), and checked out at the exact commit of
-//!   each CI run. Build output it ignores (`node_modules/`, `target/`) stays from one run to the next.
+//!   project folder's `origin` (with Loft's GitHub token for a GitHub repo, or from the Test-Loft kit's local remotes
+//!   without it: LOFT_GITHUB_GIT_URL), and checked out at the exact commit of each CI run. Build output it ignores
+//!   (`node_modules/`, `target/`) stays from one run to the next.
 //! - **A CI run** runs the prepare commands one after the other, stopping at the first that fails, then every check
 //!   command, each in Git Bash on Windows and bash elsewhere, with its output in a log file of its own
 //!   (`loft-ci/logs/<run>/`). It is recorded (the `ci_runs` table) for a hash of the commit's tree and the recipe's
@@ -394,6 +395,8 @@ impl From<Refusal> for ApiError {
 struct Remote {
     url: String,
     token: Option<String>,
+    /// The GitHub repo the `origin` is, whatever `url` the checkout fetches it from.
+    slug: Option<String>,
 }
 
 /// Runs git in Loft's checkout `dir` with [`crate::repos::SAFE_GIT`], never prompting, with the token for github.com
@@ -457,7 +460,7 @@ async fn told_on(state: &AppState, project: &str) -> Result<bool, String> {
         Err(Refusal::Bad(_)) => return Ok(false),
         Err(e) => return Err(e.message()),
     };
-    if let Some(slug) = crate::repos::github_slug(&remote.url) {
+    if let Some(slug) = &remote.slug {
         let at = crate::project_settings::base_branch(state, project).map(|b| format!("?ref={}", crate::workflows::encode(&b))).unwrap_or_default();
         return match crate::github::get(state, &format!("/repos/{slug}/contents/{RECIPE_FILE}{at}")).await {
             Ok(f) => Ok(f.is_object()),
@@ -479,11 +482,22 @@ async fn remote_of(state: &AppState, project: &str) -> Result<Remote, Refusal> {
         return Err(Refusal::Bad(format!("The project folder {} isn't a git repo of its own.", dir.display())));
     }
     let url = crate::repos::git(&dir, &["remote", "get-url", "origin"]).await.map_err(|_| Refusal::Bad(format!("The project {project} has no `origin` remote.")))?;
-    let url = url.trim().to_string();
-    Ok(match (crate::repos::github_slug(&url), crate::github::token(state)) {
-        (Some(slug), Some(token)) => Remote { url: format!("https://github.com/{slug}.git"), token: Some(token) },
-        _ => Remote { url, token: None },
-    })
+    Ok(remote_for(url.trim(), crate::github::git_base().as_deref(), || crate::github::token(state)))
+}
+
+/// Where the checkout fetches the `origin` `url` from: a GitHub repo from `https://github.com/<slug>.git` with the
+/// `token`, or, with `git_base` (LOFT_GITHUB_GIT_URL, the Test-Loft kit), from `<git_base>/<slug>.git` without one.
+fn remote_for(url: &str, git_base: Option<&Path>, token: impl FnOnce() -> Option<String>) -> Remote {
+    let slug = crate::repos::github_slug(url);
+    let (url, token) = match (&slug, git_base) {
+        (Some(slug), Some(base)) => (base.join(format!("{slug}.git")).to_string_lossy().into_owned(), None),
+        (Some(slug), None) => match token() {
+            Some(token) => (format!("https://github.com/{slug}.git"), Some(token)),
+            None => (url.to_string(), None),
+        },
+        (None, _) => (url.to_string(), None),
+    };
+    Remote { url, token, slug }
 }
 
 /// The project's recipe as its base branch has it, read in Loft's checkout of it.
@@ -601,7 +615,7 @@ fn too_big(branch: &str) -> Refusal {
 /// through GitHub's contents API, so looking at the page makes no checkout; for any other, read in Loft's checkout.
 async fn shown_recipe(state: &AppState, project: &str) -> Result<(String, Recipe), Refusal> {
     let (project, remote, _) = checkout_of(state, project).await?;
-    let Some(slug) = crate::repos::github_slug(&remote.url) else {
+    let Some(slug) = remote.slug.clone() else {
         return read_recipe(state, &project).await.map(|r| (r.branch, r.recipe));
     };
     let branch = match crate::project_settings::base_branch(state, &project) {
@@ -737,7 +751,7 @@ pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: O
         read.recipe = parse(&c.text).map_err(|e| Refusal::Invalid(format!("{RECIPE_FILE} on `{}` isn't a valid CI recipe: {e}", short(&commit))))?;
         (read.text, read.approved) = (c.text.clone(), true);
     }
-    let repo = on_github.map(str::to_string).or_else(|| crate::repos::github_slug(&read.remote.url));
+    let repo = on_github.map(str::to_string).or_else(|| read.remote.slug.clone());
     let (run, reused) = start(state, read, project, commit.clone(), tree).await?;
     if let Some(repo) = repo {
         show(state, &repo, &commit, &run);
@@ -4000,6 +4014,24 @@ pub(crate) mod tests {
         assert_eq!(cancel_it("nope").await.unwrap_err().0, StatusCode::NOT_FOUND);
     }
 
+    #[test]
+    fn a_github_repo_is_fetched_from_github_with_the_token_or_from_the_kits_folder_without_one() {
+        // Without LOFT_GITHUB_GIT_URL: from github.com with Loft's token, whatever form the origin has.
+        for origin in ["git@github.com:octo/demo.git", "https://github.com/octo/demo"] {
+            let r = remote_for(origin, None, || Some("t0ken".into()));
+            assert_eq!((r.url.as_str(), r.token.as_deref(), r.slug.as_deref()), ("https://github.com/octo/demo.git", Some("t0ken"), Some("octo/demo")));
+        }
+        let r = remote_for("git@github.com:octo/demo.git", None, || None);
+        assert_eq!((r.url.as_str(), r.token, r.slug.as_deref()), ("git@github.com:octo/demo.git", None, Some("octo/demo")), "no token: the origin as it is");
+        // With it (the Test-Loft kit): the repo in that folder, and Loft's token isn't even read, so git can't send it.
+        let base = std::env::temp_dir().join("kit/remotes/git@github.com");
+        let r = remote_for("https://github.com/octo/demo.git", Some(&base), || panic!("the token was read"));
+        assert_eq!((PathBuf::from(&r.url), r.token, r.slug.as_deref()), (base.join("octo/demo.git"), None, Some("octo/demo")));
+        // A repo that isn't on GitHub: its origin either way.
+        let r = remote_for("https://gitlab.example/a/b.git", Some(&base), || panic!("the token was read"));
+        assert_eq!((r.url.as_str(), r.token, r.slug), ("https://gitlab.example/a/b.git", None, None));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_fetch_that_fails_is_loft_failing_not_a_missing_commit() {
         let st = crate::tasks::tests::state();
@@ -4007,14 +4039,14 @@ pub(crate) mod tests {
         let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", "true", "1m")]))], "Recipe");
         finished(&st, post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap()).await;
         let dir = checkout_dir(&st, "demo");
-        let good = Remote { url: sh(&dir, &["remote", "get-url", "origin"]), token: None };
+        let good = Remote { url: sh(&dir, &["remote", "get-url", "origin"]), token: None, slug: None };
         let missing = "b".repeat(40);
         match fetch_commit(&dir, &good, &missing).await {
             Err(Refusal::Bad(m)) => assert_eq!(m, format!("There's no commit {missing} in the project's repo.")),
             other => panic!("{:?}", other.map_err(Refusal::message)),
         }
         // The repo can't be reached (the network, the token): the fetch fails.
-        let gone = Remote { url: crate::testdir::for_this_test("ci-gone").join("nowhere.git").to_string_lossy().into_owned(), token: None };
+        let gone = Remote { url: crate::testdir::for_this_test("ci-gone").join("nowhere.git").to_string_lossy().into_owned(), token: None, slug: None };
         sh(&dir, &["remote", "set-url", "origin", &gone.url]);
         match fetch_commit(&dir, &gone, &missing).await {
             Err(Refusal::Failed(m)) => assert!(m.starts_with(&format!("Couldn't fetch commit {missing} from the project's repo: git fetch")), "{m}"),

@@ -37,7 +37,7 @@ Inside the folder:
 | `data/` | its data home (`XDG_DATA_HOME`): the agents' workspaces, in `data/loft/root-<hash>/agent-local-storage` |
 | `home/` | its `HOME`, Claude Code folder (`CLAUDE_CONFIG_DIR`) and git config; `tmp/` is its `TMPDIR` |
 | `projects/` | the sample projects, Loft's projects folder |
-| `remotes/git@github.com/octo/<name>.git` | each project's `origin`: a bare repo here, which git reads as a local path and Loft as the GitHub repo `octo/<name>` |
+| `remotes/git@github.com/octo/<name>.git` | each project's `origin`: a bare repo here, which git reads as a local path and Loft as the GitHub repo `octo/<name>`; Loft CI fetches it here too (`LOFT_GITHUB_GIT_URL`) |
 | `github/` | the fake GitHub: `state.json`, `requests.log`, `faults.json` |
 | `claude/` | the fake Claude: `prompts/`, `calls.log`, `replies.json` |
 | `bin/` | `claude` (the fake) and a `gh` that refuses, first on Loft's `PATH` |
@@ -50,13 +50,14 @@ read-only: the embedding model. Loft reads the copy the machine already has (`LO
 no model, the test Loft runs without one (`LOFT_EMBEDDINGS=off`): recall is keyword-only.
 
 It talks to nothing outside the machine: GitHub is the fake (`LOFT_GITHUB_API_URL`), every agent's `claude` is the
-fake, `gh` refuses, the projects' remotes are local, and the push relay address is one Loft refuses, so nothing is
-pushed to a phone. It starts with the sample projects, Loft's own agent and a Dev agent on the first project.
+fake, `gh` refuses, the projects' remotes are local, git fetches GitHub repos from those remotes instead of
+github.com (`LOFT_GITHUB_GIT_URL`), and the push relay address is one Loft refuses, so nothing is pushed to a phone. It starts with the sample projects, Loft's own agent and a Dev agent on the first project.
 
 ## The fake GitHub
 
 `scripts/test-loft/fake_github.py` answers the REST and GraphQL calls Loft makes from `github/state.json`, which
-it seeds on the first `up` from `scripts/test-loft/github.json` (or `--github`). The seed:
+it seeds on the first `up` from `scripts/test-loft/github.json` (or `--github`). A repo's files (the contents API)
+come from its remote in `remotes/` first, so a file pushed there is what GitHub has, then from the state. The seed:
 
 ```json
 {
@@ -125,8 +126,26 @@ Each folder in `scripts/test-loft/projects/` becomes a project on the first `up`
 commit on `main`, pushed to its local remote, and the GitHub repo `octo/<folder name>`. To add one, add a folder
 (and its repo in `github.json`). The Dev agent goes on the first project in name order.
 
+## Loft CI
+
+Loft CI works on the sample projects as on a real one: push a `loft-ci.toml` to a project's remote and the project
+has Loft CI (the Project page, `GET /api/loft-ci/recipe?project=demo`), and a CI run (`POST /api/loft-ci/runs`, or a
+Delivery's) fetches the commit from that remote, never github.com. The "Loft CI" commit statuses go to the fake GitHub
+(`github/requests.log`).
+
+```sh
+cd <folder>/projects/demo
+printf '[[check]]\nname = "readme"\nrun = "test -f README.md"\ntimeout = "1m"\n' > loft-ci.toml
+HOME=<folder>/home git add loft-ci.toml && HOME=<folder>/home git commit -m "Loft CI" && HOME=<folder>/home git push origin HEAD:main
+```
+
+Loft fetches GitHub repos from `https://github.com/<owner>/<repo>.git`, with its token; `LOFT_GITHUB_GIT_URL` (which
+`up` sets to `<folder>/remotes/git@github.com`) makes it `<LOFT_GITHUB_GIT_URL>/<owner>/<repo>.git` instead. It only
+takes a local folder, an absolute path or a `file://` URL (anything else is ignored, with a warning in Loft's log), and
+git never gets the token for it: the token only goes to github.com.
+
 ## Checking it
 
 The kit's own test, `backend/tests/test_loft_kit.rs`, brings a test Loft up, checks it answers, keeps its files
-in its folder and talks only to the fakes, and brings it down with no process left (`cargo test --test
-test_loft_kit` in `backend/`).
+in its folder and talks only to the fakes, runs Loft CI on a sample project from its local remote, and brings it
+down with no process left (`cargo test --test test_loft_kit` in `backend/`).
