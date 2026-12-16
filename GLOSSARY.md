@@ -97,7 +97,7 @@ How a project's Delivery tickets are checked before they close, one choice on th
 _Avoid_: CI policy, CI level, light CI, GitHub CI with Loft CI (that is only a setting's key)
 
 **Loft CI**:
-Loft running a project's checks itself, on the machine it runs on, for a Delivery's tickets, instead of waiting for the repo's CI on GitHub.
+Loft running a project's checks itself, on the machine it runs on, for a Delivery's tickets, instead of waiting for the repo's CI on GitHub. Turned on by the project's CI mode (`Loft CI` or `Loft CI and GitHub`): off by default without a CI recipe, on for a project that already has one.
 _Avoid_: Local CI, native CI, runner, checks (alone)
 
 **CI recipe**:
