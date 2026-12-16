@@ -4356,7 +4356,7 @@ async fn post_map(state: &AppState, d: &Delivery, n: i64, me: &crate::db::Agent,
     } else {
         format!("**Dev** ({}) submitted ticket {} at `{sha}`.", me.name, tag(d, t))
     };
-    let body = if made.is_empty() { body } else { format!("{body}\n\n{}", crate::follow_ups::listed(state, made, d.local)) };
+    let body = if made.is_empty() { body } else { format!("{body}\n\n{}", crate::follow_ups::listed(made, d.local)) };
     if d.local {
         note(state, &t.id, &me.id, &body);
         return String::new();
@@ -4756,7 +4756,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         let when = if verdict == "pass" { "now" } else { "with the Dev's fix" };
         format!("{body} It changes product code, so {again_roles} {} it again {when}.", if again.len() == 1 { "reviews" } else { "review" })
     };
-    let body = if made.is_empty() { body } else { format!("{body}\n\n{}", crate::follow_ups::listed(state, &made, d.local)) };
+    let body = if made.is_empty() { body } else { format!("{body}\n\n{}", crate::follow_ups::listed(&made, d.local)) };
     let (on, labelled) = if d.local {
         // A plan kept in Loft: the verdict is a note on the ticket's Loft issue.
         note(state, &t.id, &me.id, &body);
@@ -9152,7 +9152,7 @@ async fn final_follow_ups(state: &AppState, d: &Delivery, me: &crate::db::Agent,
         return String::new();
     }
     crate::follow_ups::save(state, made).await;
-    let body = format!("**Dev** ({}) submitted fixes for {}.\n\n{}", me.name, final_tag(d), crate::follow_ups::listed(state, made, d.local));
+    let body = format!("**Dev** ({}) submitted fixes for {}.\n\n{}", me.name, final_tag(d), crate::follow_ups::listed(made, d.local));
     let refused = if d.local {
         note(state, &d.spec_id, &me.id, &body);
         String::new()
@@ -9201,7 +9201,7 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
         format!("**Code reviewer** ({}) asks for changes on the {what}.", me.name)
     };
     let body = format!("{head}{}", if notes.is_empty() { String::new() } else { format!("\n\n{notes}") });
-    let body = if made.is_empty() { body } else { format!("{body}\n\n{}", crate::follow_ups::listed(state, &made, d.local)) };
+    let body = if made.is_empty() { body } else { format!("{body}\n\n{}", crate::follow_ups::listed(&made, d.local)) };
     let on = if d.local {
         note(state, &d.spec_id, &me.id, &body);
         "the spec's Loft issue".to_string()
