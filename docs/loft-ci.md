@@ -271,8 +271,8 @@ repo's CI on GitHub, ticket by ticket:
 - A red CI run is Loft CI's part of the ticket's Change round, in the one list the Dev gets with the reviewers' notes:
   each command that failed, its script and the last 100 lines of its log. Loft also posts it on the spec PR.
 - The repo's CI on GitHub is followed once, on the ready PR, as with the CI mode `at the end`, whatever the project's
-  CI mode. A project that turns on **GitHub CI with Loft CI** (`github_ci_with_loft_ci`, Project settings › Delivery)
-  has each ticket wait for its CI on GitHub too.
+  CI mode. A project whose CI mode is **Loft CI and GitHub** (`github_ci_with_loft_ci` on, Project settings › Delivery ›
+  CI mode) has each ticket wait for its CI on GitHub too.
 - So a grill on a private repo with a recipe on its base branch (told as the Delivery tells it) doesn't ask the CI
   mode: when it matters, it says in a line that the tickets close on Loft CI and GitHub's CI runs on the ready spec PR,
   and still suggests having the heavy jobs skip the draft. Without a recipe, or when Loft can't tell, it asks the CI
