@@ -33,7 +33,7 @@ One project's own page in Loft, opened from the Projects list or the Home: an Ov
 _Avoid_: Repo drawer, repo panel
 
 **Project settings**:
-The settings one project keeps in Loft, in the Settings tab of the project's page: CI mode, per-ticket reviewers, rounds of changes, base branch, the team's default model and effort, GitHub publishing, merge method, CI grace, sccache and DESIGN.md. Each starts at Loft's default; the user changes it by hand, or the project's Lead does after the user says yes, and the page shows who changed it and when. The project's Designer changes only DESIGN.md, and only to off, when the user says no to the file. Some settings only the user widens (GitHub publishing, sccache, DESIGN.md back on).
+The settings one project keeps in Loft, in the Settings tab of the project's page: CI mode, GitHub CI with Loft CI, per-ticket reviewers, rounds of changes, base branch, the team's default model and effort, GitHub publishing, merge method, CI grace, sccache and DESIGN.md. Each starts at Loft's default; the user changes it by hand, or the project's Lead does after the user says yes, and the page shows who changed it and when. The project's Designer changes only DESIGN.md, and only to off, when the user says no to the file. Some settings only the user widens (GitHub publishing, sccache, DESIGN.md back on).
 _Avoid_: Repo config, project preferences
 
 **Lead**:
@@ -49,7 +49,7 @@ The starting point for a new agent: a role with ready-made instructions, schedul
 _Avoid_: Preset, start from, blueprint
 
 **Delivery**:
-Loft running a spec's tickets, or one standalone ticket, from published to merged: it starts each unblocked ticket on the Dev, hands its commits to the reviewers while it follows their CI on GitHub and the Dev starts the next unblocked ticket (with at most one of its tickets in review; a fix waits for the ticket being built and comes before any new one), closes it when they pass and the CI is green, and tells the user when a ticket needs them or the spec PR is ready and its CI green: Loft keeps following the CI after it marks the PR ready, and a red one sends the Dev a final round, like the final Code Review's. When the spec PR merges, into any base branch, Loft closes the spec and any ticket still open in its repo (one in another repo keeps its Owner) and ends the Delivery, even one never started. No agent coordinates it.
+Loft running a spec's tickets, or one standalone ticket, from published to merged: it starts each unblocked ticket on the Dev, hands its commits to the reviewers while it follows their CI on GitHub and the Dev starts the next unblocked ticket (with at most one of its tickets in review; a fix waits for the ticket being built and comes before any new one), closes it when they pass and the CI is green (in a project with Loft CI, each submit starts a CI run on the commit delivered beside the reviews, and the ticket closes on its reviewers and a green CI run, without the CI on GitHub unless the project turned on GitHub CI with Loft CI; a red CI run joins the Change round's one list with the commands that failed and the end of their logs, and one Loft CI can't run stalls the Delivery for the user), and tells the user when a ticket needs them or the spec PR is ready and its CI green: Loft keeps following the CI after it marks the PR ready, and a red one sends the Dev a final round, like the final Code Review's. When the spec PR merges, into any base branch, Loft closes the spec and any ticket still open in its repo (one in another repo keeps its Owner) and ends the Delivery, even one never started. No agent coordinates it.
 _Avoid_: Build, run, pipeline
 
 **LoftFlow**:
@@ -85,7 +85,7 @@ A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue
 _Avoid_: Blocked (a ticket's blockers are set when it's published), parked
 
 **Waiting for CI** (ticket):
-A ticket in review whose reviewers have all passed, so only its CI on GitHub is left. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails, after re-running the failed jobs once. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled.
+A ticket in review whose reviewers have all passed, so only its CI is left: its CI on GitHub, its CI run in a project with Loft CI, or both. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails, after re-running the failed jobs on GitHub once. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled, and as waiting for Loft CI when only its CI run is left.
 _Avoid_: Waiting (that is a Dev's `wait_ticket`), pending, CI running
 
 **Base branch**:
@@ -93,11 +93,23 @@ A project setting: the branch the next spec branches and standalone ticket branc
 _Avoid_: Target branch, trunk
 
 **CI mode**:
-A project setting for when a Delivery waits for CI: `per ticket` (each ticket closes only with its CI green, the default) or `at the end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready). It changes only what Loft waits for, never which workflows GitHub runs.
+A project setting for when a Delivery waits for the CI on GitHub: `per ticket` (each ticket closes only with its CI green, the default) or `at the end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready). With Loft CI the CI mode doesn't count: each ticket closes on its CI run instead, and the CI on GitHub is checked once the spec PR is ready, as with `at the end`, unless the project turns on its own setting GitHub CI with Loft CI: then each ticket waits for both. It changes only what Loft waits for, never which workflows GitHub runs.
 _Avoid_: CI policy, CI level, light CI
 
+**Loft CI**:
+Loft running a project's checks itself, on the machine it runs on, for a Delivery's tickets, instead of waiting for the repo's CI on GitHub.
+_Avoid_: Local CI, native CI, runner, checks (alone)
+
+**CI recipe**:
+The commands of a project that the Loft CI runs (`loft-ci.toml`), read from the base branch. A Delivery whose branch changes it keeps running the base branch's until the user approves that change in Needs you, once per version of the recipe; refused, the base branch's stays and the Dev hears it in the next Change round. When the base branch has none and the repo has workflows, a Delivery's start has its Lead propose the first one, committed on the spec branch: approved in Needs you, it stands in for the base branch's in that Delivery until the PR merges it; refused, or with none that passes, the Delivery goes on with the CI on GitHub and Loft doesn't ask again.
+_Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, script
+
+**CI run**:
+One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice. One runs at a time in a Loft, the others queued; one a newer submit of its ticket replaced, or whose Delivery paused or ended, is cancelled with every process it started. A check that fails for the code is run again once from scratch (the build removed), at most once per content; a run that fails for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't, and stalls its Delivery for the user instead of opening a Change round. Its logs go 7 days after it ended, its record stays. The Dev, QA and the Code reviewer read a ticket's CI run (or, in the final review, the PR's last commit's) with `ci_run` instead of running the suite again, and only the Delivery's team reads it.
+_Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
+
 **Flaky CI job**:
-A CI job that failed on GitHub Actions and passed when Loft re-ran it. On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
+A CI job that failed on GitHub Actions and passed when Loft re-ran it, or a CI run's check that failed and passed when Loft ran the CI run again from scratch (recorded as `Loft CI: <name>`, with no link). On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
 _Avoid_: Retry, intermittent test, instability
 
 **Billing block**:

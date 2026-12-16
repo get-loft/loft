@@ -27,14 +27,35 @@ impl Drop for TempDir {
     }
 }
 
-thread_local! { static KEPT: RefCell<Vec<TempDir>> = const { RefCell::new(Vec::new()) }; }
+/// What this test's thread holds until it ends: what runs as it ends, then its folders.
+struct Kept {
+    ends: Vec<Box<dyn FnOnce()>>,
+    dirs: Vec<TempDir>,
+}
+
+impl Drop for Kept {
+    /// The ends run first, while the folders are still there; the folders go after.
+    fn drop(&mut self) {
+        for end in self.ends.drain(..) {
+            end();
+        }
+    }
+}
+
+thread_local! { static KEPT: RefCell<Kept> = const { RefCell::new(Kept { ends: Vec::new(), dirs: Vec::new() }) }; }
 
 /// A folder that lives until this test's thread ends, for helpers that return a state or path with nothing to hold a guard.
 pub fn for_this_test(name: &str) -> PathBuf {
     let dir = TempDir::new(name);
     let path = dir.0.clone();
-    KEPT.with(|k| k.borrow_mut().push(dir));
+    KEPT.with(|k| k.borrow_mut().dirs.push(dir));
     path
+}
+
+/// Runs `end` once this test's thread ends, whether the test passed or panicked, before its folders go: for helpers
+/// that start something (a process) a test may leave running. It must not panic.
+pub fn on_end(end: impl FnOnce() + 'static) {
+    KEPT.with(|k| k.borrow_mut().ends.push(Box::new(end)));
 }
 
 static PROCESS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -89,6 +110,23 @@ mod tests {
         .downcast::<PathBuf>()
         .unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn what_runs_as_a_test_ends_runs_even_when_it_panics_and_before_its_folders_go() {
+        let (dir, seen) = *std::thread::spawn(|| {
+            let dir = for_this_test("ends");
+            let seen = std::sync::Arc::new(Mutex::new(None));
+            let (d, s) = (dir.clone(), seen.clone());
+            on_end(move || *s.lock().unwrap() = Some(d.exists()));
+            std::panic::resume_unwind(Box::new((dir, seen)));
+        })
+        .join()
+        .unwrap_err()
+        .downcast::<(PathBuf, std::sync::Arc<Mutex<Option<bool>>>)>()
+        .unwrap();
+        assert_eq!(*seen.lock().unwrap(), Some(true), "it ran, with the folder still there");
+        assert!(!dir.exists());
     }
 
     #[test]

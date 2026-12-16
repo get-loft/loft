@@ -1,0 +1,84 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { ciMark, commandMark, githubLine, isErrorLine, logTail, offText, openedCommand, runHead, runNote, type CiCommand, type CiRun, type CiRunBrief } from "../src/lib/loftCi.ts";
+import { ticketsOf, type DeliverySummary } from "../src/lib/specViews.ts";
+import type { Task } from "../src/lib/api.ts";
+
+const NOW = Date.parse("2026-12-15T12:00:00Z");
+const brief = (o: Partial<CiRunBrief>): CiRunBrief => ({ id: "r1", state: "passed", sha: "a41c9e2ffff", commit: "a41c9e2ffff", ...o });
+const cmd = (name: string, state: string, o: Partial<CiCommand> = {}): CiCommand => ({ phase: "check", name, run: `pnpm ${name}`, timeout: "5m", state, ...o });
+const run = (o: Partial<CiRun>): CiRun => ({ id: "r1", project: "kiln", state: "passed", sha: "a41c9e2ffff", commands: [], ...o });
+
+test("a ticket's loft-ci mark says each state of its CI run in a word or a mark, with its tone", () => {
+  assert.deepEqual(ciMark(brief({ state: "queued" }), null, NOW), { text: "loft-ci queued", tone: "muted", live: false });
+  assert.deepEqual(ciMark(brief({ state: "running", started_at: "2026-12-15T11:58:48Z" }), null, NOW), { text: "loft-ci 1m 12s", tone: "muted", live: true }, "running: the live dot and the time running");
+  assert.deepEqual(ciMark(brief({ state: "passed" }), null, NOW), { text: "loft-ci ✓", tone: "good", live: false });
+  assert.deepEqual(ciMark(brief({ state: "failed" }), null, NOW), { text: "loft-ci ✗", tone: "bad", live: false });
+  assert.deepEqual(ciMark(brief({ state: "passed", flaky: ["test"] }), null, NOW), { text: "loft-ci ✓ flaky", tone: "warn", live: false }, "failed, then passed on the retry");
+  for (const b of [brief({ state: "failed", environment: "`test` ran a command this machine doesn't have" }), brief({ state: "error", error: "git failed" })])
+    assert.deepEqual(ciMark(b, null, NOW), { text: "loft-ci can't run", tone: "bad", live: false }, b.state);
+  assert.deepEqual(ciMark(null, "Couldn't fetch", NOW)?.text, "loft-ci can't run", "Loft couldn't even ask for it");
+  // Without Loft CI there's no mark: the ticket keeps GitHub's ci verdict.
+  assert.equal(ciMark(null, null, NOW), null);
+});
+
+test("a ticket with a CI run carries it from the Delivery to its row", () => {
+  const spec = { id: "s1", state: "open", github: { repo: "o/r", number: 9 } } as unknown as Task;
+  const d = { state: "running", repo: "o/r", spec: 9, spec_id: "", local: false, tickets: [{ number: 10, title: "T", state: "review", skipped: "", loft_ci_run: brief({ state: "running" }), loft_ci_error: null }, { number: 11, title: "U", state: "open", skipped: "" }] } as unknown as DeliverySummary;
+  const [a, b] = ticketsOf(spec, d, []);
+  assert.equal(a.loftCi?.state, "running");
+  assert.equal(b.loftCi, null, "no CI run, no mark");
+});
+
+test("an open CI run's top line says its state, commit, duration and when", () => {
+  const failed = run({ state: "failed", duration_ms: 228_000, ended_at: "2026-12-15T11:54:00Z" });
+  assert.deepEqual(runHead(failed, brief({ state: "failed" }), NOW), { word: "failed", tone: "bad", rest: "a41c9e2 · 3m 48s · 6m ago" });
+  assert.deepEqual(runHead(run({ state: "running", started_at: "2026-12-15T11:58:48Z", sha: "b7d03f1aa" }), null, NOW), { word: "running · 1m 12s", tone: "live", rest: "b7d03f1" });
+  assert.deepEqual(runHead(run({ state: "queued", sha: "e02c5a8bb" }), null, NOW), { word: "queued", tone: "muted", rest: "e02c5a8" });
+  assert.equal(runHead(run({ state: "failed", environment: { command: 0, why: "x" } }), null, NOW).word, "can't run");
+});
+
+test("a CI run reused from another commit with the same content says so, and leads with the ticket's commit", () => {
+  const reused = run({ state: "passed", sha: "7f2a9b4cc", duration_ms: 271_000, ended_at: "2026-12-15T10:00:00Z" });
+  const b = brief({ state: "passed", sha: "7f2a9b4cc", commit: "c9e11d0dd", reused: true });
+  assert.deepEqual(runHead(reused, b, NOW), { word: "passed", tone: "good", rest: "c9e11d0 · 4m 31s" });
+  assert.deepEqual(runNote(reused, b, NOW), { kind: "reused", text: "Reused: the same code passed on 7f2a9b4, 2h ago. Nothing ran again." });
+  assert.equal(ciMark(b, null, NOW)?.text, "loft-ci ✓", "the mark stays a pass");
+  assert.equal(runNote(reused, brief({ reused: false }), NOW), null, "its own commit's run says nothing");
+});
+
+test("the note under an open CI run: why it waits, that it ran twice, why the machine failed", () => {
+  assert.equal(runNote(run({ state: "queued", waits_for: "#417" }), null, NOW)?.text, "Waits for #417's CI run to finish: Loft CI runs one at a time.");
+  assert.equal(runNote(run({ state: "queued", waits_for: null }), null, NOW)?.text, "Waits for another CI run to finish: Loft CI runs one at a time.");
+  assert.equal(runNote(run({ state: "failed", first: [] }), null, NOW)?.text, "Ran twice: the retry from scratch failed too.");
+  assert.equal(runNote(run({ state: "failed" }), null, NOW), null, "a failure not run again says nothing");
+  assert.equal(runNote(run({ state: "failed", environment: { command: 1, why: "`test` ran past its timeout of 5m" } }), null, NOW)?.kind, "machine");
+});
+
+test("the command that failed, or the one running, opens its log with the run", () => {
+  const cmds = [cmd("install", "passed", { phase: "prepare" }), cmd("lint", "passed"), cmd("test", "failed"), cmd("types", "failed")];
+  assert.equal(openedCommand(run({ state: "failed", commands: cmds })), 2);
+  assert.equal(openedCommand(run({ state: "running", commands: [cmd("lint", "passed"), cmd("types", "running"), cmd("test", "waiting")] })), 1);
+  assert.equal(openedCommand(run({ state: "failed", commands: cmds, environment: { command: 3, why: "x" } })), 3, "the machine's failure");
+  assert.equal(openedCommand(run({ state: "passed", commands: [cmd("lint", "passed")] })), null, "a green run opens nothing");
+  assert.deepEqual(["passed", "failed", "timed_out", "running", "waiting", "skipped"].map((s) => commandMark(cmd("x", s))), ["pass", "fail", "fail", "live", "ring", "ring"]);
+});
+
+test("a command's log shows its last lines, with Full log when there are more, and its error lines stand out", () => {
+  const log = Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+  const t = logTail(log, 30);
+  assert.equal(t.lines.length, 30);
+  assert.equal(t.lines[0], "line 11");
+  assert.equal(t.more, true);
+  assert.deepEqual(logTail("a\nb\n", 30), { lines: ["a", "b"], more: false });
+  assert.deepEqual(logTail(""), { lines: [], more: false });
+  for (const l of [" ✗ src/retry.test.ts > backs off after a 503", "   AssertionError: expected 3 to be 4", " Test Files  1 failed | 11 passed (12)", "error[E0308]: mismatched types", "thread 'x' panicked at src/a.rs"]) assert.ok(isErrorLine(l), l);
+  for (const l of [" ✓ src/queue.test.ts (12)", "test result: ok. 12 passed; 0 failed", "   Duration  2m 08s"]) assert.ok(!isErrorLine(l), l);
+});
+
+test("the Project page says how GitHub's CI is waited for, and how to turn Loft CI on without a recipe", () => {
+  assert.equal(githubLine(false), "GitHub's CI: checked once, on the ready PR.");
+  assert.equal(githubLine(true), "GitHub's CI: also waited for on every ticket.");
+  assert.deepEqual(offText("kiln", "loft-ci.toml", "Kiln Lead"), ["Off: kiln has no CI recipe, so its Deliveries wait for GitHub's CI on every ticket.", "Kiln Lead can propose one from the repo's workflows, in a PR. Loft CI turns on when you merge it."]);
+  assert.equal(offText("kiln", "loft-ci.toml", null)[1], "Add loft-ci.toml to the repo's base branch to turn Loft CI on: docs/loft-ci.md has its format.");
+});

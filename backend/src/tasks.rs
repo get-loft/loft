@@ -1338,7 +1338,7 @@ pub(crate) mod tests {
         let projects = dir.join("projects");
         std::fs::create_dir_all(&projects).unwrap();
         std::fs::write(dir.join("settings.json"), json!({ "projects_dir": projects }).to_string()).unwrap();
-        AppState {
+        let st = AppState {
             db: crate::db::Db::open(&dir.join("loft.db")).unwrap(),
             cfg: Arc::new(crate::state::Config {
                 port: 0,
@@ -1374,7 +1374,11 @@ pub(crate) mod tests {
             listings: Arc::new(Default::default()),
             xcode: Arc::new(Default::default()),
             needs_you: Arc::new(Default::default()),
-        }
+            ci: Arc::new(Default::default()),
+        };
+        // A test that ends before its CI runs do (a failed assert) leaves none of their commands running.
+        crate::loft_ci::tests::end_commands_with_the_test(&st);
+        st
     }
 
     /// A saved agent with this name.

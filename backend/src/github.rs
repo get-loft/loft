@@ -1,5 +1,6 @@
 //! Thin GitHub REST client shared by the repo dashboard and agent PR cards.
 
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -144,6 +145,31 @@ pub fn token(state: &AppState) -> Option<String> {
 /// The REST/GraphQL API root; tests point it at a local fake with LOFT_GITHUB_API_URL.
 pub(crate) fn api_base() -> String {
     std::env::var("LOFT_GITHUB_API_URL").unwrap_or_else(|_| "https://api.github.com".into())
+}
+
+/// Where git reaches GitHub repos instead of `https://github.com/`, when LOFT_GITHUB_GIT_URL names one: the Test-Loft
+/// kit points it at its folder of local bare repos, so `<base>/<owner>/<repo>.git` is fetched there. Only a local
+/// folder counts ([`git_base_of`]), and git never gets Loft's token for it: the token stays for github.com alone.
+pub(crate) fn git_base() -> Option<PathBuf> {
+    let value = std::env::var("LOFT_GITHUB_GIT_URL").ok().filter(|v| !v.is_empty())?;
+    match git_base_of(&value) {
+        Ok(base) => Some(base),
+        Err(why) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("LOFT_GITHUB_GIT_URL ignored, so git reaches github.com: {why}"));
+            None
+        }
+    }
+}
+
+/// LOFT_GITHUB_GIT_URL's `value` as the folder it names: an absolute path or a `file://` URL. Anything else (a host,
+/// a relative path, a transport like `ext::`) is refused, so the variable can't send a fetch, or a token, off the machine.
+pub(crate) fn git_base_of(value: &str) -> Result<PathBuf, String> {
+    let path = Path::new(value.strip_prefix("file://").unwrap_or(value));
+    if !path.is_absolute() || value.contains("::") {
+        return Err(format!("`{value}` isn't a local folder (an absolute path or a file:// URL)"));
+    }
+    Ok(path.to_path_buf())
 }
 
 /// Keeps write requests (POST, PATCH, PUT, DELETE) at least a second apart, as GitHub asks: a burst of
@@ -566,6 +592,18 @@ pub(crate) mod tests {
             request(&st, reqwest::Method::POST, "/graphql", Some(json!({ "query": "{}" }))).await.unwrap();
         }
         assert!(start.elapsed() < gap, "reads aren't paced: {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn the_git_address_of_github_repos_can_only_be_a_local_folder() {
+        let folder = std::env::temp_dir().join("kit/remotes/git@github.com");
+        assert_eq!(git_base_of(&folder.to_string_lossy()), Ok(folder.clone()));
+        assert_eq!(git_base_of(&format!("file://{}", folder.display())), Ok(folder));
+        // Another host, through any transport, or a path git would read against its working folder: refused, so the
+        // fetch, and the token Loft sends github.com, never leave the machine.
+        for off in ["https://evil.example/", "http://127.0.0.1:9/", "https://github.com.evil.example/", "ssh://git@evil.example/x", "git@evil.example:x", "evil.example:x", "ext::sh -c touch% /tmp/pwned", "relative/remotes", "file://relative", ""] {
+            assert!(git_base_of(off).is_err(), "{off} was taken");
+        }
     }
 
     #[test]

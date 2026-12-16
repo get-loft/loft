@@ -1,5 +1,6 @@
 /** The Issues page's spec views: which Delivery a spec (or a standalone ticket) has and where it stands. Pure, so the board, its URL options and a spec's own page agree. */
 import type { ChangeRound, GithubTicket, IssueDelivery, Task, TaskStatus } from "./api";
+import type { CiRunBrief } from "./loftCi";
 import { NEEDS_YOU_LABEL } from "./taskStatus.ts";
 import { byFollowUpOrder, isFollowUp } from "./followUps.ts";
 import { deliveryHeader, deliveryStateLine } from "./deliveryState.ts";
@@ -14,7 +15,7 @@ export type DeliverySummary = Omit<IssueDelivery, "tickets" | "spec"> & {
   standalone?: boolean;
   /** The spec's Loft issue (a standalone ticket's own), when Loft has it. An older server sends none. */
   issue_id?: string | null;
-  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null; change_rounds?: ChangeRound[] }[];
+  tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; loft_ci_run?: CiRunBrief | null; loft_ci_error?: string | null; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null; change_rounds?: ChangeRound[] }[];
 };
 
 export type Stage = "planned" | "delivery" | "ready" | "shipped" | "dropped";
@@ -61,7 +62,7 @@ export const waitsForYou = (d: Pick<DeliverySummary, "state" | "standalone" | "n
 export function badgeText(stage: Stage, d: Pick<DeliverySummary, "state" | "state_line" | "standalone" | "needs_human"> | null): string {
   const label = [...STAGES, DROPPED].find((s) => s.key === stage)!.label;
   if (stage !== "delivery") return label;
-  if (d?.state_line?.tone === "ci") return "Waiting for CI";
+  if (d?.state_line?.tone === "ci") return d.state_line.text.startsWith("Waiting for Loft CI") ? "Waiting for Loft CI" : "Waiting for CI";
   const sub = d?.state === "final_review" ? " · final review" : d?.state === "final_fixes" ? " · fixing" : waitsForYou(d) ? ` · ${NEEDS_YOU_LABEL}` : "";
   return label + sub;
 }
@@ -139,7 +140,7 @@ export function deliveryWaits(d: { waiting_on_you?: number[]; waiting_for_lead?:
 
 /** A ticket's state in a few words and a tone: the one wording and colour for the board, the spec panel and the Delivery card. An open one waiting on tickets outside its spec says which (`owner/repo#n`); one in review whose reviewers all passed is waiting for CI.
  *  In a LoftFlow step it names the step first, then the state only when that adds something: "Build", "Build · fixing", "QA + Security · waiting for CI", "Design · waiting for your mockup approval". */
-export function ticketState(t: { state: string; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; step?: string | null }): { text: string; tone: "good" | "accent" | "warn" | "muted" } {
+export function ticketState(t: { state: string; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; waiting_for_lead?: boolean; step?: string | null }): { text: string; tone: "good" | "accent" | "warn" | "muted" } {
   const l = stateOnly(t);
   if (!t.step || t.state === "closed" || t.state === "needs_human") return l;
   if (t.step === "Design") return { text: "Design · waiting for your mockup approval", tone: "muted" };
@@ -151,7 +152,7 @@ function stateOnly(t: Parameters<typeof ticketState>[0]): ReturnType<typeof tick
   // A ticket its Dev reported waiting says so (what on is in its tooltip).
   if (t.waiting && state !== "closed") return { text: "waiting", tone: "muted" };
   if (state === "open" && waitingOn.length) return { text: `waiting on ${waitingOn.join(", ")}`, tone: "warn" };
-  if (state === "review" && waitingForCi) return { text: "waiting for CI", tone: "accent" };
+  if (state === "review" && waitingForCi) return { text: t.waiting_for_loft_ci ? "waiting for Loft CI" : "waiting for CI", tone: "accent" };
   if (state === "open" && t.waiting_for_lead) return { text: "waiting for the Lead", tone: "muted" };
   switch (state) {
     case "closed": return { text: "done", tone: "good" };
@@ -170,16 +171,21 @@ export function verdictChip(v: string): { mark: string; tone: "good" | "bad" | "
   return v === "pass" ? { mark: "✓", tone: "good" } : v === "changes" ? { mark: "✗", tone: "bad" } : { mark: "…", tone: "muted" };
 }
 
+/** Who gave a verdict, as its chip names it: the key with dashes (`code-reviewer`, `loft-ci` for the CI run). */
+export function verdictName(by: string): string {
+  return by.replace(/_/g, "-");
+}
+
 /* ---------- the board's tickets ---------- */
 
-export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null; change_rounds?: ChangeRound[] };
+export type BoardTicket = { key: string; number: number | null; title: string; state: string; skipped?: string; taskId: string | null; verdicts: Record<string, string>; current: boolean; agentId: string | null; waiting?: string | null; waiting_on?: string[]; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; waiting_for_lead?: boolean; priority?: Task["priority"]; step?: string | null; change_rounds?: ChangeRound[]; loftCi?: CiRunBrief | null; loftCiError?: string | null };
 
 /** A spec's tickets: its Delivery's when it has them, else its sub-issues in Loft. Each knows its own issue, to open it. */
 export function ticketsOf(spec: Task, d: DeliverySummary | null, tasks: Task[]): BoardTicket[] {
   if (d?.tickets.length)
     return d.tickets.map((t) => {
       const own = t.id ? tasks.find((x) => x.id === t.id) : tasks.find((x) => !!spec.github && x.github?.repo === spec.github.repo && x.github.number === t.number);
-      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number), priority: own?.priority, step: t.step, change_rounds: t.change_rounds };
+      return { key: `${t.number}`, number: own?.github?.number ?? t.number, title: t.title, state: t.state, skipped: t.skipped, taskId: own?.id ?? null, verdicts: t.verdicts ?? {}, current: !!t.agent_id, agentId: t.agent_id ?? null, waiting: t.waiting, waiting_on: t.waiting_on, waiting_for_ci: !!t.waiting_for_ci, waiting_for_loft_ci: !!t.waiting_for_loft_ci, waiting_for_lead: !!d.waiting_for_lead?.includes(t.number), priority: own?.priority, step: t.step, change_rounds: t.change_rounds, loftCi: t.loft_ci_run ?? null, loftCiError: t.loft_ci_error ?? null };
     });
   return tasks
     .filter((x) => x.parent_id === spec.id && x.status !== "cancelled")

@@ -1013,6 +1013,8 @@ pub fn restart(state: &AppState) {
 fn restart_with(state: &AppState, by_exit: bool, exec: impl FnOnce() -> std::io::Result<std::convert::Infallible>) {
     // The work held for the restart goes to the next process; the lock keeps more from being held meanwhile.
     let held = crate::agents::save_held(state);
+    // No CI command of this process runs on beside the next one's.
+    crate::loft_ci::end_commands(state);
     if by_exit {
         tracing::info!("restarting: exiting with code {RESTART_CODE}");
         std::process::exit(RESTART_CODE)
@@ -1364,6 +1366,35 @@ mod tests {
         let s = st.update.lock().unwrap().clone();
         assert_eq!((s.phase, s.why.as_deref()), (super::Phase::Restart, Some("restart failed: boom")));
         assert!(!super::pending(&st));
+    }
+
+    /// On Windows a restart exits, and each CI command's job ends with Loft's handle on it (loft_ci.rs tests that). One
+    /// thread: while the restart holds it, the CI run's own task can't end the command, as it can't once Loft exits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_restart_ends_the_ci_commands_running_before_loft_restarts() {
+        use crate::loft_ci::tests::{beating, beats_stopped};
+        let st = crate::tasks::tests::state();
+        let marks = crate::testdir::for_this_test("ci-restart");
+        let (id, _) = beating(&st, &marks).await;
+        let mut ended = false;
+        // The exec fails, so the test sees what Loft did just before it.
+        super::restart_with(&st, false, || {
+            ended = beats_stopped(&marks);
+            Err(std::io::Error::other("boom"))
+        });
+        assert!(ended, "the CI command's processes ended before Loft restarted");
+        // Loft stayed up after all: its CI run was cancelled, which a Delivery asks for again.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let run = loop {
+            let run = crate::loft_ci::get(&st, &id).unwrap();
+            if run.state != "running" {
+                break run;
+            }
+            assert!(std::time::Instant::now() < deadline, "the CI run never ended: {run:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert_eq!((run.state.as_str(), run.error.as_deref(), run.commands[0].state.as_str()), ("cancelled", Some("Loft stopped its commands to stop or restart"), "cancelled"));
     }
 
     #[test]

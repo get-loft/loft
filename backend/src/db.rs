@@ -145,8 +145,9 @@ pub struct Delivery {
     /// Since when Loft follows the ready PR's CI (RFC 3339): a commit with no check waits for one from then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_ci_since: String,
-    /// The last commit of the fix the Dev submitted for a red CI on the ready PR: Loft follows the CI once the
-    /// PR's head includes it. Empty before any fix.
+    /// The last commit of the fix the Dev submitted for a red CI on the ready PR, or the commit without the mark Loft
+    /// pushed as it marked the PR ready (crate::skip_checks): Loft follows the CI once the PR's head includes it. Empty
+    /// otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_ci_fix: String,
     /// The short SHA of the ready PR's commit that passed with no CI run although the repo has workflows: a line on
@@ -186,6 +187,22 @@ pub struct Delivery {
     /// API list them, so an intermittent bug isn't hidden. Kept across reopens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flaky: Vec<Flaky>,
+    /// The changes its branch made to the CI recipe (spec #703), one per version of the branch's recipe, oldest first:
+    /// its CI runs keep the base branch's recipe until the user approves one in Needs you (`crate::loft_ci`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipe_changes: Vec<RecipeChange>,
+    /// The step of proposing the first CI recipe (#783), for a Delivery started in a project on GitHub with workflows
+    /// and no recipe on its base branch: `asked` (Loft woke the Lead for it, once), `proposed` (the Lead's recipe on the
+    /// branch is in `recipe_changes`, with an empty `base`) or `none` (the Lead couldn't make one that passes, saying
+    /// why in `recipe_step_why`). Empty when the Delivery never got the step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recipe_step: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recipe_step_why: String,
+    /// The CI run Loft CI runs on the spec PR's last commit for the final Code Review (its id), the latest round's:
+    /// pause and end cancel it with the tickets' runs, and a newer round's run cancels the one before. Empty until then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_loft_ci: String,
     /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -338,10 +355,10 @@ pub struct DraftAgain {
 }
 
 /// Whether a Delivery stalled for `reason` stalled on its CI for something only the user can fix (a Billing block, an
-/// infrastructure failure twice, or a job queued too long without starting): Resume re-runs the failed jobs, or gives
-/// the queued ones more time.
+/// infrastructure failure twice, a job queued too long without starting, or a CI run Loft CI couldn't run): Resume
+/// re-runs the failed jobs, gives the queued ones more time, or asks for the CI run again.
 pub fn ci_stall(reason: &str) -> bool {
-    matches!(reason, "billing" | "infra" | "ci_queued")
+    matches!(reason, "billing" | "infra" | "ci_queued" | "loft_ci")
 }
 
 /// See [`Delivery::infra`].
@@ -395,6 +412,33 @@ pub struct Flaky {
     pub tickets: Vec<i64>,
 }
 
+/// See [`Delivery::recipe_changes`]: the CI recipe a commit of the Delivery's branch has, when it differs from the base
+/// branch's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeChange {
+    /// What tells one version from another: a hash of `text` (`crate::loft_ci::recipe_version`).
+    pub version: String,
+    /// The branch's recipe; empty when the branch removed it.
+    pub text: String,
+    /// The base branch's recipe when Loft last saw this version, and the base branch's name.
+    pub base: String,
+    pub branch: String,
+    /// The commit it was first seen on, and the ticket that commit delivered.
+    pub sha: String,
+    pub ticket: i64,
+    /// `asked` (in Needs you), `approved` (its CI runs use it from then on) or `refused`: by the user, or by Loft
+    /// for one it couldn't ask about (`why`). The base branch's recipe stays unless approved.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decided_at: String,
+    /// Refused, and the Dev heard it in a Change round.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
+}
+
 /// See [`Delivery::billing`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BillingBlock {
@@ -444,6 +488,20 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+/// The "Loft CI" commit status of one commit on GitHub (the `ci_statuses` table, loft_ci.rs).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CiStatus {
+    pub repo: String,
+    pub sha: String,
+    pub run_id: String,
+    /// What GitHub was last told: "<state> <description>", empty before the first post GitHub took.
+    pub posted: String,
+    /// Why the last try failed, empty once GitHub took one.
+    pub error: String,
+    pub tries: i64,
+    pub settled: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryTicket {
     pub number: i64,
@@ -468,11 +526,12 @@ pub struct DeliveryTicket {
     /// The commits last submitted, oldest first.
     #[serde(default)]
     pub commits: Vec<String>,
-    /// This round's verdict per reviewing role ("qa", "security", "designer"), and "ci" for the CI Loft follows on GitHub:
-    /// "pending", "pass" or "changes". They stay through the Change round they end, until the next submit.
+    /// This round's verdict per reviewing role ("qa", "security", "designer"), "ci" for the CI Loft follows on GitHub and
+    /// "loft_ci" for its CI run in a project with Loft CI: "pending", "pass" or "changes". They stay through the Change
+    /// round they end, until the next submit.
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
-    /// The notes of this round's changes verdicts by role, and "ci" for a failed CI: gathered until every reviewer of
+    /// The notes of this round's changes verdicts by role, and "ci" or "loft_ci" for a failed CI: gathered until every reviewer of
     /// the check step gave its verdict, then sent to the Dev as the Change round's one list.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub asks: std::collections::BTreeMap<String, String>,
@@ -495,6 +554,13 @@ pub struct DeliveryTicket {
     /// submitted to a team with no reviewers. Empty otherwise: cleared when the CI passes or a changes round starts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ci_since: String,
+    /// With Loft CI: the CI run (`loft_ci.rs`) of its last submit, or of the reviewer commits since. Empty without one,
+    /// or while Loft couldn't ask for it (`loft_ci_error` says why).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loft_ci: String,
+    /// Why Loft CI couldn't run its CI run: the Delivery stalled on it until the user's Resume asks for it again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loft_ci_error: String,
     /// The commit its CI passed on with no CI at all although the repo has active workflows: no check showed up
     /// within the CI grace (a workflow's `paths` filter can skip a commit). Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1538,6 +1604,33 @@ CREATE TABLE IF NOT EXISTS heartbeats (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS heartbeats_agent ON heartbeats (agent_id, id);
+-- Loft CI's runs (loft_ci.rs), as JSON: each recorded for a hash of the code's and the recipe's content, so the same
+-- content with a green run isn't run again. `state` is the run's, for finding them.
+CREATE TABLE IF NOT EXISTS ci_runs (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    content TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ci_runs_content ON ci_runs (project, content, state);
+-- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
+-- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
+-- refused is tried again from `next_at`. `settled` once the run's end was posted. Loft never reads the status back.
+CREATE TABLE IF NOT EXISTS ci_statuses (
+    repo TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    posted TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    tries INTEGER NOT NULL DEFAULT 0,
+    next_at TEXT NOT NULL DEFAULT '',
+    settled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (repo, sha)
+);
+CREATE INDEX IF NOT EXISTS ci_statuses_run ON ci_statuses (run_id);
 "#;
 
 /// Run ends saved before #164 hold Claude Code's running total for the session, not the run's own cost.
@@ -2773,6 +2866,10 @@ impl Db {
                 infra: None,
                 ci_rerun: None,
                 flaky: vec![],
+                recipe_changes: vec![],
+                recipe_step: String::new(),
+                recipe_step_why: String::new(),
+                final_loft_ci: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),
@@ -2944,6 +3041,92 @@ impl Db {
         let mut st = c.prepare("SELECT repo, sha, data FROM workflow_pushes ORDER BY at, repo, sha")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn save_ci_run(&self, id: &str, project: &str, content: &str, state: &str, created_at: &str, data: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR REPLACE INTO ci_runs (id, project, content, state, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, project, content, state, created_at, data])?;
+        Ok(())
+    }
+
+    /// CI run `id`, as JSON.
+    pub fn ci_run(&self, id: &str) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT data FROM ci_runs WHERE id = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
+    /// The newest CI run of `project` for `content` in one of `states`, as JSON.
+    pub fn ci_run_for(&self, project: &str, content: &str, states: &[&str]) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        let states = serde_json::to_string(states)?;
+        let sql = "SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 AND state IN (SELECT value FROM json_each(?3)) ORDER BY created_at DESC, rowid DESC LIMIT 1";
+        Ok(c.query_row(sql, params![project, content, states], |r| r.get(0)).optional()?)
+    }
+
+    /// Every CI run of `project` for `content`, as JSON.
+    pub fn ci_runs_for(&self, project: &str, content: &str) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 ORDER BY created_at, rowid")?;
+        let rows = st.query_map(params![project, content], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Every CI run in one of `states`, as JSON.
+    pub fn ci_runs_in(&self, states: &[&str]) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let states = serde_json::to_string(states)?;
+        let mut st = c.prepare("SELECT data FROM ci_runs WHERE state IN (SELECT value FROM json_each(?1)) ORDER BY created_at, rowid")?;
+        let rows = st.query_map([states], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Commit `sha` of `repo` shows CI run `run_id` on GitHub: a commit that showed another run starts over.
+    pub fn show_ci_status(&self, repo: &str, sha: &str, run_id: &str, now: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO ci_statuses (repo, sha, run_id, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (repo, sha) DO UPDATE SET run_id = ?3, posted = CASE WHEN run_id = ?3 THEN posted ELSE '' END,
+               error = '', tries = 0, next_at = '', settled = CASE WHEN run_id = ?3 THEN settled ELSE 0 END,
+               created_at = CASE WHEN run_id = ?3 THEN created_at ELSE ?4 END",
+            params![repo, sha, run_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// The commit statuses that show CI run `run_id`, or with None, every one not settled whose next try is due at
+    /// `now` and that was asked for after `since`.
+    pub fn ci_statuses(&self, run_id: Option<&str>, now: &str, since: &str) -> Result<Vec<CiStatus>> {
+        let c = self.0.lock().unwrap();
+        let cols = "repo, sha, run_id, posted, error, tries, settled";
+        let row = |r: &rusqlite::Row| Ok(CiStatus { repo: r.get(0)?, sha: r.get(1)?, run_id: r.get(2)?, posted: r.get(3)?, error: r.get(4)?, tries: r.get(5)?, settled: r.get(6)? });
+        let rows = match run_id {
+            Some(id) => c.prepare(&format!("SELECT {cols} FROM ci_statuses WHERE run_id = ?1 ORDER BY created_at, rowid"))?.query_map([id], row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            None => c
+                .prepare(&format!("SELECT {cols} FROM ci_statuses WHERE settled = 0 AND next_at <= ?1 AND created_at > ?2 ORDER BY created_at, rowid"))?
+                .query_map(params![now, since], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows)
+    }
+
+    /// GitHub took `posted` for commit `sha` of `repo`, while it still shows CI run `run_id`.
+    pub fn ci_status_posted(&self, repo: &str, sha: &str, run_id: &str, posted: &str, settled: bool) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "UPDATE ci_statuses SET posted = ?4, settled = ?5, error = '', tries = 0, next_at = '' WHERE repo = ?1 AND sha = ?2 AND run_id = ?3",
+            params![repo, sha, run_id, posted, settled],
+        )?;
+        Ok(())
+    }
+
+    /// GitHub refused the status of commit `sha` of `repo` (`error`): tried again from `next_at`.
+    pub fn ci_status_failed(&self, repo: &str, sha: &str, run_id: &str, error: &str, next_at: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "UPDATE ci_statuses SET error = ?4, tries = tries + 1, next_at = ?5 WHERE repo = ?1 AND sha = ?2 AND run_id = ?3",
+            params![repo, sha, run_id, error, next_at],
+        )?;
+        Ok(())
     }
 
     pub fn save_workflow_push(&self, repo: &str, sha: &str, at: &str, data: &str) -> Result<()> {

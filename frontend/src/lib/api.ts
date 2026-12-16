@@ -197,9 +197,11 @@ export type IssueDelivery = {
   current?: { number: number; title: string } | null;
   /** What the spec's tickets wait on outside it: starting it before those close leaves them waiting. */
   waits_on?: WaitsOn[];
-  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339).
+  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339);
+   *  `waiting_for_loft_ci`: that CI is only its CI run (Loft CI), `loft_ci` the run's id, `loft_ci_run` where it stands
+   *  and `loft_ci_error` why Loft couldn't run it.
    *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
-  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
+  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; loft_ci?: string | null; loft_ci_run?: import("./loftCi").CiRunBrief | null; loft_ci_error?: string | null; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
@@ -267,6 +269,13 @@ export type WorkflowCheck = {
   measured: boolean;
   text: string;
   checked_at: string;
+  /** In a project with Loft CI (and GitHub CI with Loft CI off): the Delivery's commits carry `skip-checks: true`, so
+   *  the draft spends no Actions minutes, and `text` says so. Absent otherwise, and from an older server. */
+  marks?: boolean;
+  /** In a project with Loft CI whose commits aren't marked and whose workflows run heavy jobs on the draft: the team's
+   *  Lead and the message that asks it for the PR making them skip the draft (null with no Lead). Loft never edits the
+   *  workflows itself. Absent otherwise, and from an older server. */
+  ask_lead?: { agent_id: string; agent_name: string; message: string } | null;
 };
 
 export type Task = {
@@ -864,7 +873,7 @@ export type WorkspaceSizes = {
 /** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
  * measured again (asked again once done, they show the new ones). */
 /** Settings → Disk's categories: the agents' Simulator devices and DerivedData only on the Mac. */
-export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "notes";
+export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "loft_ci" | "notes";
 export type LoftDisk = { total_bytes: number; categories: { key: DiskCategoryKey; bytes: number }[] };
 
 export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
@@ -883,8 +892,10 @@ export type CleanItem = {
   /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
    * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
    * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
-   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked. */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft";
+   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked.
+   * "loft_ci": Loft CI's checkout of a project, in Clean all only, owned by no agent: unticked while a Delivery of its
+   * project is under way, locked while a CI run uses it. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci";
   bytes: number;
   changed: string;
   command: string;
@@ -1382,6 +1393,12 @@ export const api = {
   /** The Home's Live work: the Deliveries under way in every project, the agents running outside one, the idle ones. */
   liveWork: () => req<import("./liveWork").LiveWork>("GET", "/deliveries/live"),
   issueDelivery: (id: string) => req<IssueDelivery | null>("GET", `/issues/${id}/delivery`),
+  /** A CI run of Loft CI, with each command's result and duration, and the logs of the commands `logs` lists by index
+   *  (every one's when null). */
+  loftCiRun: (id: string, logs: number[] | null = null) =>
+    req<{ run: import("./loftCi").CiRun }>("GET", `/loft-ci/runs/${encodeURIComponent(id)}${logs ? `?logs=${logs.join(",")}` : ""}`),
+  /** Whether a project has Loft CI, and the CI recipe on its base branch. */
+  loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. `group`: the
    *  group picked to deliver it, when the Delivery's read lists `groups`. */
   startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),

@@ -130,6 +130,8 @@ struct NeedsYouRow: View {
                 .lineLimit(showsText ? nil : 4)
                 .font(showsText ? .body.monospaced() : nil)
                 .textSelection(.enabled)
+            // A change to the CI recipe: its diff whole, above Approve, which makes exactly this count.
+            if let d = item.shownDiff { RecipeDiffView(d, font: .body.monospaced()) }
             if item.changesWorkflows {
                 Label(item.workflowWarning, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 12.5, weight: .medium))
@@ -149,7 +151,8 @@ struct NeedsYouRow: View {
                 .accessibilityIdentifier("needsYouSuggestions")
             }
             HStack(spacing: 6) {
-                ForEach(Array(item.actions.filter { $0.kind != "dismiss" }.enumerated()), id: \.offset) { _, a in action(a) }
+                // As on the iPhone: no Allow for a command, nor Approve for a recipe change, that can't be shown.
+                ForEach(Array(item.shownActions(store.permissions).filter { $0.kind != "dismiss" }.enumerated()), id: \.offset) { _, a in action(a) }
                 Spacer(minLength: 0)
                 if let d = item.actions.first(where: { $0.kind == "dismiss" }) {
                     Button(d.label) { run(d) }.buttonStyle(.borderless).foregroundStyle(.secondary).disabled(busy)
@@ -220,7 +223,7 @@ struct NeedsYouRow: View {
                 .disabled(busy || !store.canWrite)
                 .accessibilityIdentifier("needsYouFollowUpFix")
         default:
-            if a.kind == "approve" || a.kind == "merge" {
+            if ["approve", "approve_recipe", "merge"].contains(a.kind) {
                 Button(a.label) { run(a) }.buttonStyle(.accent).disabled(busy || !store.canWrite)
             } else {
                 Button(a.label) { run(a) }.disabled(busy || !store.canWrite)

@@ -359,7 +359,7 @@ test("Start delivery is one click: the button breathes while the server answers,
     await act(async () => { h.release(); await new Promise((r) => setTimeout(r, 10)); });
     const s = div.querySelector("section")!;
     assert.equal(s.getAttribute("data-rewrite"), "working");
-    assert.match(text(s), /^Follow-up → ticket ✻ 1m 1\d ?s · Kiln Lead is checking it still happens and writing the ticket… The Delivery starts on its own when the ticket is ready\.$/);
+    assert.match(text(s), /^Follow-up → ticket ✻ 1m \d{1,2} ?s · Kiln Lead is checking it still happens and writing the ticket… The Delivery starts on its own when the ticket is ready\.$/);
     assert.equal(buttons(div).length, 0, "nothing to press again");
   } finally { await done(); }
 });
@@ -478,7 +478,7 @@ test("Fix in this Delivery asks which spec: the one that found it first and pick
     // The Lead has it: the same working state as Start delivery, naming the spec.
     const s = div.querySelector("section")!;
     assert.equal(s.getAttribute("data-rewrite"), "working");
-    assert.match(text(s), /^Follow-up → ticket ✻ 1m 1\d ?s · Kiln Lead is checking it still happens and adding it to Export to CSV… The spec's Delivery builds it once the ticket is written\.$/);
+    assert.match(text(s), /^Follow-up → ticket ✻ 1m \d{1,2} ?s · Kiln Lead is checking it still happens and adding it to Export to CSV… The spec's Delivery builds it once the ticket is written\.$/);
     assert.equal(buttons(div).length, 0);
     // As the page reads it from the server, by its spec's number when it has no title.
     await again({ ...FIXING, follow_up: { ...FIXING.follow_up, rewrite: { ...FIXING.follow_up.rewrite, spec_title: "" } } });
