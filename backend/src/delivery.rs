@@ -2308,8 +2308,9 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
     if let Some(why) = ui_grill_refusal(state, &d) {
         return Err(why);
     }
-    // Its CI mode, before anything reads it: the standalone ticket's Start commit is marked by it.
-    let d = record_ci_mode(state, d).await;
+    // Its CI mode, before anything reads it: the standalone ticket's Start commit is marked by it. The bigger steps
+    // of a start are boxed, so its future stays small (a test awaiting it on Windows' stack).
+    let d = Box::pin(record_ci_mode(state, d)).await;
     let d = if d.local && d.base.is_empty() && d.bases.is_empty() {
         let repos = repos_of(&d);
         // In a folder of several repos, every ticket names the one it changes.
@@ -2342,7 +2343,7 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
         let title = d.tickets.first().map(|t| t.title.clone()).unwrap_or_default();
         // With Loft CI, its "Start" commit skips GitHub's workflows like the Dev's (crate::skip_checks).
         let mark = crate::skip_checks::starts_marked(state, &d).await;
-        crate::planning::branch_and_pr(state, repo, spec, &title, "ticket", None, mark).await.map_err(|e| format!("The Delivery didn't start: {e}."))?;
+        Box::pin(crate::planning::branch_and_pr(state, repo, spec, &title, "ticket", None, mark)).await.map_err(|e| format!("The Delivery didn't start: {e}."))?;
         state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or("The Delivery record is gone.")?
     } else {
         d
@@ -2356,7 +2357,7 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
     }
     // Read again as it starts: the workflows may have changed since the spec was published, or it wasn't published by Loft.
     if !d.local {
-        crate::workflows::record(state, repo, spec).await;
+        Box::pin(crate::workflows::record(state, repo, spec)).await;
     }
     let n = next_ticket(state, &d).map(|t| t.number);
     // Only the design holds it: the Delivery runs, and its tickets that Need design start once the UI grill ends (`design_settled`).
@@ -2411,7 +2412,7 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
         }
         return Ok(Started { ticket: 0, agent: lead, already: false, design: vec![] });
     }
-    begin(state, &d, n, &agent).await.map_err(|e| format!("The Delivery didn't start. {e}"))?;
+    Box::pin(begin(state, &d, n, &agent)).await.map_err(|e| format!("The Delivery didn't start. {e}"))?;
     on_started(state, &d);
     Ok(Started { ticket: n, agent, already: false, design: vec![] })
 }
@@ -6697,11 +6698,12 @@ pub async fn ci_poller(state: AppState) {
 /// One tick of `ci_poller`.
 pub(crate) async fn follow_all(state: &AppState) {
     // First: what ended with its PR has no wait, stall or CI left to follow.
-    settle_ended_prs(state).await;
+    Box::pin(settle_ended_prs(state)).await;
     wake_closed_waits(state).await;
     // The quiet restart stalls GitHub kept from resuming at start-up.
     let quiet = state.db.deliveries_in_state("stalled").unwrap_or_default().into_iter().filter(quiet_restart).map(|d| (d.repo, d.spec)).collect();
-    resume_after_restart(state, quiet).await;
+    // Boxed, as the bigger steps below are: the poll's future stays small (a test awaiting it on Windows' stack).
+    Box::pin(resume_after_restart(state, quiet)).await;
     for d in state.db.deliveries_in_state("running").unwrap_or_default() {
         if d.local || !d.tickets.iter().any(|t| waits_for_ci(t) || waits_for_loft_ci(t)) {
             continue;
@@ -6720,7 +6722,7 @@ pub(crate) async fn follow_all(state: &AppState) {
             d = fresh;
         }
         if d.tickets.iter().any(waits_for_ci) {
-            match follow_ci(state, &d).await {
+            match Box::pin(follow_ci(state, &d)).await {
                 Ok(line) if !line.is_empty() => tracing::info!("delivery {}#{}: {}", d.repo, d.spec, line.trim()),
                 Ok(_) => {}
                 Err(e) if e.starts_with("GitHub paused") => {}
@@ -6729,7 +6731,7 @@ pub(crate) async fn follow_all(state: &AppState) {
         }
         // Then its CI runs, on the Delivery as the CI on GitHub left it.
         let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten().filter(|d| d.state == "running") else { continue };
-        match follow_loft_ci(state, &d).await {
+        match Box::pin(follow_loft_ci(state, &d)).await {
             Ok(line) if !line.is_empty() => tracing::info!("delivery {}#{}: {}", d.repo, d.spec, line.trim()),
             Ok(_) => {}
             Err(e) => tracing::warn!("delivery {}#{}: Loft CI: {e}", d.repo, d.spec),
@@ -6741,7 +6743,7 @@ pub(crate) async fn follow_all(state: &AppState) {
         }
         let _held = state.publish_locks.of(&d.repo).lock_owned().await;
         let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten() else { continue };
-        match follow_ready_ci(state, &d).await {
+        match Box::pin(follow_ready_ci(state, &d)).await {
             Ok(line) if !line.is_empty() => tracing::info!("delivery {}#{}: {}", d.repo, d.spec, line.trim()),
             Ok(_) => {}
             Err(e) if e.starts_with("GitHub paused") => {}
@@ -6750,7 +6752,7 @@ pub(crate) async fn follow_all(state: &AppState) {
     }
     follow_minutes(state).await;
     // The branches whose commits skip GitHub's workflows, and the runs GitHub started on them all the same.
-    crate::skip_checks::follow(state).await;
+    Box::pin(crate::skip_checks::follow(state)).await;
 }
 
 /// The states of a Delivery in work, besides a ready one that follows its PR's CI (see [`counts_minutes`]).
@@ -8792,7 +8794,7 @@ pub async fn start_from_card(State(state): State<AppState>, Path((id, mid)): Pat
         }
     }
     let claim = reread_tickets(&state, repo, spec).await.map_err(|e| bad(format!("The Delivery didn't start: {e}")))?;
-    let s = start(&state, repo, spec, &id, claim.as_ref(), None).await.map_err(bad)?;
+    let s = Box::pin(start(&state, repo, spec, &id, claim.as_ref(), None)).await.map_err(bad)?;
     // Another press started it meanwhile: refused the same way, and that press marks the card.
     if s.already {
         let d = state.db.get_delivery(repo, spec)?.ok_or_else(not_found)?;
