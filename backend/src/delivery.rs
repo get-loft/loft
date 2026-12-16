@@ -103,6 +103,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 recipe_changes: vec![],
                 recipe_step: String::new(),
                 recipe_step_why: String::new(),
+                ci_mode: None,
                 final_loft_ci: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
@@ -2083,7 +2084,7 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
                 "- This project has Loft CI: on each submit Loft runs its CI recipe (`{file}`: its lint, type checks and whole test suite) on your last commit, so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with {arg} shows your ticket's last CI run whenever you need it.{mark}\n",
                 file = crate::loft_ci::RECIPE_FILE,
                 arg = ticket_arg(d, t),
-                mark = if d.local || crate::project_settings::github_ci_with_loft_ci(state, &d.project) {
+                mark = if d.local || github_too(state, d) {
                     String::new()
                 } else {
                     format!(" Loft's git hooks end each commit you make on `{}` with `{}`, so GitHub runs no workflow on it before the PR is ready: leave it in, and if Loft refuses a push for a commit without it, add it as the refusal says.", d.branch, crate::skip_checks::MARK)
@@ -2099,12 +2100,12 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
         green = if d.local {
             ""
         } else if loft {
-            if crate::project_settings::github_ci_with_loft_ci(state, &d.project) {
+            if github_too(state, d) {
                 " and its CI run is green (Loft CI runs this project's CI recipe on each submit), and its CI on GitHub too"
             } else {
                 " and its CI run is green (Loft CI runs this project's CI recipe on each submit; the CI on GitHub is checked once the PR is ready)"
             }
-        } else if crate::project_settings::ci_at_the_end(state, &d.project) {
+        } else if at_the_end(state, d) {
             " (this project's CI mode is `at the end`: Loft checks the CI once the PR is ready)"
         } else {
             " and the CI is green"
@@ -2112,25 +2113,80 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
     )
 }
 
-/// Whether `d`'s tickets each wait for their CI before they close: on GitHub, unless its project's CI mode is
-/// `at the end` (then only the ready PR's CI is followed). With Loft CI see [`github_per_ticket`].
+/// Whether `d`'s tickets each wait for their CI before they close: on GitHub, unless its CI mode is `at the end` (then
+/// only the ready PR's CI is followed). With Loft CI see [`github_per_ticket`].
 fn ci_per_ticket(state: &AppState, d: &Delivery) -> bool {
-    !d.local && !crate::project_settings::ci_at_the_end(state, &d.project)
+    !d.local && !at_the_end(state, d)
 }
 
-/// Whether `d`'s tickets each wait for their CI on GitHub when `loft`, its project has Loft CI: then only when the
-/// project turned `github_ci_with_loft_ci` on, whatever its CI mode, as each ticket waits for its CI run instead.
+/// Whether `d`'s tickets each wait for their CI on GitHub when `loft`, it has Loft CI: then only with
+/// `github_ci_with_loft_ci` on ([`github_too`]), whatever its CI mode, as each ticket waits for its CI run instead.
 fn github_per_ticket(state: &AppState, d: &Delivery, loft: bool) -> bool {
     match loft {
-        true => !d.local && crate::project_settings::github_ci_with_loft_ci(state, &d.project),
+        true => !d.local && github_too(state, d),
         false => ci_per_ticket(state, d),
     }
 }
 
-/// Whether `d`'s tickets wait for a CI run of Loft CI: on GitHub, in a project that didn't turn Loft CI off (#800) whose
-/// repo has a CI recipe, or once the user approved the first recipe its branch adds (#783). Err when Loft can't tell.
+/// Records how `d`'s tickets are checked ([`Delivery::ci_mode`]) from its project's settings now, as it starts (#801):
+/// again on each Start while it's planned, so the last settings before it runs count. Loft CI as saved, else whether
+/// its base branch has a CI recipe; nothing recorded when Loft can't tell that, so it reads the settings as they are
+/// then. A plan kept in Loft has no CI to record. `d` as it is after.
+pub(crate) async fn record_ci_mode(state: &AppState, d: Delivery) -> Delivery {
+    if d.local || d.state != "planned" {
+        return d;
+    }
+    let mode = match ci_mode_now(state, &d).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!("delivery {}#{}: couldn't tell whether it has a CI recipe, so its CI mode isn't recorded: {e}", d.repo, d.spec);
+            return d;
+        }
+    };
+    if d.ci_mode == Some(mode) {
+        return d;
+    }
+    update(state, &d.repo, d.spec, |d| d.ci_mode = Some(mode)).unwrap_or(d)
+}
+
+/// `d`'s CI mode by its project's settings now ([`record_ci_mode`]). Err when Loft can't tell whether it has a recipe.
+pub(crate) async fn ci_mode_now(state: &AppState, d: &Delivery) -> Result<crate::db::CiMode, String> {
+    let loft_ci = match crate::project_settings::loft_ci_saved(state, &d.project) {
+        Some(on) => on,
+        None => crate::loft_ci::has_recipe(state, &d.project).await?,
+    };
+    Ok(crate::db::CiMode {
+        loft_ci,
+        github_too: crate::project_settings::github_ci_with_loft_ci(state, &d.project),
+        at_the_end: crate::project_settings::ci_at_the_end(state, &d.project),
+    })
+}
+
+/// Whether `d` turned Loft CI on or off as it started ([`Delivery::ci_mode`]), or for one that recorded nothing, its
+/// project's `loft_ci` as saved now: None when never changed, and its CI recipe decides.
+pub(crate) fn loft_ci_chosen(state: &AppState, d: &Delivery) -> Option<bool> {
+    match d.ci_mode {
+        Some(m) => Some(m.loft_ci),
+        None => crate::project_settings::loft_ci_saved(state, &d.project),
+    }
+}
+
+/// Whether `d`'s tickets wait for their CI on GitHub too when it has Loft CI: `github_ci_with_loft_ci` as it started, or
+/// its project's now for one that recorded nothing.
+pub(crate) fn github_too(state: &AppState, d: &Delivery) -> bool {
+    d.ci_mode.map_or_else(|| crate::project_settings::github_ci_with_loft_ci(state, &d.project), |m| m.github_too)
+}
+
+/// Whether `d`'s CI mode is `at the end`: as it started, or its project's now for one that recorded nothing.
+pub(crate) fn at_the_end(state: &AppState, d: &Delivery) -> bool {
+    d.ci_mode.map_or_else(|| crate::project_settings::ci_at_the_end(state, &d.project), |m| m.at_the_end)
+}
+
+/// Whether `d`'s tickets wait for a CI run of Loft CI: on GitHub, when it didn't start with Loft CI turned off (#800,
+/// #801) and its repo has a CI recipe, or once the user approved the first recipe its branch adds (#783). Err when Loft
+/// can't tell.
 pub(crate) async fn loft_ci_on(state: &AppState, d: &Delivery) -> Result<bool, String> {
-    if d.local || crate::project_settings::loft_ci_saved(state, &d.project) == Some(false) {
+    if d.local || loft_ci_chosen(state, d) == Some(false) {
         return Ok(false);
     }
     // Read again: the user may have approved its first recipe since `d` was read.
@@ -2138,7 +2194,7 @@ pub(crate) async fn loft_ci_on(state: &AppState, d: &Delivery) -> Result<bool, S
     if first_recipe(fresh.as_ref().unwrap_or(d)).is_some() {
         return Ok(true);
     }
-    crate::loft_ci::is_on(state, &d.project).await
+    crate::loft_ci::has_recipe(state, &d.project).await
 }
 
 /// The first CI recipe the user approved for `d` (#783): its branch added it, its base branch has none, and its CI
@@ -2159,11 +2215,11 @@ fn without_loft_ci(d: &Delivery) -> bool {
 }
 
 /// Whether `d` gets the step of proposing its first CI recipe (#783), recorded as asked when it does: once a Delivery,
-/// on GitHub, whose project turned Loft CI on (#800) and has no CI recipe on its base branch, while no other Delivery in
-/// work of that repo is on its own first recipe. The Delivery as it is then, or None without the step. Never changed,
-/// Loft CI is off without a recipe, so a project that keeps its CI on GitHub is never asked for one.
+/// on GitHub, that started with Loft CI turned on (#800, #801) and has no CI recipe on its base branch, while no other
+/// Delivery in work of that repo is on its own first recipe. The Delivery as it is then, or None without the step.
+/// Never changed, Loft CI is off without a recipe, so a project that keeps its CI on GitHub is never asked for one.
 async fn asks_for_recipe(state: &AppState, d: &Delivery) -> Option<Delivery> {
-    if d.local || !d.recipe_step.is_empty() || crate::project_settings::loft_ci_saved(state, &d.project) != Some(true) {
+    if d.local || !d.recipe_step.is_empty() || loft_ci_chosen(state, d) != Some(true) {
         return None;
     }
     // One first recipe at a time in a repo: another Delivery in work whose Lead is on it would propose a `loft-ci.toml`
@@ -2252,6 +2308,8 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
     if let Some(why) = ui_grill_refusal(state, &d) {
         return Err(why);
     }
+    // Its CI mode, before anything reads it: the standalone ticket's Start commit is marked by it.
+    let d = record_ci_mode(state, d).await;
     let d = if d.local && d.base.is_empty() && d.bases.is_empty() {
         let repos = repos_of(&d);
         // In a folder of several repos, every ticket names the one it changes.
@@ -7901,6 +7959,8 @@ async fn start_spec(state: &AppState, t: &crate::db::Task, repo: &str, spec: i64
             d.tickets.retain(|k| subs.iter().any(|x| x["number"].as_i64() == Some(k.number) && other(x).unwrap_or_default().eq_ignore_ascii_case(&k.repo)));
         });
         if let Some(d) = state.db.get_delivery(repo, spec)?.filter(|d| d.pr.is_none()) {
+            // Its CI mode as it starts (#801), which marks the spec PR's first commit.
+            let d = record_ci_mode(state, d).await;
             let mark = crate::skip_checks::starts_marked(state, &d).await;
             crate::planning::branch_and_pr(state, repo, spec, &title, "spec", None, mark).await.map_err(|e| bad(format!("The Delivery didn't start: {e}.")))?;
         }

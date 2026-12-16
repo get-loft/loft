@@ -19,6 +19,12 @@ and `ci_mode`: `loft_ci` (Loft CI on, GitHub CI with Loft CI off), `loft_ci_and_
 `waiting_for_recipe` (on without a recipe) and `ask_lead`; `PUT /api/project-settings` with `ci_mode` and one of the
 four saves the settings it's made of (`per_ticket` and `at_the_end` turn Loft CI off).
 
+A Delivery keeps the CI mode it started with (#801): its Start records `ci_mode` on the Delivery (`loft_ci` as saved,
+else whether the base branch has a recipe; `github_too`; `at_the_end`), and its submits, the mark, the Dev's brief and
+the first recipe step read that record, so a change to the settings meanwhile counts from the next Delivery. A
+Delivery started before the record (or whose Start couldn't tell whether there's a recipe) has none, and reads the
+project's settings as they are now.
+
 ## Turning it on: the Lead's PRs
 
 Nobody writes the first recipe by hand. The user asks the project's Lead for Loft CI (in chat, or with **Ask <Lead> for

@@ -89,7 +89,7 @@ pub async fn record(state: &AppState, repo: &str, spec: i64) -> Option<Check> {
                 d.workflows.as_ref().is_some_and(|w| w.loft_ci)
             }
         };
-        c.marks = c.loft_ci && !crate::project_settings::github_ci_with_loft_ci(state, &d.project);
+        c.marks = c.loft_ci && !crate::delivery::github_too(state, &d);
     }
     if d.workflows != found {
         let keep = found.clone();
@@ -102,12 +102,12 @@ pub async fn record(state: &AppState, repo: &str, spec: i64) -> Option<Check> {
 const HEAVY_IN_DRAFT: &str = "heavy_in_draft";
 
 /// `d`'s workflow check as the cards show it. In a project with Loft CI, `marks` when its commits carry the mark
-/// ([`Check::marks`], by the setting as it is now), and `text` then says the draft spends no minutes. Otherwise, with
+/// ([`Check::marks`], by its CI mode as it started), and `text` then says the draft spends no minutes. Otherwise, with
 /// heavy jobs on the draft, `ask_lead` is the team's Lead and the message that asks it for the PR making them skip the
 /// draft (null without a Lead): Loft never edits the workflows itself, and the user merges that PR (ADR 0012).
 pub(crate) fn json(state: &AppState, d: &Delivery) -> Option<Value> {
     let mut c = d.workflows.clone()?;
-    c.marks = c.loft_ci && !crate::project_settings::github_ci_with_loft_ci(state, &d.project);
+    c.marks = c.loft_ci && !crate::delivery::github_too(state, d);
     let mut v = serde_json::json!(c);
     if c.marks {
         v["text"] = Value::String(marked_text(&c));

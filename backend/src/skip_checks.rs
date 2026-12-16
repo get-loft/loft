@@ -221,7 +221,7 @@ pub fn agent_env(state: &AppState) -> Vec<(String, String)> {
 const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Whether the commits of `d` carry the mark now: a Delivery on GitHub in work whose PR isn't ready yet (the ready PR's
-/// CI is GitHub's to run), in a project with Loft CI that didn't turn on `github_ci_with_loft_ci`. Loft CI is what a
+/// CI is GitHub's to run), with Loft CI and not started with `github_ci_with_loft_ci` on. Loft CI is what a
 /// ticket's CI run says, else what Loft read of the project in the last [`ASK_EVERY`], else asked now.
 pub(crate) async fn marks(state: &AppState, d: &Delivery) -> bool {
     !d.branch.is_empty() && in_work(d) && starts_marked(state, d).await
@@ -233,9 +233,9 @@ fn in_work(d: &Delivery) -> bool {
 }
 
 /// Whether `d`'s commits carry the mark once it's in work, as [`marks`] says: for what Loft commits itself as it starts.
-/// None while the project turned Loft CI off (#800), whatever its recipe.
+/// None while it started with Loft CI turned off (#800), whatever its recipe: its CI mode as it started (#801).
 pub(crate) async fn starts_marked(state: &AppState, d: &Delivery) -> bool {
-    if d.local || crate::project_settings::github_ci_with_loft_ci(state, &d.project) || crate::project_settings::loft_ci_saved(state, &d.project) == Some(false) {
+    if d.local || crate::delivery::github_too(state, d) || crate::delivery::loft_ci_chosen(state, d) == Some(false) {
         return false;
     }
     if crate::delivery::used_loft_ci(d) {
@@ -247,7 +247,7 @@ pub(crate) async fn starts_marked(state: &AppState, d: &Delivery) -> bool {
         Some(on) => on,
         None => {
             state.rt.lock().unwrap().loft_ci_asked.insert(key, std::time::Instant::now());
-            crate::loft_ci::is_on(state, &d.project).await.unwrap_or(false)
+            crate::loft_ci::has_recipe(state, &d.project).await.unwrap_or(false)
         }
     }
 }
