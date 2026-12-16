@@ -2146,6 +2146,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_cant_publish_a_follow_up_it_handed_in_but_the_user_can() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/pub-fu";
+        project(&st, "pub-fu", Some("https://github.com/octo/pub-fu"));
+        let a = crate::tasks::tests::agent(&st, "Reviewer");
+        let (fu, _) = crate::tasks::create(&st, &json!({ "title": "Stale cache", "description": "Unfixed.", "labels": ["follow-up"], "project": "pub-fu" }), &a.id).unwrap();
+        assert!(crate::follow_ups::is_follow_up(&fu) && fu.created_by == a.id);
+        let posts = |fake: &crate::github::tests::Fake| fake.seen("/repos/octo/pub-fu/issues").into_iter().filter(|r| r.method == "POST").count();
+
+        // The agent that handed it in is refused, and nothing reaches GitHub.
+        let err = crate::planning::mcp_call(&st, &a, "publish_issue", &json!({ "id": fu.id })).await.unwrap().unwrap_err();
+        assert_eq!(err, "A Follow-up stays in Loft until the user publishes it.");
+        assert_eq!(posts(&fake), 0);
+        assert!(st.db.get_task(&fu.id).unwrap().unwrap().github.is_none());
+
+        // A normal Loft issue of its own still publishes.
+        let (mine, _) = crate::tasks::create(&st, &json!({ "title": "Mine", "project": "pub-fu" }), &a.id).unwrap();
+        fake.route("POST", "/repos/octo/pub-fu/issues", 201, gh(repo, 4, "Mine", "open", "2026-10-28T10:00:00Z"));
+        let out = crate::planning::mcp_call(&st, &a, "publish_issue", &json!({ "id": mine.id })).await.unwrap().unwrap();
+        assert_eq!(out, "Published to GitHub as #4: https://github.com/octo/pub-fu/issues/4");
+
+        // The user's Publish from the app sends the Follow-up.
+        fake.route("POST", "/repos/octo/pub-fu/issues", 201, gh(repo, 5, "Stale cache", "open", "2026-10-28T10:00:00Z"));
+        let Json(v) = publish_route(State(st.clone()), axum::extract::Path(fu.id.clone())).await.unwrap();
+        assert_eq!(v["github"]["number"], json!(5));
+        assert_eq!(posts(&fake), 2);
+    }
+
+    #[tokio::test]
     async fn auto_publish_publishes_new_loft_issues_of_its_project_and_projects_without_a_repo_cant_publish() {
         let st = state();
         let fake = own_fake(&st);

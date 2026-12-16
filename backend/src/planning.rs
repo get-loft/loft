@@ -111,9 +111,14 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
     }
     if name == "publish_issue" {
         let id = args["id"].as_str().unwrap_or("").trim();
-        let mine = state.db.get_task(id).ok().flatten().is_some_and(|t| t.agent_id.as_deref() == Some(&me.id) || t.created_by == me.id);
+        let t = state.db.get_task(id).ok().flatten();
+        let mine = t.as_ref().is_some_and(|t| t.agent_id.as_deref() == Some(&me.id) || t.created_by == me.id);
         if !mine {
             return Some(Err("That Loft issue isn't assigned to you or created by you.".into()));
+        }
+        // A Follow-up lives only in Loft until the user decides: only the user's Publish sends it to GitHub.
+        if t.as_ref().is_some_and(crate::follow_ups::is_follow_up) {
+            return Some(Err("A Follow-up stays in Loft until the user publishes it.".into()));
         }
         return Some(crate::mirror::publish(state, id, &me.id).await.map(|t| {
             let g = t.github.unwrap_or_default();
