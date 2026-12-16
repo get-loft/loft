@@ -80,9 +80,13 @@ pub struct Session {
     #[serde(default, deserialize_with = "one_or_many")]
     pub published: Vec<Published>,
     /// The agent's projects whose GitHub repo was private as the grill started: their grill asks the CI mode
-    /// (see Planning: CI mode).
+    /// (see Planning: CI mode), unless they're in `loft_ci_repos`.
     #[serde(default)]
     pub private_repos: Vec<String>,
+    /// Those of `private_repos` that had a CI recipe on their base branch as the grill started: their grill doesn't
+    /// ask the CI mode, which doesn't count with Loft CI (see Planning: Loft CI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loft_ci_repos: Vec<String>,
     /// While preparing: when the sweep last saw the agent's run alive (RFC 3339). The preparation deadline counts
     /// from the later of this and `updated_at`, so it only runs while the agent has no run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +121,11 @@ fn normal_kind() -> String {
 }
 
 impl Session {
+    /// The private repos read as this grill started, and which of them have Loft CI.
+    pub fn private(&self) -> Private {
+        Private { repos: self.private_repos.clone(), loft_ci: self.loft_ci_repos.clone() }
+    }
+
     pub fn is_ui(&self) -> bool {
         self.kind == UI
     }
@@ -383,28 +392,67 @@ fn record_published_locked(state: &AppState, agent_id: &str, repo: &str, spec: O
 /// How long a grill's start waits on GitHub for its repos' visibility: the user's message isn't saved until then.
 const PRIVATE_WAIT: Duration = Duration::from_secs(3);
 
+/// The agent's private repos as a grill starts (`private_projects`), and which of them have Loft CI.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Private {
+    /// The projects whose GitHub repo is private.
+    pub repos: Vec<String>,
+    /// Those of `repos` with a CI recipe on their base branch.
+    pub loft_ci: Vec<String>,
+}
+
+impl Private {
+    /// `repos` private, none of them with Loft CI.
+    pub fn repos(repos: &[&str]) -> Private {
+        Private { repos: repos.iter().map(|r| r.to_string()).collect(), loft_ci: vec![] }
+    }
+
+    /// The private repos whose grill asks the CI mode: those without Loft CI.
+    pub fn asks(&self) -> Vec<String> {
+        self.repos.iter().filter(|p| !self.loft_ci.contains(p)).cloned().collect()
+    }
+}
+
 /// The agent's projects whose GitHub repo is private, read as a grill starts: GitHub bills every Actions minute
-/// there, so the grill asks the project's CI mode (see Planning: CI mode). A repo GitHub can't tell about, or not
-/// within PRIVATE_WAIT, counts as public.
-pub async fn private_projects(state: &AppState, a: &Agent) -> Vec<String> {
+/// there, so the grill asks the project's CI mode (see Planning: CI mode), unless the project has Loft CI, told as
+/// the Delivery tells it (`loft_ci::is_on`: GitHub has the recipe on its base branch), where the CI mode doesn't
+/// count (see Planning: Loft CI). A repo GitHub can't tell about, or not within PRIVATE_WAIT, counts as public; one
+/// whose recipe Loft can't tell about in that time, and never could, counts as having none.
+pub async fn private_projects(state: &AppState, a: &Agent) -> Private {
     private_projects_within(state, a, PRIVATE_WAIT).await
 }
 
-pub(crate) async fn private_projects_within(state: &AppState, a: &Agent, wait: Duration) -> Vec<String> {
+pub(crate) async fn private_projects_within(state: &AppState, a: &Agent, wait: Duration) -> Private {
     if crate::github::token(state).is_none() {
-        return vec![];
+        return Private::default();
     }
     let projects = if a.projects.is_empty() { vec![a.project.trim().to_string()] } else { a.projects.clone() };
+    let deadline = tokio::time::Instant::now() + wait;
     // One lookup per project, all at once, each bounded on its own so a slow one doesn't hide the others.
     let checks = projects.into_iter().filter(|p| !p.is_empty()).map(|p| async move {
         let lookup = async {
             let slug = crate::repos::github_repo(state, &p).await.ok()?;
             crate::github::get(state, &format!("/repos/{slug}")).await.ok()
         };
-        let private = tokio::time::timeout(wait, lookup).await.ok().flatten().is_some_and(|m| m["private"] == true);
-        private.then_some(p)
+        let private = tokio::time::timeout_at(deadline, lookup).await.ok().flatten().is_some_and(|m| m["private"] == true);
+        if !private {
+            return None;
+        }
+        // Out of time, `is_on`'s own fallback: what Loft last could tell.
+        let loft_ci = match tokio::time::timeout_at(deadline, crate::loft_ci::is_on(state, &p)).await {
+            Ok(on) => on.unwrap_or(false),
+            Err(_) => state.ci.known_on(&p).unwrap_or(false),
+        };
+        Some((p, loft_ci))
     });
-    futures::future::join_all(checks).await.into_iter().flatten().collect()
+    let mut out = Private::default();
+    for (p, loft_ci) in futures::future::join_all(checks).await.into_iter().flatten() {
+        if loft_ci {
+            out.loft_ci.push(p.clone());
+        }
+        out.repos.push(p);
+    }
+    out
 }
 
 /// The private repos, as the subject of a sentence: "Your project's repo is", or for an agent with `several`
@@ -419,13 +467,25 @@ fn private_subject(private: &[String], several: bool) -> Option<String> {
     }
 }
 
-/// For the grill's start: the repos that are private, so the grill asks their CI mode.
-fn ci_mode_note(private: &[String], several: bool) -> String {
-    match private_subject(private, several) {
+/// "has", or "have" after a plural `subject` from `private_subject`.
+fn has(subject: &str) -> &'static str {
+    if subject.ends_with(" are") { "have" } else { "has" }
+}
+
+/// For the grill's start: the repos that are private, so the grill asks their CI mode, unless they have Loft CI.
+fn ci_mode_note(private: &Private, several: bool) -> String {
+    let ask = private.asks();
+    let asks = match private_subject(&ask, several) {
         None => String::new(),
         Some(which) if !several => format!(" {which} private: right after the Test seams question, ask its CI mode (see Planning: CI mode)."),
         Some(which) => format!(" {which} private: a spec there asks its CI mode right after the Test seams question (see Planning: CI mode)."),
-    }
+    };
+    let skips = match private_subject(&private.loft_ci, several) {
+        None => String::new(),
+        Some(which) if !several => format!(" {which} private and has Loft CI: don't ask its CI mode (see Planning: Loft CI)."),
+        Some(which) => format!(" {which} private and {} Loft CI: a spec there doesn't ask its CI mode (see Planning: Loft CI).", has(&which)),
+    };
+    asks + &skips
 }
 
 /// For an agent with several projects: the first round asks which one the grill is about (unless the user said),
@@ -618,7 +678,7 @@ fn clip(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
-/// Whether `agent_id`'s running grill asked `project`'s CI mode (a private repo) and the user's sent answer to that
+/// Whether `agent_id`'s running grill asked `project`'s CI mode (a private repo without Loft CI) and the user's sent answer to that
 /// question, the one whose options are the two modes, is `mode` exactly: chosen or typed, or the recommendation
 /// accepted or left to the agent. `at_the_end`, `At the end` and `` `at-the-end` `` are the same answer.
 pub fn answered_ci_mode(state: &AppState, agent_id: &str, project: &str, mode: &str) -> bool {
@@ -626,7 +686,7 @@ pub fn answered_ci_mode(state: &AppState, agent_id: &str, project: &str, mode: &
     let words = |t: &str| t.trim().trim_matches('`').trim().to_lowercase().replace(['_', '-'], " ");
     let modes = [words(crate::project_settings::AT_THE_END), words(crate::project_settings::PER_TICKET)];
     let mode = words(mode);
-    s.private_repos.iter().any(|p| p == project)
+    s.private().asks().iter().any(|p| p == project)
         && s.rounds.iter().filter(|r| r.sent_at.is_some()).flat_map(|r| &r.questions).any(|q| {
             let mut options: Vec<String> = q.options.iter().map(|o| words(o)).collect();
             options.sort();
@@ -1031,6 +1091,7 @@ fn new_session(agent_id: &str, topic: &str, status: &str) -> Session {
         published: vec![],
         project: None,
         private_repos: vec![],
+        loft_ci_repos: vec![],
         run_seen_at: None,
         kind: NORMAL.into(),
         spec: None,
@@ -1107,7 +1168,7 @@ fn round_prompt(s: &Session, r: &Round, context: Option<u64>) -> String {
         ),
         _ => String::new(),
     };
-    let ci = if s.private_repos.is_empty() { "" } else { ", and the user's CI mode as `ci_mode` (see Planning: CI mode)" };
+    let ci = if s.private().asks().is_empty() { "" } else { ", and the user's CI mode as `ci_mode` (see Planning: CI mode)" };
     let note = if r.note.is_some() {
         format!(" The user also sent a Round note: it answers no question, it opens new branches. Add its ideas and questions to your design tree and ask about them in round {}, as questions with recommendations like the others (look up the facts they need first).", r.index + 1)
     } else {
@@ -1153,7 +1214,7 @@ pub enum Routed {
 /// `on_user_message_with` for an agent with no private repo.
 #[cfg(test)]
 pub fn on_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, meta: Value) -> Result<Routed, ApiError> {
-    on_user_message_with(state, agent, text, grill, meta, &[])
+    on_user_message_with(state, agent, text, grill, meta, &Private::default())
 }
 
 /// Starts a grill on `agent` as the user's `text` would with /grill, for the new Project `project`, which
@@ -1167,7 +1228,7 @@ pub fn start_for_project(state: &AppState, agent: &Agent, text: &str, project: N
         let mut s = new_session(&agent.id, text, "preparing");
         s.project = Some(project);
         save(state, &mut s).map_err(internal)?;
-        let Routed::Handled { wake, .. } = route_user_message(state, agent, text, Some(&json!({ "role": "start_request" })), json!({}), &[])? else {
+        let Routed::Handled { wake, .. } = route_user_message(state, agent, text, Some(&json!({ "role": "start_request" })), json!({}), &Private::default())? else {
             return Err(internal("a start request is always handled".into()));
         };
         Ok(wake)
@@ -1412,8 +1473,9 @@ fn topic_design_md_note(state: &AppState, agent: &Agent, repo: Option<&str>) -> 
 
 /// Routes a message the user sent to `agent`. Only the user's own messages reach this; messages from
 /// other agents, task briefs and wake-ups never count as answers. `private`: the agent's projects whose repo is
-/// private (`private_projects`), which the caller reads from GitHub when the message starts a grill.
-pub fn on_user_message_with(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, meta: Value, private: &[String]) -> Result<Routed, ApiError> {
+/// private, and which of them have Loft CI (`private_projects`), which the caller reads from GitHub when the message
+/// starts a grill.
+pub fn on_user_message_with(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, meta: Value, private: &Private) -> Result<Routed, ApiError> {
     locked(state, &agent.id, || route_user_message(state, agent, text, grill, meta, private))
 }
 
@@ -1424,7 +1486,7 @@ pub fn starts_grill(text: &str, grill: Option<&Value>) -> bool {
     role == "start_request" || (role.is_empty() && commands::is_start_request(text))
 }
 
-fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, mut meta: Value, private: &[String]) -> Result<Routed, ApiError> {
+fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, mut meta: Value, private: &Private) -> Result<Routed, ApiError> {
     let role = grill.and_then(|g| g["role"].as_str()).unwrap_or("");
     let conflict = |e: &str| ApiError(StatusCode::CONFLICT, e.into());
 
@@ -1438,7 +1500,7 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
             }
             None => new_session(&agent.id, text, "preparing"),
         };
-        s.private_repos = private.to_vec();
+        (s.private_repos, s.loft_ci_repos) = (private.repos.clone(), private.loft_ci.clone());
         save(state, &mut s).map_err(internal)?;
         meta["grill"] = json!({ "session_id": s.id, "role": "start_request" });
         // Images sent with `/grill` go to the agent with its start.
@@ -2391,30 +2453,45 @@ In a project with Loft CI, Loft's warning that the workflows run heavy jobs on t
 
 Loft never edits the workflows by itself, and you change them only in this PR, when the user asks for it."#;
 
-/// The CI mode question, only in the instructions of a grill on a private repo, where GitHub bills every Actions
-/// minute: `{WHICH}` names the repo.
+/// The CI mode question, only in the instructions of a grill on a private repo without Loft CI, where GitHub bills
+/// every Actions minute: `{WHICH}` names the repo.
 const CI_MODE: &str = r#"
 # Planning: CI mode
 {WHICH} private, so GitHub bills every Actions minute its workflows spend, and each ticket's pushes run them on the draft spec PR.
 - Right after the Test seams question, ask the project's CI mode as a `single_choice` round question whose options are exactly `per_ticket` and `at_the_end`, with one of them as your recommendation: `per_ticket` (each ticket closes only once its CI is green, Loft's default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once, when the spec PR is ready). First read the repo's `.github/workflows` and the project's `ci_mode` Project setting (`mcp__loft__project_settings`): recommend `at_the_end` when the workflows are heavy (jobs of several minutes, a matrix, mobile builds) and `per_ticket` when they're light, and when the setting was already changed, ask whether to keep it.
 - In the same question, suggest the draft pattern for the workflows: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types), so each ticket's pushes only run the light jobs (Loft counts a skipped job as green). Loft never changes the workflows: the user does, if they want to.
+- The project has no CI recipe (`loft-ci.toml`) on its base branch. When it has workflows, say in the same question that the Delivery's start will have the Lead propose its first CI recipe, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run) and the CI mode no longer counts.
 - Pass the answer as `ci_mode` to `mcp__loft__publish_spec`: Loft saves it in the project's Project settings with `set_project_setting`, as changed by you. When the user left it unanswered, leave `ci_mode` out.
+"#;
+
+/// Instead of the CI mode question, in the instructions of a grill on a private repo with Loft CI: `{WHICH}` names the
+/// repo and `{HAS}` agrees with it.
+const LOFT_CI_GRILL: &str = r#"
+# Planning: Loft CI
+{WHICH} private and {HAS} Loft CI: a CI recipe (`loft-ci.toml`) on its base branch. Each ticket closes on its reviewers and its CI run, and GitHub's CI is checked once, on the ready spec PR (unless the project turns on GitHub CI with Loft CI), so the CI mode doesn't count there.
+- Don't ask its CI mode, and leave `ci_mode` out of `mcp__loft__publish_spec`.
+- Ask no question just to say so: when it matters to the plan, say in one line of a question's text (right after the Test seams question is a good place) that the tickets close on Loft CI and GitHub's CI runs on the ready spec PR.
+- In that line, still suggest the draft pattern for the workflows, since they still run on the draft spec PR and spend minutes on every push: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types). Loft never changes the workflows: the user does, if they want to.
 "#;
 
 /// The grill instructions in full, for a grill on no private repo.
 #[cfg(test)]
 pub fn brief() -> String {
-    brief_for(&[], false)
+    brief_for(&Private::default(), false)
 }
 
-/// The grill instructions in full; with the CI mode question when `private` names the agent's projects whose repo
-/// is private, out of `several` or just one.
-pub fn brief_for(private: &[String], several: bool) -> String {
-    let ci = match private_subject(private, several) {
+/// The grill instructions in full, out of `several` of the agent's projects or just one: with the CI mode question
+/// for those whose repo is `private` without Loft CI, and what Loft CI means instead for those with it.
+pub fn brief_for(private: &Private, several: bool) -> String {
+    let ask = private.asks();
+    let section = |repos: &[String], text: &str| match private_subject(repos, several) {
         None => String::new(),
-        Some(which) if !several => CI_MODE.replace("{WHICH}", &which),
-        Some(which) => CI_MODE.replace("{WHICH}", &which) + "- On a spec for another of your projects, skip this.\n",
+        Some(which) => {
+            let s = text.replace("{HAS}", has(&which)).replace("{WHICH}", &which);
+            if several { s + "- On a spec for another of your projects, skip this.\n" } else { s }
+        }
     };
+    let ci = section(&ask, CI_MODE) + &section(&private.loft_ci, LOFT_CI_GRILL);
     BRIEF.replace("{SPEC}", SPEC).replace("{CI_MODE}", &ci).replace("{TICKETS}", TICKETS)
 }
 
@@ -2443,7 +2520,7 @@ pub fn with_brief(state: &AppState, agent_id: &str, prompt: String) -> String {
     if ui {
         return format!("{}\n\n{prompt}", ui_brief(kind));
     }
-    let private = s.map(|s| s.private_repos).unwrap_or_default();
+    let private = s.map(|s| s.private()).unwrap_or_default();
     format!("{}\n\n{prompt}", brief_for(&private, several))
 }
 
@@ -2564,7 +2641,7 @@ pub(crate) mod tests {
     fn the_ci_mode_is_the_exact_answer_to_the_ci_mode_question_only() {
         let st = state();
         let a = planner(&st, "Dev");
-        on_user_message_with(&st, &a, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &["ci-x".into()]).unwrap();
+        on_user_message_with(&st, &a, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &Private::repos(&["ci-x"])).unwrap();
         mcp_call(&st, &a, "grill_round", &json!({ "topic": "CI", "questions": [q("When does it ship?"), ci_question()] })).unwrap().unwrap();
         let ids = qids(&st, &a);
         answer(&st, &a, &ids[0], "At the end of the week");
@@ -2578,7 +2655,7 @@ pub(crate) mod tests {
 
         // An answer that only mentions a mode, to a question that isn't the CI mode's, counts for nothing.
         let b = planner(&st, "Dev2");
-        on_user_message_with(&st, &b, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &["ci-x".into()]).unwrap();
+        on_user_message_with(&st, &b, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &Private::repos(&["ci-x"])).unwrap();
         round(&st, &b, &["When does it ship?", "CI mode?"]).unwrap();
         let ids = qids(&st, &b);
         answer(&st, &b, &ids[0], "At the end of the week");
@@ -2588,7 +2665,7 @@ pub(crate) mod tests {
 
         // A comment to discuss the CI-mode question isn't a choice, even when it's a mode's exact words.
         let c = planner(&st, "Dev3");
-        on_user_message_with(&st, &c, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &["ci-x".into()]).unwrap();
+        on_user_message_with(&st, &c, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &Private::repos(&["ci-x"])).unwrap();
         ci_round(&st, &c);
         let s = active(&st, &c.id).unwrap();
         let qid = s.rounds[0].questions[0].id.clone();
