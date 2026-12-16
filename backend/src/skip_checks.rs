@@ -130,8 +130,7 @@ exit 0
 
 /// Whether `message` ends with the mark as GitHub's docs ask for it, so GitHub skips the commit's workflows: its last
 /// line that isn't blank is the trailer `skip-checks: true` (or `skip-checks:true`), the last of the trailers ending
-/// it, and those come after two empty lines, below the message itself. What the push hook checks, for the tests.
-#[cfg(test)]
+/// it, and those come after two empty lines, below the message itself. What the push hook checks.
 pub fn marked(message: &str) -> bool {
     let blank = |l: &str| l.trim().is_empty();
     let lines: Vec<&str> = message.lines().collect();
@@ -172,11 +171,17 @@ fn install(state: &AppState) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Writes `path` whole, so a hook never reads half of it.
+/// Writes `path` whole, so a hook never reads half of it. Through a temporary file of its own: named after the whole
+/// file name (`branches` and `branches.gitconfig` never share one) and a counter, so two writes never mix.
 fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{name}.tmp-{}-{n}", std::process::id()));
     std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// `s` in single quotes for `sh`.
@@ -247,8 +252,11 @@ pub(crate) async fn starts_marked(state: &AppState, d: &Delivery) -> bool {
 }
 
 /// Writes the branches to mark, those of the Deliveries [`marks`] says, and cancels the workflow runs GitHub started
-/// for them all the same. On every tick of the Delivery poller, and as a Delivery starts.
+/// for them all the same. On every tick of the Delivery poller, and as a Delivery starts: one at a time, so a list
+/// read before another start is never written after it.
 pub(crate) async fn follow(state: &AppState) {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
     let mut marking = vec![];
     for s in crate::delivery::IN_WORK {
         for d in state.db.deliveries_in_state(s).unwrap_or_default() {
@@ -297,7 +305,9 @@ const MARKED_EVENTS: [&str; 2] = ["push", "pull_request"];
 /// Cancels each workflow run of `d`'s branch not finished yet that a push or a pull request started: a commit without
 /// the mark reached GitHub. Never the ready commit's ([`ready_commit`]), nor any once the PR is ready: `d` is read again
 /// before each, as the PR may have gone ready since. The ready commit is recorded before it's pushed, so a run of it
-/// GitHub listed is one the Delivery read after the list knows of.
+/// GitHub listed is one the Delivery read after the list knows of. Nor a run of a ticket's last commit while it waits
+/// for its CI on GitHub: its route was set at its submit, before Loft CI came to the project (or GitHub CI with Loft CI
+/// went off), and cancelled, that CI would read as GitHub's failure, run again and cancelled again.
 pub(crate) async fn cancel_runs(state: &AppState, d: &Delivery) -> Result<(), String> {
     let path = format!("/repos/{}/actions/runs?branch={}&per_page=50", d.repo, crate::workflows::encode(&d.branch));
     let v = crate::github::get(state, &path).await.map_err(|e| e.to_string())?;
@@ -312,6 +322,9 @@ pub(crate) async fn cancel_runs(state: &AppState, d: &Delivery) -> Result<(), St
             return Ok(());
         }
         if !now.final_ci_fix.is_empty() && r["head_sha"] == now.final_ci_fix.as_str() {
+            continue;
+        }
+        if now.tickets.iter().any(|t| crate::delivery::waits_for_ci(t) && t.commits.last().is_some_and(|c| c.len() >= 7 && r["head_sha"].as_str().is_some_and(|h| h.starts_with(c.as_str())))) {
             continue;
         }
         let sha = r["head_sha"].as_str().unwrap_or_default();
@@ -331,11 +344,23 @@ pub(crate) async fn cancel_runs(state: &AppState, d: &Delivery) -> Result<(), St
 }
 
 /// As `d`'s PR goes ready: an empty commit without the mark on top of `head`, its newest commit, on `branch`, made
-/// through GitHub's API so that GitHub's CI runs once, on the ready PR. Whatever `head`'s message: one without the mark
-/// had its runs cancelled by the safety net all the same. `record` keeps its SHA on the Delivery before it's pushed (the
-/// safety net leaves its runs alone). The new commit's SHA.
-pub(crate) async fn ready_commit(state: &AppState, repo: &str, branch: &str, head: &str, record: impl FnOnce(&str)) -> Result<String, String> {
-    let c = crate::github::get(state, &format!("/repos/{repo}/git/commits/{head}")).await.map_err(|e| format!("GitHub didn't give its newest commit `{}`: {e}", short(head)))?;
+/// through GitHub's API so that GitHub's CI runs once, on the ready PR. Wanted when `d`'s commits carry the mark now
+/// ([`starts_marked`]), whatever `head`'s message (one without the mark had its runs cancelled by the safety net all the
+/// same), and whenever `head`'s message ends with the mark, however it came to (Loft CI came or GitHub CI with Loft CI
+/// went after it, a Delivery from before): GitHub would run nothing on the ready PR. `record` keeps its SHA on the
+/// Delivery before it's pushed (the safety net leaves its runs alone). The new commit's SHA, or None when not wanted.
+pub(crate) async fn ready_commit(state: &AppState, d: &Delivery, branch: &str, head: &str, record: impl FnOnce(&str)) -> Result<Option<String>, String> {
+    let repo = d.repo.as_str();
+    let wanted = starts_marked(state, d).await;
+    let c = match crate::github::get(state, &format!("/repos/{repo}/git/commits/{head}")).await {
+        Ok(c) => c,
+        // A head GitHub doesn't know has no message to end with the mark.
+        Err(e) if !wanted && crate::github::is_gone(&e) => return Ok(None),
+        Err(e) => return Err(format!("GitHub didn't give its newest commit `{}`: {e}", short(head))),
+    };
+    if !wanted && !c["message"].as_str().is_some_and(marked) {
+        return Ok(None);
+    }
     let tree = c["tree"]["sha"].as_str().ok_or_else(|| format!("GitHub gave its newest commit `{}` no tree", short(head)))?;
     let body = json!({ "message": READY_MESSAGE, "tree": tree, "parents": [head] });
     let made = crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/git/commits"), Some(body)).await.map_err(|e| format!("GitHub refused to make it: {e}"))?;
@@ -343,7 +368,7 @@ pub(crate) async fn ready_commit(state: &AppState, repo: &str, branch: &str, hea
     record(&sha);
     let path = format!("/repos/{repo}/git/refs/heads/{}", crate::workflows::encode(branch));
     crate::github::request(state, reqwest::Method::PATCH, &path, Some(json!({ "sha": sha, "force": false }))).await.map_err(|e| format!("GitHub refused to push it to {branch}: {e}"))?;
-    Ok(sha)
+    Ok(Some(sha))
 }
 
 fn short(sha: &str) -> &str {
@@ -483,6 +508,30 @@ pub(crate) mod tests {
         git(&work, &env, &["commit", "-q", "--allow-empty", "-m", "Not listed"]).unwrap();
         assert_eq!(message(&work, "HEAD"), "Not listed");
         git(&work, &env, &["push", "-q", "origin", "spec/7-x"]).unwrap();
+    }
+
+    #[test]
+    fn writes_of_the_branches_and_of_their_includes_at_once_never_mix() {
+        let dir = crate::testdir::for_this_test("skip-checks-writes");
+        std::fs::create_dir_all(&dir).unwrap();
+        let writers: Vec<_> = (0..8)
+            .map(|i| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    let file = if i % 2 == 0 { BRANCHES_FILE } else { INCLUDES_FILE };
+                    for _ in 0..200 {
+                        write_atomic(&dir.join(file), &format!("{file}\n")).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        for file in [BRANCHES_FILE, INCLUDES_FILE] {
+            assert_eq!(std::fs::read_to_string(dir.join(file)).unwrap(), format!("{file}\n"));
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no temporary file left");
     }
 
     #[test]

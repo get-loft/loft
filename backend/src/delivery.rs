@@ -2159,10 +2159,18 @@ fn without_loft_ci(d: &Delivery) -> bool {
 }
 
 /// Whether `d` gets the step of proposing its first CI recipe (#783), recorded as asked when it does: once a Delivery,
-/// on GitHub, whose repo has workflows in `.github/workflows` on its base branch and no CI recipe there. The Delivery
-/// as it is then, or None without the step.
+/// on GitHub, whose repo has workflows in `.github/workflows` on its base branch and no CI recipe there, while no other
+/// Delivery in work of that repo is on its own first recipe. The Delivery as it is then, or None without the step.
 async fn asks_for_recipe(state: &AppState, d: &Delivery) -> Option<Delivery> {
     if d.local || !d.recipe_step.is_empty() {
+        return None;
+    }
+    // One first recipe at a time in a repo: another Delivery in work whose Lead is on it would propose a `loft-ci.toml`
+    // of its own, whose merge conflicts with this one's. Once that recipe merges, this Delivery's tickets get Loft CI.
+    let proposing = |o: &Delivery| {
+        (o.repo.eq_ignore_ascii_case(&d.repo) && o.spec != d.spec) && IN_WORK.contains(&o.state.as_str()) && matches!(o.recipe_step.as_str(), "asked" | "proposed") && !without_loft_ci(o)
+    };
+    if state.db.all_deliveries().unwrap_or_default().iter().any(proposing) {
         return None;
     }
     let at = pr_base(state, d).or_else(|| crate::project_settings::base_branch(state, &d.project)).map(|b| format!("?ref={}", crate::workflows::encode(&b))).unwrap_or_default();
@@ -2331,7 +2339,17 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
             crate::tasks::log_status(state, &t, "loft", &format!("Delivery started. {}", design_line(&design, setup.as_deref())));
         }
         on_started(state, &d);
-        let agent = lead_of(state, &d).unwrap_or(agent);
+        let lead = lead_of(state, &d);
+        // Its first CI recipe is asked for as it starts (#783), while its tickets wait for the design: the Lead's later
+        // wakes never ask for it.
+        if let Some(lead) = &lead
+            && let Some(d) = asks_for_recipe(state, &d).await
+        {
+            let key = format!("{}#{}/lead", d.repo, d.spec);
+            let why = "The user started this Delivery: its tickets wait for the design, so none is ready to hand out yet.";
+            crate::agents::wake_on_ticket(state, &lead.id, &key, false, lead_brief_with(state, &d, why, true), wake_for(&d, Step::Assign));
+        }
+        let agent = lead.unwrap_or(agent);
         return Ok(Started { ticket: 0, agent, already: false, design });
     };
     if let Some(lead) = lead_of(state, &d) {
@@ -5911,14 +5929,24 @@ pub(crate) async fn recipe_hold(state: &AppState, d: &Delivery) -> Result<Option
         return Ok(None);
     }
     let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten().unwrap_or_else(|| d.clone());
-    if !used_loft_ci(&d) && d.recipe_changes.is_empty() && d.recipe_step.is_empty() {
-        return Ok(None);
-    }
     let file = crate::loft_ci::RECIPE_FILE;
     let held = |e: String| {
         update(state, &d.repo, d.spec, |d| d.ready_retry = true);
         e
     };
+    if !used_loft_ci(&d) && d.recipe_changes.is_empty() {
+        if d.recipe_step.is_empty() {
+            return Ok(None);
+        }
+        // Asked for a first recipe (#783) and none recorded: the branch may hold one all the same (the Lead committed
+        // it without proposing it). Read through GitHub, so a project that may have no Loft CI gets no checkout of it.
+        let path = format!("/repos/{}/contents/{file}?ref={}", d.repo, crate::workflows::encode(&d.branch));
+        match crate::github::get(state, &path).await {
+            Err(e) if crate::github::is_gone(&e) => return Ok(None),
+            Err(e) => return Err(held(format!("Loft couldn't read {file} on `{}` on GitHub: {e}", d.branch))),
+            Ok(_) => {}
+        }
+    }
     let head = branch_head(state, &d).await.map_err(|e| held(format!("Loft couldn't read the last commit of `{}` on GitHub, to check its {file}: {e}", d.branch)))?;
     let change = crate::loft_ci::recipe_change(state, &d.project, &head, first_recipe(&d).unwrap_or("")).await.map_err(|e| held(format!("Loft couldn't check {file} on `{}`: {}", short(&head), e.message())))?;
     let version = change.as_ref().map(crate::loft_ci::Changed::version);
@@ -9627,7 +9655,11 @@ mod tests {
     /// get it again: Loft asks GitHub nothing for either.
     #[tokio::test]
     async fn a_plan_kept_in_loft_or_a_delivery_asked_before_gets_no_recipe_step() {
-        let st = crate::tasks::tests::state();
+        let st = crate::planning::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        // A repo with a workflow and no CI recipe: a Delivery on GitHub never asked before gets the step.
+        let workflows = serde_json::json!([{ "type": "file", "name": "ci.yml" }]);
+        fake.route("GET", "/repos/octo/kept/contents/.github/workflows", 200, workflows);
         record_spec(&st, "octo/kept", 40, "kept", "", "spec/40-kept");
         let mut d = st.db.get_delivery("octo/kept", 40).unwrap().unwrap();
         d.local = true;
@@ -9637,6 +9669,53 @@ mod tests {
             assert!(asks_for_recipe(&st, &d).await.is_none(), "{step}");
         }
         assert_eq!(st.db.get_delivery("octo/kept", 40).unwrap().unwrap().recipe_step, "");
+        assert!(fake.seen("/").is_empty(), "nothing asked of GitHub: {:?}", fake.seen("/").iter().map(|s| &s.path).collect::<Vec<_>>());
+        d.recipe_step.clear();
+        assert_eq!(asks_for_recipe(&st, &d).await.map(|d| d.recipe_step), Some("asked".into()), "the step, never asked before");
+    }
+
+    /// While another Delivery in work of the repo is on its first CI recipe (#783), one that starts gets no step of its
+    /// own (its `loft-ci.toml` would conflict with the other's), and Loft asks GitHub nothing for it.
+    #[tokio::test]
+    async fn a_delivery_gets_no_recipe_step_while_another_of_its_repo_is_on_one() {
+        let st = crate::planning::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        fake.route("GET", "/repos/octo/twice/contents/.github/workflows", 200, serde_json::json!([{ "type": "file", "name": "ci.yml" }]));
+        record_spec(&st, "octo/twice", 40, "twice", "", "spec/40-one");
+        record_spec(&st, "octo/twice", 50, "twice", "", "spec/50-two");
+        let second = update(&st, "octo/twice", 50, |d| d.state = "running".into()).unwrap();
+        for step in ["asked", "proposed"] {
+            update(&st, "octo/twice", 40, |d| (d.state, d.recipe_step) = ("running".into(), step.into())).unwrap();
+            assert!(asks_for_recipe(&st, &second).await.is_none(), "{step}");
+        }
+        assert!(fake.seen("/").is_empty());
+        // The other refused its recipe, or ended: this one gets the step.
+        update(&st, "octo/twice", 40, |d| d.recipe_step = "none".into()).unwrap();
+        assert_eq!(asks_for_recipe(&st, &second).await.map(|d| d.recipe_step), Some("asked".into()));
+        update(&st, "octo/twice", 50, |d| d.recipe_step.clear()).unwrap();
+        update(&st, "octo/twice", 40, |d| (d.state, d.recipe_step) = ("ready".into(), "proposed".into())).unwrap();
+        assert_eq!(asks_for_recipe(&st, &second).await.map(|d| d.recipe_step), Some("asked".into()));
+    }
+
+    /// A Delivery asked for its first CI recipe (#783) that recorded none, the Lead's step unanswered or answered with
+    /// none: its branch is read for a recipe through GitHub, and without one nothing holds its PR and nothing is checked
+    /// out. One Loft couldn't read holds it, to try again.
+    #[tokio::test]
+    async fn a_delivery_asked_for_a_first_recipe_that_recorded_none_reads_the_branch_on_github_only() {
+        let st = crate::planning::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        record_spec(&st, "octo/norecipe", 40, "norecipe", "", "spec/40-none");
+        let read = "/repos/octo/norecipe/contents/loft-ci.toml?ref=spec/40-none";
+        for step in ["none", "asked"] {
+            let d = update(&st, "octo/norecipe", 40, |d| (d.state, d.recipe_step) = ("final_review".into(), step.into())).unwrap();
+            assert_eq!(recipe_hold(&st, &d).await, Ok(None), "{step}");
+        }
+        assert_eq!(fake.seen("/").iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), [read, read]);
+        assert!(!crate::loft_ci::root(&st).exists(), "no checkout");
+        fake.route("GET", read, 502, serde_json::json!({ "message": "Bad gateway" }));
+        let d = st.db.get_delivery("octo/norecipe", 40).unwrap().unwrap();
+        assert!(recipe_hold(&st, &d).await.unwrap_err().starts_with("Loft couldn't read loft-ci.toml on `spec/40-none` on GitHub"));
+        assert!(st.db.get_delivery("octo/norecipe", 40).unwrap().unwrap().ready_retry, "tried again");
     }
 
     /// A running Delivery of spec #spec on `repo` in project "prio", its tickets open and unblocked, the spec and

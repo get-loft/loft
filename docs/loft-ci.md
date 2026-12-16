@@ -34,8 +34,11 @@ once the user approves the recipe its Lead proposed as it started (below).
 
 Nobody needs to remember to ask, either. When a Delivery starts in a project on GitHub whose repo has workflows in
 `.github/workflows` on its base branch and no `loft-ci.toml` there, Loft wakes the Lead with the step of proposing the
-recipe first, ahead of handing out the tickets: once a Delivery (`recipe_step`), and only for a team with a Lead. A
-project with a recipe on its base branch, without workflows, or kept in Loft gets nothing.
+recipe first, ahead of handing out the tickets: once a Delivery (`recipe_step`), and only for a team with a Lead, even
+when every ticket waits for the design as it starts. A project with a recipe on its base branch, without workflows, or
+kept in Loft gets nothing, and so does a Delivery that starts while another in work of the same repo is on its own
+first recipe (asked or proposed, not refused): two would add two `loft-ci.toml` that conflict. Its tickets get Loft CI
+once the other's recipe merges.
 
 1. The Lead writes the recipe from the workflows and the scripts they call, and tries it with
    `mcp__loft__try_ci_recipe`, as above. Then, instead of a PR of its own, it commits only `loft-ci.toml` on the spec
@@ -287,12 +290,20 @@ still run the repo's workflows on GitHub (`push`, and `pull_request` on the draf
   not `[skip ci]`: that anywhere in a squash's message would skip the base's CI after the merge.
 - **As the PR goes ready**, GitHub ran no CI on its commits: Loft marks the PR ready, then adds an empty commit without
   the mark on top through GitHub's API ("Run the CI on the ready PR"), whatever the head's message (one without the
-  mark had its runs cancelled), and follows the CI of that commit before the Delivery is done. Last on the branch, it's also what a merge commit, a squash (its message ends with
+  mark had its runs cancelled), and follows the CI of that commit before the Delivery is done. It does so too whenever
+  the PR's head ends with the mark, though the project no longer marks commits (Loft CI went, GitHub CI with Loft CI
+  went on after that commit). Last on the branch, it's also what a merge commit, a squash (its message ends with
   that commit's) or a rebase leaves at the end of the base's push, so the base's CI runs after the merge.
 - **A workflow run GitHub still starts** on the branch for a push or a pull request (a commit without the mark: a git
   older than 2.54, a push from outside Loft) is cancelled by Loft within a minute. Runs of other events (a
   `workflow_dispatch` someone started) are left alone, and so is the ready commit's: Loft reads the Delivery again before
-  each cancel, and records the ready commit before pushing it.
+  each cancel, and records the ready commit before pushing it. So are the runs of a ticket's last commit while that
+  ticket waits for its CI on GitHub: submitted before Loft CI came to the project (or before GitHub CI with Loft CI
+  went off), it keeps the CI it was submitted with.
+- **A PR merged before Loft marks it ready** (by hand, while the Delivery is paused, waits for you or was ended) has no
+  ready commit: its last commit may carry the mark, and a rebase merge, or a squash whose message ends with that
+  commit's, then puts it at the end of the base's push, so GitHub skips the base's CI for that merge. Merge such a PR
+  with a merge commit, or take `skip-checks: true` out of the squash message, or run the base's CI by hand after.
 
 Without Loft CI nothing is marked or cancelled, and neither is it with **GitHub CI with Loft CI** on: that project asked
 for GitHub's runs on every ticket. Once the PR is ready (and while the Dev fixes a red CI on it), commits aren't marked
