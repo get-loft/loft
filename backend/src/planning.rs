@@ -19268,6 +19268,30 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_recipe_github_cant_tell_about_in_time_goes_by_what_loft_last_read_within_the_same_wait() {
+        use std::time::{Duration, Instant};
+        let st = state();
+        let fake = own_fake(&st);
+        let mut a = lead_on(&st, &fake, "grill-lci-known", true);
+        lead_on(&st, &fake, "grill-lci-never", true);
+        recipe_on(&fake, "grill-lci-known", 200);
+        assert_eq!(crate::loft_ci::is_on(&st, "grill-lci-known").await, Ok(true));
+        recipe_on(&fake, "grill-lci-never", 200);
+        // Each repo takes most of the wait, then its recipe doesn't answer in time.
+        for p in ["grill-lci-known", "grill-lci-never"] {
+            fake.slow("GET", &format!("/repos/octo/{p}"), Duration::from_millis(1200));
+            fake.slow("GET", &format!("/repos/octo/{p}/contents/loft-ci.toml"), Duration::from_secs(30));
+        }
+        a.projects = vec!["grill-lci-known".into(), "grill-lci-never".into()];
+        let started = Instant::now();
+        let private = crate::grill::private_projects_within(&st, &a, Duration::from_secs(2)).await;
+        // The one Loft read before keeps its Loft CI; the one it never could counts as having none.
+        assert_eq!(private, crate::grill::Private { repos: vec!["grill-lci-known".into(), "grill-lci-never".into()], loft_ci: vec!["grill-lci-known".into()] });
+        // The recipe gets what's left of the wait, not a wait of its own: 1.2 + 2 seconds otherwise.
+        assert!(started.elapsed() < Duration::from_millis(3000), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
     async fn publishing_the_spec_saves_the_ci_mode_for_the_lead_or_from_the_grills_answer() {
         let (fake, st) = (fake_github(), state());
         let slug = "octo/ci-answer";
