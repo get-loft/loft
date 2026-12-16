@@ -9102,6 +9102,7 @@ pub(crate) mod tests {
         let w = woken(&st, &dev);
         assert_eq!(w.len(), before + 1);
         assert!(w.last().unwrap().contains("asked for changes on the spec PR https://github.com/octo/cr-flow/pull/500 (round 1 of 3):\n\nstore.rs:12 drops the error. split.rs:1 is long."), "{w:?}");
+        assert!(w.last().unwrap().contains(&no_ci_wait("submit")), "{w:?}");
         assert!(w.last().unwrap().contains("Fix them on the spec branch `spec/40-rounds` with new commits, each ending with `Refs #40`. Push once per submission, when the work is done: `git fetch origin`, `git merge origin/<base>` (`<base>` is the spec PR's base branch) into the branch (merge, not rebase), resolve any conflicts and run the tests, then pull the branch again (other Devs may push to it while you work) and push it with `git push origin spec/40-rounds`. Every push runs the repo's CI: never push work in progress. Then call `mcp__loft__submit_ticket` with 500 and the new commits"), "one push, after merging the base: {}", w.last().unwrap());
         assert!(fake.seen("/graphql").is_empty());
 
@@ -14676,6 +14677,10 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["0123abcd"] })).await.unwrap();
         briefs_say_not_to_wait_for_the_ci(&st, "octo/ci-wait", &dev, &team[1]).await;
         assert!(woken(&st, &team[0]).last().unwrap().contains(&no_ci_wait("give your verdict")), "QA's wake");
+        // A Change round's wake says it too: it may come after a cleared context.
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Off by one." })).await.unwrap();
+        let round = woken(&st, &dev).last().unwrap().clone();
+        assert!(round.contains("asked for changes on ticket #41") && round.contains(&no_ci_wait("submit")), "the Change round: {round}");
 
         // With Loft CI: the same line, and QA and the Code reviewer still read the CI run instead of running the suite.
         let (name, slug) = ("lci-wait", "octo/lci-wait");
@@ -14690,7 +14695,11 @@ pub(crate) mod tests {
         let d = delivery(&st, slug);
         let cr = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), "code_reviewer").await;
         assert!(cr.contains(&no_ci_wait("give your verdict")) && cr.contains(read), "{cr}");
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Off by one." })).await.unwrap();
         ci_run_ended(&st, slug, 41).await;
+        crate::delivery::follow_all(&st).await;
+        let round = woken(&st, &dev).last().unwrap().clone();
+        assert!(round.contains("asked for changes on ticket #41") && round.contains(&no_ci_wait("submit")), "the Change round: {round}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -14736,6 +14745,7 @@ pub(crate) mod tests {
         tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "api.rs:3 drops the error." })).await.unwrap();
         let fix = woken(&st, &dev).last().unwrap().clone();
         assert!(fix.contains("asked for changes on the spec PR") && fix.contains("run the tests your change touches (Loft CI runs the whole suite)"), "{fix}");
+        assert!(fix.contains(&no_ci_wait("submit")), "{fix}");
         let fixes = crate::delivery::fixes_brief(&st, &delivery(&st, slug));
         assert!(fixes.contains("run the tests your change touches (Loft CI runs the whole suite)"), "{fixes}");
     }
@@ -15339,6 +15349,7 @@ pub(crate) mod tests {
         assert_eq!((last.state.as_str(), last.version), ("refused", crate::loft_ci::recipe_version(&other)));
         let brief = woken(&st, &dev).last().unwrap().clone();
         assert!(brief.contains("Remove `loft-ci.toml`, which `main` doesn't have, on the spec branch `spec/40-rounds`"), "{brief}");
+        assert!(brief.contains(&no_ci_wait("submit")), "{brief}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -15659,6 +15670,7 @@ pub(crate) mod tests {
         let brief = woken(&st, &dev).last().unwrap().clone();
         assert!(brief.contains("can't be marked ready: its last commit `") && brief.contains("` changes `loft-ci.toml`, and the user refused it. Merged, the change would be the CI recipe of `main`."), "{brief}");
         assert!(brief.contains("Put `loft-ci.toml` back as `main` has it") && brief.contains("call `mcp__loft__submit_ticket` with 500"), "{brief}");
+        assert!(brief.contains(&no_ci_wait("submit")), "{brief}");
 
         // Back as `main` has it: the Code reviewer looks again, and its pass makes it ready.
         let back = delivered_with(&fake, slug, &repo, &[(file, &base)]);

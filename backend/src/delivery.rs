@@ -4889,8 +4889,9 @@ fn changes_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, rounds: u32
     let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. {who} asked for changes on ticket {ticket} (round {rounds} of {limit}), submitted as {commits}:\n\n{notes}\n\n\
-         Fix it on the {bname} `{branch}` with new commits, each ending with `{refs}`. {push} Then call `mcp__loft__submit_ticket` again with {arg} and all the ticket's commits, oldest first{map}.\n{own}",
+         Fix it on the {bname} `{branch}` with new commits, each ending with `{refs}`. {push} Then call `mcp__loft__submit_ticket` again with {arg} and all the ticket's commits, oldest first{map}.\n{no_wait}{own}",
         own = own_rules("build and check the work"),
+        no_wait = no_ci_wait(d, "submit"),
         push = one_push(state, d, Some(t), has_loft_ci(t)),
         map = if t.proofs.is_empty() { "" } else { ". Your criterion → test map stands: give `map` again, whole, only to change it (a test added or renamed)" },
         about = subject(d),
@@ -5972,11 +5973,12 @@ fn recipe_fixes(state: &AppState, d: &Delivery, head: &str, version: &str) -> St
     let pr = d.pr.unwrap_or_default();
     let brief = format!(
         "[Loft Delivery: {about}] This is not a message from the user. The {pname} https://github.com/{repo}/pull/{pr} can't be marked ready: its last commit `{sha}` changes `{file}`, and {because}. Merged, the change would be the CI recipe of `{branch}`.\n\n\
-         {put_back} on the {bname} `{b}`, with a new commit ending with `Refs #{spec}`{pass}. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{own}",
+         {put_back} on the {bname} `{b}`, with a new commit ending with `Refs #{spec}`{pass}. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{no_wait}{own}",
         about = subject(&d),
         pname = pr_name(&d),
         repo = d.repo,
         sha = short(head),
+        no_wait = no_ci_wait(&d, "submit"),
         bname = branch_name(&d),
         b = d.branch,
         spec = d.spec,
@@ -9237,8 +9239,9 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     } else {
         format!(
             "[Loft Delivery: {about}] This is not a message from the user. {who} (Code reviewer) asked for changes on the {pname} https://github.com/{slug}/pull/{pr} (round {rounds} of {limit}):\n\n{notes}\n\n\
-             Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{own}",
+             Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{no_wait}{own}",
         own = own_rules("build and check the work"),
+        no_wait = no_ci_wait(&d, "submit"),
         push = one_push(state, &d, None, used_loft_ci(&d)),
             about = subject(&d),
             pname = pr_name(&d),
