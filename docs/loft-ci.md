@@ -276,10 +276,12 @@ repo's CI on GitHub, ticket by ticket:
   CI mode) has each ticket wait for its CI on GitHub too.
 - So a grill on a private repo with a recipe on its base branch (told as the Delivery tells it) doesn't ask the CI
   mode: when it matters, it says in a line how the tickets close in its CI mode, and only with **Loft CI and GitHub**
-  suggests having the heavy jobs skip the draft (with **Loft CI** the draft spends no minutes). Without a recipe, or
-  when Loft can't tell, it asks GitHub per ticket or At the end, and says the user can choose a Loft CI mode in Project
-  settings, whose first recipe the next Delivery's Lead proposes. Either way it describes the four CI modes, as the
-  planning guide does.
+  suggests having the heavy jobs skip the draft (with **Loft CI** the draft spends no minutes). With Loft CI turned on
+  and no recipe yet, it doesn't ask either: it says Loft CI waits for its recipe, that the next Delivery's Lead proposes
+  it first, and that until it applies the tickets wait for GitHub's CI. With Loft CI off (turned off, or never turned on
+  and no recipe, or when Loft can't tell), it asks GitHub per ticket or At the end, and says the user can choose a Loft
+  CI mode in Project settings, whose first recipe the next Delivery's Lead proposes. Each time it describes the four CI
+  modes, as the planning guide does.
 - A CI run Loft CI can't run (a recipe that isn't valid, a commit it can't fetch, a run that ended in an error) or
   that failed for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't the code's
   failure: no Change round opens and the Dev isn't woken. The Delivery stalls for the user, with **Loft CI can't run**

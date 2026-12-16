@@ -3916,6 +3916,9 @@ pub(crate) mod tests {
     async fn a_private_repos_costly_workflows_warn_on_the_end_card_and_as_the_delivery_starts_with_minutes_per_ticket() {
         let (fake, st) = (fake_github(), state());
         let slug = "octo/wf-costly";
+        let mut lead = crate::tasks::tests::agent(&st, "Lena");
+        (lead.role, lead.group, lead.project) = ("lead".into(), "wf-costly".into(), "wf-costly".into());
+        st.db.save_agent(&lead).unwrap();
         let (a, m, reply) = planned_with(&st, &fake, "wf-costly", vec![ticket("Store", &[])], |f, s| workflow_on(f, s, true, COSTLY_CI)).await;
         // Read on the spec branch; with heavy jobs on the draft, whether the project has Loft CI too (its recipe).
         let read: Vec<String> = fake.seen(&format!("/repos/{slug}/contents/")).into_iter().map(|s| s.path).collect();
@@ -3942,9 +3945,12 @@ pub(crate) mod tests {
         assert_eq!((&card["workflows"]["minutes_per_ticket"], &card["workflows"]["measured"]), (&json!(29), &json!(true)));
         assert!(card["workflows"]["warnings"][1]["text"].as_str().unwrap().contains("cancel-in-progress: true"));
         assert_eq!(card["delivery"], json!({ "repo": slug, "spec": 40 }));
-        // GitHub per ticket (no recipe on GitHub): the heavy jobs can still skip the draft (#804), offered with no Lead
-        // to ask.
-        assert_eq!(card["workflows"]["ask_lead"], Value::Null);
+        // GitHub per ticket (no recipe on GitHub): the heavy jobs can still skip the draft (#804), so the card offers to
+        // ask the team's Lead for that PR.
+        let message = format!(
+            "Propose a PR to {slug}'s workflows that has their heavy jobs skip the draft PR, so they run once on the ready PR: `.github/workflows/ci.yml`. Change only when those jobs run, never what they check, and leave the merge to me."
+        );
+        assert_eq!(card["workflows"].get("ask_lead"), Some(&json!({ "agent_id": lead.id, "agent_name": "Lena", "message": message })));
         // A retry of publish_spec says it again without reading the workflows again.
         assert!(publish(&st, &a, "Rounds").await.unwrap().contains("- `ci.yml` runs twice on every push"));
         assert_eq!(fake.seen(&format!("/repos/{slug}/contents/.github/workflows?")).len(), 1);
@@ -19632,7 +19638,7 @@ pub(crate) mod tests {
         let brief = crate::grill::with_brief(&st, &a.id, "round 1".into());
         for want in [
             "options are exactly `per_ticket` and `at_the_end`",
-            "Loft CI is off there (no CI recipe, `loft-ci.toml`, on its base branch, or turned off), so its CI mode is GitHub per ticket or At the end.",
+            "Loft CI is off there (turned off, or never turned on and no CI recipe, `loft-ci.toml`, on its base branch), so its CI mode is GitHub per ticket or At the end.",
             "Say in the same question that the user can choose Loft CI or Loft CI and GitHub in the CI mode of its Project settings, that the next Delivery's start then has the Lead propose its first CI recipe when it has none, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run).",
             "Pass the answer as `ci_mode` to `mcp__loft__publish_spec`",
         ] {
@@ -19657,6 +19663,55 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_grill_on_a_private_repo_whose_loft_ci_waits_for_its_recipe_says_so_and_doesnt_ask_its_ci_mode() {
+        let st = state();
+        let fake = own_fake(&st);
+        let a = lead_on(&st, &fake, "grill-wait", true);
+        recipe_on(&fake, "grill-wait", 404);
+        // The user chose Loft CI with no recipe yet: its CI mode is Loft CI, waiting for its recipe (#804).
+        crate::project_settings::set(&st, "grill-wait", "loft_ci", &json!("on"), None).unwrap();
+        assert_eq!(crate::project_settings::ci_mode_of(&st, "grill-wait", true), "loft_ci");
+        let wake = start_grill(&st, &a).await;
+        assert!(wake.contains("Your project's repo is private and Loft CI waits for its CI recipe there: don't ask its CI mode (see Planning: Loft CI waiting for its recipe)."), "{wake}");
+        assert!(!wake.contains("(see Planning: CI mode)"), "{wake}");
+        let s = crate::grill::active(&st, &a.id).unwrap();
+        assert_eq!((s.private_repos.clone(), s.loft_ci_repos.clone(), s.waiting_repos.clone()), (vec!["grill-wait".to_string()], vec![], vec!["grill-wait".to_string()]));
+        assert!(s.private().asks().is_empty());
+
+        let brief = crate::grill::with_brief(&st, &a.id, "round 1".into());
+        let at = |s: &str| brief.find(s).unwrap_or_else(|| panic!("missing {s:?}"));
+        assert!(at("- Test seams:") < at("# Planning: Loft CI waiting for its recipe") && at("# Planning: Loft CI waiting for its recipe") < at("# Planning: new project"));
+        // Neither GitHub's two modes as its CI mode, nor the question, nor choosing Loft CI, which the user already did.
+        assert!(!brief.contains("# Planning: CI mode") && !brief.contains("so its CI mode is GitHub per ticket or At the end") && !brief.contains("can choose Loft CI"), "{brief}");
+        let wait = brief[at("# Planning: Loft CI waiting for its recipe")..at("# Planning: new project")].to_string();
+        for want in [
+            "Your project's repo is private, and Loft CI waits for its CI recipe there: the user chose Loft CI or Loft CI and GitHub as its CI mode (`mcp__loft__project_settings` shows which), and there's no CI recipe (`loft-ci.toml`) on its base branch yet.",
+            "The next Delivery starts with the Lead proposing its first CI recipe. Until it applies, the tickets wait for GitHub's CI",
+            "- Don't ask its CI mode, and leave `ci_mode` out of `mcp__loft__publish_spec`: the user already chose it.",
+        ] {
+            assert!(wait.contains(want), "missing {want:?} in {wait}");
+        }
+        for want in FOUR_CI_MODES {
+            assert!(wait.contains(want), "missing {want:?} in {wait}");
+        }
+
+        // The rounds don't ask for `ci_mode`, and a CI mode answer doesn't count.
+        crate::grill::tests::ci_round(&st, &a);
+        let qid = crate::grill::active(&st, &a.id).unwrap().rounds[0].questions[0].id.clone();
+        crate::grill::tests::answer(&st, &a, &qid, "at_the_end");
+        let next = crate::grill::tests::send(&st, &a).unwrap();
+        assert!(!next.contains("as `ci_mode`"), "{next}");
+        assert!(!crate::grill::answered_ci_mode(&st, &a.id, "grill-wait", "at_the_end"));
+
+        // Turned off by the user: Loft CI is off, and the grill asks GitHub's two again.
+        let b = lead_on(&st, &fake, "grill-wait-off", true);
+        recipe_on(&fake, "grill-wait-off", 404);
+        crate::project_settings::set(&st, "grill-wait-off", "loft_ci", &json!("off"), None).unwrap();
+        assert!(start_grill(&st, &b).await.contains("ask its CI mode (see Planning: CI mode)."));
+        assert!(crate::grill::active(&st, &b.id).unwrap().waiting_repos.is_empty());
+    }
+
+    #[tokio::test]
     async fn a_grill_on_several_private_repos_asks_the_ci_mode_only_of_those_without_loft_ci() {
         let st = state();
         let fake = own_fake(&st);
@@ -19675,10 +19730,10 @@ pub(crate) mod tests {
         assert!(mode.contains("The repo of `grill-mix-plain` is private, so GitHub bills") && mode.contains("- On a spec for another of your projects, skip this."), "{mode}");
         assert!(lci.contains("The repo of `grill-mix-lci` is private and has Loft CI") && lci.contains("- On a spec for another of your projects, skip this."), "{lci}");
         assert!(!mode.contains("grill-mix-lci") && !lci.contains("grill-mix-plain"));
-        assert!(crate::grill::private_projects(&st, &a).await == crate::grill::Private { repos: vec!["grill-mix-lci".into(), "grill-mix-plain".into()], loft_ci: vec!["grill-mix-lci".into()] });
+        assert!(crate::grill::private_projects(&st, &a).await == crate::grill::Private { repos: vec!["grill-mix-lci".into(), "grill-mix-plain".into()], loft_ci: vec!["grill-mix-lci".into()], waiting: vec![] });
 
         // Two with Loft CI: the plural.
-        let both = crate::grill::Private { repos: vec!["x".into(), "y".into()], loft_ci: vec!["x".into(), "y".into()] };
+        let both = crate::grill::Private { repos: vec!["x".into(), "y".into()], loft_ci: vec!["x".into(), "y".into()], waiting: vec![] };
         let brief = crate::grill::brief_for(&both, true);
         assert!(brief.contains("The repos of `x`, `y` are private and have Loft CI:") && !brief.contains("# Planning: CI mode"));
     }
@@ -19727,7 +19782,7 @@ pub(crate) mod tests {
         let started = Instant::now();
         let private = crate::grill::private_projects_within(&st, &a, Duration::from_secs(2)).await;
         // The one Loft read before keeps its Loft CI; the one it never could counts as having none.
-        assert_eq!(private, crate::grill::Private { repos: vec!["grill-lci-known".into(), "grill-lci-never".into()], loft_ci: vec!["grill-lci-known".into()] });
+        assert_eq!(private, crate::grill::Private { repos: vec!["grill-lci-known".into(), "grill-lci-never".into()], loft_ci: vec!["grill-lci-known".into()], waiting: vec![] });
         // The recipe gets what's left of the wait, not a wait of its own: 1.2 + 2 seconds otherwise.
         assert!(started.elapsed() < Duration::from_millis(3000), "{:?}", started.elapsed());
     }
