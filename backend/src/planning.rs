@@ -7246,11 +7246,11 @@ pub(crate) mod tests {
             "**What's wrong**\n\nThe cache never expires.\n\n**How to see it**\n\nRun `cargo test cache` twice: the second run reads stale data.\n\n**Suggested fix**\n\nGive the cache a TTL.\n\n---\n\nFound by qa agent (QA) on ticket #41 \"Store\", in the Delivery of spec #40."
         );
 
-        // The verdict's comment lists it with its severity and its link.
+        // The verdict's comment, on GitHub, lists it by its severity and its Loft issue id only: no title, no Loft address.
         let posted = pr_comments(&fake, slug);
         let verdict = posted.iter().find(|c| c.starts_with("**QA** (qa agent) passed ticket #41")).unwrap();
-        assert!(verdict.contains("Ran the suite.\n\n**Follow-ups** handed in (1), each a Loft issue:\n- **high** "), "{verdict}");
-        assert!(verdict.contains("Stale cache") && verdict.contains(&fu.id), "{verdict}");
+        assert!(verdict.ends_with(&format!("Ran the suite.\n\n**Follow-ups** handed in (1), each a Loft issue:\n- **high** Loft issue {}", fu.id)), "{verdict}");
+        assert!(!verdict.contains("Stale cache") && !verdict.contains("/issues/"), "{verdict}");
 
         // The API carries it, and it isn't a ticket: Start delivery makes no Delivery for it as it is (it goes to the
         // project's Lead to rewrite, #740, and this project has none).
@@ -7489,7 +7489,8 @@ pub(crate) mod tests {
         let posted = pr_comments(&fake, slug);
         assert!(posted[0].starts_with("**Dev** (Builder) submitted ticket #41 at `fed4321`.\n\n**Follow-ups** seen again (1):\n- **medium** ") && posted[0].contains(&fu.id) && posted[0].ends_with(": seen 2×"), "{}", posted[0]);
         let verdict = posted.iter().find(|c| c.starts_with("**QA** (qa agent) passed ticket #41")).unwrap();
-        assert!(verdict.contains("Ran the suite.\n\n**Follow-ups** seen again (1):\n- **medium** ") && verdict.ends_with(": seen 3×"), "{verdict}");
+        assert!(verdict.ends_with(&format!("Ran the suite.\n\n**Follow-ups** seen again (1):\n- **medium** Loft issue {}: seen 3×", fu.id)), "{verdict}");
+        assert!(!verdict.contains(&fu.title) && !verdict.contains("/issues/"), "{verdict}");
         assert_eq!(
             status_lines(&st, &fu.id),
             [
@@ -7570,7 +7571,8 @@ pub(crate) mod tests {
         assert_eq!((closed.by.as_str(), closed.by_name.as_str(), closed.role.as_str(), closed.commit.as_str(), closed.reason.as_str()), (qa.id.as_str(), "qa agent", "qa", "fed4321abc", ""));
         assert_eq!(status_lines(&st, &fu.id), [(qa.id.clone(), "Closed: qa agent (QA) says it no longer happens, checked at commit `fed4321` on ticket #41 \"Store\", in the Delivery of spec #40".to_string())]);
         let verdict = pr_comments(&fake, slug).into_iter().find(|c| c.starts_with("**QA** (qa agent) passed ticket #41")).unwrap();
-        assert!(verdict.contains("ok\n\n**Follow-ups** that no longer happen, closed (1):\n- ") && verdict.ends_with(", checked at `fed4321`"), "{verdict}");
+        assert!(verdict.ends_with(&format!("ok\n\n**Follow-ups** that no longer happen, closed (1):\n- Loft issue {}, checked at `fed4321`", fu.id)), "{verdict}");
+        assert!(!verdict.contains("Stale cache") && !verdict.contains("/issues/"), "{verdict}");
         assert!(!crate::follow_ups::open_in_brief(&st, name, "x").contains(&fu.id), "no longer listed");
 
         // The user reopens it through the API: it's open, listed again, and the thread says so.
