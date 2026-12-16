@@ -86,11 +86,12 @@ once the other's recipe merges.
 With Loft CI on, a Delivery's draft spends no Actions minutes: Loft marks its commits so GitHub runs no workflow on
 them (see [No Actions minutes before the PR is ready](#no-actions-minutes-before-the-pr-is-ready)), without editing any
 workflow. The workflow check's warning on the end-of-planning card and the Delivery card says so then (`workflows.marks`,
-and `text` with the minutes of the one run on the ready PR). Only a project that turned on **GitHub CI with Loft CI**,
-whose commits aren't marked, still gets the warning about heavy jobs on the draft with **Ask <Lead> for the PR**
-(`workflows.ask_lead`: the Lead and the message to send it): the Lead's PR changes only when those jobs run (they skip
-a draft PR, and a `push` trigger is limited to the base branch), never what they check, and the user merges it. Loft
-never edits the workflows itself.
+and `text` with the minutes of the one run on the ready PR). Where each ticket waits for GitHub's CI (the CI mode
+**GitHub per ticket**, with or without a recipe, or **Loft CI and GitHub**), the commits aren't marked, and the warning
+about heavy jobs on the draft offers **Ask <Lead> for the PR** (`workflows.ask_lead`: the Lead and the message to send
+it): the Lead's PR changes only when those jobs run (they skip a draft PR and run once, on the ready PR, and a `push`
+trigger is limited to the base branch), never what they check, and the user merges it. Loft never edits the workflows
+itself.
 
 ## The CI recipe
 
@@ -274,9 +275,11 @@ repo's CI on GitHub, ticket by ticket:
   CI mode. A project whose CI mode is **Loft CI and GitHub** (`github_ci_with_loft_ci` on, Project settings › Delivery ›
   CI mode) has each ticket wait for its CI on GitHub too.
 - So a grill on a private repo with a recipe on its base branch (told as the Delivery tells it) doesn't ask the CI
-  mode: when it matters, it says in a line that the tickets close on Loft CI and GitHub's CI runs on the ready spec PR,
-  and still suggests having the heavy jobs skip the draft. Without a recipe, or when Loft can't tell, it asks the CI
-  mode, and says that once the user approves the first recipe the Delivery's Lead proposes, the CI mode stops counting.
+  mode: when it matters, it says in a line how the tickets close in its CI mode, and only with **Loft CI and GitHub**
+  suggests having the heavy jobs skip the draft (with **Loft CI** the draft spends no minutes). Without a recipe, or
+  when Loft can't tell, it asks GitHub per ticket or At the end, and says the user can choose a Loft CI mode in Project
+  settings, whose first recipe the next Delivery's Lead proposes. Either way it describes the four CI modes, as the
+  planning guide does.
 - A CI run Loft CI can't run (a recipe that isn't valid, a commit it can't fetch, a run that ended in an error) or
   that failed for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't the code's
   failure: no Change round opens and the Dev isn't woken. The Delivery stalls for the user, with **Loft CI can't run**

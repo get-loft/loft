@@ -82,7 +82,14 @@ for (const [where, View] of [["the end-of-planning card", () => WorkflowWarnings
     assert.doesNotMatch(div.textContent!, /Loft CI/);
   });
 
-  test(`on ${where}, there's no offer without a Lead to ask or without Loft CI`, async () => {
+  test(`on ${where}, the offer says the heavy jobs run once on the ready PR, without saying Loft CI checks each ticket (#804)`, async () => {
+    api.send = () => Promise.resolve({});
+    const div = await render(h(View(), { check: check(LENA) }));
+    assert.match(div.textContent!, /The heavy jobs can skip the draft and run once, on the ready PR; each ticket still waits for the rest\. You merge the PR\./);
+    assert.doesNotMatch(div.textContent!, /Loft CI/);
+  });
+
+  test(`on ${where}, there's no offer without a Lead to ask or without heavy jobs on the draft`, async () => {
     for (const ask of [null, undefined]) {
       const div = await render(h(View(), { check: check(ask) }));
       assert.equal(button(div), null);
@@ -90,3 +97,8 @@ for (const [where, View] of [["the end-of-planning card", () => WorkflowWarnings
     }
   });
 }
+
+test("the end-of-planning card's warning says each ticket waits for GitHub's CI, so every push runs the workflows", async () => {
+  const div = await render(h(WorkflowWarnings, { check: check(LENA) }));
+  assert.match(div.textContent!, /Each ticket waits for GitHub's CI, so every push runs them\. Loft changes no workflow, and the Delivery runs either way\./);
+});

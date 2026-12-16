@@ -11,8 +11,8 @@ function Ticks({ text }: { text: string }) {
   return <>{text.split("`").map((part, i) => (i % 2 ? <code key={i} className="font-mono text-[11.5px] text-fg">{part}</code> : part))}</>;
 }
 
-/** In a project with Loft CI, the offer to ask the Lead for the PR that has the heavy jobs skip the draft PR. The user
- *  merges that PR: Loft itself changes no workflow. */
+/** Where each ticket waits for GitHub's CI (GitHub per ticket, or Loft CI and GitHub), the offer to ask the Lead for the
+ *  PR that has the heavy jobs skip the draft PR. The user merges that PR: Loft itself changes no workflow. */
 function AskForPr({ ask }: { ask: NonNullable<WorkflowCheck["ask_lead"]> }) {
   return (
     <AskLead
@@ -20,7 +20,7 @@ function AskForPr({ ask }: { ask: NonNullable<WorkflowCheck["ask_lead"]> }) {
       className="mt-2"
       icon={<GitPullRequest className="size-3.5" />}
       label={<>Ask {ask.agent_name} for the PR</>}
-      note="Loft CI checks each ticket, so the heavy jobs can skip the draft. You merge the PR."
+      note="The heavy jobs can skip the draft and run once, on the ready PR; each ticket still waits for the rest. You merge the PR."
       data="ask-lead-workflows"
     />
   );
@@ -50,7 +50,7 @@ export function WorkflowWarnings({ check, className }: { check: WorkflowCheck; c
             </li>
           ))}
         </ul>
-        <div className="mt-1.5 text-fg-3">{check.text} Loft changes no workflow, and the Delivery runs either way.</div>
+        <div className="mt-1.5 text-fg-3">{check.text} Each ticket waits for GitHub's CI, so every push runs them. Loft changes no workflow, and the Delivery runs either way.</div>
         {check.ask_lead && <AskForPr ask={check.ask_lead} />}
       </div>
     </Callout>
@@ -68,9 +68,9 @@ export function Disclosure({ open, onToggle, controls, children }: { open: boole
 }
 
 /** The same check on the Delivery card: one line at the bottom, with each workflow's finding behind Details. A fix
- *  that is YAML is a code block that scrolls sideways instead of wrapping. With Loft CI, Details also offers to ask the
- *  Lead for the PR that has the heavy jobs skip the draft, unless the commits are marked (Loft CI, or At the end): then
- *  the line says the draft spends no minutes, with why behind Details. */
+ *  that is YAML is a code block that scrolls sideways instead of wrapping. With heavy jobs on the draft, Details also
+ *  offers to ask the Lead for the PR that has them skip it, unless the commits are marked (Loft CI, or At the end):
+ *  then the line says the draft spends no minutes, with why behind Details. */
 export function WorkflowLine({ check }: { check: WorkflowCheck }) {
   const [open, setOpen] = useState(false);
   const id = useId();

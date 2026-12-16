@@ -2447,20 +2447,41 @@ When a Delivery starts in a project on GitHub that turned Loft CI on (its `loft_
 4. Either way, hand out the ready tickets right after: they don't wait for the user's approval.
 
 ## The PR that has the heavy jobs skip the draft
-In a project with Loft CI, Loft's warning that the workflows run heavy jobs on the draft spec PR offers the user to ask you for this PR (Ask <Lead> for the PR), or the user asks in chat:
+Where each ticket waits for GitHub's CI (the CI mode GitHub per ticket, or Loft CI and GitHub), Loft's warning that the workflows run heavy jobs on the draft spec PR offers the user to ask you for this PR (Ask <Lead> for the PR), or the user asks in chat:
 1. Change only when the heavy jobs run, never what they check: each named job skips a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types so it runs once the PR is ready), and a `push` trigger that runs on every branch is limited to the base branch (a draft filter doesn't skip a `push` run). Never remove, rename or change a step, a command, a matrix entry or a job, and never let a job continue on an error.
-2. Open it as a PR (`gh pr create`) from a branch of your own off the base branch, saying which jobs now skip the draft, and that Loft CI checks every ticket while GitHub's CI still runs on the ready spec PR. Never merge it: the user does.
+2. Open it as a PR (`gh pr create`) from a branch of your own off the base branch, saying which jobs now skip the draft and run once, on the ready spec PR, while each ticket still waits for the rest. Never merge it: the user does.
 
 Loft never edits the workflows by itself, and you change them only in this PR, when the user asks for it."#;
+
+/// The CI mode's four values, each with what it does and what it costs, as the user's Project settings show them
+/// ([`crate::project_settings::CI_MODES`], #803): `{MODES}` in the grill's CI sections and the planning guide.
+fn ci_modes() -> String {
+    crate::project_settings::CI_MODES.iter().map(|(_, label, does, cost)| format!("- **{label}**: {does} Actions: {cost}.")).collect::<Vec<_>>().join("\n")
+}
+
+/// The CI mode in the planning guide (#804): its four values, and who changes it.
+pub fn ci_mode_guide() -> String {
+    CI_MODE_GUIDE.replace("{MODES}", &ci_modes())
+}
+
+const CI_MODE_GUIDE: &str = r#"# Planning: CI mode
+How each ticket of a Delivery is checked, and what that costs in GitHub Actions minutes, is the project's CI mode: one choice of its Project settings › Delivery, among four:
+{MODES}
+- Loft CI's two modes need a CI recipe (`loft-ci.toml`) on the base branch. Chosen without one, the next Delivery starts with the Lead proposing it, and until it applies the tickets wait for GitHub's CI.
+- With Loft CI or At the end, every commit the Delivery pushes ends with `skip-checks: true`, so GitHub runs no workflow on the draft spec PR. With GitHub per ticket or Loft CI and GitHub, each ticket waits for GitHub's CI, so every push runs the workflows.
+- A Delivery keeps the CI mode it started with: a change counts from the next one.
+- `mcp__loft__project_settings` shows it. A Lead sets GitHub's two with `set_project_setting` (`ci_mode`: `per_ticket` or `at_the_end`, which count while Loft CI is off), and turns Loft CI on (`loft_ci`) only after the user's yes. Only the user turns Loft CI off."#;
 
 /// The CI mode question, only in the instructions of a grill on a private repo without Loft CI, where GitHub bills
 /// every Actions minute: `{WHICH}` names the repo.
 const CI_MODE: &str = r#"
 # Planning: CI mode
-{WHICH} private, so GitHub bills every Actions minute its workflows spend, and each ticket's pushes run them on the draft spec PR.
-- Right after the Test seams question, ask the project's CI mode as a `single_choice` round question whose options are exactly `per_ticket` and `at_the_end`, with one of them as your recommendation: `per_ticket` (each ticket closes only once its CI is green, Loft's default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once, when the spec PR is ready). First read the repo's `.github/workflows` and the project's `ci_mode` Project setting (`mcp__loft__project_settings`): recommend `at_the_end` when the workflows are heavy (jobs of several minutes, a matrix, mobile builds) and `per_ticket` when they're light, and when the setting was already changed, ask whether to keep it.
-- In the same question, suggest the draft pattern for the workflows: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types), so each ticket's pushes only run the light jobs (Loft counts a skipped job as green). Loft never changes the workflows: the user does, if they want to.
-- The project has no Loft CI: no CI recipe (`loft-ci.toml`) on its base branch, or Loft CI turned off. Say in the same question that the user can turn Loft CI on in the CI mode of its Project settings, that the next Delivery's start then has the Lead propose its first CI recipe when it has none, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run) and the CI mode no longer counts.
+{WHICH} private, so GitHub bills every Actions minute its workflows spend. Its CI mode (Project settings › Delivery) says how each ticket of a Delivery is checked and what that costs, one of four:
+{MODES}
+Loft CI is off there (no CI recipe, `loft-ci.toml`, on its base branch, or turned off), so its CI mode is GitHub per ticket or At the end.
+- Right after the Test seams question, ask the project's CI mode as a `single_choice` round question whose options are exactly `per_ticket` and `at_the_end`, with one of them as your recommendation: `per_ticket` (GitHub per ticket: each ticket closes only once its CI on GitHub is green, Loft's default) or `at_the_end` (At the end: tickets close on their reviewers, the draft spends no Actions minutes, and GitHub's CI runs once, on the ready spec PR). First read the repo's `.github/workflows` and the project's `ci_mode` Project setting (`mcp__loft__project_settings`): recommend `at_the_end` when the workflows are heavy (jobs of several minutes, a matrix, mobile builds) and `per_ticket` when they're light, and when the setting was already changed, ask whether to keep it.
+- In the same question, suggest the draft pattern for the workflows with `per_ticket`: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types), so each ticket's pushes only run the light jobs (Loft counts a skipped job as green). Loft never changes the workflows: the user does, if they want to.
+- Say in the same question that the user can choose Loft CI or Loft CI and GitHub in the CI mode of its Project settings, that the next Delivery's start then has the Lead propose its first CI recipe when it has none, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run).
 - Pass the answer as `ci_mode` to `mcp__loft__publish_spec`: Loft saves it in the project's Project settings with `set_project_setting`, as changed by you. When the user left it unanswered, leave `ci_mode` out.
 "#;
 
@@ -2468,10 +2489,12 @@ const CI_MODE: &str = r#"
 /// repo and `{HAS}` agrees with it.
 const LOFT_CI_GRILL: &str = r#"
 # Planning: Loft CI
-{WHICH} private and {HAS} Loft CI: a CI recipe (`loft-ci.toml`) on its base branch. Each ticket closes on its reviewers and its CI run, and GitHub's CI is checked once, on the ready spec PR (unless the project turns on GitHub CI with Loft CI), so the CI mode doesn't count there.
+{WHICH} private and {HAS} Loft CI: a CI recipe (`loft-ci.toml`) on its base branch. Its CI mode (Project settings › Delivery) says how each ticket of a Delivery is checked and what that costs, one of four:
+{MODES}
+With Loft CI on, its CI mode is Loft CI or Loft CI and GitHub: each ticket closes on its reviewers and its CI run. With Loft CI, every commit the Delivery pushes ends with `skip-checks: true`, so the draft spends no Actions minutes and GitHub's CI runs once, on the ready spec PR. With Loft CI and GitHub, each ticket also waits for GitHub's CI.
 - Don't ask its CI mode, and leave `ci_mode` out of `mcp__loft__publish_spec`.
-- Ask no question just to say so: when it matters to the plan, say in one line of a question's text (right after the Test seams question is a good place) that the tickets close on Loft CI and GitHub's CI runs on the ready spec PR.
-- In that line, still suggest the draft pattern for the workflows, since they still run on the draft spec PR and spend minutes on every push: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types). Loft never changes the workflows: the user does, if they want to.
+- Ask no question just to say so: when it matters to the plan, say in one line of a question's text (right after the Test seams question is a good place) how the tickets close in its CI mode, which `mcp__loft__project_settings` shows.
+- Only with Loft CI and GitHub, suggest in that line the draft pattern for the workflows, since each ticket's pushes run them: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types). Loft never changes the workflows: the user does, if they want to.
 "#;
 
 /// The grill instructions in full, for a grill on no private repo.
@@ -2487,7 +2510,7 @@ pub fn brief_for(private: &Private, several: bool) -> String {
     let section = |repos: &[String], text: &str| match private_subject(repos, several) {
         None => String::new(),
         Some(which) => {
-            let s = text.replace("{HAS}", has(&which)).replace("{WHICH}", &which);
+            let s = text.replace("{HAS}", has(&which)).replace("{WHICH}", &which).replace("{MODES}", &ci_modes());
             if several { s + "- On a spec for another of your projects, skip this.\n" } else { s }
         }
     };

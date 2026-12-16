@@ -43,11 +43,11 @@ pub struct Check {
     /// The project has Loft CI (a CI recipe on its base branch), so its tickets close on CI runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loft_ci: bool,
-    /// No ticket waits for its CI on GitHub (Loft CI without GitHub CI with Loft CI, or At the end), so the Delivery's
-    /// commits carry `skip-checks: true` ([`crate::skip_checks::skips_github`]): the draft spends no Actions minutes, and
-    /// the line says so instead of `text`. Otherwise, with Loft CI and heavy jobs on the draft, the cards offer to ask
-    /// the Lead for the PR that has them skip it ([`json`]). As it was when Loft checked; the cards go by the
-    /// Delivery's CI mode.
+    /// No ticket waits for its CI on GitHub (the CI mode Loft CI, or At the end), so the Delivery's commits carry
+    /// `skip-checks: true` ([`crate::skip_checks::skips_github`]): the draft spends no Actions minutes, and the line says
+    /// so instead of `text`. Otherwise (GitHub per ticket, or Loft CI and GitHub), with heavy jobs on the draft, the cards
+    /// offer to ask the Lead for the PR that has them skip it ([`json`]). As it was when Loft checked; the cards go by
+    /// the Delivery's CI mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marks: bool,
 }
@@ -133,15 +133,17 @@ fn marked_text(c: &Check) -> String {
     )
 }
 
-/// What the user sends the Lead to ask for the PR that has `c`'s heavy jobs skip the draft PR: None without Loft CI,
-/// without heavy jobs on the draft, or when the Delivery's commits carry the mark, which skips them all already.
+/// What the user sends the Lead to ask for the PR that has `c`'s heavy jobs skip the draft PR, where each ticket waits
+/// for GitHub's CI (GitHub per ticket, or Loft CI and GitHub, #804): the rest still checks each ticket, and the heavy
+/// jobs run once, on the ready PR. None without heavy jobs on the draft, or when the Delivery's commits carry the mark,
+/// which skips them all already.
 fn draft_pr_message(d: &Delivery, c: &Check) -> Option<String> {
     let heavy: Vec<String> = c.warnings.iter().filter(|w| w.kind == HEAVY_IN_DRAFT).map(|w| format!("`{}`", w.workflow)).collect();
-    if !c.loft_ci || c.marks || heavy.is_empty() {
+    if c.marks || heavy.is_empty() {
         return None;
     }
     Some(format!(
-        "Propose a PR to {}'s workflows that has their heavy jobs skip the draft PR, now that Loft CI checks each ticket: {}. Change only when those jobs run, never what they check, and leave the merge to me.",
+        "Propose a PR to {}'s workflows that has their heavy jobs skip the draft PR, so they run once on the ready PR: {}. Change only when those jobs run, never what they check, and leave the merge to me.",
         d.repo,
         heavy.join(", ")
     ))

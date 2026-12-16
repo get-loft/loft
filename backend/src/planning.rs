@@ -99,7 +99,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["id"] }
     }), json!({
         "name": "planning_guide",
-        "description": "The templates and rules for a spec and its tickets, and the Lead's Loft CI steps (a project's first CI recipe, and the PR that has its heavy workflow jobs skip the draft PR). Call it before writing a spec or tickets outside a grill (a grill's instructions already include them), and as a Lead before either Loft CI step.",
+        "description": "The templates and rules for a spec and its tickets, the project's CI mode (its four values), and the Lead's Loft CI steps (a project's first CI recipe, and the PR that has its heavy workflow jobs skip the draft PR). Call it before writing a spec or tickets outside a grill (a grill's instructions already include them), and as a Lead before either Loft CI step.",
         "inputSchema": { "type": "object", "properties": {} }
     })]
 }
@@ -107,7 +107,7 @@ pub fn mcp_tools() -> Vec<Value> {
 /// Handle the planning tools. None when `name` isn't one of them.
 pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Option<Result<String, String>> {
     if name == "planning_guide" {
-        return Some(Ok(format!("{}\n\n{}\n\n{}", crate::grill::SPEC, crate::grill::TICKETS, crate::grill::LOFT_CI)));
+        return Some(Ok(format!("{}\n\n{}\n\n{}\n\n{}", crate::grill::SPEC, crate::grill::TICKETS, crate::grill::ci_mode_guide(), crate::grill::LOFT_CI)));
     }
     if name == "publish_issue" {
         let id = args["id"].as_str().unwrap_or("").trim();
@@ -3082,6 +3082,38 @@ pub(crate) mod tests {
         assert!(crate::mcp::tools(&st).as_array().unwrap().iter().any(|t| t["name"] == "try_ci_recipe"));
     }
 
+    /// The CI mode's four values, each with what it does and its cost in Actions minutes, as the Settings page words them (#803).
+    const FOUR_CI_MODES: [&str; 4] = [
+        "- **Loft CI**: The CI recipe runs on your machine for each ticket. GitHub runs once, on the ready PR. Actions: 1 run per Delivery.",
+        "- **Loft CI and GitHub**: Each ticket waits for the CI recipe and for GitHub's CI. Actions: every push.",
+        "- **GitHub per ticket**: Each ticket waits for GitHub's CI. Actions: every push.",
+        "- **At the end**: No CI per ticket: tickets close on their reviewers. GitHub runs once, on the ready PR. Actions: 1 run per Delivery.",
+    ];
+
+    #[tokio::test]
+    async fn the_planning_guide_describes_the_four_ci_modes_and_who_changes_them() {
+        let st = state();
+        let a = crate::tasks::tests::agent(&st, "guide");
+        let g = mcp_call(&st, &a, "planning_guide", &json!({})).await.unwrap().unwrap();
+        let at = |s: &str| g.find(s).unwrap_or_else(|| panic!("the guide misses {s:?}"));
+        assert!(at("# Planning: tickets") < at("# Planning: CI mode") && at("# Planning: CI mode") < at("# Loft CI: the recipe and the workflows PR"));
+        for want in FOUR_CI_MODES {
+            at(want);
+        }
+        for want in [
+            "Chosen without one, the next Delivery starts with the Lead proposing it, and until it applies the tickets wait for GitHub's CI.",
+            "With Loft CI or At the end, every commit the Delivery pushes ends with `skip-checks: true`, so GitHub runs no workflow on the draft spec PR.",
+            "A Delivery keeps the CI mode it started with",
+            "turns Loft CI on (`loft_ci`) only after the user's yes. Only the user turns Loft CI off.",
+            // The workflows PR is offered where each ticket waits for GitHub's CI, not because Loft CI checks each ticket (#804).
+            "Where each ticket waits for GitHub's CI (the CI mode GitHub per ticket, or Loft CI and GitHub)",
+            "saying which jobs now skip the draft and run once, on the ready spec PR, while each ticket still waits for the rest.",
+        ] {
+            at(want);
+        }
+        assert!(!g.contains("Loft CI checks every ticket") && !g.contains("In a project with Loft CI, Loft's warning"), "{g}");
+    }
+
     #[tokio::test]
     async fn the_planning_guide_puts_a_walking_skeleton_first_for_a_new_project_only() {
         let st = state();
@@ -3910,8 +3942,9 @@ pub(crate) mod tests {
         assert_eq!((&card["workflows"]["minutes_per_ticket"], &card["workflows"]["measured"]), (&json!(29), &json!(true)));
         assert!(card["workflows"]["warnings"][1]["text"].as_str().unwrap().contains("cancel-in-progress: true"));
         assert_eq!(card["delivery"], json!({ "repo": slug, "spec": 40 }));
-        // Without Loft CI (no recipe on GitHub), skipping the draft would leave the tickets without CI: no offer.
-        assert_eq!(card["workflows"].get("ask_lead"), None);
+        // GitHub per ticket (no recipe on GitHub): the heavy jobs can still skip the draft (#804), offered with no Lead
+        // to ask.
+        assert_eq!(card["workflows"]["ask_lead"], Value::Null);
         // A retry of publish_spec says it again without reading the workflows again.
         assert!(publish(&st, &a, "Rounds").await.unwrap().contains("- `ci.yml` runs twice on every push"));
         assert_eq!(fake.seen(&format!("/repos/{slug}/contents/.github/workflows?")).len(), 1);
@@ -3964,7 +3997,7 @@ pub(crate) mod tests {
         // cards give the estimate and offer to ask the Lead for the PR that has the heavy jobs skip the draft.
         crate::project_settings::set(&st, name, "github_ci_with_loft_ci", &json!("on"), None).unwrap();
         let message = format!(
-            "Propose a PR to {slug}'s workflows that has their heavy jobs skip the draft PR, now that Loft CI checks each ticket: `.github/workflows/ci.yml`. Change only when those jobs run, never what they check, and leave the merge to me."
+            "Propose a PR to {slug}'s workflows that has their heavy jobs skip the draft PR, so they run once on the ready PR: `.github/workflows/ci.yml`. Change only when those jobs run, never what they check, and leave the merge to me."
         );
         let ask = json!({ "agent_id": lead.id, "agent_name": "Lena", "message": message });
         let shown = crate::delivery::delivery_json(&st, &d);
@@ -3995,11 +4028,12 @@ pub(crate) mod tests {
         assert_eq!((&shown["workflows"]["marks"], &shown["workflows"]["text"]), (&json!(true), &json!(none)));
         assert_eq!(shown["workflows"].get("ask_lead"), None);
         assert!(!none.contains("Loft CI"));
-        // GitHub per ticket, without Loft CI: nothing marked, the estimate again.
+        // GitHub per ticket, without Loft CI: nothing marked, the estimate again, and the same offer of the Lead's PR (#804).
         crate::project_settings::set(&st, name, "ci_mode", &json!("per_ticket"), None).unwrap();
         let shown = crate::delivery::delivery_json(&st, &st.db.get_delivery(slug, 40).unwrap().unwrap());
-        assert_eq!(shown["workflows"].get("marks"), None);
+        assert_eq!((shown["workflows"].get("marks"), &shown["workflows"]["ask_lead"]), (None, &ask));
         assert!(shown["workflows"]["text"].as_str().unwrap().starts_with("Estimate:"), "{shown}");
+        assert!(!message.contains("Loft CI"));
     }
 
     #[tokio::test]
@@ -19498,6 +19532,11 @@ pub(crate) mod tests {
         ] {
             assert!(brief.contains(want), "missing {want:?}");
         }
+        // It describes the CI mode's four values (#804), inside its section.
+        let mode = brief[at("# Planning: CI mode")..at("# Planning: new project")].to_string();
+        for want in FOUR_CI_MODES {
+            assert!(mode.contains(want), "missing {want:?} in {mode}");
+        }
         // Each round's wake reminds it where the answer goes.
         crate::grill::tests::round(&st, &a, &["Spec?"]).unwrap();
         let next = crate::grill::tests::send(&st, &a).unwrap();
@@ -19549,15 +19588,22 @@ pub(crate) mod tests {
         assert!(!brief.contains("# Planning: CI mode") && !brief.contains("options are exactly `per_ticket` and `at_the_end`"), "{brief}");
         for want in [
             "Your project's repo is private and has Loft CI: a CI recipe (`loft-ci.toml`) on its base branch.",
-            "Each ticket closes on its reviewers and its CI run, and GitHub's CI is checked once, on the ready spec PR",
+            "With Loft CI on, its CI mode is Loft CI or Loft CI and GitHub: each ticket closes on its reviewers and its CI run.",
+            "With Loft CI, every commit the Delivery pushes ends with `skip-checks: true`, so the draft spends no Actions minutes and GitHub's CI runs once, on the ready spec PR. With Loft CI and GitHub, each ticket also waits for GitHub's CI.",
             "- Don't ask its CI mode, and leave `ci_mode` out of `mcp__loft__publish_spec`.",
             "Ask no question just to say so",
-            "the tickets close on Loft CI and GitHub's CI runs on the ready spec PR",
-            "still suggest the draft pattern for the workflows",
+            "how the tickets close in its CI mode, which `mcp__loft__project_settings` shows",
+            "Only with Loft CI and GitHub, suggest in that line the draft pattern for the workflows",
             "`if: github.event.pull_request.draft == false`",
         ] {
             assert!(brief.contains(want), "missing {want:?}");
         }
+        let lci = brief[at("# Planning: Loft CI")..at("# Planning: new project")].to_string();
+        for want in FOUR_CI_MODES {
+            assert!(lci.contains(want), "missing {want:?} in {lci}");
+        }
+        // With Loft CI the draft spends no minutes, and the grill no longer says it does (#804).
+        assert!(!lci.contains("still run on the draft spec PR") && !lci.contains("spend minutes on every push"), "{lci}");
         assert!(!brief.contains("On a spec for another of your projects"), "one project");
 
         // The rounds don't ask for `ci_mode`, a CI mode answer doesn't count, and a spec without one says nothing of it.
@@ -19586,7 +19632,8 @@ pub(crate) mod tests {
         let brief = crate::grill::with_brief(&st, &a.id, "round 1".into());
         for want in [
             "options are exactly `per_ticket` and `at_the_end`",
-            "The project has no Loft CI: no CI recipe (`loft-ci.toml`) on its base branch, or Loft CI turned off. Say in the same question that the user can turn Loft CI on in the CI mode of its Project settings, that the next Delivery's start then has the Lead propose its first CI recipe when it has none, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run) and the CI mode no longer counts.",
+            "Loft CI is off there (no CI recipe, `loft-ci.toml`, on its base branch, or turned off), so its CI mode is GitHub per ticket or At the end.",
+            "Say in the same question that the user can choose Loft CI or Loft CI and GitHub in the CI mode of its Project settings, that the next Delivery's start then has the Lead propose its first CI recipe when it has none, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run).",
             "Pass the answer as `ci_mode` to `mcp__loft__publish_spec`",
         ] {
             assert!(brief.contains(want), "missing {want:?}");
