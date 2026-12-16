@@ -93,8 +93,8 @@ A project setting: the branch the next spec branches and standalone ticket branc
 _Avoid_: Target branch, trunk
 
 **CI mode**:
-A project setting for when a Delivery waits for the CI on GitHub: `per ticket` (each ticket closes only with its CI green, the default) or `at the end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready). With Loft CI the CI mode doesn't count: each ticket closes on its CI run instead, and the CI on GitHub is checked once the spec PR is ready, as with `at the end`, unless the project turns on its own setting GitHub CI with Loft CI: then each ticket waits for both. It changes only what Loft waits for, never which workflows GitHub runs.
-_Avoid_: CI policy, CI level, light CI
+How a project's Delivery tickets are checked before they close, one choice on the project's settings with four values: `Loft CI` (the CI recipe runs on this machine for each ticket, and GitHub's CI runs once, on the ready spec PR), `Loft CI and GitHub` (each ticket waits for both), `GitHub per ticket` (each ticket waits for its CI on GitHub, the default without a recipe) and `At the end` (no CI per ticket: tickets close on their reviewers, and GitHub's CI runs once, on the ready spec PR). In `Loft CI` and `At the end`, the Delivery's commits skip GitHub's workflows until the PR is ready. A Delivery keeps the CI mode it started with.
+_Avoid_: CI policy, CI level, light CI, GitHub CI with Loft CI (that is only a setting's key)
 
 **Loft CI**:
 Loft running a project's checks itself, on the machine it runs on, for a Delivery's tickets, instead of waiting for the repo's CI on GitHub.
