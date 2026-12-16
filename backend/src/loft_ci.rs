@@ -2845,7 +2845,10 @@ pub(crate) mod tests {
         let repo = Repo::new(&st, "demo");
         let marks = crate::testdir::for_this_test("ci-marks");
         let m = crate::sys::bash_path(&marks);
-        let r = recipe(&[], &[("test", &format!("touch '{m}/'\"$(cat n.txt)\".start\nsleep 1\nls '{m}' > '{m}/'\"$(cat n.txt)\".seen\ntouch '{m}/'\"$(cat n.txt)\".end"), "1m")]);
+        // Each run waits for the test's release (gated: its own cap, LOOP_SECS, and the check's 1m timeout end it if the
+        // test never comes), so the first is still queued or running however slow the requests after it are.
+        let wait = gated(&format!("'{m}/release'"));
+        let r = recipe(&[], &[("test", &format!("touch '{m}/'\"$(cat n.txt)\".start\n{wait}\nls '{m}' > '{m}/'\"$(cat n.txt)\".seen\ntouch '{m}/'\"$(cat n.txt)\".end"), "1m")]);
         let one = repo.commit(&[(RECIPE_FILE, &r), ("n.txt", "1\n")], "One");
         let two = repo.commit(&[("n.txt", "2\n")], "Two");
 
@@ -2853,6 +2856,11 @@ pub(crate) mod tests {
         let b = post(&st, "demo", &two).await.unwrap();
         let again = post(&st, "demo", &one).await.unwrap();
         assert_eq!((again["reused"].as_bool(), again["run"]["id"].as_str()), (Some(false), a["run"]["id"].as_str()), "the same content isn't queued twice");
+        for v in [&a, &b] {
+            let run = get(&st, v["run"]["id"].as_str().unwrap()).unwrap();
+            assert!(run.ended_at.is_none(), "no run ends before the release: {run:?}");
+        }
+        std::fs::write(marks.join("release"), "").unwrap();
         for v in [&a, &b] {
             assert_eq!(finished(&st, v["run"]["id"].as_str().unwrap()).await["state"], "passed");
         }
