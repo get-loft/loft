@@ -256,7 +256,7 @@ function CiModeChoice({ option: o, ci, busy, onChoose }: { option: CiModeOption;
         aria-disabled={busy}
         tabIndex={o.chosen ? 0 : -1}
         onClick={onChoose}
-        className={cx("grid min-h-11 w-full grid-cols-[14px_minmax(0,1fr)] items-start gap-x-3 gap-y-0.5 px-3.5 py-[11px] text-left md:grid-cols-[14px_minmax(0,1fr)_auto]", !o.chosen && !busy && "hover:bg-white/[0.02]", busy && "cursor-default")}
+        className={cx("grid min-h-11 w-full grid-cols-[14px_minmax(0,1fr)] items-start gap-x-3 gap-y-0.5 px-3.5 py-[11px] text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent md:grid-cols-[14px_minmax(0,1fr)_auto]", !o.chosen && !busy && "hover:bg-white/[0.02]", busy && "cursor-default")}
       >
         <span className={cx("mt-[3px] grid size-3.5 place-items-center rounded-full border-[1.5px]", o.chosen ? "border-accent" : "border-fg-3")} aria-hidden>
           {o.chosen && <span className="size-1.5 rounded-full bg-accent" />}
@@ -271,7 +271,7 @@ function CiModeChoice({ option: o, ci, busy, onChoose }: { option: CiModeOption;
         <span className="col-start-2 text-[12.5px] text-fg-2">{o.help}</span>
       </button>
       {wait && (
-        <div className="mb-3 ml-10 mr-3.5 rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5 text-[12.5px] text-fg-2" data-waiting-for-recipe>
+        <div className="mb-3 mr-3.5 ml-3.5 md:ml-10 rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5 text-[12.5px] text-fg-2" data-waiting-for-recipe>
           <p className="flex items-center gap-2 text-fg">
             <span className="size-2 shrink-0 rounded-full border-[1.5px] border-warn" aria-hidden />
             {wait.title}
