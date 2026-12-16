@@ -1519,21 +1519,19 @@ struct Left {
 }
 
 impl Left {
-    /// Ends every process the commands of CI run `run` left running. On Unix each command's process group, only while
-    /// its placeholder still runs: ended (a command may end it), its number may be another program's by then.
+    /// Ends every process the commands of CI run `run` left running: on Unix each command's process group, even once a
+    /// command ended its placeholder (`kill 0`, `pkill sleep`), as its number stays the group's until Loft reaps it.
     async fn end(self, run: &str) {
         #[cfg(unix)]
         for mut leader in self.leaders {
-            // Not reaped yet, its PID (the group's number) is still its own. A placeholder its command killed may still
-            // be dying here (Linux often hasn't ended it as bash exits): its group is ended then, which is safe, as no
-            // other program gets that number before Loft reaps it below.
-            if matches!(leader.try_wait(), Ok(None))
-                && let Some(pid) = leader.id()
-            {
+            // Not reaped yet (only waiting for it reaps it), its PID, the group's number, is no other program's: ended or
+            // dying, the placeholder keeps it, and so does the group while anything in it runs.
+            match leader.id() {
                 // SAFETY: no pointers; the group this placeholder leads.
-                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-            } else {
-                tracing::info!("CI run {run}: left a command's process group alone, its first process had ended");
+                Some(pid) => unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                },
+                None => tracing::info!("CI run {run}: left a command's process group alone, its first process was reaped"),
             }
             let _ = leader.wait().await;
         }
@@ -1541,7 +1539,7 @@ impl Left {
         {
             let _ = run;
             for job in self.jobs {
-                job.terminate();
+                job.end().await;
             }
         }
     }
@@ -1621,8 +1619,12 @@ async fn run_command(
         Ok(c) => c,
         Err(e) => return failed(format!("couldn't start its process group: {e}")),
     };
+    // Never 0, which `kill` would read as Loft's own group.
     #[cfg(unix)]
-    let pgid = leader.id().unwrap_or(0) as i32;
+    let Some(pgid) = leader.id().map(|id| id as i32).filter(|id| *id > 1) else {
+        let _ = leader.kill().await;
+        return failed("couldn't start its process group".into());
+    };
     #[cfg(unix)]
     cmd.process_group(pgid);
     #[cfg(windows)]
@@ -1684,7 +1686,7 @@ async fn run_command(
         let _ = leader.wait().await;
     }
     #[cfg(windows)]
-    tree.terminate();
+    tree.end().await;
     let _ = child.kill().await;
     let _ = child.wait().await;
     use std::io::Write;
@@ -3189,12 +3191,13 @@ pub(crate) mod tests {
 
     /// A Loft of its own (a copy of this test binary, see [`a_loft_stopped_by_sigterm_or_sigint_ends_its_ci_commands_before_it_exits`])
     /// that runs a [`beating`] command, for a test. Dropped (the test ended, passed or failed), it is killed, and then
-    /// its command's process group, the one of the bash whose PID the command wrote in `marks`: a Loft stopped by a
-    /// signal runs no guard of its own.
+    /// its command's process group, recorded as its command beat (that of the bash whose PID the command wrote in
+    /// `marks`): a Loft stopped by a signal runs no guard of its own. Ended as Loft ends one, only while it's still that
+    /// group ([`end_group`]): by then that PID may be another program's, even an agent's.
     #[cfg(unix)]
     struct ChildLoft {
         child: std::process::Child,
-        marks: PathBuf,
+        group: Option<Group>,
     }
 
     #[cfg(unix)]
@@ -3219,12 +3222,19 @@ pub(crate) mod tests {
                     Ok(())
                 });
             }
-            let mut loft = ChildLoft { child: cmd.spawn().unwrap(), marks: marks.to_path_buf() };
+            let mut loft = ChildLoft { child: cmd.spawn().unwrap(), group: None };
             let deadline = Instant::now() + Duration::from_secs(90);
             while !marks.join("ready").exists() {
                 assert!(Instant::now() < deadline && loft.child.try_wait().unwrap().is_none(), "the Loft never ran its command");
                 std::thread::sleep(Duration::from_millis(20));
             }
+            let pid: i32 = std::fs::read_to_string(marks.join("pid")).unwrap().trim().parse().unwrap();
+            // SAFETY: no pointers; the command's bash, which runs until its Loft stops.
+            let group = unsafe { libc::getpgid(pid) };
+            // SAFETY: no pointers.
+            assert!(group > 1 && group != unsafe { libc::getpgid(0) }, "the command runs in a group of its own");
+            loft.group = group_of(group);
+            assert!(loft.group.is_some(), "its group's first process runs");
             loft
         }
     }
@@ -3234,11 +3244,8 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            let Some(pid) = std::fs::read_to_string(self.marks.join("pid")).ok().and_then(|s| s.trim().parse::<i32>().ok()) else { return };
-            // SAFETY: no pointers; the group of the command's bash, while it runs, when it isn't this test's.
-            let group = unsafe { libc::getpgid(pid) };
-            if group > 1 && group != unsafe { libc::getpgid(0) } {
-                unsafe { libc::kill(-group, libc::SIGKILL) };
+            if let Some(g) = &self.group {
+                end_group(g);
             }
         }
     }
@@ -4235,11 +4242,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// A command that ended its process group's first process (the placeholder Loft started to lead it): the group's
-    /// number may be another program's by the run's end, so Loft leaves it alone.
+    /// A command that ended its process group's first process (the placeholder Loft started to lead it, `pkill sleep`,
+    /// say): the group is still the command's until Loft reaps it, so what the command left running ends with its run.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_group_whose_first_process_isnt_the_commands_any_more_is_never_ended_with_its_run() {
+    async fn a_group_whose_first_process_a_command_ended_is_still_ended_with_its_run() {
         let st = crate::tasks::tests::state();
         let repo = Repo::new(&st, "demo");
         let marks = crate::testdir::for_this_test("ci-leader-gone");
@@ -4253,12 +4260,7 @@ pub(crate) mod tests {
         let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &check, "1m")]))], "Recipe");
         let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
         assert_eq!(finished(&st, &id).await["state"], "passed");
-        let pgid: i32 = std::fs::read_to_string(marks.join("pgid")).unwrap().trim().parse().unwrap();
-        let alive = !beats_stopped(&marks);
-        // SAFETY: no pointers; the group this test's command left.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        assert!(alive, "the group was left alone");
-        assert!(beats_stopped(&marks));
+        nothing_left(&marks);
     }
 
     /// Loft stops in the middle of a CI run (a crash, a kill) while a server its prepare command started runs: as Loft

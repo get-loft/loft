@@ -250,6 +250,20 @@ impl Tree {
         // SAFETY: the job's open handle.
         unsafe { TerminateJobObject(self.0.0, STOPPED) };
     }
+
+    /// [`Tree::terminate`], then waits (up to 5 s) until no process is left in the job, as [`Own::end`] does: Windows
+    /// ends them after the call returns, and until then they hold their files (a server's `node_modules`), which a
+    /// checkout's clean or removal can't delete.
+    pub async fn end(self) {
+        let _ = tokio::task::spawn_blocking(move || {
+            self.terminate();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while !process_ids(&self.0).is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+        .await;
+    }
 }
 
 /// Sets the limits of `job` to just `flags`.
