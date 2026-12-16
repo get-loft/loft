@@ -121,6 +121,11 @@ fn normal_kind() -> String {
 }
 
 impl Session {
+    /// The private repos read as this grill started, and which of them have Loft CI.
+    pub fn private(&self) -> Private {
+        Private { repos: self.private_repos.clone(), loft_ci: self.loft_ci_repos.clone() }
+    }
+
     pub fn is_ui(&self) -> bool {
         self.kind == UI
     }
@@ -401,6 +406,11 @@ impl Private {
     pub fn repos(repos: &[&str]) -> Private {
         Private { repos: repos.iter().map(|r| r.to_string()).collect(), loft_ci: vec![] }
     }
+
+    /// The private repos whose grill asks the CI mode: those without Loft CI.
+    pub fn asks(&self) -> Vec<String> {
+        self.repos.iter().filter(|p| !self.loft_ci.contains(p)).cloned().collect()
+    }
 }
 
 /// The agent's projects whose GitHub repo is private, read as a grill starts: GitHub bills every Actions minute
@@ -445,11 +455,6 @@ pub(crate) async fn private_projects_within(state: &AppState, a: &Agent, wait: D
     out
 }
 
-/// The private repos whose grill asks the CI mode: those without Loft CI.
-fn asks_ci_mode(s: &Session) -> Vec<String> {
-    s.private_repos.iter().filter(|p| !s.loft_ci_repos.contains(p)).cloned().collect()
-}
-
 /// The private repos, as the subject of a sentence: "Your project's repo is", or for an agent with `several`
 /// projects, which ones. None when there's none.
 fn private_subject(private: &[String], several: bool) -> Option<String> {
@@ -469,7 +474,7 @@ fn has(subject: &str) -> &'static str {
 
 /// For the grill's start: the repos that are private, so the grill asks their CI mode, unless they have Loft CI.
 fn ci_mode_note(private: &Private, several: bool) -> String {
-    let ask: Vec<String> = private.repos.iter().filter(|p| !private.loft_ci.contains(p)).cloned().collect();
+    let ask = private.asks();
     let asks = match private_subject(&ask, several) {
         None => String::new(),
         Some(which) if !several => format!(" {which} private: right after the Test seams question, ask its CI mode (see Planning: CI mode)."),
@@ -681,7 +686,7 @@ pub fn answered_ci_mode(state: &AppState, agent_id: &str, project: &str, mode: &
     let words = |t: &str| t.trim().trim_matches('`').trim().to_lowercase().replace(['_', '-'], " ");
     let modes = [words(crate::project_settings::AT_THE_END), words(crate::project_settings::PER_TICKET)];
     let mode = words(mode);
-    asks_ci_mode(&s).iter().any(|p| p == project)
+    s.private().asks().iter().any(|p| p == project)
         && s.rounds.iter().filter(|r| r.sent_at.is_some()).flat_map(|r| &r.questions).any(|q| {
             let mut options: Vec<String> = q.options.iter().map(|o| words(o)).collect();
             options.sort();
@@ -1163,7 +1168,7 @@ fn round_prompt(s: &Session, r: &Round, context: Option<u64>) -> String {
         ),
         _ => String::new(),
     };
-    let ci = if asks_ci_mode(s).is_empty() { "" } else { ", and the user's CI mode as `ci_mode` (see Planning: CI mode)" };
+    let ci = if s.private().asks().is_empty() { "" } else { ", and the user's CI mode as `ci_mode` (see Planning: CI mode)" };
     let note = if r.note.is_some() {
         format!(" The user also sent a Round note: it answers no question, it opens new branches. Add its ideas and questions to your design tree and ask about them in round {}, as questions with recommendations like the others (look up the facts they need first).", r.index + 1)
     } else {
@@ -2478,7 +2483,7 @@ pub fn brief() -> String {
 /// The grill instructions in full, out of `several` of the agent's projects or just one: with the CI mode question
 /// for those whose repo is `private` without Loft CI, and what Loft CI means instead for those with it.
 pub fn brief_for(private: &Private, several: bool) -> String {
-    let ask: Vec<String> = private.repos.iter().filter(|p| !private.loft_ci.contains(p)).cloned().collect();
+    let ask = private.asks();
     let section = |repos: &[String], text: &str| match private_subject(repos, several) {
         None => String::new(),
         Some(which) => {
@@ -2515,7 +2520,7 @@ pub fn with_brief(state: &AppState, agent_id: &str, prompt: String) -> String {
     if ui {
         return format!("{}\n\n{prompt}", ui_brief(kind));
     }
-    let private = s.map(|s| Private { repos: s.private_repos, loft_ci: s.loft_ci_repos }).unwrap_or_default();
+    let private = s.map(|s| s.private()).unwrap_or_default();
     format!("{}\n\n{prompt}", brief_for(&private, several))
 }
 
