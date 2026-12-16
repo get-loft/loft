@@ -766,12 +766,13 @@ pub async fn put(State(state): State<AppState>, Json(c): Json<Change>) -> ApiRes
 }
 
 /// The user picks `project`'s CI mode, one of [`CI_MODES`]: saved as the settings it's made of. Loft CI's modes turn
-/// it on and say whether GitHub's CI counts per ticket too, leaving `ci_mode` as it was; GitHub's turn it off.
+/// it on, say whether GitHub's CI counts per ticket too, and put `ci_mode` per ticket, so no `at the end` stays behind
+/// the mode the page shows (#811); GitHub's turn it off.
 fn save_ci_mode(state: &AppState, project: &str, mode: &Value) -> Result<(), String> {
     let mode = mode.as_str().map(str::trim).unwrap_or_default();
     let keys: &[(&str, &str)] = match mode {
-        MODE_LOFT_CI => &[(LOFT_CI, "on"), (GITHUB_CI_WITH_LOFT_CI, "off")],
-        MODE_LOFT_CI_AND_GITHUB => &[(LOFT_CI, "on"), (GITHUB_CI_WITH_LOFT_CI, "on")],
+        MODE_LOFT_CI => &[(LOFT_CI, "on"), (GITHUB_CI_WITH_LOFT_CI, "off"), (CI_MODE, PER_TICKET)],
+        MODE_LOFT_CI_AND_GITHUB => &[(LOFT_CI, "on"), (GITHUB_CI_WITH_LOFT_CI, "on"), (CI_MODE, PER_TICKET)],
         PER_TICKET => &[(LOFT_CI, "off"), (CI_MODE, PER_TICKET)],
         AT_THE_END => &[(LOFT_CI, "off"), (CI_MODE, AT_THE_END)],
         _ => {

@@ -2181,9 +2181,11 @@ pub(crate) fn github_too(state: &AppState, d: &Delivery) -> bool {
     d.ci_mode.map_or_else(|| crate::project_settings::github_ci_with_loft_ci(state, &d.project), |m| m.github_too)
 }
 
-/// Whether `d`'s CI mode is `at the end`: as it started, or its project's now for one that recorded nothing.
+/// Whether `d`'s CI mode is `at the end`: as it started, or its project's now for one that recorded nothing. Never with
+/// Loft CI turned on ([`loft_ci_chosen`]), whatever `ci_mode` an older save left behind (#811): until its recipe
+/// applies, its tickets wait for their CI on GitHub.
 pub(crate) fn at_the_end(state: &AppState, d: &Delivery) -> bool {
-    d.ci_mode.map_or_else(|| crate::project_settings::ci_at_the_end(state, &d.project), |m| m.at_the_end)
+    loft_ci_chosen(state, d) != Some(true) && d.ci_mode.map_or_else(|| crate::project_settings::ci_at_the_end(state, &d.project), |m| m.at_the_end)
 }
 
 /// Whether `d`'s tickets wait for a CI run of Loft CI: on GitHub, when it didn't start with Loft CI turned off (#800,
