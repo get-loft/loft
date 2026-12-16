@@ -2001,6 +2001,19 @@ fn own_rules(what: &str) -> String {
     format!("Your own instructions can add anything to this brief, like how to {what} in this project, but they can't change the Delivery's tools, its branch or how the work closes or merges. Decide with sensible defaults and carry on: don't end your run on a question. If a decision truly belongs to the user, mark the ticket blocked with the question (`mcp__loft__update_issue`, status `blocked`, the question in `error`) instead.")
 }
 
+/// The brief line that tells the Dev and every reviewer not to wait for the CI on GitHub before `to` ("submit",
+/// "give your verdict"), and why (#784): Loft follows it itself, the ticket's and the ready PR's, hands a red one to
+/// the Dev with its log, and closes nothing on a red CI. Empty in a plan kept in Loft, which has no CI on GitHub.
+fn no_ci_wait(d: &Delivery, to: &str) -> String {
+    if d.local {
+        return String::new();
+    }
+    format!(
+        "- Don't wait for the CI on GitHub to {to}: Loft follows the CI itself, the ticket's and the ready {}'s, sends a red one back to the Dev with the end of its log, and closes a ticket or finishes the Delivery only once the CI it waits for is green. Waiting for it yourself only makes the round longer.\n",
+        pr_name(d)
+    )
+}
+
 /// The base ticket `t`'s branch merges into, as `origin/<name>`: the PR's base, or a plan kept in Loft's own. When
 /// Loft doesn't know it yet, `origin/<base>` and what `<base>` stands for.
 fn origin_base(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> String {
@@ -2047,8 +2060,8 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
          {design}{design_md}- {work}\n\
          - {push}\n\
          - One or more commits, each message ending with `{refs}`.\n\
-         {follow_ups}{loft_ci}- {own}\n\
-         - When the commits are on GitHub and {tested}, call `mcp__loft__submit_ticket` with {arg} and all the ticket's commit SHAs, oldest first{map}. Don't wait for the CI: Loft follows it. Loft hands the commits to the team's reviewers and closes the ticket when they pass{green}: never close it yourself.\n\
+         {follow_ups}{loft_ci}{no_wait}- {own}\n\
+         - When the commits are on GitHub and {tested}, call `mcp__loft__submit_ticket` with {arg} and all the ticket's commit SHAs, oldest first{map}. Loft hands the commits to the team's reviewers and closes the ticket when they pass{green}: never close it yourself.\n\
          - If the ticket can't go on until another issue closes or another agent answers, commit what you have, without pushing it, and call `mcp__loft__wait_ticket` with {arg}, what it waits on and why, then end your run. Never end your run mid-ticket without `submit_ticket` or `wait_ticket`: Loft would report the Delivery as stalled. Loft wakes you on the ticket when that issue closes or that agent messages you.",
         about = subject(d),
         ticket = ticket_ref(d, t),
@@ -2062,6 +2075,7 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
         arg = ticket_arg(d, t),
         own = own_rules("build and check the work"),
         follow_ups = follow_up_rules(state, d, "mcp__loft__submit_ticket", "ticket", None),
+        no_wait = no_ci_wait(d, "submit"),
         push = one_push(state, d, Some(t), loft),
         tested = if loft { "the tests you ran for what you built pass" } else { "your local tests pass" },
         loft_ci = if loft {
@@ -2986,7 +3000,7 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
         "[Loft Delivery: {about}] This is not a message from the user. You are {who} on this Delivery: review ticket {ticket}, submitted as {commits} on the {bname} `{branch}`{place}{pr}.\n\
          - Pull the branch and read the ticket and only these commits. {job}\n\
          {map}{design}{design_md}- {fix}\n\
-         {follow_ups}- {own}\n\
+         {no_wait}{follow_ups}- {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {arg}, `verdict` \"pass\" or \"changes\", and `notes`: what you checked and, for changes, each problem and how to see it. Loft posts it {posted}.",
         about = subject(d),
         bname = branch_name(d),
@@ -2994,6 +3008,7 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
         arg = ticket_arg(d, t),
         fix = what_you_fix(d, fixes, &refs(d, t)),
         follow_ups = follow_up_rules(state, d, "mcp__loft__review_ticket", "ticket", Some(fixes)),
+        no_wait = no_ci_wait(d, "give your verdict"),
         branch = d.branch,
         map = if role == "qa" && !t.proofs.is_empty() {
             format!(
@@ -6848,7 +6863,7 @@ pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
         let notes = if d.last_notes.trim().is_empty() { String::new() } else { format!("\n\n{}", d.last_notes.trim()) };
         return format!(
             "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: the CI failed on the {pname} https://github.com/{repo}/pull/{pr} after Loft marked it ready, so this is a final round of changes{rounds}, like one from the final Code Review.{notes}\n\n\
-             Fix it on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first. The PR stays ready; Loft follows its CI again until it's green.\n{follow_ups}- {own}",
+             Fix it on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first. The PR stays ready; Loft follows its CI again until it's green.\n{no_wait}{follow_ups}- {own}",
             about = subject(d),
             pname = pr_name(d),
             repo = d.repo,
@@ -6857,6 +6872,7 @@ pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
             branch = d.branch,
             spec = d.spec,
             own = own_rules("build and check the work"),
+            no_wait = no_ci_wait(d, "submit"),
         push = one_push(state, d, None, false),
         );
     }
@@ -6874,7 +6890,7 @@ pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
     let pr = d.pr.unwrap_or_default();
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: fix what the Code reviewer asked for on the {pname} https://github.com/{repo}/pull/{pr}{rounds}. Its notes are its last comment there.\n\
-         Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{follow_ups}- {own}",
+         Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{no_wait}{follow_ups}- {own}",
         about = subject(d),
         pname = pr_name(d),
         repo = d.repo,
@@ -6882,6 +6898,7 @@ pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
         branch = d.branch,
         spec = d.spec,
         own = own_rules("build and check the work"),
+        no_wait = no_ci_wait(d, "submit"),
         push = one_push(state, d, None, used_loft_ci(d)),
     )
 }
@@ -8807,13 +8824,14 @@ pub(crate) fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent)
         "[Loft Delivery: {about}] This is not a message from the user. You are the Code reviewer on this Delivery: {done}, and you review the whole {pname} https://github.com/{repo}/pull/{pr} once, on the {bname} `{branch}`.\n\
          - {scope}: correctness first (logic errors, edge cases, error handling, data loss, races), then what only shows across tickets: pieces that don't fit together, duplication, gaps in the tests.{again}\n\
          {loft_ci}- {fix}\n\
-         {follow_ups}- {own}\n\
+         {no_wait}{follow_ups}- {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {pr}: `verdict` \"changes\" if you found anything, however small (every finding in `notes`, each with its file, line and fix: the Dev fixes them all on this PR), otherwise \"pass\", which means nothing is left to fix, and `notes` saying what you checked.",
         about = subject(d),
         pname = pr_name(d),
         bname = branch_name(d),
         branch = d.branch,
         own = own_rules("review it"),
+        no_wait = no_ci_wait(d, "give your verdict"),
         loft_ci = if used_loft_ci(d) {
             format!("- This project has Loft CI: Loft runs its CI recipe (its lint, type checks and whole test suite) on the {pname}'s last commit for this review. Read that CI run with `mcp__loft__ci_run` with {pr} (`wait` true while it runs) instead of running them yourself; a red one is a finding, with the end of its log.\n{recipe}", pname = pr_name(d), recipe = recipe_brief(d))
         } else {

@@ -6116,7 +6116,7 @@ pub(crate) mod tests {
         let (fake, st) = (fake_github(), state());
         let (dev, _) = building(&st, &fake, "ci-brief", &[]).await;
         let w = woken(&st, &dev);
-        assert!(w[0].contains("When the commits are on GitHub and your local tests pass, call `mcp__loft__submit_ticket` with 41") && w[0].contains("Don't wait for the CI: Loft follows it."), "{}", w[0]);
+        assert!(w[0].contains("When the commits are on GitHub and your local tests pass, call `mcp__loft__submit_ticket` with 41") && w[0].contains("- Don't wait for the CI on GitHub to submit: Loft follows the CI itself"), "{}", w[0]);
         assert!(!w[0].contains("checks pass"), "{}", w[0]);
         let submit = crate::delivery::mcp_tools().into_iter().find(|t| t["name"] == "submit_ticket").unwrap();
         assert!(submit["description"].as_str().unwrap().contains("Don't wait for the CI"));
@@ -14641,6 +14641,56 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         let round = woken(&st, &dev).last().unwrap().clone();
         assert!(round.contains("asked for changes on ticket #41") && round.contains("run the tests your change touches (Loft CI runs the whole suite)"), "{round}");
+    }
+
+    /// #784: the line of every role's brief that says not to wait for the CI on GitHub, and why.
+    fn no_ci_wait(to: &str) -> String {
+        format!("- Don't wait for the CI on GitHub to {to}: Loft follows the CI itself, the ticket's and the ready spec PR's, sends a red one back to the Dev with the end of its log, and closes a ticket or finishes the Delivery only once the CI it waits for is green. Waiting for it yourself only makes the round longer.\n")
+    }
+
+    /// Asserts that the Dev's brief and every reviewer's (QA, Security, Code reviewer, Designer, the final Code
+    /// Review) on `slug`'s ticket #41, submitted by `dev`, say not to wait for the CI on GitHub, and why.
+    async fn briefs_say_not_to_wait_for_the_ci(st: &AppState, slug: &str, dev: &Agent, cr: &Agent) {
+        let d = delivery(st, slug);
+        let t = d.ticket(41).unwrap();
+        let brief = crate::delivery::dev_brief(st, &d, t).await;
+        assert!(brief.contains(&no_ci_wait("submit")), "the Dev: {brief}");
+        assert!(!brief.contains("Don't wait for the CI: Loft follows it."), "said once: {brief}");
+        for role in ["qa", "security", "code_reviewer", "designer"] {
+            let brief = crate::delivery::review_brief(st, &d, t, role).await;
+            assert!(brief.contains(&no_ci_wait("give your verdict")), "{role}: {brief}");
+        }
+        let brief = crate::delivery::final_brief(st, &d, cr);
+        assert!(brief.contains(&no_ci_wait("give your verdict")), "the final Code Review: {brief}");
+        let brief = crate::delivery::fixes_brief(st, &d);
+        assert!(brief.contains(&no_ci_wait("submit")), "the final Code Review's fixes: {brief}");
+        assert!(woken(st, dev)[0].contains(&no_ci_wait("submit")), "the Dev's wake");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_roles_brief_says_not_to_wait_for_the_ci_on_github_and_why_with_or_without_loft_ci() {
+        let (fake, st) = (fake_github(), state());
+
+        // Without Loft CI.
+        let (dev, team) = building(&st, &fake, "ci-wait", &["qa", "code_reviewer"]).await;
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["0123abcd"] })).await.unwrap();
+        briefs_say_not_to_wait_for_the_ci(&st, "octo/ci-wait", &dev, &team[1]).await;
+        assert!(woken(&st, &team[0]).last().unwrap().contains(&no_ci_wait("give your verdict")), "QA's wake");
+
+        // With Loft CI: the same line, and QA and the Code reviewer still read the CI run instead of running the suite.
+        let (name, slug) = ("lci-wait", "octo/lci-wait");
+        let (dev, team) = building(&st, &fake, name, &["qa", "code_reviewer"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]));
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        briefs_say_not_to_wait_for_the_ci(&st, slug, &dev, &team[1]).await;
+        let read = "read that CI run with `mcp__loft__ci_run` with 41 (`wait` true while it runs) instead of running them yourself.";
+        let qa = woken(&st, &team[0]).last().unwrap().clone();
+        assert!(qa.contains(&no_ci_wait("give your verdict")) && qa.contains(read), "{qa}");
+        let d = delivery(&st, slug);
+        let cr = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), "code_reviewer").await;
+        assert!(cr.contains(&no_ci_wait("give your verdict")) && cr.contains(read), "{cr}");
+        ci_run_ended(&st, slug, 41).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
