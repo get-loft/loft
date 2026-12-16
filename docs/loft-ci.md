@@ -299,9 +299,11 @@ as a CI run Loft can't run, rather than let the ticket close without one, and Re
 
 ## No Actions minutes before the PR is ready
 
-The tickets of a Delivery with Loft CI close on their CI runs, yet every push to the branch of its draft PR would
-still run the repo's workflows on GitHub (`push`, and `pull_request` on the draft). So, in a project with Loft CI whose
-**GitHub CI with Loft CI** is off, from its start until its PR is ready (`backend/src/skip_checks.rs`):
+The tickets of a Delivery with Loft CI close on their CI runs, and at the end on their reviewers, yet every push to
+the branch of its draft PR would still run the repo's workflows on GitHub (`push`, and `pull_request` on the draft),
+for no one to read. So, in a Delivery whose tickets wait for no CI on GitHub, the CI mode it started with being
+**Loft CI** or **At the end** (not Loft CI and GitHub, nor GitHub per ticket), from its start until its PR is ready
+(`backend/src/skip_checks.rs`):
 
 - **Every commit the Delivery pushes ends with GitHub's trailer `skip-checks: true`**, for which GitHub starts no
   `push` or `pull_request` workflow. It's written as [GitHub's docs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs)
@@ -333,8 +335,8 @@ still run the repo's workflows on GitHub (`push`, and `pull_request` on the draf
   commit's, then puts it at the end of the base's push, so GitHub skips the base's CI for that merge. Merge such a PR
   with a merge commit, or take `skip-checks: true` out of the squash message, or run the base's CI by hand after.
 
-Without Loft CI nothing is marked or cancelled, and neither is it with **GitHub CI with Loft CI** on: that project asked
-for GitHub's runs on every ticket. Once the PR is ready (and while the Dev fixes a red CI on it), commits aren't marked
+In **GitHub per ticket** nothing is marked or cancelled, and neither is it in **Loft CI and GitHub**: those wait for
+GitHub's runs on every ticket. Loft CI turned on but still waiting for its recipe marks them once the recipe applies. Once the PR is ready (and while the Dev fixes a red CI on it), commits aren't marked
 either: GitHub's CI is the one Loft follows then.
 
 ## The agents read the CI run

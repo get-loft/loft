@@ -269,7 +269,7 @@ export type WorkflowCheck = {
   measured: boolean;
   text: string;
   checked_at: string;
-  /** In a project with Loft CI (and GitHub CI with Loft CI off): the Delivery's commits carry `skip-checks: true`, so
+  /** When no ticket waits for its CI on GitHub (Loft CI, or At the end): the Delivery's commits carry `skip-checks: true`, so
    *  the draft spends no Actions minutes, and `text` says so. Absent otherwise, and from an older server. */
   marks?: boolean;
   /** In a project with Loft CI whose commits aren't marked and whose workflows run heavy jobs on the draft: the team's

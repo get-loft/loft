@@ -43,10 +43,11 @@ pub struct Check {
     /// The project has Loft CI (a CI recipe on its base branch), so its tickets close on CI runs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loft_ci: bool,
-    /// With Loft CI, and GitHub CI with Loft CI off, the Delivery's commits carry `skip-checks: true`
-    /// ([`crate::skip_checks`]): the draft spends no Actions minutes, and the line says so instead of `text`. Otherwise,
-    /// with Loft CI and heavy jobs on the draft, the cards offer to ask the Lead for the PR that has them skip it
-    /// ([`json`]). As it was when Loft checked; the cards go by the setting as it is now.
+    /// No ticket waits for its CI on GitHub (Loft CI without GitHub CI with Loft CI, or At the end), so the Delivery's
+    /// commits carry `skip-checks: true` ([`crate::skip_checks::skips_github`]): the draft spends no Actions minutes, and
+    /// the line says so instead of `text`. Otherwise, with Loft CI and heavy jobs on the draft, the cards offer to ask
+    /// the Lead for the PR that has them skip it ([`json`]). As it was when Loft checked; the cards go by the
+    /// Delivery's CI mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub marks: bool,
 }
@@ -89,7 +90,7 @@ pub async fn record(state: &AppState, repo: &str, spec: i64) -> Option<Check> {
                 d.workflows.as_ref().is_some_and(|w| w.loft_ci)
             }
         };
-        c.marks = c.loft_ci && !crate::delivery::github_too(state, &d);
+        c.marks = crate::skip_checks::skips_github(state, &d, c.loft_ci);
     }
     if d.workflows != found {
         let keep = found.clone();
@@ -101,13 +102,13 @@ pub async fn record(state: &AppState, repo: &str, spec: i64) -> Option<Check> {
 /// A warning's kind: heavy jobs run on the draft spec PR.
 const HEAVY_IN_DRAFT: &str = "heavy_in_draft";
 
-/// `d`'s workflow check as the cards show it. In a project with Loft CI, `marks` when its commits carry the mark
-/// ([`Check::marks`], by its CI mode as it started), and `text` then says the draft spends no minutes. Otherwise, with
+/// `d`'s workflow check as the cards show it: `marks` when its commits carry the mark ([`Check::marks`], by its CI mode
+/// as it started), and `text` then says the draft spends no minutes. Otherwise, with
 /// heavy jobs on the draft, `ask_lead` is the team's Lead and the message that asks it for the PR making them skip the
 /// draft (null without a Lead): Loft never edits the workflows itself, and the user merges that PR (ADR 0012).
 pub(crate) fn json(state: &AppState, d: &Delivery) -> Option<Value> {
     let mut c = d.workflows.clone()?;
-    c.marks = c.loft_ci && !crate::delivery::github_too(state, d);
+    c.marks = crate::skip_checks::skips_github(state, d, c.loft_ci);
     let mut v = serde_json::json!(c);
     if c.marks {
         v["text"] = Value::String(marked_text(&c));
@@ -118,8 +119,8 @@ pub(crate) fn json(state: &AppState, d: &Delivery) -> Option<Value> {
     Some(v)
 }
 
-/// `c`'s line when the Delivery's commits carry the mark: the draft spends nothing, and the workflows run once. A check
-/// recorded before Loft kept the minutes of one push leaves them out.
+/// `c`'s line when the Delivery's commits carry the mark: the draft spends nothing, and the workflows run once. The same
+/// with Loft CI and at the end (#802). A check recorded before Loft kept the minutes of one push leaves them out.
 fn marked_text(c: &Check) -> String {
     let minutes = match (c.minutes_per_push, c.measured) {
         (0, _) => String::new(),
@@ -127,7 +128,7 @@ fn marked_text(c: &Check) -> String {
         (m, false) => format!(" (about {m} min, a guess)"),
     };
     format!(
-        "With Loft CI the draft spends no Actions minutes: every commit the Delivery pushes ends with `{}`, so GitHub runs no workflow on it, and Loft CI checks each ticket. The workflows run once, on the ready PR{minutes}.",
+        "Every commit the Delivery pushes ends with `{}`, so GitHub runs no workflow on the draft. The workflows run once, on the ready PR{minutes}.",
         crate::skip_checks::MARK,
     )
 }

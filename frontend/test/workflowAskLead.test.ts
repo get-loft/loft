@@ -69,15 +69,17 @@ for (const [where, View] of [["the end-of-planning card", () => WorkflowWarnings
     assert.doesNotMatch(div.textContent!, /Sent to Lena/);
   });
 
-  test(`on ${where}, with Loft CI marking the commits it says the draft spends no minutes, with no warning or offer`, async () => {
-    const text = "With Loft CI the draft spends no Actions minutes: every commit the Delivery pushes ends with `skip-checks: true`, so GitHub runs no workflow on it, and Loft CI checks each ticket. The workflows run once, on the ready PR (about 7 min).";
+  test(`on ${where}, with the commits marked it says the draft spends no minutes, with no warning or offer`, async () => {
+    const text = "Every commit the Delivery pushes ends with `skip-checks: true`, so GitHub runs no workflow on the draft. The workflows run once, on the ready PR (about 7 min).";
     const div = await render(h(View(), { check: { ...check(undefined), marks: true, text } }));
     assert.ok(div.querySelector("[data-workflows-marked]"));
     assert.equal(button(div), null);
     assert.equal(div.querySelector("[role=alert]"), null, "not a warning");
     assert.doesNotMatch(div.textContent!, /spend more Actions minutes|use extra Actions minutes|runs on the draft spec PR/);
-    assert.match(div.textContent!, /the draft spends no Actions minutes: every commit the Delivery pushes ends with skip-checks: true/);
+    assert.match(div.textContent!, /Every commit the Delivery pushes ends with skip-checks: true, so GitHub runs no workflow on the draft/);
     assert.equal(div.querySelector("code")!.textContent, "skip-checks: true");
+    // The same with Loft CI and At the end: nothing says Loft CI checked the draft (#802).
+    assert.doesNotMatch(div.textContent!, /Loft CI/);
   });
 
   test(`on ${where}, there's no offer without a Lead to ask or without Loft CI`, async () => {

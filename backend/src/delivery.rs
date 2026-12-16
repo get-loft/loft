@@ -2038,6 +2038,11 @@ fn one_push(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>, loft: bo
     )
 }
 
+/// The Dev brief's line on Loft's git hooks, when `d`'s commits carry the mark ([`crate::skip_checks`]).
+fn hooks_line(d: &Delivery) -> String {
+    format!("Loft's git hooks end each commit you make on `{}` with `{}`, so GitHub runs no workflow on it before the PR is ready: leave it in, and if Loft refuses a push for a commit without it, add it as the refusal says.", d.branch, crate::skip_checks::MARK)
+}
+
 /// The Dev role brief, sent with the wake that hands a ticket to the Dev.
 pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
     let repo = &d.repo;
@@ -2084,12 +2089,11 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
                 "- This project has Loft CI: on each submit Loft runs its CI recipe (`{file}`: its lint, type checks and whole test suite) on your last commit, so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with {arg} shows your ticket's last CI run whenever you need it.{mark}\n",
                 file = crate::loft_ci::RECIPE_FILE,
                 arg = ticket_arg(d, t),
-                mark = if d.local || github_too(state, d) {
-                    String::new()
-                } else {
-                    format!(" Loft's git hooks end each commit you make on `{}` with `{}`, so GitHub runs no workflow on it before the PR is ready: leave it in, and if Loft refuses a push for a commit without it, add it as the refusal says.", d.branch, crate::skip_checks::MARK)
-                },
+                mark = if crate::skip_checks::skips_github(state, d, true) { format!(" {}", hooks_line(d)) } else { String::new() },
             )
+        } else if crate::skip_checks::skips_github(state, d, false) {
+            // At the end (#802): no ticket waits for a CI, so its commits skip GitHub's workflows too.
+            format!("- {}\n", hooks_line(d))
         } else {
             String::new()
         },
@@ -2341,7 +2345,7 @@ pub async fn start(state: &AppState, repo: &str, spec: i64, fallback: &str, clai
         .ok_or("The Delivery record couldn't be saved.")?
     } else if d.standalone && d.pr.is_none() {
         let title = d.tickets.first().map(|t| t.title.clone()).unwrap_or_default();
-        // With Loft CI, its "Start" commit skips GitHub's workflows like the Dev's (crate::skip_checks).
+        // With Loft CI or at the end, its "Start" commit skips GitHub's workflows like the Dev's (crate::skip_checks).
         let mark = crate::skip_checks::starts_marked(state, &d).await;
         Box::pin(crate::planning::branch_and_pr(state, repo, spec, &title, "ticket", None, mark)).await.map_err(|e| format!("The Delivery didn't start: {e}."))?;
         state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.ok_or("The Delivery record is gone.")?
