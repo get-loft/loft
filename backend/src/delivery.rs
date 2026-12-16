@@ -2127,10 +2127,10 @@ fn github_per_ticket(state: &AppState, d: &Delivery, loft: bool) -> bool {
     }
 }
 
-/// Whether `d`'s tickets wait for a CI run of Loft CI: on GitHub, in a project whose repo has a CI recipe, or once the
-/// user approved the first recipe its branch adds (#783). Err when Loft can't tell.
+/// Whether `d`'s tickets wait for a CI run of Loft CI: on GitHub, in a project that didn't turn Loft CI off (#800) whose
+/// repo has a CI recipe, or once the user approved the first recipe its branch adds (#783). Err when Loft can't tell.
 pub(crate) async fn loft_ci_on(state: &AppState, d: &Delivery) -> Result<bool, String> {
-    if d.local {
+    if d.local || crate::project_settings::loft_ci_saved(state, &d.project) == Some(false) {
         return Ok(false);
     }
     // Read again: the user may have approved its first recipe since `d` was read.
@@ -2159,10 +2159,11 @@ fn without_loft_ci(d: &Delivery) -> bool {
 }
 
 /// Whether `d` gets the step of proposing its first CI recipe (#783), recorded as asked when it does: once a Delivery,
-/// on GitHub, whose repo has workflows in `.github/workflows` on its base branch and no CI recipe there, while no other
-/// Delivery in work of that repo is on its own first recipe. The Delivery as it is then, or None without the step.
+/// on GitHub, whose project turned Loft CI on (#800) and has no CI recipe on its base branch, while no other Delivery in
+/// work of that repo is on its own first recipe. The Delivery as it is then, or None without the step. Never changed,
+/// Loft CI is off without a recipe, so a project that keeps its CI on GitHub is never asked for one.
 async fn asks_for_recipe(state: &AppState, d: &Delivery) -> Option<Delivery> {
-    if d.local || !d.recipe_step.is_empty() {
+    if d.local || !d.recipe_step.is_empty() || crate::project_settings::loft_ci_saved(state, &d.project) != Some(true) {
         return None;
     }
     // One first recipe at a time in a repo: another Delivery in work whose Lead is on it would propose a `loft-ci.toml`
@@ -2173,25 +2174,11 @@ async fn asks_for_recipe(state: &AppState, d: &Delivery) -> Option<Delivery> {
     if state.db.all_deliveries().unwrap_or_default().iter().any(proposing) {
         return None;
     }
-    let at = pr_base(state, d).or_else(|| crate::project_settings::base_branch(state, &d.project)).map(|b| format!("?ref={}", crate::workflows::encode(&b))).unwrap_or_default();
-    let listed = match crate::github::get(state, &format!("/repos/{}/contents/.github/workflows{at}", d.repo)).await {
-        Ok(v) => v,
-        Err(e) => {
-            if !crate::github::is_gone(&e) {
-                tracing::warn!("delivery {}#{}: couldn't list the workflows, so the Lead isn't asked for a CI recipe: {e}", d.repo, d.spec);
-            }
-            return None;
-        }
-    };
-    let workflow = |f: &Value| f["type"] == "file" && f["name"].as_str().is_some_and(|n| n.ends_with(".yml") || n.ends_with(".yaml"));
-    if !listed.as_array().is_some_and(|files| files.iter().any(workflow)) {
-        return None;
-    }
-    match crate::loft_ci::is_on(state, &d.project).await {
+    match crate::loft_ci::has_recipe(state, &d.project).await {
         Ok(false) => {}
         Ok(true) => return None,
         Err(e) => {
-            tracing::warn!("delivery {}#{}: couldn't tell whether it has Loft CI, so the Lead isn't asked for a CI recipe: {e}", d.repo, d.spec);
+            tracing::warn!("delivery {}#{}: couldn't tell whether it has a CI recipe, so the Lead isn't asked for one: {e}", d.repo, d.spec);
             return None;
         }
     }
@@ -2447,7 +2434,7 @@ fn recipe_step_brief(state: &AppState, d: &Delivery) -> String {
     let file = crate::loft_ci::RECIPE_FILE;
     let base = pr_base(state, d).or_else(|| crate::project_settings::base_branch(state, &d.project)).map_or_else(|| "the base branch".to_string(), |b| format!("`{b}`"));
     format!(
-        "- First, before you hand out the tickets, propose this project's first CI recipe, so Loft CI checks this Delivery's tickets: the repo has workflows in `.github/workflows` and no `{file}` on {base}. Write it and try it with `mcp__loft__try_ci_recipe` as the Loft CI steps of `mcp__loft__planning_guide` say, until it passes. Then, instead of a PR of its own, commit only `{file}` on the {bname} `{branch}` (pull it first; the message ending with `Refs #{spec}`), push it, and call `mcp__loft__propose_ci_recipe` with {spec}: Loft reads `{file}` on the branch's last commit and asks the user to approve it in Needs you. Approved, the tickets submitted after that get CI runs of Loft CI, and the recipe reaches {base} when the PR merges. When you can't make one that passes (the user denies the tries, the machine lacks a tool), commit nothing and call `mcp__loft__propose_ci_recipe` with {spec} and `none`, saying why. Loft asks for this step once a Delivery.\n\
+        "- First, before you hand out the tickets, propose this project's first CI recipe, so Loft CI checks this Delivery's tickets: the user turned Loft CI on for this project, and it has no `{file}` on {base}. Write it and try it with `mcp__loft__try_ci_recipe` as the Loft CI steps of `mcp__loft__planning_guide` say, until it passes. Then, instead of a PR of its own, commit only `{file}` on the {bname} `{branch}` (pull it first; the message ending with `Refs #{spec}`), push it, and call `mcp__loft__propose_ci_recipe` with {spec}: Loft reads `{file}` on the branch's last commit and asks the user to approve it in Needs you. Approved, the tickets submitted after that get CI runs of Loft CI, and the recipe reaches {base} when the PR merges. When you can't make one that passes (the user denies the tries, the machine lacks a tool), commit nothing and call `mcp__loft__propose_ci_recipe` with {spec} and `none`, saying why. Loft asks for this step once a Delivery.\n\
          - Then hand out the ready tickets at once: they don't wait for the user's approval, and those submitted before it get their CI runs once it's approved.\n",
         bname = branch_name(d),
         branch = d.branch,
@@ -3106,7 +3093,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number"] }
     }), json!({
         "name": "propose_ci_recipe",
-        "description": "As the Lead, when the brief of a Delivery's start asks you for its first CI recipe (its project's repo has workflows and no `loft-ci.toml` on its base branch): hand that step in, once. After you tried the recipe with `try_ci_recipe` and committed only `loft-ci.toml` on the spec branch and pushed it, call it with the spec: Loft reads `loft-ci.toml` on the branch's last commit and asks the user to approve it in Needs you; approved, the Delivery's tickets submitted after that get CI runs of Loft CI. When you couldn't make a recipe that passes, call it with `none` and commit nothing: the Delivery goes on with the CI on GitHub, and Needs you tells the user why. It never approves anything: only the user does.",
+        "description": "As the Lead, when the brief of a Delivery's start asks you for its first CI recipe (its project turned Loft CI on and has no `loft-ci.toml` on its base branch): hand that step in, once. After you tried the recipe with `try_ci_recipe` and committed only `loft-ci.toml` on the spec branch and pushed it, call it with the spec: Loft reads `loft-ci.toml` on the branch's last commit and asks the user to approve it in Needs you; approved, the Delivery's tickets submitted after that get CI runs of Loft CI. When you couldn't make a recipe that passes, call it with `none` and commit nothing: the Delivery goes on with the CI on GitHub, and Needs you tells the user why. It never approves anything: only the user does.",
         "inputSchema": { "type": "object", "properties": {
             "spec": { "type": ["integer", "string"], "description": "The spec's GitHub issue number." },
             "none": { "type": "string", "description": "Only when you couldn't make a CI recipe that passes: why, in a sentence (the user denied the tries, the machine lacks a tool). Leave it out once `loft-ci.toml` is on the spec branch." }
@@ -3715,7 +3702,7 @@ async fn propose_recipe(state: &AppState, me: &crate::db::Agent, args: &Value) -
     let file = crate::loft_ci::RECIPE_FILE;
     match d.recipe_step.as_str() {
         "asked" => {}
-        "" => return Err(format!("Loft didn't ask you for a CI recipe on the Delivery of {}: it asks only as a Delivery starts in a project on GitHub with workflows and no {file} on its base branch.", subject(&d))),
+        "" => return Err(format!("Loft didn't ask you for a CI recipe on the Delivery of {}: it asks only as a Delivery starts in a project on GitHub that turned Loft CI on and has no {file} on its base branch.", subject(&d))),
         _ => return Err(format!("You already handed in the CI recipe step of the Delivery of {}: Loft asks for it once.", subject(&d))),
     }
     let thread = |line: &str| {
@@ -9661,6 +9648,7 @@ mod tests {
         let workflows = serde_json::json!([{ "type": "file", "name": "ci.yml" }]);
         fake.route("GET", "/repos/octo/kept/contents/.github/workflows", 200, workflows);
         record_spec(&st, "octo/kept", 40, "kept", "", "spec/40-kept");
+        crate::project_settings::set(&st, "kept", crate::project_settings::LOFT_CI, &serde_json::json!("on"), None).unwrap();
         let mut d = st.db.get_delivery("octo/kept", 40).unwrap().unwrap();
         d.local = true;
         assert!(asks_for_recipe(&st, &d).await.is_none());
@@ -9681,6 +9669,7 @@ mod tests {
         let st = crate::planning::tests::state();
         let fake = crate::github::tests::own_fake(&st);
         fake.route("GET", "/repos/octo/twice/contents/.github/workflows", 200, serde_json::json!([{ "type": "file", "name": "ci.yml" }]));
+        crate::project_settings::set(&st, "twice", crate::project_settings::LOFT_CI, &serde_json::json!("on"), None).unwrap();
         record_spec(&st, "octo/twice", 40, "twice", "", "spec/40-one");
         record_spec(&st, "octo/twice", 50, "twice", "", "spec/50-two");
         let second = update(&st, "octo/twice", 50, |d| d.state = "running".into()).unwrap();

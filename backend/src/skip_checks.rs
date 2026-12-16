@@ -233,8 +233,9 @@ fn in_work(d: &Delivery) -> bool {
 }
 
 /// Whether `d`'s commits carry the mark once it's in work, as [`marks`] says: for what Loft commits itself as it starts.
+/// None while the project turned Loft CI off (#800), whatever its recipe.
 pub(crate) async fn starts_marked(state: &AppState, d: &Delivery) -> bool {
-    if d.local || crate::project_settings::github_ci_with_loft_ci(state, &d.project) {
+    if d.local || crate::project_settings::github_ci_with_loft_ci(state, &d.project) || crate::project_settings::loft_ci_saved(state, &d.project) == Some(false) {
         return false;
     }
     if crate::delivery::used_loft_ci(d) {
@@ -242,7 +243,7 @@ pub(crate) async fn starts_marked(state: &AppState, d: &Delivery) -> bool {
     }
     let key = d.project.trim().to_string();
     let recent = state.rt.lock().unwrap().loft_ci_asked.get(&key).is_some_and(|at| at.elapsed() < ASK_EVERY);
-    match state.ci.known_on(&d.project).filter(|_| recent) {
+    match state.ci.known_recipe(&d.project).filter(|_| recent) {
         Some(on) => on,
         None => {
             state.rt.lock().unwrap().loft_ci_asked.insert(key, std::time::Instant::now());

@@ -271,13 +271,14 @@ pub struct Ci {
     groups: Mutex<HashMap<String, Vec<Group>>>,
     /// The projects whose last Delivery ended: their checkout goes once no CI run uses it.
     ending: Mutex<std::collections::HashSet<String>>,
-    /// Whether each project had Loft CI when [`is_on`] last could tell: its answer while GitHub can't.
+    /// Whether each project had a CI recipe when [`has_recipe`] last could tell: its answer while GitHub can't.
     known: Mutex<HashMap<String, bool>>,
 }
 
 impl Ci {
-    /// Whether `project` had Loft CI when [`is_on`] last could tell, with no GitHub read: None when it never could.
-    pub fn known_on(&self, project: &str) -> Option<bool> {
+    /// Whether `project` had a CI recipe when [`has_recipe`] last could tell, with no GitHub read: None when it never
+    /// could. Its Project setting `loft_ci` is the caller's to read.
+    pub fn known_recipe(&self, project: &str) -> Option<bool> {
         let project = crate::repos::project_name(project).ok()?;
         self.known.lock().unwrap_or_else(|e| e.into_inner()).get(&project).copied()
     }
@@ -427,11 +428,20 @@ async fn git(dir: &Path, remote: &Remote, args: &[&str]) -> Result<String, Strin
 /// The longest one git command of Loft CI takes: a first fetch of a big repo, at most.
 const GIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Whether `project` has Loft CI, as cheaply as Loft can tell, so a project without a recipe never gets a checkout: for
+/// Whether `project` has Loft CI: its Project setting `loft_ci` isn't turned off, and it has a recipe ([`has_recipe`]).
+/// Turned on without a recipe, it has none yet: its tickets wait for GitHub's CI until one applies (#800).
+pub async fn is_on(state: &AppState, project: &str) -> Result<bool, String> {
+    if crate::project_settings::loft_ci_saved(state, project) == Some(false) {
+        return Ok(false);
+    }
+    has_recipe(state, project).await
+}
+
+/// Whether `project` has a CI recipe, as cheaply as Loft can tell, so a project without one never gets a checkout: for
 /// a repo on GitHub, whether GitHub has the recipe on its base branch; for any other, by reading it in Loft's checkout.
 /// A recipe that isn't valid counts, since asking for a CI run says what is wrong with it. No without a project folder
 /// with an `origin`. When Loft can't tell (GitHub failed), what it last could tell since it started; Err without one.
-pub async fn is_on(state: &AppState, project: &str) -> Result<bool, String> {
+pub async fn has_recipe(state: &AppState, project: &str) -> Result<bool, String> {
     let project = match crate::repos::project_name(project) {
         Ok(p) if !p.is_empty() => p,
         _ => return Ok(false),
@@ -453,7 +463,7 @@ pub async fn is_on(state: &AppState, project: &str) -> Result<bool, String> {
     }
 }
 
-/// [`is_on`], as read now.
+/// [`has_recipe`], as read now.
 async fn told_on(state: &AppState, project: &str) -> Result<bool, String> {
     let remote = match remote_of(state, project).await {
         Ok(r) => r,
@@ -3976,7 +3986,7 @@ pub(crate) mod tests {
 
     // ---- Code Review fixes (spec #703) ----
 
-    /// Forgets what [`is_on`] last could tell of each project, as a Loft that just started.
+    /// Forgets what [`has_recipe`] last could tell of each project, as a Loft that just started.
     pub(crate) fn forget_on(st: &AppState) {
         st.ci.known.lock().unwrap().clear();
     }

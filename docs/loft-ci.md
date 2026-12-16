@@ -1,8 +1,23 @@
 # Loft CI
 
 Loft can run a project's checks itself, on the machine it runs on, instead of waiting for the repo's CI on GitHub
-(ADR 0012). It is optional: a project turns it on with a **CI recipe**, the file `loft-ci.toml` at the root of its
-repo. A project without one has no Loft CI, and nothing changes for it. The code is `backend/src/loft_ci.rs`.
+(ADR 0012). It is optional, and runs from a **CI recipe**, the file `loft-ci.toml` at the root of its repo. The code
+is `backend/src/loft_ci.rs`.
+
+## On or off: the `loft_ci` Project setting
+
+Loft CI is on or off by the project's `loft_ci` Project setting (#800). Never changed, it follows the recipe: on for a
+project with `loft-ci.toml` on its base branch, off without one, so a project that keeps its CI on GitHub is never
+asked for a recipe. Off, Loft ignores the recipe: no CI run, no mark on the commits, and no Delivery asks for a first
+recipe. On without a recipe, Loft CI waits for one: the next Delivery's start has the Lead propose it (below), and
+tickets wait for GitHub's CI until it applies. Only the user turns it off, on the Project settings page; the Lead turns
+it on with `set_project_setting` once the user said yes.
+
+The settings page shows it with the rest as one **CI mode** of four, derived from `loft_ci`, `github_ci_with_loft_ci`
+and `ci_mode`: `loft_ci` (Loft CI on, GitHub CI with Loft CI off), `loft_ci_and_github` (both on), `per_ticket` and
+`at_the_end` (Loft CI off, the `ci_mode`). `GET /api/project-settings` gives it in `ci`, with `has_recipe`,
+`waiting_for_recipe` (on without a recipe) and `ask_lead`; `PUT /api/project-settings` with `ci_mode` and one of the
+four saves the settings it's made of (`per_ticket` and `at_the_end` turn Loft CI off).
 
 ## Turning it on: the Lead's PRs
 
@@ -32,11 +47,11 @@ once the user approves the recipe its Lead proposed as it started (below).
 
 ## Turning it on: the first step of a Delivery
 
-Nobody needs to remember to ask, either. When a Delivery starts in a project on GitHub whose repo has workflows in
-`.github/workflows` on its base branch and no `loft-ci.toml` there, Loft wakes the Lead with the step of proposing the
-recipe first, ahead of handing out the tickets: once a Delivery (`recipe_step`), and only for a team with a Lead, even
-when every ticket waits for the design as it starts. A project with a recipe on its base branch, without workflows, or
-kept in Loft gets nothing, and so does a Delivery that starts while another in work of the same repo is on its own
+Nobody needs to remember to ask, either. When a Delivery starts in a project on GitHub that turned Loft CI on (a saved
+`loft_ci` `on`) and has no `loft-ci.toml` on its base branch, Loft wakes the Lead with the step of proposing the recipe
+first, ahead of handing out the tickets: once a Delivery (`recipe_step`), and only for a team with a Lead, even when
+every ticket waits for the design as it starts. A project with a recipe on its base branch, with Loft CI off, or kept in
+Loft gets nothing, and so does a Delivery that starts while another in work of the same repo is on its own
 first recipe (asked or proposed, not refused): two would add two `loft-ci.toml` that conflict. Its tickets get Loft CI
 once the other's recipe merges.
 

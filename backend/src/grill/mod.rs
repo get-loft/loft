@@ -415,9 +415,9 @@ impl Private {
 
 /// The agent's projects whose GitHub repo is private, read as a grill starts: GitHub bills every Actions minute
 /// there, so the grill asks the project's CI mode (see Planning: CI mode), unless the project has Loft CI, told as
-/// the Delivery tells it (`loft_ci::is_on`: GitHub has the recipe on its base branch), where the CI mode doesn't
-/// count (see Planning: Loft CI). A repo GitHub can't tell about, or not within PRIVATE_WAIT, counts as public; one
-/// whose recipe Loft can't tell about in that time, and never could, counts as having none.
+/// the Delivery tells it (`loft_ci::is_on`: not turned off, and GitHub has the recipe on its base branch), where the
+/// CI mode doesn't count (see Planning: Loft CI). A repo GitHub can't tell about, or not within PRIVATE_WAIT, counts as
+/// public; one whose recipe Loft can't tell about in that time, and never could, counts as having none.
 pub async fn private_projects(state: &AppState, a: &Agent) -> Private {
     private_projects_within(state, a, PRIVATE_WAIT).await
 }
@@ -441,7 +441,7 @@ pub(crate) async fn private_projects_within(state: &AppState, a: &Agent, wait: D
         // Out of time, `is_on`'s own fallback: what Loft last could tell.
         let loft_ci = match tokio::time::timeout_at(deadline, crate::loft_ci::is_on(state, &p)).await {
             Ok(on) => on.unwrap_or(false),
-            Err(_) => state.ci.known_on(&p).unwrap_or(false),
+            Err(_) => crate::project_settings::loft_ci_saved(state, &p) != Some(false) && state.ci.known_recipe(&p).unwrap_or(false),
         };
         Some((p, loft_ci))
     });
@@ -2437,10 +2437,10 @@ When the user asks for Loft CI on a project (in chat, or with Ask for a recipe o
 
 3. Try it with `mcp__loft__try_ci_recipe` before you open the PR: Loft shows the user the whole recipe, and once they allow it, runs it on the head of the base branch and answers with each command's result. Each new recipe asks the user again, so fix what you can before trying again; when the user denies one, ask them what they'd change. Fix the recipe until it passes. When a command fails because of the code on the base branch, not the recipe, keep it and say so in the PR. When it fails because the machine lacks a tool, tell the user what to install.
 4. Open the PR (`gh pr create`) from a branch of your own off the base branch, adding only `loft-ci.toml`. Its description lists each command with where it came from (the workflow file, its job and step, or the script) and gives the CI run's result: each command's result and duration, and the end of the log of any that failed. Never merge it.
-5. Tell the user, with the PR's link, that Loft CI starts only once they merge it: until then the project's Deliveries wait for its CI on GitHub as before.
+5. Tell the user, with the PR's link, that Loft CI starts only once they merge it: until then the project's Deliveries wait for its CI on GitHub as before. Loft ignores the recipe while the project's `loft_ci` Project setting is `off` (`mcp__loft__project_settings`): then ask the user, and with their yes turn it `on` with `set_project_setting`. Only the user turns it off.
 
 ## The first CI recipe in a Delivery
-When a Delivery starts in a project on GitHub with workflows and no `loft-ci.toml` on its base branch, Loft's brief asks you to propose the recipe first, ahead of handing out the tickets, once:
+When a Delivery starts in a project on GitHub that turned Loft CI on (its `loft_ci` Project setting) and has no `loft-ci.toml` on its base branch, Loft's brief asks you to propose the recipe first, ahead of handing out the tickets, once:
 1. Write it and try it with `mcp__loft__try_ci_recipe` as in steps 1 to 3 above.
 2. Instead of a PR of its own, commit only `loft-ci.toml` on the spec branch (a commit ending with `Refs #<spec>`), push it, and call `mcp__loft__propose_ci_recipe` with the spec. Loft asks the user to approve it in Needs you; approved, the Delivery's tickets submitted after that get CI runs, and the recipe reaches the base branch when the spec PR merges.
 3. When you can't make one that passes, commit nothing and call `mcp__loft__propose_ci_recipe` with the spec and `none`, saying why: the Delivery goes on with the CI on GitHub.
@@ -2460,7 +2460,7 @@ const CI_MODE: &str = r#"
 {WHICH} private, so GitHub bills every Actions minute its workflows spend, and each ticket's pushes run them on the draft spec PR.
 - Right after the Test seams question, ask the project's CI mode as a `single_choice` round question whose options are exactly `per_ticket` and `at_the_end`, with one of them as your recommendation: `per_ticket` (each ticket closes only once its CI is green, Loft's default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once, when the spec PR is ready). First read the repo's `.github/workflows` and the project's `ci_mode` Project setting (`mcp__loft__project_settings`): recommend `at_the_end` when the workflows are heavy (jobs of several minutes, a matrix, mobile builds) and `per_ticket` when they're light, and when the setting was already changed, ask whether to keep it.
 - In the same question, suggest the draft pattern for the workflows: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types), so each ticket's pushes only run the light jobs (Loft counts a skipped job as green). Loft never changes the workflows: the user does, if they want to.
-- The project has no CI recipe (`loft-ci.toml`) on its base branch. When it has workflows, say in the same question that the Delivery's start will have the Lead propose its first CI recipe, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run) and the CI mode no longer counts.
+- The project has no Loft CI: no CI recipe (`loft-ci.toml`) on its base branch, or Loft CI turned off. Say in the same question that the user can turn Loft CI on in the CI mode of its Project settings, that the next Delivery's start then has the Lead propose its first CI recipe when it has none, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run) and the CI mode no longer counts.
 - Pass the answer as `ci_mode` to `mcp__loft__publish_spec`: Loft saves it in the project's Project settings with `set_project_setting`, as changed by you. When the user left it unanswered, leave `ci_mode` out.
 "#;
 
