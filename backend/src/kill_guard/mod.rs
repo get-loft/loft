@@ -223,7 +223,7 @@ pub async fn handle(
         let folder = at.display().to_string();
         // The command shows in its own box (the input), so the sentence leaves it out.
         let reason = if change.command.strip_prefix(TOO_COMPLEX).is_some_and(|c| c.starts_with(": ")) {
-            format!("{} runs a command from {folder} after a cd Loft can't follow: what follows may change any of your checkouts", a.name)
+            format!("{} runs a command from {folder} that goes to a folder Loft can't follow (a cd or git -C): it may change any of your checkouts", a.name)
         } else if unchecked {
             format!("{} runs a command too complex for Loft to check, from {folder}: it may stop other processes or change your checkouts", a.name)
         } else if above {
