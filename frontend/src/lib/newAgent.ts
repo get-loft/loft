@@ -6,6 +6,8 @@ export type NewAgentForm = {
   group: string;
   projects: string[];
   role: string;
+  /** The CLI its runs go through; missing is Claude Code. */
+  harness?: "claude" | "codex";
   personality: string;
   prompt: string;
   model: string;

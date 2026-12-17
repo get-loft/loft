@@ -707,6 +707,11 @@ pub struct Agent {
     pub projects: Vec<String>,
     pub personality: String,
     pub prompt: String,
+    /// The CLI its runs go through: `claude` or `codex` (see `harness.rs`). Empty, from before there was a choice,
+    /// is `claude`.
+    #[serde(default)]
+    pub harness: String,
+    /// The model, one of its harness's (`harness::models`).
     pub model: String,
     pub effort: String,
     /// Minutes between autonomous runs. 0 disables the heartbeat.
@@ -844,6 +849,11 @@ pub fn role_fixes(role: &str) -> &'static str {
 }
 
 impl Agent {
+    /// The harness its runs go through: `codex`, or `claude` (also for an agent from before there was a choice).
+    pub fn harness(&self) -> &str {
+        if self.harness == crate::harness::CODEX { crate::harness::CODEX } else { crate::harness::CLAUDE }
+    }
+
     /// What it can fix in a Delivery review, one of [`CAN_FIX`]: its own setting, or its role's default ([`role_fixes`]).
     pub fn fixes(&self) -> &str {
         match self.can_fix.as_str() {

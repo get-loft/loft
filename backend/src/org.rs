@@ -182,6 +182,9 @@ pub struct Definition {
     pub name: String,
     pub personality: String,
     pub prompt: String,
+    /// Empty from a Loft before harnesses: Claude Code.
+    #[serde(default)]
+    pub harness: String,
     pub model: String,
     pub effort: String,
     pub role: String,
@@ -203,6 +206,7 @@ impl Definition {
             name: a.name.clone(),
             personality: a.personality.clone(),
             prompt: a.prompt.clone(),
+            harness: a.harness().to_string(),
             model: a.model.clone(),
             effort: a.effort.clone(),
             // A shared agent has no team here, so it takes no Delivery step.
@@ -224,6 +228,7 @@ impl Definition {
         a.name = self.name.clone();
         a.personality = self.personality.clone();
         a.prompt = self.prompt.clone();
+        a.harness = self.harness.clone();
         a.model = self.model.clone();
         a.effort = self.effort.clone();
         a.role = self.role.clone();

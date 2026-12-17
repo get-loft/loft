@@ -24,6 +24,9 @@ export type Agent = {
   project_problems?: { project: string; problem: string; hint?: boolean }[];
   personality: string;
   prompt: string;
+  /** The CLI its runs go through. Missing or empty from servers before harnesses: Claude Code. */
+  harness?: HarnessId | "";
+  /** One of its harness's models. */
   model: string;
   effort: string;
   interval_minutes: number;
@@ -815,6 +818,8 @@ export type UpdateStatus = {
 export type Settings = {
   projects_dir: string;
   claude_bin: string;
+  /** Missing from servers before the Codex harness. */
+  codex_bin?: string;
   ssh_host: string;
   /** Always "" from the server; see SettingsView.github_token_set. */
   github_token: string;
@@ -1129,6 +1134,17 @@ export type ProjectBranches = { repo: string; default_branch: string; branches: 
 /** The merge methods a project's repo allows on GitHub, and the one its PRs' Merge uses. */
 export type ProjectMergeMethods = { repo: string; allowed: string[]; method: string };
 
+export type HarnessId = "claude" | "codex";
+
+/** A model a harness offers, and the efforts it takes (lightest first; none: it takes none). */
+export type HarnessModel = { id: string; label: string; description: string; efforts: string[] };
+
+/** A CLI an agent's runs can go through, whether it's on this machine, and its models. */
+export type Harness = { id: HarnessId; label: string; installed: boolean; models: HarnessModel[] };
+
+/** The agent's harness: Claude Code unless it says Codex (older servers say nothing). */
+export const harnessOf = (a: Pick<Agent, "harness">): HarnessId => (a.harness === "codex" ? "codex" : "claude");
+
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(`/api${path}`, {
     method,
@@ -1290,6 +1306,7 @@ export const api = {
   weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
   createAgent: (a: Partial<Agent>) => req<Agent & { notice?: string }>("POST", "/agents", a),
   reorderAgents: (ids: string[]) => req<{ ok: boolean }>("PUT", "/agents/order", { ids }),
+  harnesses: () => req<Harness[]>("GET", "/harnesses"),
   updateAgent: (id: string, a: Partial<Agent>) => req<Agent & { notice?: string }>("PATCH", `/agents/${id}`, a),
   /** What deleting the agent with its workspace would free. */
   workspaceSize: (id: string) => req<{ bytes: number }>("GET", `/agents/${id}/workspace-size`),

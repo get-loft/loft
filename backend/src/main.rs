@@ -40,6 +40,8 @@ mod lead_delivery;
 mod loftflow;
 mod loft_ci;
 mod chat_commands;
+mod codex;
+mod harness;
 mod login;
 mod loops;
 mod schedules;
@@ -194,6 +196,7 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/compact", post(api::compact_session))
         .route("/agents/{id}/loop", post(loops::start).delete(loops::stop))
         .route("/agents/{id}/command", post(chat_commands::run))
+        .route("/harnesses", get(harness::get))
         .route("/agents/{id}/schedules", post(schedules::add))
         .route("/agents/{id}/schedules/{sid}", axum::routing::delete(schedules::cancel))
         .route("/agents/{id}/heartbeats", get(heartbeat::list))

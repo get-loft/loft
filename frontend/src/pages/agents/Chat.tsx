@@ -8,7 +8,7 @@ import { UiGrillRouteLine } from "./UiGrillRouteLine";
 import {
   AlertCircle, ArrowUp, Brain, Check, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X, BookOpen,
 } from "lucide-react";
-import { api, roleLabel, type Agent, type GrillSession, type Message, type PermissionRequest, type PullRequest } from "../../lib/api";
+import { api, harnessOf, roleLabel, type Agent, type GrillSession, type Message, type PermissionRequest, type PullRequest } from "../../lib/api";
 import { cx, fmtInterval, fmtQuiet, fmtSchedule, shortToolName } from "../../lib/format";
 import { Callout, ErrorLine, ResultLine } from "../../components/Callout";
 import { ActionButton } from "../../components/ActionButton";
@@ -31,6 +31,7 @@ import { SubagentBar } from "./SubagentBar";
 import { GrillRound } from "./GrillRound";
 import { PlanCard } from "./PlanCard";
 import { ContextSize } from "./ContextSize";
+import { ModelPicker } from "./ModelPicker";
 import { ResumeDialog } from "./ResumeDialog";
 import { EndCard } from "./EndCard";
 import { TaskPicker } from "./TaskPicker";
@@ -642,7 +643,7 @@ export function Chat({
               <Clock className="size-3" /> {fmtSchedule(agent)}
               {agent.next_run_at && agent.interval_minutes > 0 && <> · {nextRunText(agent.next_run_at)}</>}
             </span>
-            <ContextSize session={agent.session_id != null} tokens={agent.context_tokens ?? null} running={running} onCompact={() => compactContext("")} onClear={() => clearContext()} onResume={() => setResuming(true)} />
+            <ContextSize session={agent.session_id != null} tokens={agent.context_tokens ?? null} running={running} onCompact={harnessOf(agent) === "codex" ? undefined : () => compactContext("")} onClear={() => clearContext()} onResume={() => setResuming(true)} />
           </div>
         </div>
         {/* On a phone each button gets a 44px slot, and `hit-44` a 44px hit area that fills it: the icons stay small. */}
@@ -988,14 +989,15 @@ export function Chat({
           <ResultLine said={cmdNote ? { ok: true, text: cmdNote } : null} className="mt-2 truncate" />
           {/* One line of the keys people need; ↵, ⇧↵ and ⌘K are in the shortcuts sheet. The session id is in the side panel. */}
           <div className="mt-2 flex items-center justify-between gap-4 font-mono text-[10.5px] text-fg-3">
-            <span className="flex items-center gap-1.5 max-md:hidden">
+            <ModelPicker agent={agent} onError={setCmdError} />
+            <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap max-xl:hidden">
               <Key k="/" /> commands · <Key k="@" /> mention · <Key k="#" /> tag ·{" "}
               {/* Mouse down keeps focus in the chat box, so it returns there when the sheet closes. */}
               <button type="button" className="flex items-center gap-1.5 hover:text-fg-2 focus-visible:text-fg-2" onMouseDown={(e) => e.preventDefault()} onClick={() => openShortcut("sheet")}>
                 <Key k="?" /> all shortcuts
               </button>
             </span>
-            <span className="ml-auto" title="API list-price equivalent">est. ${agent.total_cost_usd.toFixed(2)} spent</span>
+            <span className="ml-auto shrink-0 whitespace-nowrap" title="API list-price equivalent">est. ${agent.total_cost_usd.toFixed(2)} spent</span>
           </div>
         </div>
       </div>

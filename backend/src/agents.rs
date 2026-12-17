@@ -126,7 +126,7 @@ fn show_waiting(state: &AppState, agent_id: &str, bg: &[(String, String)], shell
 }
 
 /// A run the user started has ended with a reply or an error: the agent has an Unread reply.
-fn mark_replied(state: &AppState, agent_id: &str) {
+pub(crate) fn mark_replied(state: &AppState, agent_id: &str) {
     let _emit = READ_EMIT.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(Some(a)) = state.db.update_agent(agent_id, |a| a.replied_at = Some(now())) {
         #[cfg(test)]
@@ -196,7 +196,7 @@ pub fn is_running(state: &AppState, agent_id: &str) -> bool {
     state.rt.lock().unwrap().running.contains_key(agent_id)
 }
 
-fn set_status(state: &AppState, agent_id: &str, status: &str, text: &str) {
+pub(crate) fn set_status(state: &AppState, agent_id: &str, status: &str, text: &str) {
     if let Ok(Some(a)) = state.db.update_agent(agent_id, |a| {
         a.status = status.into();
         a.status_text = text.chars().take(160).collect();
@@ -211,7 +211,7 @@ pub fn set_status_text(state: &AppState, agent_id: &str, text: &str) {
     }
 }
 
-fn set_context_tokens(state: &AppState, agent_id: &str, n: Option<u64>) {
+pub(crate) fn set_context_tokens(state: &AppState, agent_id: &str, n: Option<u64>) {
     if n.is_none() || state.db.get_agent(agent_id).ok().flatten().is_some_and(|a| a.context_tokens == n) {
         return;
     }
@@ -582,7 +582,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
 
 /// The agent's current memory index as it goes in the system prompt (memory.rs). Runs use the copy frozen when the
 /// Session started (`Agent::memory_index`), so this is only built again for a new Session.
-fn memory_block(state: &AppState, agent_id: &str) -> String {
+pub(crate) fn memory_block(state: &AppState, agent_id: &str) -> String {
     crate::memory::index_for(state, agent_id)
 }
 
@@ -834,7 +834,7 @@ fn fresh_threshold(setting: &str) -> u64 {
 }
 
 /// What belongs to one Claude session: dropped together whenever the next run starts a fresh one.
-fn reset_session_fields(a: &mut Agent) {
+pub(crate) fn reset_session_fields(a: &mut Agent) {
     a.session_id = None;
     a.context_tokens = None;
     a.goal = None;
@@ -994,7 +994,7 @@ fn add_component(state: &AppState, agent_id: &str, rid: Option<&str>, joined: Op
 
 /// `add_msg` for a run's output; quiet (grill) runs keep only errors. Their run still counts in the All-time spend.
 #[allow(clippy::too_many_arguments)]
-fn run_msg(quiet: bool, state: &AppState, agent_id: &str, rid: Option<&str>, role: &str, kind: &str, content: &str, meta: Value) -> Option<Message> {
+pub(crate) fn run_msg(quiet: bool, state: &AppState, agent_id: &str, rid: Option<&str>, role: &str, kind: &str, content: &str, meta: Value) -> Option<Message> {
     if quiet && kind != "error" {
         if kind == "run_end"
             && let Err(e) = state.db.add_unsaved_run_end(agent_id, &meta) {
@@ -1827,7 +1827,7 @@ fn hook_block_line(goal: bool, reason: &str) -> String {
 
 /// The run is over in Loft's books: drops its info, and puts the messages sent now that claude never took back at
 /// the front of the queue, as they were, for the next run. Returns the info.
-fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::state::RunInfo> {
+pub(crate) fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::state::RunInfo> {
     let info = {
         let mut rt = state.rt.lock().unwrap();
         rt.waiting.remove(agent_id);
@@ -1861,7 +1861,7 @@ pub fn stop(state: &AppState, agent_id: &str) -> bool {
     }
 }
 
-fn tool_summary(name: &str, input: &Value) -> String {
+pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     let short = |p: String| p.rsplit('/').next().unwrap_or(&p).to_string();
     match name {
@@ -1929,7 +1929,7 @@ fn result_text(content: &Value) -> String {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -2004,7 +2004,7 @@ fn loft_exe() -> Result<PathBuf> {
 /// and not in the environment: sccache hashes `CARGO_*` variables, so a build dir that differs per agent in the
 /// environment keeps agents from sharing cache hits. A reviewer (`role`, [`crate::sweep::drops_build_cache`]) builds
 /// with no incremental cache: the Sweep would remove it at the end of each ticket anyway.
-fn write_cargo_config(ws: &Path, role: &str) -> Result<()> {
+pub(crate) fn write_cargo_config(ws: &Path, role: &str) -> Result<()> {
     let dir = serde_json::to_string(&ws.join(".cargo-build").to_string_lossy())?;
     let mut text = format!("[build]\nbuild-dir = {dir}\n");
     if crate::sweep::drops_build_cache(role) {
@@ -2148,7 +2148,7 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
 
 /// Points the agent at Claude session `sid`. A different session than its last one brings the running
 /// total last recorded for it (0 for a new one), so the next run's cost is only what that run adds.
-fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
+pub(crate) fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
     let same = state.db.get_agent(agent_id)?.is_some_and(|a| a.session_id.as_deref() == Some(sid));
     let seed = if same { None } else { Some(state.db.session_total(agent_id, sid)?) };
     state.db.update_agent(agent_id, |a| {
@@ -2166,8 +2166,17 @@ fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str, for_user: bool, throwaway: bool, kill: Arc<Notify>, delivered: &mut bool) -> Result<Option<String>> {
     let mut resume = !throwaway;
+    let codex = state.db.get_agent(agent_id)?.is_some_and(|a| a.harness() == crate::harness::CODEX);
+    if codex && trigger == "compact" {
+        anyhow::bail!("Codex compacts its context on its own: use Clear for a fresh session.");
+    }
     loop {
-        match run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await? {
+        let outcome = if codex {
+            crate::codex::run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await?
+        } else {
+            run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await?
+        };
+        match outcome {
             RunOutcome::Done { error } => return Ok(error),
             RunOutcome::StaleSession if trigger == "compact" => anyhow::bail!("Nothing to compact: the session is gone."),
             RunOutcome::StaleSession if resume => {
@@ -2186,7 +2195,7 @@ async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str,
 /// Stop claude the way it can clean up after itself: SIGTERM ends its background shells too, while
 /// SIGKILL would orphan them. SIGKILL only if it is still alive after the grace period. Windows has no SIGTERM:
 /// there claude and the processes under it in the agent's job end right away.
-async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process::Child) {
+pub(crate) async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         let _ = (state, agent_id);
@@ -2204,7 +2213,7 @@ async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process:
     let _ = child.kill().await;
 }
 
-enum RunOutcome {
+pub(crate) enum RunOutcome {
     /// `error`: what the run ended with when it failed.
     Done { error: Option<String> },
     StaleSession,

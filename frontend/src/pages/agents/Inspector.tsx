@@ -4,7 +4,8 @@ import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
   Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
 } from "lucide-react";
-import { api, ROLES, roleLabel, type Agent, type FileEntry, type PermissionRequest } from "../../lib/api";
+import { api, harnessOf, ROLES, roleLabel, type Agent, type FileEntry, type HarnessId, type PermissionRequest } from "../../lib/api";
+import { harnessIn, modelIn, useHarnesses } from "../../hooks/useHarnesses";
 import { pendingClick, redrawBusy, redrawClick, type RedrawClick } from "../../lib/redraw";
 import { cx, fmtBytes } from "../../lib/format";
 import { Sticker } from "../../components/Sticker";
@@ -131,7 +132,7 @@ export const FRESH_CONTEXT_HINT =
   "Before Delivery starts it on a new ticket, Loft clears its context like Clear context does: always, or with Above 80k (the smart zone) or a higher threshold only once its context reaches it. Long-term memory carries over, /resume brings the old session back, and review rounds of the same ticket keep their context.";
 
 
-type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode"> & {
+type Draft = { group: string; projects: string[]; harness: HarnessId } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode"> & {
   /** What the reviewer can fix, its own value: "" follows its role's default, through role changes too. */
   can_fix: string;
 };
@@ -140,7 +141,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
   const initial = useMemo<Draft>(
     () => ({
       name: agent.name, group: agent.group ?? "", projects: projectsOf(agent), personality: agent.personality, prompt: agent.prompt,
-      model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", permission_mode: agent.permission_mode,
+      harness: harnessOf(agent), model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", permission_mode: agent.permission_mode,
       can_fix: ownFix(agent.can_fix ?? "", agent.role),
     }),
     [agent],
@@ -148,13 +149,32 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
   const [typed, setTyped] = useState("");
   const [shown, setDraft] = useState<Draft>(initial);
   const draft = withTyped(shown, typed);
-  // /model and /effort in the chat change the agent under an open panel: follow them unless the user edited that field.
-  const seen = useRef({ model: agent.model, effort: agent.effort });
+  // The chat's picker, /model and /effort change the agent under an open panel: follow them unless the user edited that field.
+  const seen = useRef({ harness: harnessOf(agent), model: agent.model, effort: agent.effort });
   useEffect(() => {
     const prev = seen.current;
-    seen.current = { model: agent.model, effort: agent.effort };
-    setDraft((d) => ({ ...d, model: d.model === prev.model ? agent.model : d.model, effort: d.effort === prev.effort ? agent.effort : d.effort }));
-  }, [agent.model, agent.effort]);
+    const now = { harness: harnessOf(agent), model: agent.model, effort: agent.effort };
+    seen.current = now;
+    setDraft((d) => ({
+      ...d,
+      harness: d.harness === prev.harness ? now.harness : d.harness,
+      model: d.model === prev.model ? now.model : d.model,
+      effort: d.effort === prev.effort ? now.effort : d.effort,
+    }));
+  }, [agent.harness, agent.model, agent.effort]);
+  const harnesses = useHarnesses();
+  const harness = harnessIn(harnesses, draft.harness);
+  const model = modelIn(harness, draft.model);
+  // A new harness starts on its first model; an effort the new model doesn't take goes back to its default.
+  const pickHarness = (id: HarnessId) => {
+    const h = harnessIn(harnesses, id);
+    const m = h.models[0];
+    setDraft((d) => ({ ...d, harness: id, model: m?.id ?? "", effort: m?.efforts.includes(d.effort) ? d.effort : "" }));
+  };
+  const pickModel = (id: string) => {
+    const m = modelIn(harness, id);
+    setDraft((d) => ({ ...d, model: id, effort: m.efforts.includes(d.effort) ? d.effort : "" }));
+  };
   const saving = useAction();
   const [redrawErr, setRedrawErr] = useState<string | null>(null);
   // Redraw: busy from the click until the agent's `redrawing` flag says it's done (it survives a reload and shows in other tabs).
@@ -231,22 +251,32 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
         <textarea className="input min-h-[120px] resize-y" value={draft.prompt} onChange={(e) => set("prompt", e.target.value)} />
       </Field>
 
+      <Field label="Harness" hint={draft.harness !== harnessOf(agent) ? "Saving starts a new session: one harness can't resume the other's. Memory carries over." : "The CLI its runs go through. Then pick one of its models."}>
+        <select className="input" value={draft.harness} onChange={(e) => pickHarness(e.target.value as HarnessId)}>
+          {harnesses.map((h) => (
+            <option key={h.id} value={h.id} disabled={!h.installed && h.id !== draft.harness}>
+              {h.label}{h.installed ? "" : " (not installed)"}
+            </option>
+          ))}
+        </select>
+      </Field>
+
       <div className="grid grid-cols-2 gap-3">
         <Field label="Model">
-          <select className="input" value={draft.model} onChange={(e) => set("model", e.target.value)}>
-            {MODELS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-            {!MODELS.some((m) => m.value === draft.model) && <option value={draft.model}>{draft.model}</option>}
+          <select className="input" value={model.id} onChange={(e) => pickModel(e.target.value)}>
+            {harness.models.map((m) => <option key={m.id} value={m.id}>{m.label}{m.description ? ` · ${m.description}` : ""}</option>)}
+            {!harness.models.some((m) => m.id === model.id) && <option value={model.id}>{model.label}</option>}
           </select>
         </Field>
         <Field label="Effort">
-          <select className="input" value={draft.effort} onChange={(e) => set("effort", e.target.value)}>
+          <select className="input" value={draft.effort} disabled={model.efforts.length === 0} onChange={(e) => set("effort", e.target.value)}>
             <option value="">Default</option>
-            {["low", "medium", "high", "xhigh", "max"].map((e) => <option key={e} value={e}>{e}</option>)}
+            {model.efforts.map((e) => <option key={e} value={e}>{e}</option>)}
           </select>
         </Field>
       </div>
 
-      <div className="grid grid-cols-2 gap-3">
+      {draft.harness === "claude" && <div className="grid grid-cols-2 gap-3">
         <Field label="Subagent model" hint="Every subagent it spawns, Explore included. A cheaper model here keeps searches and side jobs cheap.">
           <select className="input" value={draft.subagent_model} onChange={(e) => set("subagent_model", e.target.value)}>
             <option value="">Claude Code default</option>
@@ -264,7 +294,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
             {[1, 2, 3, 5, 10].map((n) => <option key={n} value={n}>{n}</option>)}
           </select>
         </Field>
-      </div>
+      </div>}
 
       <Field label="Role" hint={roleHint(team)}>
         <select className="input" value={draft.role} onChange={(e) => set("role", e.target.value)}>
