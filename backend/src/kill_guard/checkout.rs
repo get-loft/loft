@@ -55,6 +55,12 @@ pub(super) struct Dirs {
     /// Other folders a `cd -` may go back to: the `old` a move that may not have run replaced (`cd x; [ -d b ] &&
     /// cd b; cd -` goes back to where it was before `cd x` when `b` is missing). A move that surely runs drops them.
     pub(super) olds: Vec<PathBuf>,
+    /// The variables a command surely set to a literal folder (`W=/x/clone; cd $W/backend`), by name: see `note`.
+    pub(super) vars: Vec<(String, String)>,
+    /// Every name the command has used so far other than to read it (`W=x`, `read W`, `X='W=1'`), shared by every copy.
+    pub(super) named: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
+    /// A command may have set a variable the guard can't name (`read $N`, `source x`): no variable is known after it.
+    pub(super) blurred: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -122,10 +128,120 @@ impl Dirs {
         self.lose();
     }
 
+    /// Follows the variables `cmd` sets, before it runs. One it surely sets (`sure`) to a literal folder (`W=/x/clone`,
+    /// `export W=~/x`), named nowhere else in the command so far, is known from then on; a later command that names it
+    /// (`read W`, `W=y`, `X='W=1'`) makes it unknown again. A command that may set a variable the guard can't name leaves
+    /// none known, for good: one that expands anything but a known variable or `$HOME` (`read $N`, `$(…)`, `'$W'`), has
+    /// a glob (`read ?`), sets `IFS` (the shell would split `$W`) or sources a file (`blur`).
+    pub(super) fn note(&mut self, cmd: &Cmd, sure: bool) {
+        let mut used = vec![];
+        let mut blurs = false;
+        for (i, w) in cmd.words.iter().enumerate() {
+            blurs |= (w.contains('$') && !cmd.plain[i]) || (hides(w, cmd.live[i]) && !matches!(w.as_str(), "[" | "]"));
+            blurs |= !self.names_in(w, &mut used);
+        }
+        for t in cmd.targets.iter().chain([&cmd.expands]) {
+            blurs |= !self.names_in(t, &mut used);
+        }
+        if blurs || used.iter().any(|n| n == "IFS") {
+            self.blur();
+        }
+        self.vars.retain(|(n, _)| !used.contains(n));
+        let export = cmd.words.first().is_some_and(|w| w == "export") && cmd.words.len() > 1;
+        if sure && !self.blurred.get() && cmd.words[export as usize..].iter().all(|w| assignment(w).is_some()) {
+            for (w, &quoted) in cmd.words.iter().zip(&cmd.quoted).skip(export as usize) {
+                let Some((name, value)) = w.split_once('=') else { continue };
+                let once = used.iter().filter(|n| *n == name).count() == 1 && !self.named.borrow().contains(name);
+                if once && !shell_sets(name) && literal_value(value, quoted) {
+                    self.vars.push((name.to_string(), value.to_string()));
+                }
+            }
+        }
+        self.named.borrow_mut().extend(used);
+    }
+
+    /// No variable is known from here on.
+    pub(super) fn blur(&mut self) {
+        self.blurred.set(true);
+        self.vars.clear();
+    }
+
+    /// Adds the names `text` has to `used`, but those it reads (`$W`, `${W}`). False when it expands anything but a
+    /// known variable or `$HOME`.
+    pub(super) fn names_in(&self, text: &str, used: &mut Vec<String>) -> bool {
+        let mut rest = text;
+        while let Some(at) = rest.find(|c: char| starts_name(c) || matches!(c, '$' | '`')) {
+            rest = &rest[at..];
+            let read = rest.strip_prefix('$');
+            let braced = read.and_then(|r| r.strip_prefix('{'));
+            let name_end = |r: &str| r.find(|c: char| !starts_name(c)).unwrap_or(r.len());
+            let (name, after) = match (read, braced) {
+                (_, Some(r)) => match r.split_once('}') {
+                    Some((n, a)) if !n.is_empty() && n.chars().all(starts_name) => (n, a),
+                    _ => return false,
+                },
+                (Some(r), None) if r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => r.split_at(name_end(r)),
+                (Some(_), None) => return false,
+                _ if rest.starts_with('`') => return false,
+                _ => {
+                    let (n, a) = rest.split_at(name_end(rest));
+                    used.push(n.to_string());
+                    rest = a;
+                    continue;
+                }
+            };
+            if name != "HOME" && !self.vars.iter().any(|(n, _)| n == name) {
+                return false;
+            }
+            rest = after;
+        }
+        true
+    }
+
+    /// `word` with the known variable it starts with put in (`$W/x`, `${W}/x` is `/x/clone/x`): None when it starts with
+    /// none, or has another expansion.
+    pub(super) fn known(&self, word: &str) -> Option<String> {
+        let rest = word.strip_prefix('$')?;
+        let (name, rest) = match rest.strip_prefix('{') {
+            Some(r) => r.split_once('}')?,
+            None => rest.split_at(rest.find(|c: char| !starts_name(c)).unwrap_or(rest.len())),
+        };
+        let value = &self.vars.iter().find(|(n, _)| n == name)?.1;
+        Some(format!("{value}{rest}")).filter(|w| !folder_expands(w))
+    }
+
     /// The folders the shell has been in during the command that it may go back to (`cd -`, `popd`), or may be in.
     pub(super) fn visited(&self) -> Vec<PathBuf> {
         self.stack.iter().flatten().chain(self.old.iter()).chain(&self.maybe).cloned().collect()
     }
+}
+
+/// Whether the shell sets or ties the variable `name` itself (`PWD`, `RANDOM`, zsh's `path`), or it isn't one a word
+/// can set (`_`, `1`): what it holds may not be what the command assigned.
+pub(super) fn shell_sets(name: &str) -> bool {
+    const SET: &[&str] = &[
+        "HOME", "PWD", "OLDPWD", "PATH", "CDPATH", "FPATH", "MANPATH", "MAILPATH", "MODULE_PATH", "IFS", "REPLY", "OPTARG",
+        "OPTIND", "RANDOM", "SRANDOM", "SECONDS", "LINENO", "EPOCHSECONDS", "EPOCHREALTIME", "UID", "EUID", "GID", "EGID",
+        "PPID", "SHLVL", "HISTCMD", "MAPFILE", "COPROC", "COLUMNS", "LINES", "MATCH", "MBEGIN", "MEND", "ARGV", "STATUS",
+        "PIPESTATUS", "DIRSTACK", "TTYIDLE", "ERRNO",
+    ];
+    let upper = name.to_ascii_uppercase();
+    !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') || name == "_" || SET.contains(&upper.as_str()) || upper.starts_with("BASH") || upper.starts_with("ZSH")
+}
+
+/// Whether `value`, assigned as written (`quoted` when part of the word is quoted), is a folder `$W` surely lands in: an
+/// absolute path (`/x`, `~/x`, `$HOME/x`) of characters the shell neither splits nor globs.
+pub(super) fn literal_value(value: &str, quoted: bool) -> bool {
+    let home = ["$HOME", "${HOME}"].iter().find_map(|h| value.strip_prefix(h)).filter(|r| r.is_empty() || r.starts_with('/'));
+    let rest = match value.strip_prefix('/') {
+        Some(r) => r,
+        None if !quoted && (value == "~" || value.starts_with("~/")) => &value[1..],
+        None => match home {
+            Some(r) => r,
+            None => return false,
+        },
+    };
+    rest.chars().all(|c| c.is_alphanumeric() || "/._-+@%,:".contains(c))
 }
 
 /// A command's words as the agent wrote them, near enough to name it: the lexer keeps a `$( )` or backticks as a bare
@@ -219,6 +335,8 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         }
         blind(since, out);
         since = (out.len(), dirs.blind.clone());
+        let sure = !cmd.maybe && !dirs.unsure && !piped(cmds, cmd);
+        dirs.note(cmd, sure);
         let all = &cmd.words;
         // `export GIT_DIR=x`, `declare -x GIT_DIR=x`, `GIT_DIR=x;`: later git commands use that folder.
         if all.first().is_some_and(|w| matches!(base(w), "export" | "declare" | "typeset" | "readonly" | "local")) || all.iter().all(|w| assignment(w).is_some()) {
@@ -238,7 +356,8 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             Run::Words(words) => words,
             Run::Text(text, used) => {
                 // Text `env -C <folder> -S '...'` runs is run from that folder.
-                let mut inner = dirs.clone();
+                // Another shell: it has none of this one's variables the guard knows.
+                let mut inner = Dirs { vars: vec![], ..dirs.clone() };
                 inner.enter(&env_chdir(&all[..used]));
                 changes(&text, &mut inner, depth + 1, out);
                 continue;
@@ -259,6 +378,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // `source` runs a script in this shell: one from stdin (a heredoc) is read here; a file named by an expansion
         // or stdin may end anywhere.
         if matches!(name.as_str(), "source" | ".") {
+            dirs.blur();
             let body = shell_script(cmds, i, &["-s".to_string()]).unwrap_or_default();
             let unsure = dirs.unsure || cmd.maybe || piped(cmds, cmd);
             let was = std::mem::replace(&mut dirs.unsure, unsure);
@@ -307,7 +427,9 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 let (physical, i) = dir_word(args);
                 // zsh's `cd old new` swaps `old` for `new` in the path.
                 let two_words = args.iter().filter(|a| !a.starts_with('-') && *a != "}").count() >= 2;
-                match i.map(|i| (args[i].as_str(), live[i])) {
+                // `cd $W/x` with `W` known (`note` saw this command): the folder it names.
+                let known = i.and_then(|i| dirs.known(&args[i]));
+                match i.map(|i| (known.as_deref().unwrap_or(&args[i]), live[i])) {
                     None => dirs.cd(dirs::home_dir()),
                     Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => {
                         dirs.maybe.extend(olds);
@@ -381,7 +503,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             "cd" | "chdir" | "pushd" | "popd" => continue,
             "sh" | "bash" | "zsh" | "dash" | "ksh" => {
                 if let Some(t) = shell_script(cmds, i, args) {
-                    let mut inner = dirs.clone();
+                    let mut inner = Dirs { vars: vec![], ..dirs.clone() };
                     for v in vars.iter().filter_map(|v| git_env_value(v)) {
                         inner.set_git_env(v);
                     }

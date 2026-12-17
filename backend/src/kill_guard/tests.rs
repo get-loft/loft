@@ -652,13 +652,13 @@ fn a_cd_to_a_folder_named_by_a_variable_asks() {
     let clone = outermost_checkout(Path::new(&*crate::sys::from_bash_path(CLONE).unwrap()));
     for (cmd, cd) in [
         ("cd $VAR && git pull", "cd $VAR"),
-        ("D=/nowhere/dev/loft; cd $D && git reset --hard", "cd $D"),
+        ("D=$(pwd); cd $D && git reset --hard", "cd $D"),
         ("cd \"$(git rev-parse --show-toplevel)\" && git reset --hard", "cd $(…)"),
         ("cd `pwd` && git reset --hard", "cd $(…)"),
         ("pushd $X && git reset --hard", "pushd $X"),
         ("cd ${D}/sub && git reset --hard", "cd ${D}/sub"),
         ("cd -P $D && git reset --hard", "cd -P $D"),
-        ("D=/nowhere/dev/loft; chdir $D && pnpm install", "chdir $D"),
+        ("D=$X; chdir $D && pnpm install", "chdir $D"),
         ("cd $X; cd ~+; pnpm install", "cd $X"),
         // A later `cd` to an absolute path that may not run, or a `cd -` back, leaves it unknown.
         ("cd $X; false && cd /nowhere/dev/loft/agent-local-storage/abc/loft; git reset --hard", "cd $X"),
@@ -697,6 +697,86 @@ fn a_cd_to_a_folder_named_by_a_variable_asks() {
         "cd $X; cd /nowhere/dev/loft/agent-local-storage/abc/loft; git reset --hard",
     ] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
+    }
+}
+
+/// A variable the command surely set to a literal folder before (`W=/x/clone; cd $W/backend`) is that folder: the usual
+/// checkout rules apply from there. Anything less sure asks as a `cd` Loft can't follow, as before.
+#[cfg(unix)]
+#[test]
+fn a_cd_through_a_variable_set_to_a_literal_folder_follows_it() {
+    let change = |folder: &str, command: &str| vec![Change { folder: folder.into(), command: command.into() }];
+    let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    for cmd in [
+        "W=/nowhere/dev/loft; cd $W && git reset --hard",
+        "W=/nowhere/dev; cd $W/loft && git reset --hard",
+        "export W=/nowhere/dev; cd \"$W\"/loft && git reset --hard",
+        "W=/nowhere/dev; cd ${W}/loft && git reset --hard",
+        "W='/nowhere/dev'; cd \"${W}/loft\" && git reset --hard",
+        "W=/nowhere X=/tmp; cd -P $W/dev/loft && git reset --hard",
+        "W=/nowhere/dev/loft; git -C /tmp status; [ -d $W ] && echo ok; cd $W; git reset --hard",
+    ] {
+        assert_eq!(outside_changes(&input(cmd), &[storage()]), change(USER, "git reset --hard"), "should ask about the checkout: {cmd}");
+    }
+    assert_eq!(outside_changes(&input("W=/nowhere/dev/loft; chdir $W && pnpm install"), &[storage()]), change(USER, "pnpm install"));
+    // The reported command: into the agent's own clone, it runs.
+    for cmd in ["W=/nowhere/dev/loft/agent-local-storage/abc; cd $W/loft/backend && cargo test", "W=/nowhere/dev/loft/agent-local-storage/abc; cd $W/loft && git reset --hard"] {
+        assert_eq!(asks_all(cmd, USER), Vec::<PathBuf>::new(), "should run: {cmd}");
+    }
+    let home = dirs::home_dir().unwrap().join("nowhere-loft-1237");
+    for cmd in ["W=~/nowhere-loft-1237; cd $W && git reset --hard", "W=$HOME/nowhere-loft-1237; cd $W && git reset --hard", "export W=~; cd $W/nowhere-loft-1237 && git reset --hard"] {
+        assert_eq!(asks(cmd, CLONE), Some(home.clone()), "should ask about the home folder: {cmd}");
+    }
+
+    let clone = outermost_checkout(Path::new(CLONE));
+    for (cmd, cd) in [
+        // Not assigned in the command.
+        ("cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft cd $W && git reset --hard", "cd $W"),
+        // From a substitution or another variable, or not a literal absolute folder.
+        ("W=$(git rev-parse --show-toplevel); cd $W && git reset --hard", "cd $W"),
+        ("W=`pwd`; cd $W && git reset --hard", "cd $W"),
+        ("W=$X/loft; cd $W && git reset --hard", "cd $W"),
+        ("W=${X:-/nowhere/dev/loft}; cd $W && git reset --hard", "cd $W"),
+        ("W=loft; cd $W && git reset --hard", "cd $W"),
+        ("W=\"~/x\"; cd $W && git reset --hard", "cd $W"),
+        ("W='/nowhere/dev/my loft'; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/lo*; cd $W && git reset --hard", "cd $W"),
+        ("W+=/nowhere/dev/loft; cd $W && git reset --hard", "cd $W"),
+        ("PWD=/nowhere/dev/loft; cd $PWD && git reset --hard", "cd $PWD"),
+        // Set where it may not run, or in a subshell or another shell.
+        ("[ -d /x ] && W=/nowhere/dev/loft; cd $W && git reset --hard", "cd $W"),
+        ("true || W=/nowhere/dev/loft; cd $W && git reset --hard", "cd $W"),
+        ("if [ -d /x ]; then W=/nowhere/dev/loft; fi; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft & cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft | cat; cd $W && git reset --hard", "cd $W"),
+        ("(W=/nowhere/dev/loft); cd $W && git reset --hard", "cd $W"),
+        ("f() { W=/nowhere/dev/loft; }; f; cd $W && git reset --hard", "cd $W"),
+        ("[ -d /x ] && eval 'W=/nowhere/dev/loft'; cd $W && git reset --hard", "cd $W"),
+        // Reassigned, or named elsewhere, before or after.
+        ("W=/nowhere/dev/loft; W=$(pwd); cd $W && git reset --hard", "cd $W"),
+        ("W=/tmp; W=/nowhere/dev/loft; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; read W; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; for W in a b; do :; done; cd $W && git reset --hard", "cd $W"),
+        ("f() { W=/tmp; }; W=/nowhere/dev/loft; f; cd $W && git reset --hard", "cd $W"),
+        ("X='W=1'; W=/nowhere/dev/loft; ((X)); cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft X=W; cd $W && git reset --hard", "cd $W"),
+        // A command that may set a variable Loft can't name.
+        ("W=/nowhere/dev/loft; read $N; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; read ?; cd $W && git reset --hard", "cd $W"),
+        ("cd $X; W=/nowhere/dev/loft; cd $W && git reset --hard", "cd $X"),
+        ("W=/nowhere/dev/loft; eval \"$(cat f)\"; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; source ./vars; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; IFS=/; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; echo ${W::=/tmp}; cd $W && git reset --hard", "cd $W"),
+        // A `$W` the shell keeps as text.
+        ("W=/nowhere/dev/loft; cd '$W' && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; cd \\$W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; cd $(:)W && git reset --hard", "cd $W"),
+        // Another shell doesn't have it.
+        ("W=/nowhere/dev/loft; bash <<'EOF'\ncd $W && git reset --hard\nEOF", "cd $W"),
+    ] {
+        assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {cd}") }], "should ask: {cmd}");
     }
 }
 

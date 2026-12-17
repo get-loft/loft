@@ -38,6 +38,11 @@ pub(super) fn program(name: &str) -> String {
     if BUILTINS.contains(&folded.as_str()) && folded != written { written.to_string() } else { folded }
 }
 
+/// Whether `c` may start the name of a variable `$` reads (`$W`, `$1`).
+pub(super) fn starts_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
 /// The name a `NAME=value` (or `NAME+=value`) word assigns.
 pub(super) fn assignment(w: &str) -> Option<&str> {
     let (k, _) = w.split_once('=')?;
@@ -207,6 +212,9 @@ pub(super) struct Cmd {
     pub(super) live: Vec<bool>,
     /// Whether each word has a quoted or escaped part: such a word is no keyword.
     pub(super) quoted: Vec<bool>,
+    /// Whether each `$` in each word starts a variable the shell reads (`$W`, `"${W}"`): none is text (`'$W'`, `\$W`)
+    /// or stands for a substitution.
+    pub(super) plain: Vec<bool>,
     /// The files its redirections write or read.
     pub(super) targets: Vec<String>,
     /// Each pipeline it sits in, from the outermost (one a compound command it's in sits in) in: the pipeline and
@@ -293,6 +301,8 @@ pub(super) struct Level {
     pub(super) heredocs: Vec<(String, usize, bool)>,
     /// The word has a quoted or escaped part: it is never a keyword.
     pub(super) quoted: bool,
+    /// How many of the word's `$`s start a variable the shell reads.
+    pub(super) reads: usize,
     /// A group (or `if`, loop) just closed: a zsh `always` may follow it.
     pub(super) closed: bool,
     /// A `case` was opened and its `in` (or zsh's `{`) hasn't come.
@@ -306,7 +316,7 @@ pub(super) struct Level {
 impl Level {
     /// `list`: the next command's index, where its first list starts.
     pub(super) fn new(list: usize) -> Self {
-        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame { list, ..Default::default() }], heredocs: vec![], quoted: false, closed: false, paren_cmd: None, case_pending: false, chained: false }
+        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame { list, ..Default::default() }], heredocs: vec![], quoted: false, reads: 0, closed: false, paren_cmd: None, case_pending: false, chained: false }
     }
 
     pub(super) fn frame(&mut self) -> &mut Frame {
@@ -323,6 +333,7 @@ impl Level {
 
     pub(super) fn end_word(&mut self, p: &mut Parse) {
         let quoted = std::mem::take(&mut self.quoted);
+        let reads = std::mem::take(&mut self.reads);
         if !std::mem::take(&mut self.in_word) {
             self.word.clear();
             self.live = false;
@@ -340,15 +351,18 @@ impl Level {
                 cmd.expands += &word;
                 cmd.expands.push('\n');
             }
-            // A quoted `]]` or `[[` isn't one that ends or opens a condition.
-            None if quoted && matches!(word.as_str(), "]]" | "[[") => self.command_word(p, id, format!("\\{word}"), live, quoted),
-            None => self.command_word(p, id, word, live, quoted),
+            None => {
+                let plain = word.matches('$').count() == reads;
+                // A quoted `]]` or `[[` isn't one that ends or opens a condition.
+                let word = if quoted && matches!(word.as_str(), "]]" | "[[") { format!("\\{word}") } else { word };
+                self.command_word(p, id, word, live, quoted, plain)
+            }
         }
     }
 
     /// Adds a word to the command, opening or closing a compound command when it's a keyword in command position.
     /// A quoted or escaped word is never a keyword.
-    pub(super) fn command_word(&mut self, p: &mut Parse, id: usize, word: String, live: bool, quoted: bool) {
+    pub(super) fn command_word(&mut self, p: &mut Parse, id: usize, word: String, live: bool, quoted: bool, plain: bool) {
         let closed = std::mem::take(&mut self.closed);
         let keyword = !quoted;
         if self.frame().pattern == Some(true) && !(keyword && matches!(word.as_str(), "esac" | "}")) {
@@ -379,6 +393,7 @@ impl Level {
         let word_is_always = word == "always";
         p.cmds[id].words.push(word);
         p.cmds[id].live.push(live);
+        p.cmds[id].plain.push(plain);
         // `always` is a keyword only right after a group's `}`: anywhere else it is a command's name.
         p.cmds[id].quoted.push(quoted || (word_is_always && !closed));
         if closes {
@@ -552,7 +567,10 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                             lex(p, &body, 0, Some('\0'));
                             i = next;
                         }
-                        _ => l.word.push(q),
+                        _ => {
+                            l.reads += (q == '$' && c.get(i).is_some_and(|&n| n == '{' || starts_name(n))) as usize;
+                            l.word.push(q);
+                        }
                     }
                 }
             }
@@ -590,6 +608,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
             }
             '$' if next == Some('{') => {
                 l.in_word = true;
+                l.reads += 1;
                 l.word.push('$');
                 while let Some(&n) = c.get(i) {
                     i += 1;
@@ -760,6 +779,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 }
             }
             _ => {
+                l.reads += (ch == '$' && next.is_some_and(starts_name)) as usize;
                 l.word.push(ch);
                 l.in_word = true;
                 l.live |= matches!(ch, '*' | '?' | '[' | '{');
