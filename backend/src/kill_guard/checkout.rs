@@ -350,10 +350,11 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         }
     };
     // A trap's text may run wherever the shell is by then: before each command, and at the end
-    // (`trap 'git reset --hard' EXIT; cd x`). It runs later, so it follows no variable, and its moves stay in it.
+    // (`trap 'git reset --hard' EXIT; cd x`). Its moves stay in it: after `trap 'cd x' DEBUG`, a command isn't read
+    // as in x. A variable in it (`trap 'cd $W' EXIT`) blurs them all when the trap is set (`note`), so it follows none.
     let traps = |dirs: &Dirs, out: &mut Vec<Change>| {
         for t in &dirs.traps {
-            changes(t, &mut Dirs { later: true, traps: vec![], ..dirs.clone() }, depth + 1, out);
+            changes(t, &mut Dirs { traps: vec![], ..dirs.clone() }, depth + 1, out);
         }
     };
     let mut since = (out.len(), None);
