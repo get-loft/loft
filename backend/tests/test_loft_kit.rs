@@ -220,7 +220,7 @@ fn loft_ci_on_a_sample_project_reads_and_fetches_its_local_remote_never_github_c
     git_in(&folder, &demo, &["push", "-q", "origin", "HEAD:main"]);
     let sha = git_in(&folder, &demo, &["rev-parse", "HEAD"]);
     let recipe = json(port, "GET", "/api/loft-ci/recipe?project=demo", None);
-    assert_eq!((&recipe["on"], &recipe["branch"], &recipe["check"][0]["name"]), (&Value::from(true), &Value::from("main"), &Value::from("readme")), "{recipe}");
+    assert_eq!((&recipe["has_recipe"], &recipe["branch"], &recipe["check"][0]["name"]), (&Value::from(true), &Value::from("main"), &Value::from("readme")), "{recipe}");
 
     // A CI run of its commit fetches it from the local remote and passes.
     let run = json(port, "POST", "/api/loft-ci/runs", Some(serde_json::json!({ "project": "demo", "sha": sha })));

@@ -271,13 +271,14 @@ pub struct Ci {
     groups: Mutex<HashMap<String, Vec<Group>>>,
     /// The projects whose last Delivery ended: their checkout goes once no CI run uses it.
     ending: Mutex<std::collections::HashSet<String>>,
-    /// Whether each project had Loft CI when [`is_on`] last could tell: its answer while GitHub can't.
+    /// Whether each project had a CI recipe when [`has_recipe`] last could tell: its answer while GitHub can't.
     known: Mutex<HashMap<String, bool>>,
 }
 
 impl Ci {
-    /// Whether `project` had Loft CI when [`is_on`] last could tell, with no GitHub read: None when it never could.
-    pub fn known_on(&self, project: &str) -> Option<bool> {
+    /// Whether `project` had a CI recipe when [`has_recipe`] last could tell, with no GitHub read: None when it never
+    /// could. Its Project setting `loft_ci` is the caller's to read.
+    pub fn known_recipe(&self, project: &str) -> Option<bool> {
         let project = crate::repos::project_name(project).ok()?;
         self.known.lock().unwrap_or_else(|e| e.into_inner()).get(&project).copied()
     }
@@ -427,11 +428,20 @@ async fn git(dir: &Path, remote: &Remote, args: &[&str]) -> Result<String, Strin
 /// The longest one git command of Loft CI takes: a first fetch of a big repo, at most.
 const GIT_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
-/// Whether `project` has Loft CI, as cheaply as Loft can tell, so a project without a recipe never gets a checkout: for
+/// Whether `project` has Loft CI: its Project setting `loft_ci` isn't turned off, and it has a recipe ([`has_recipe`]).
+/// Turned on without a recipe, it has none yet: its tickets wait for GitHub's CI until one applies (#800).
+pub async fn is_on(state: &AppState, project: &str) -> Result<bool, String> {
+    if crate::project_settings::loft_ci_saved(state, project) == Some(false) {
+        return Ok(false);
+    }
+    has_recipe(state, project).await
+}
+
+/// Whether `project` has a CI recipe, as cheaply as Loft can tell, so a project without one never gets a checkout: for
 /// a repo on GitHub, whether GitHub has the recipe on its base branch; for any other, by reading it in Loft's checkout.
 /// A recipe that isn't valid counts, since asking for a CI run says what is wrong with it. No without a project folder
 /// with an `origin`. When Loft can't tell (GitHub failed), what it last could tell since it started; Err without one.
-pub async fn is_on(state: &AppState, project: &str) -> Result<bool, String> {
+pub async fn has_recipe(state: &AppState, project: &str) -> Result<bool, String> {
     let project = match crate::repos::project_name(project) {
         Ok(p) if !p.is_empty() => p,
         _ => return Ok(false),
@@ -453,7 +463,7 @@ pub async fn is_on(state: &AppState, project: &str) -> Result<bool, String> {
     }
 }
 
-/// [`is_on`], as read now.
+/// [`has_recipe`], as read now.
 async fn told_on(state: &AppState, project: &str) -> Result<bool, String> {
     let remote = match remote_of(state, project).await {
         Ok(r) => r,
@@ -522,17 +532,17 @@ struct Read {
 /// project with no recipe keeps no checkout: Loft CI leaves it as it was. Nor does a read that failed right after it
 /// made one.
 async fn read_recipe(state: &AppState, project: &str) -> Result<Read, Refusal> {
-    read_base(state, project, None, None).await
+    read_base(state, project, None, None, None).await
 }
 
 /// [`read_recipe`], or with `proposed` (a recipe already parsed) the base branch with that recipe in place of its own:
 /// the recipe the Lead tries before it proposes it, whether the base branch has one or not. With `first`, a base
 /// branch without a recipe reads as having that one ([`read_held`]).
-async fn read_base(state: &AppState, project: &str, proposed: Option<&str>, first: Option<&str>) -> Result<Read, Refusal> {
+async fn read_base(state: &AppState, project: &str, proposed: Option<&str>, first: Option<&str>, base: Option<&str>) -> Result<Read, Refusal> {
     let (project, remote, dir) = checkout_of(state, project).await?;
     let lock = state.ci.checkout_lock(&dir);
     let _git = lock.lock().await;
-    read_held(state, &project, remote, dir, proposed, first).await
+    read_held(state, &project, remote, dir, proposed, first, base).await
 }
 
 /// `project`'s name, its `origin` and where Loft's checkout of it goes.
@@ -549,10 +559,10 @@ async fn checkout_of(state: &AppState, project: &str) -> Result<(String, Remote,
 /// [`read_base`], with the checkout's lock held by the caller. `first` stands in for the recipe of a base branch that
 /// has none: the first recipe the user approved for a Delivery (#783), whose CI runs then use it (`approved`), or,
 /// empty, no recipe at all, only to tell what a commit adds ([`recipe_change`]), never run.
-async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf, proposed: Option<&str>, first: Option<&str>) -> Result<Read, Refusal> {
+async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf, proposed: Option<&str>, first: Option<&str>, base: Option<&str>) -> Result<Read, Refusal> {
     let made = prepare_checkout(state, &dir, &remote).await?;
     let read = async {
-        let branch = match crate::project_settings::base_branch(state, &project) {
+        let branch = match base.map(str::to_string).or_else(|| crate::project_settings::base_branch(state, project)) {
             Some(b) => b,
             None => default_branch(&dir, &remote).await?,
         };
@@ -704,7 +714,7 @@ fn content_key(tree: &str, recipe: &str) -> String {
 /// that is queued or running, or a new one, queued to run in its turn. The commit shows it on GitHub as the "Loft CI"
 /// status, on the repo `on_github` (a Delivery's), else on the project's `origin` when that is on GitHub.
 pub async fn request(state: &AppState, project: &str, sha: &str, on_github: Option<&str>) -> Result<(CiRun, bool), Refusal> {
-    request_in(state, project, sha, on_github, &[], None).await.map(|(run, reused, _)| (run, reused))
+    request_in(state, project, sha, on_github, &[], None, None).await.map(|(run, reused, _)| (run, reused))
 }
 
 /// The CI recipe a commit has when it differs from its base branch's: a change a branch made, which counts only once
@@ -737,12 +747,12 @@ pub fn recipe_version(text: &str) -> String {
 /// differs from it and its version is one of `approved` (the changes the user approved for that Delivery). A commit whose
 /// recipe differs from the base branch's comes back with the change, approved or not. `first`, the first recipe the
 /// user approved for that Delivery (#783), stands in for the base branch's when it has none.
-pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String], first: Option<&str>) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
+pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String], first: Option<&str>, base: Option<&str>) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
     let sha = sha.trim();
     if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(Refusal::Bad(format!("`{sha}` isn't a commit SHA.")));
     }
-    let mut read = read_base(state, project, None, first.filter(|t| !t.is_empty())).await?;
+    let mut read = read_base(state, project, None, first.filter(|t| !t.is_empty()), base).await?;
     let project = crate::repos::project_name(project).map_err(Refusal::Bad)?;
     let (commit, tree, own) = commit_of(state, &read, sha).await?;
     let changed = commit_recipe(&read, own);
@@ -772,8 +782,8 @@ async fn commit_of(state: &AppState, read: &Read, sha: &str) -> Result<(String, 
 /// with no CI run: None when the commit has the same recipe. When the base branch has none, the change is to `first`,
 /// the first recipe the user approved for the commit's Delivery, or, empty, the recipe the commit adds (#783): None
 /// when it adds none.
-pub async fn recipe_change(state: &AppState, project: &str, sha: &str, first: &str) -> Result<Option<Changed>, Refusal> {
-    let read = read_base(state, project, None, Some(first)).await?;
+pub async fn recipe_change(state: &AppState, project: &str, sha: &str, first: &str, base: Option<&str>) -> Result<Option<Changed>, Refusal> {
+    let read = read_base(state, project, None, Some(first), base).await?;
     let (_, _, own) = commit_of(state, &read, sha.trim()).await?;
     Ok(commit_recipe(&read, own))
 }
@@ -1237,7 +1247,7 @@ pub async fn try_recipe(state: &AppState, lead: &crate::db::Agent, project: &str
         let mut kept = true;
         // What this recipe on the base branch's head already has, or the branch to ask about, or, once allowed, a run.
         let out = async {
-            let read = read_held(state, &project, remote.clone(), dir.clone(), Some(text), None).await?;
+            let read = read_held(state, &project, remote.clone(), dir.clone(), Some(text), None, None).await?;
             kept = read.on_base;
             let (commit, tree) = fetch_commit(&read.dir, &read.remote, &read.base.clone()).await?;
             if !allowed {
@@ -2008,19 +2018,25 @@ pub struct ProjectQuery {
     project: String,
 }
 
-/// `GET /api/loft-ci/recipe?project=`: whether the project has Loft CI, for its Project page: the recipe on its base
-/// branch, or `invalid` saying what's wrong with one that isn't valid (on `branch` too), and whether its Deliveries
-/// also wait for GitHub's CI on every ticket (`github_ci_with_loft_ci`). Without one, `ask_lead` is the project's Lead
-/// and what to send it to ask for a recipe (null without a Lead). A repo on GitHub is read through GitHub, so the page
-/// makes no checkout.
+/// `GET /api/loft-ci/recipe?project=`: the project's Loft CI, for its Project page: whether it has a CI recipe on its
+/// base branch (`has_recipe`) and that recipe, or `invalid` saying what's wrong with one that isn't valid (on `branch`
+/// too); whether Loft CI is on (`loft_ci`, as [`crate::project_settings::LOFT_CI`] says) and the CI mode its next
+/// Delivery starts with (`mode`, one of [`crate::project_settings::CI_MODES`]). On without a recipe, `ask_lead` is the
+/// project's Lead and what to send it to ask for one (null without a Lead). A repo on GitHub is read through GitHub,
+/// so the page makes no checkout.
 pub async fn recipe_route(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
-    let github_too = crate::project_settings::github_ci_with_loft_ci(&state, &q.project);
-    match shown_recipe(&state, &q.project).await {
-        Ok((branch, r)) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "branch": branch, "prepare": r.prepare, "check": r.check, "github_ci_with_loft_ci": github_too }))),
-        Err(Refusal::InvalidOn(branch, why)) => Ok(Json(json!({ "on": true, "file": RECIPE_FILE, "branch": branch, "invalid": why, "github_ci_with_loft_ci": github_too }))),
-        Err(Refusal::NoRecipe(why)) => Ok(Json(json!({ "on": false, "file": RECIPE_FILE, "why": why, "ask_lead": ask_for_recipe(&state, &q.project) }))),
-        Err(e) => Err(e.into()),
+    let (mut v, has) = match shown_recipe(&state, &q.project).await {
+        Ok((branch, r)) => (json!({ "file": RECIPE_FILE, "branch": branch, "prepare": r.prepare, "check": r.check }), true),
+        Err(Refusal::InvalidOn(branch, why)) => (json!({ "file": RECIPE_FILE, "branch": branch, "invalid": why }), true),
+        Err(Refusal::NoRecipe(why)) => (json!({ "file": RECIPE_FILE, "why": why }), false),
+        Err(e) => return Err(e.into()),
+    };
+    let on = crate::project_settings::loft_ci_saved(&state, &q.project).unwrap_or(has);
+    (v["has_recipe"], v["loft_ci"], v["mode"]) = (json!(has), json!(on), json!(crate::project_settings::ci_mode_of(&state, &q.project, on)));
+    if on && !has {
+        v["ask_lead"] = json!(ask_for_recipe(&state, &q.project));
     }
+    Ok(Json(v))
 }
 
 // ---- the "Loft CI" status on GitHub ------------------------------------------
@@ -2551,7 +2567,7 @@ pub(crate) mod tests {
         repo.commit(&[(RECIPE_FILE, &recipe(&[("install", "true")], &[("on-develop", "true", "2m")]))], "Recipe on develop");
 
         let v = recipe_of(&st, "demo").await.unwrap();
-        assert_eq!((v["on"].as_bool(), v["branch"].as_str(), v["file"].as_str()), (Some(true), Some("main"), Some(RECIPE_FILE)));
+        assert_eq!((v["has_recipe"].as_bool(), v["branch"].as_str(), v["file"].as_str()), (Some(true), Some("main"), Some(RECIPE_FILE)));
         assert_eq!(v["check"][0]["name"], "on-main");
         assert_eq!(v["prepare"], json!([]));
 
@@ -2563,7 +2579,7 @@ pub(crate) mod tests {
         // The Project page says what's wrong with it, in place of its commands: Loft CI is still on.
         let v = recipe_of(&st, "demo").await.unwrap();
         let why = v["invalid"].as_str().unwrap();
-        assert_eq!((v["on"].as_bool(), v["branch"].as_str(), v["check"].is_null()), (Some(true), Some("develop"), true));
+        assert_eq!((v["has_recipe"].as_bool(), v["branch"].as_str(), v["check"].is_null()), (Some(true), Some("develop"), true));
         assert!(why.starts_with("loft-ci.toml on `develop` isn't a valid CI recipe: ") && why.contains("missing field `timeout`"), "{why}");
         let err = post(&st, "demo", &sh(&repo.work, &["rev-parse", "HEAD"])).await.unwrap_err();
         assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY, "a CI run needs a valid recipe");
@@ -2582,27 +2598,37 @@ pub(crate) mod tests {
         let at = format!("/repos/{slug}/contents/{RECIPE_FILE}?ref=trunk");
         fake.route("GET", &at, 200, file(&recipe(&[("install", "pnpm i")], &[("test", "pnpm test", "20m")])));
 
-        // On: the recipe on the repo's default branch, its commands with their timeouts, and GitHub's CI once.
+        // On: the recipe on the repo's default branch, its commands with their timeouts, and the CI mode Loft CI.
         let v = recipe_of(&st, "page").await.unwrap();
-        assert_eq!((v["on"].as_bool(), v["branch"].as_str(), v["file"].as_str()), (Some(true), Some("trunk"), Some(RECIPE_FILE)));
+        assert_eq!((v["has_recipe"].as_bool(), v["branch"].as_str(), v["file"].as_str()), (Some(true), Some("trunk"), Some(RECIPE_FILE)));
         assert_eq!((&v["prepare"][0]["name"], &v["check"][0]["run"], &v["check"][0]["timeout"]), (&json!("install"), &json!("pnpm test"), &json!("20m")));
-        assert_eq!(v["github_ci_with_loft_ci"], false);
+        assert_eq!((&v["loft_ci"], &v["mode"]), (&json!(true), &json!("loft_ci")));
         assert!(!checkout_dir(&st, "page").exists(), "looking at the page made no checkout");
 
         // The project waits for GitHub's CI on every ticket too.
         crate::project_settings::set(&st, "page", crate::project_settings::GITHUB_CI_WITH_LOFT_CI, &json!("on"), None).unwrap();
-        assert_eq!(recipe_of(&st, "page").await.unwrap()["github_ci_with_loft_ci"], true);
+        assert_eq!(recipe_of(&st, "page").await.unwrap()["mode"], "loft_ci_and_github");
+        // Turned off, the recipe stays in the repo: the page shows the CI mode the project has now (#803).
+        crate::project_settings::set(&st, "page", crate::project_settings::LOFT_CI, &json!("off"), None).unwrap();
+        crate::project_settings::set(&st, "page", crate::project_settings::CI_MODE, &json!("at_the_end"), None).unwrap();
+        let v = recipe_of(&st, "page").await.unwrap();
+        assert_eq!((&v["has_recipe"], &v["loft_ci"], &v["mode"], &v["ask_lead"]), (&json!(true), &json!(false), &json!("at_the_end"), &Value::Null));
+        crate::project_settings::set(&st, "page", crate::project_settings::LOFT_CI, &json!("on"), None).unwrap();
 
         // Not valid: what's wrong with it, in place of its commands.
         fake.route("GET", &at, 200, file("[[check]]\nname = \"test\"\n"));
         let v = recipe_of(&st, "page").await.unwrap();
-        assert_eq!((&v["on"], &v["branch"]), (&json!(true), &json!("trunk")));
+        assert_eq!((&v["has_recipe"], &v["branch"]), (&json!(true), &json!("trunk")));
         assert!(v["invalid"].as_str().unwrap().starts_with("loft-ci.toml on `trunk` isn't a valid CI recipe: "), "{v}");
 
-        // None on the base branch: off, with why.
+        // None on the base branch, with Loft CI turned on: it waits for its recipe, which the Lead can be asked for.
         fake.route("GET", &at, 404, json!({ "message": "Not Found" }));
         let v = recipe_of(&st, "page").await.unwrap();
-        assert_eq!((&v["on"], &v["why"]), (&json!(false), &json!("page has no Loft CI: there's no loft-ci.toml on `trunk`.")));
+        assert_eq!((&v["has_recipe"], &v["why"]), (&json!(false), &json!("page has no Loft CI: there's no loft-ci.toml on `trunk`.")));
+        assert_eq!((&v["loft_ci"], &v["mode"], &v["ask_lead"]), (&json!(true), &json!("loft_ci_and_github"), &Value::Null), "no Lead to ask");
+        let lead = lead_of(&st, "Page Lead", "page");
+        let v = recipe_of(&st, "page").await.unwrap();
+        assert_eq!((&v["ask_lead"]["agent_id"], &v["ask_lead"]["agent_name"]), (&json!(lead.id), &json!("Page Lead")));
         // A base branch of its own is read instead of the default one.
         crate::project_settings::set(&st, "page", "base_branch", &json!("develop"), None).unwrap();
         fake.route("GET", &format!("/repos/{slug}/contents/{RECIPE_FILE}?ref=develop"), 200, file(&recipe(&[], &[("lint", "true", "1m")])));
@@ -2619,8 +2645,10 @@ pub(crate) mod tests {
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("t", "true", "1m")]))], "Recipe on a spec branch");
 
+        // Never changed, Loft CI is off without a recipe, so the CI mode is GitHub's and no Lead is asked for one.
+        lead_of(&st, "Plain Lead", "plain");
         let v = recipe_of(&st, "plain").await.unwrap();
-        assert_eq!(v["on"], false);
+        assert_eq!((&v["has_recipe"], &v["loft_ci"], &v["mode"], &v["ask_lead"]), (&json!(false), &json!(false), &json!("per_ticket"), &Value::Null));
         assert_eq!(v["why"], "plain has no Loft CI: there's no loft-ci.toml on `main`.");
         let err = post(&st, "plain", &sha).await.unwrap_err();
         assert_eq!((err.0, err.1.as_str()), (StatusCode::NOT_FOUND, "plain has no Loft CI: there's no loft-ci.toml on `main`."));
@@ -2640,12 +2668,12 @@ pub(crate) mod tests {
         repo.commit(&[(RECIPE_FILE, &base)], "Recipe");
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let same = repo.commit(&[("a.txt", "a\n")], "Work");
-        let (_, _, changed) = request_in(&st, "demo", &same, None, &[], None).await.unwrap();
+        let (_, _, changed) = request_in(&st, "demo", &same, None, &[], None, None).await.unwrap();
         assert_eq!(changed, None, "the base branch's recipe: nothing changed");
 
         let mine = recipe(&[], &[("mine", "true", "1m")]);
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "My recipe");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.base.as_str(), changed.branch.as_str(), changed.problem.as_deref()), (mine.as_str(), base.as_str(), "main", None));
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "not approved: the base branch's");
@@ -2653,12 +2681,12 @@ pub(crate) mod tests {
         assert_eq!(run["state"], "passed");
 
         // Approved, the same commit runs its own recipe: other content, so a run of its own.
-        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None).await.unwrap();
+        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved, reused), ("mine", true, false));
         assert_eq!(finished(&st, &run.id).await["approved"], true);
         // Another version isn't the one approved.
         let other = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("other", "true", "1m")]))], "Another recipe");
-        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()], None).await.unwrap();
+        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()], None, None).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false));
         assert_ne!(again.unwrap().version(), changed.version());
 
@@ -2673,13 +2701,13 @@ pub(crate) mod tests {
             ("[[check]]\nname = \"t\\u0065st\"\nrun = \"true\"\ntimeout = \"1m\"\n", "the `name` of the command `test` isn't written"),
         ] {
             let sha = repo.commit(&[(RECIPE_FILE, text)], "Bad recipe");
-            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None).await.unwrap();
+            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None, None).await.unwrap();
             assert!(changed.unwrap().problem.unwrap().starts_with(why), "{text}");
             assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "never its own, even with its version listed");
         }
         std::fs::remove_file(repo.work.join(RECIPE_FILE)).unwrap();
         let gone = repo.commit(&[], "No recipe");
-        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")], None).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")], None, None).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), ("", Some("the branch removes loft-ci.toml, and a Delivery's branch can't turn Loft CI off")));
         assert_eq!(run.commands[0].name, "base");
@@ -2725,12 +2753,12 @@ pub(crate) mod tests {
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let mine = base.replace("\"1m\"", "\"2m\"");
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "A longer timeout");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), (mine.as_str(), None), "asked about");
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("1m", false));
         finished(&st, &run.id).await;
-        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None).await.unwrap();
+        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None).await.unwrap();
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("2m", true), "approved, it runs");
     }
 
@@ -2795,7 +2823,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
         sh(dir.parent().unwrap(), &["init", "-q", dir.to_str().unwrap()]);
         sh(&dir, &["remote", "add", "origin", &origin]);
-        assert_eq!(recipe_of(&st, "plain").await.unwrap()["on"], false);
+        assert_eq!(recipe_of(&st, "plain").await.unwrap()["has_recipe"], false);
         assert!(!dir.exists(), "no checkout was kept");
     }
 
@@ -3492,7 +3520,7 @@ pub(crate) mod tests {
         checkout_gone(&st, "demo").await;
 
         // Nothing changed: the project has no Loft CI, a commit gets no CI run, and the repo has only what it had.
-        assert_eq!(recipe_of(&st, "demo").await.unwrap()["on"], false);
+        assert_eq!(recipe_of(&st, "demo").await.unwrap()["has_recipe"], false);
         assert_eq!(post(&st, "demo", &base).await.unwrap_err().0, StatusCode::NOT_FOUND);
         assert_eq!(sh(&repo.work, &["ls-remote", "--heads", "origin"]), format!("{base}\trefs/heads/main"));
         assert!(sh(&st.settings.boot().projects_dir.join("demo"), &["status", "--porcelain"]).is_empty(), "the project folder is untouched");
@@ -3508,7 +3536,7 @@ pub(crate) mod tests {
         // Once the user merges the PR that adds it, Loft CI is on, with that recipe.
         let merged = repo.commit(&[(RECIPE_FILE, &proposed)], "Merge pull request #7: Loft CI recipe");
         let v = recipe_of(&st, "demo").await.unwrap();
-        assert_eq!((v["on"].as_bool(), v["check"][0]["name"].as_str()), (Some(true), Some("test")));
+        assert_eq!((v["has_recipe"].as_bool(), v["check"][0]["name"].as_str()), (Some(true), Some("test")));
         let v = post(&st, "demo", &merged).await.unwrap();
         let run = finished(&st, v["run"]["id"].as_str().unwrap()).await;
         assert_eq!((run["state"].as_str(), run["tried"].as_bool()), (Some("passed"), Some(false)));
@@ -3578,11 +3606,12 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_project_without_loft_ci_says_which_lead_to_ask_for_a_recipe_and_what_to_send() {
+    async fn a_project_waiting_for_its_recipe_says_which_lead_to_ask_for_one_and_what_to_send() {
         let st = crate::tasks::tests::state();
         let repo = Repo::new(&st, "plain");
-        assert_eq!(recipe_of(&st, "plain").await.unwrap()["ask_lead"], Value::Null, "no Lead to ask");
         let lead = lead_of(&st, "Lena", "plain");
+        assert_eq!(recipe_of(&st, "plain").await.unwrap().get("ask_lead"), None, "Loft CI is off: no one is asked");
+        crate::project_settings::set(&st, "plain", crate::project_settings::LOFT_CI, &json!("on"), None).unwrap();
         assert_eq!(
             recipe_of(&st, "plain").await.unwrap()["ask_lead"],
             json!({
@@ -4051,7 +4080,7 @@ pub(crate) mod tests {
 
     // ---- Code Review fixes (spec #703) ----
 
-    /// Forgets what [`is_on`] last could tell of each project, as a Loft that just started.
+    /// Forgets what [`has_recipe`] last could tell of each project, as a Loft that just started.
     pub(crate) fn forget_on(st: &AppState) {
         st.ci.known.lock().unwrap().clear();
     }

@@ -1,13 +1,36 @@
 # Loft CI
 
 Loft can run a project's checks itself, on the machine it runs on, instead of waiting for the repo's CI on GitHub
-(ADR 0012). It is optional: a project turns it on with a **CI recipe**, the file `loft-ci.toml` at the root of its
-repo. A project without one has no Loft CI, and nothing changes for it. The code is `backend/src/loft_ci.rs`.
+(ADR 0012). It is optional, and runs from a **CI recipe**, the file `loft-ci.toml` at the root of its repo. The code
+is `backend/src/loft_ci.rs`.
+
+## On or off: the `loft_ci` Project setting
+
+Loft CI is on or off by the project's `loft_ci` Project setting (#800). Never changed, it follows the recipe: on for a
+project with `loft-ci.toml` on its base branch, off without one, so a project that keeps its CI on GitHub is never
+asked for a recipe. Off, Loft ignores the recipe: no CI run, no mark on the commits, and no Delivery asks for a first
+recipe. On without a recipe, Loft CI waits for one: the next Delivery's start has the Lead propose it (below), and
+tickets wait for GitHub's CI until it applies. Only the user turns it off, on the Project settings page; the Lead turns
+it on with `set_project_setting` once the user said yes.
+
+The settings page shows it with the rest as one **CI mode** of four, derived from `loft_ci`, `github_ci_with_loft_ci`
+and `ci_mode`: `loft_ci` (Loft CI on, GitHub CI with Loft CI off), `loft_ci_and_github` (both on), `per_ticket` and
+`at_the_end` (Loft CI off, the `ci_mode`). `GET /api/project-settings` gives it in `ci`, with `has_recipe`,
+`waiting_for_recipe` (on without a recipe) and `ask_lead`; `PUT /api/project-settings` with `ci_mode` and one of the
+four saves the settings it's made of (`per_ticket` and `at_the_end` turn Loft CI off). The page shows the four as one row
+of radios (#803), each with what it does and its cost; a chosen Loft CI mode without a recipe shows it waits for one,
+with **Ask <Lead> now**.
+
+A Delivery keeps the CI mode it started with (#801): its Start records `ci_mode` on the Delivery (`loft_ci` as saved,
+else whether the base branch has a recipe; `github_too`; `at_the_end`), and its submits, the mark, the Dev's brief and
+the first recipe step read that record, so a change to the settings meanwhile counts from the next Delivery. A
+Delivery started before the record (or whose Start couldn't tell whether there's a recipe) has none, and reads the
+project's settings as they are now.
 
 ## Turning it on: the Lead's PRs
 
-Nobody writes the first recipe by hand. The user asks the project's Lead for Loft CI (in chat, or with **Ask <Lead> for
-a recipe** where the project shows Loft CI is off: `ask_lead` in `GET /api/loft-ci/recipe`), and the Lead, following
+Nobody writes the first recipe by hand. The user asks the project's Lead for Loft CI (in chat, or with **Ask <Lead> now**
+where the project shows Loft CI waits for its recipe: `ask_lead` in `GET /api/loft-ci/recipe`), and the Lead, following
 the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
 
 1. Reads the repo's workflows and the scripts their jobs call, and writes `loft-ci.toml` from the commands that check
@@ -32,11 +55,11 @@ once the user approves the recipe its Lead proposed as it started (below).
 
 ## Turning it on: the first step of a Delivery
 
-Nobody needs to remember to ask, either. When a Delivery starts in a project on GitHub whose repo has workflows in
-`.github/workflows` on its base branch and no `loft-ci.toml` there, Loft wakes the Lead with the step of proposing the
-recipe first, ahead of handing out the tickets: once a Delivery (`recipe_step`), and only for a team with a Lead, even
-when every ticket waits for the design as it starts. A project with a recipe on its base branch, without workflows, or
-kept in Loft gets nothing, and so does a Delivery that starts while another in work of the same repo is on its own
+Nobody needs to remember to ask, either. When a Delivery starts in a project on GitHub that turned Loft CI on (a saved
+`loft_ci` `on`) and has no `loft-ci.toml` on its base branch, Loft wakes the Lead with the step of proposing the recipe
+first, ahead of handing out the tickets: once a Delivery (`recipe_step`), and only for a team with a Lead, even when
+every ticket waits for the design as it starts. A project with a recipe on its base branch, with Loft CI off, or kept in
+Loft gets nothing, and so does a Delivery that starts while another in work of the same repo is on its own
 first recipe (asked or proposed, not refused): two would add two `loft-ci.toml` that conflict. Its tickets get Loft CI
 once the other's recipe merges.
 
@@ -63,11 +86,12 @@ once the other's recipe merges.
 With Loft CI on, a Delivery's draft spends no Actions minutes: Loft marks its commits so GitHub runs no workflow on
 them (see [No Actions minutes before the PR is ready](#no-actions-minutes-before-the-pr-is-ready)), without editing any
 workflow. The workflow check's warning on the end-of-planning card and the Delivery card says so then (`workflows.marks`,
-and `text` with the minutes of the one run on the ready PR). Only a project that turned on **GitHub CI with Loft CI**,
-whose commits aren't marked, still gets the warning about heavy jobs on the draft with **Ask <Lead> for the PR**
-(`workflows.ask_lead`: the Lead and the message to send it): the Lead's PR changes only when those jobs run (they skip
-a draft PR, and a `push` trigger is limited to the base branch), never what they check, and the user merges it. Loft
-never edits the workflows itself.
+and `text` with the minutes of the one run on the ready PR). Where each ticket waits for GitHub's CI (the CI mode
+**GitHub per ticket**, with or without a recipe, or **Loft CI and GitHub**), the commits aren't marked, and the warning
+about heavy jobs on the draft offers **Ask <Lead> for the PR** (`workflows.ask_lead`: the Lead and the message to send
+it): the Lead's PR changes only when those jobs run (they skip a draft PR and run once, on the ready PR, and a `push`
+trigger is limited to the base branch), never what they check, and the user merges it. Loft never edits the workflows
+itself.
 
 ## The CI recipe
 
@@ -231,8 +255,9 @@ when it is on GitHub.
   (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
 - `POST /api/loft-ci/runs/<id>/cancel` cancels a run that is queued or running (a 409 for one that isn't). A ticket's
   run is asked for again when its Delivery follows it.
-- `GET /api/loft-ci/recipe?project=<project>` says whether the project has Loft CI (`on`), with the base branch and
-  the recipe's commands, or `why` not.
+- `GET /api/loft-ci/recipe?project=<project>` says whether the base branch has a recipe (`has_recipe`), with the base
+  branch and the recipe's commands, or `why` not; whether Loft CI is on (`loft_ci`) and the CI mode (`mode`), for the
+  Project page's Loft CI panel; and, on without a recipe, the Lead to ask for one (`ask_lead`).
 
 ## In a Delivery
 
@@ -247,12 +272,16 @@ repo's CI on GitHub, ticket by ticket:
 - A red CI run is Loft CI's part of the ticket's Change round, in the one list the Dev gets with the reviewers' notes:
   each command that failed, its script and the last 100 lines of its log. Loft also posts it on the spec PR.
 - The repo's CI on GitHub is followed once, on the ready PR, as with the CI mode `at the end`, whatever the project's
-  CI mode. A project that turns on **GitHub CI with Loft CI** (`github_ci_with_loft_ci`, Project settings › Delivery)
-  has each ticket wait for its CI on GitHub too.
+  CI mode. A project whose CI mode is **Loft CI and GitHub** (`github_ci_with_loft_ci` on, Project settings › Delivery ›
+  CI mode) has each ticket wait for its CI on GitHub too.
 - So a grill on a private repo with a recipe on its base branch (told as the Delivery tells it) doesn't ask the CI
-  mode: when it matters, it says in a line that the tickets close on Loft CI and GitHub's CI runs on the ready spec PR,
-  and still suggests having the heavy jobs skip the draft. Without a recipe, or when Loft can't tell, it asks the CI
-  mode, and says that once the user approves the first recipe the Delivery's Lead proposes, the CI mode stops counting.
+  mode: when it matters, it says in a line how the tickets close in its CI mode, and only with **Loft CI and GitHub**
+  suggests having the heavy jobs skip the draft (with **Loft CI** the draft spends no minutes). With Loft CI turned on
+  and no recipe yet, it doesn't ask either: it says Loft CI waits for its recipe, that the next Delivery's Lead proposes
+  it first, and that until it applies the tickets wait for GitHub's CI. With Loft CI off (turned off, or never turned on
+  and no recipe, or when Loft can't tell), it asks GitHub per ticket or At the end, and says the user can choose a Loft
+  CI mode in Project settings, whose first recipe the next Delivery's Lead proposes. Each time it describes the four CI
+  modes, as the planning guide does.
 - A CI run Loft CI can't run (a recipe that isn't valid, a commit it can't fetch, a run that ended in an error) or
   that failed for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't the code's
   failure: no Change round opens and the Dev isn't woken. The Delivery stalls for the user, with **Loft CI can't run**
@@ -275,9 +304,11 @@ as a CI run Loft can't run, rather than let the ticket close without one, and Re
 
 ## No Actions minutes before the PR is ready
 
-The tickets of a Delivery with Loft CI close on their CI runs, yet every push to the branch of its draft PR would
-still run the repo's workflows on GitHub (`push`, and `pull_request` on the draft). So, in a project with Loft CI whose
-**GitHub CI with Loft CI** is off, from its start until its PR is ready (`backend/src/skip_checks.rs`):
+The tickets of a Delivery with Loft CI close on their CI runs, and at the end on their reviewers, yet every push to
+the branch of its draft PR would still run the repo's workflows on GitHub (`push`, and `pull_request` on the draft),
+for no one to read. So, in a Delivery whose tickets wait for no CI on GitHub, the CI mode it started with being
+**Loft CI** or **At the end** (not Loft CI and GitHub, nor GitHub per ticket), from its start until its PR is ready
+(`backend/src/skip_checks.rs`):
 
 - **Every commit the Delivery pushes ends with GitHub's trailer `skip-checks: true`**, for which GitHub starts no
   `push` or `pull_request` workflow. It's written as [GitHub's docs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/skip-workflow-runs)
@@ -323,8 +354,8 @@ still run the repo's workflows on GitHub (`push`, and `pull_request` on the draf
   commit's, then puts it at the end of the base's push, so GitHub skips the base's CI for that merge. Merge such a PR
   with a merge commit, or take `skip-checks: true` out of the squash message, or run the base's CI by hand after.
 
-Without Loft CI nothing is marked or cancelled, and neither is it with **GitHub CI with Loft CI** on: that project asked
-for GitHub's runs on every ticket. Once the PR is ready (and while the Dev fixes a red CI on it), commits aren't marked
+In **GitHub per ticket** nothing is marked or cancelled, and neither is it in **Loft CI and GitHub**: those wait for
+GitHub's runs on every ticket. Loft CI turned on but still waiting for its recipe marks them once the recipe applies. Once the PR is ready (and while the Dev fixes a red CI on it), commits aren't marked
 either: GitHub's CI is the one Loft follows then.
 
 ## The agents read the CI run

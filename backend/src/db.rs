@@ -199,6 +199,11 @@ pub struct Delivery {
     pub recipe_step: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub recipe_step_why: String,
+    /// How its tickets are checked, recorded as it starts (#801): changing the project's CI mode or `loft_ci` meanwhile
+    /// changes the next Delivery, never this one. None for one started before Loft recorded it, or whose Start couldn't
+    /// tell whether the project has a CI recipe: it reads its project's settings as they are now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_mode: Option<CiMode>,
     /// The CI run Loft CI runs on the spec PR's last commit for the final Code Review (its id), the latest round's:
     /// pause and end cancel it with the tickets' runs, and a newer round's run cancels the one before. Empty until then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -231,7 +236,8 @@ pub struct Delivery {
     pub local: bool,
     #[serde(default)]
     pub spec_id: String,
-    /// For a plan kept in Loft: the branch the spec branch started from and merges into.
+    /// For a plan kept in Loft: the branch the spec branch started from and merges into. On GitHub: the base Loft
+    /// opened the PR to, whose CI recipe the Delivery keeps (#1241).
     #[serde(default)]
     pub base: String,
     /// For a plan kept in Loft whose tickets name repos inside the project folder: each repo's base, by the
@@ -410,6 +416,18 @@ pub struct Flaky {
     pub url: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tickets: Vec<i64>,
+}
+
+/// See [`Delivery::ci_mode`]: its project's CI settings as the Delivery started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiMode {
+    /// Loft CI turned on: its project's `loft_ci` as saved, else whether its base branch had a CI recipe. On without a
+    /// recipe, its tickets wait as without Loft CI until its first recipe applies.
+    pub loft_ci: bool,
+    /// `github_ci_with_loft_ci` on: with Loft CI, each ticket waits for its CI on GitHub too.
+    pub github_too: bool,
+    /// `ci_mode` `at_the_end`: without Loft CI, its tickets close on their reviewers.
+    pub at_the_end: bool,
 }
 
 /// See [`Delivery::recipe_changes`]: the CI recipe a commit of the Delivery's branch has, when it differs from the base
@@ -2869,6 +2887,7 @@ impl Db {
                 recipe_changes: vec![],
                 recipe_step: String::new(),
                 recipe_step_why: String::new(),
+                ci_mode: None,
                 final_loft_ci: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),

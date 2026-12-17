@@ -2211,7 +2211,9 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(st.db.get_task(&plain.id).unwrap().unwrap().github.is_none());
         assert!(st.db.get_task(&off.id).unwrap().unwrap().github.is_none());
-        assert_eq!(fake.seen("/repos/").len(), 1, "only the one auto-published issue");
+        // The settings page also reads whether pub-auto has a CI recipe (#800).
+        let asked: Vec<String> = fake.seen("/repos/").into_iter().map(|s| s.path).filter(|p| !p.ends_with("/contents/loft-ci.toml")).collect();
+        assert_eq!(asked.len(), 1, "only the one auto-published issue: {asked:?}");
     }
 
 

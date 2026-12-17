@@ -1097,7 +1097,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let refused = d.recipe_changes.iter().rev().find(|c| c.base.is_empty() && c.state == "refused" && c.why != crate::delivery::MOOT);
         let why = match (d.recipe_step.as_str(), refused) {
             ("none", _) => format!("The Lead couldn't make a CI recipe that passes: {}.", d.recipe_step_why.trim_end_matches('.')),
-            (_, Some(c)) if c.why.is_empty() => "You refused the CI recipe the Lead proposed.".to_string(),
+            ("proposed", Some(c)) if c.why.is_empty() => "You refused the CI recipe the Lead proposed.".to_string(),
+            (_, Some(c)) if c.why.is_empty() => "You refused the CI recipe the branch adds.".to_string(),
             (_, Some(c)) => format!("Loft couldn't ask you about the CI recipe the branch adds, since {}.", c.why),
             _ => continue,
         };

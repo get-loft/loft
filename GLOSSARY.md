@@ -33,7 +33,7 @@ One project's own page in Loft, opened from the Projects list or the Home: an Ov
 _Avoid_: Repo drawer, repo panel
 
 **Project settings**:
-The settings one project keeps in Loft, in the Settings tab of the project's page: CI mode, GitHub CI with Loft CI, per-ticket reviewers, rounds of changes, base branch, the team's default model and effort, GitHub publishing, merge method, CI grace, sccache and DESIGN.md. Each starts at Loft's default; the user changes it by hand, or the project's Lead does after the user says yes, and the page shows who changed it and when. The project's Designer changes only DESIGN.md, and only to off, when the user says no to the file. Some settings only the user widens (GitHub publishing, sccache, DESIGN.md back on).
+The settings one project keeps in Loft, in the Settings tab of the project's page: CI mode, per-ticket reviewers, rounds of changes, base branch, the team's default model and effort, GitHub publishing, merge method, CI grace, sccache and DESIGN.md. Each starts at Loft's default; the user changes it by hand, or the project's Lead does after the user says yes, and the page shows who changed it and when. The project's Designer changes only DESIGN.md, and only to off, when the user says no to the file. Some settings only the user widens (GitHub publishing, sccache, DESIGN.md back on).
 _Avoid_: Repo config, project preferences
 
 **Lead**:
@@ -49,7 +49,7 @@ The starting point for a new agent: a role with ready-made instructions, schedul
 _Avoid_: Preset, start from, blueprint
 
 **Delivery**:
-Loft running a spec's tickets, or one standalone ticket, from published to merged: it starts each unblocked ticket on the Dev, hands its commits to the reviewers while it follows their CI on GitHub and the Dev starts the next unblocked ticket (with at most one of its tickets in review; a fix waits for the ticket being built and comes before any new one), closes it when they pass and the CI is green (in a project with Loft CI, each submit starts a CI run on the commit delivered beside the reviews, and the ticket closes on its reviewers and a green CI run, without the CI on GitHub unless the project turned on GitHub CI with Loft CI; a red CI run joins the Change round's one list with the commands that failed and the end of their logs, and one Loft CI can't run stalls the Delivery for the user), and tells the user when a ticket needs them or the spec PR is ready and its CI green: Loft keeps following the CI after it marks the PR ready, and a red one sends the Dev a final round, like the final Code Review's. When the spec PR merges, into any base branch, Loft closes the spec and any ticket still open in its repo (one in another repo keeps its Owner) and ends the Delivery, even one never started. No agent coordinates it.
+Loft running a spec's tickets, or one standalone ticket, from published to merged: it starts each unblocked ticket on the Dev, hands its commits to the reviewers while it follows their CI on GitHub and the Dev starts the next unblocked ticket (with at most one of its tickets in review; a fix waits for the ticket being built and comes before any new one), closes it when they pass and the CI is green (in a project with Loft CI, each submit starts a CI run on the commit delivered beside the reviews, and the ticket closes on its reviewers and a green CI run, without the CI on GitHub unless the Delivery's CI mode is Loft CI and GitHub; a red CI run joins the Change round's one list with the commands that failed and the end of their logs, and one Loft CI can't run stalls the Delivery for the user), and tells the user when a ticket needs them or the spec PR is ready and its CI green: Loft keeps following the CI after it marks the PR ready, and a red one sends the Dev a final round, like the final Code Review's. When the spec PR merges, into any base branch, Loft closes the spec and any ticket still open in its repo (one in another repo keeps its Owner) and ends the Delivery, even one never started. No agent coordinates it.
 _Avoid_: Build, run, pipeline
 
 **LoftFlow**:
@@ -93,11 +93,11 @@ A project setting: the branch the next spec branches and standalone ticket branc
 _Avoid_: Target branch, trunk
 
 **CI mode**:
-A project setting for when a Delivery waits for the CI on GitHub: `per ticket` (each ticket closes only with its CI green, the default) or `at the end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready). With Loft CI the CI mode doesn't count: each ticket closes on its CI run instead, and the CI on GitHub is checked once the spec PR is ready, as with `at the end`, unless the project turns on its own setting GitHub CI with Loft CI: then each ticket waits for both. It changes only what Loft waits for, never which workflows GitHub runs.
-_Avoid_: CI policy, CI level, light CI
+How a project's Delivery tickets are checked before they close, one choice on the project's settings with four values: `Loft CI` (the CI recipe runs on this machine for each ticket, and GitHub's CI runs once, on the ready spec PR), `Loft CI and GitHub` (each ticket waits for both), `GitHub per ticket` (each ticket waits for its CI on GitHub, the default without a recipe) and `At the end` (no CI per ticket: tickets close on their reviewers, and GitHub's CI runs once, on the ready spec PR). In `Loft CI` and `At the end`, the Delivery's commits skip GitHub's workflows until the PR is ready. A Delivery keeps the CI mode it started with.
+_Avoid_: CI policy, CI level, light CI, GitHub CI with Loft CI (that is only a setting's key)
 
 **Loft CI**:
-Loft running a project's checks itself, on the machine it runs on, for a Delivery's tickets, instead of waiting for the repo's CI on GitHub.
+Loft running a project's checks itself, on the machine it runs on, for a Delivery's tickets, instead of waiting for the repo's CI on GitHub. Turned on by the project's CI mode (`Loft CI` or `Loft CI and GitHub`): off by default without a CI recipe, on for a project that already has one.
 _Avoid_: Local CI, native CI, runner, checks (alone)
 
 **CI recipe**:

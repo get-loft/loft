@@ -1,6 +1,7 @@
-//! A Delivery with Loft CI spends no GitHub Actions minutes before its PR is ready (#782, ADR 0012). Its tickets close on
-//! their CI runs and GitHub's CI is checked once, on the ready PR, yet every push to the branch of a draft PR still ran
-//! the repo's workflows (`push`, and `pull_request` on the draft). Loft cuts those runs without editing any workflow:
+//! A Delivery whose tickets wait for no CI on GitHub spends no GitHub Actions minutes before its PR is ready (#782, #802,
+//! ADR 0012): with Loft CI its tickets close on their CI runs, at the end on their reviewers, and GitHub's CI is checked
+//! once, on the ready PR. Yet every push to the branch of a draft PR still ran the repo's workflows (`push`, and
+//! `pull_request` on the draft), for no one to read. Loft cuts those runs without editing any workflow:
 //! - **The mark.** Every commit a Delivery pushes to its branch ends with GitHub's trailer `skip-checks: true`, for which
 //!   GitHub starts no `push` or `pull_request` workflow, written as GitHub's docs ask: the last trailer, the trailers
 //!   after two empty lines ([`marked`]). It doesn't depend on the agent: every agent run gets two git hooks through its
@@ -11,9 +12,10 @@
 //!   it off on those branches, and the hook does that cleanup itself. Loft's own commits there through GitHub's API (a
 //!   "Start ticket" commit, a DESIGN.md) end so too ([`with_mark`]). `[skip ci]` isn't used: anywhere in a squash's
 //!   message, it would skip the base's CI after the merge.
-//! - **Which branches.** Those of the Deliveries in work, before their PR is ready, in a project with Loft CI that
-//!   didn't turn on GitHub CI with Loft CI (that project asked for GitHub's runs on every ticket): [`marks`]. Loft writes
-//!   them to a file beside the hooks, which they read ([`follow`], every minute, and as a Delivery starts).
+//! - **Which branches.** Those of the Deliveries in work, before their PR is ready, whose CI mode as they started waits
+//!   for no CI on GitHub per ticket: Loft CI (not Loft CI and GitHub, which asked for GitHub's runs on every ticket), or
+//!   At the end: [`marks`], [`skips_github`]. Loft writes them to a file beside the hooks, which they read ([`follow`],
+//!   every minute, and as a Delivery starts).
 //! - **The ready commit.** GitHub ran no CI on the branch's commits: as Loft marks the PR ready, it adds an empty commit
 //!   without the mark on top of them, through GitHub's API ([`ready_tree`], [`push_ready`]), and follows that commit's
 //!   CI. Pushed after the PR is marked ready, so the workflows that skip drafts run on it; pushed first, the PR still a
@@ -45,7 +47,7 @@ const SCRIPT_FILE: &str = "skip-checks.sh";
 const BRANCHES_FILE: &str = "branches";
 
 /// The message of the ready commit ([`push_ready`]).
-pub const READY_MESSAGE: &str = "Run the CI on the ready PR\n\nLoft CI checked each commit of this Delivery, whose commits skipped GitHub's workflows (`skip-checks: true`): this empty commit runs them once, on the ready PR.";
+pub const READY_MESSAGE: &str = "Run the CI on the ready PR\n\nThis Delivery's commits skipped GitHub's workflows until its PR was ready (`skip-checks: true`): this empty commit runs them once, on the ready PR.";
 
 /// Loft's `include.path` for an agent's git, in [`FOLDER`]: an `includeIf "onbranch:<branch>"` of [`VERBATIM_FILE`] for
 /// each branch listed in [`BRANCHES_FILE`].
@@ -58,7 +60,7 @@ const VERBATIM: &str = "# Loft's (backend/src/skip_checks.rs): git keeps the two
 /// The hooks, run by `sh` as `skip-checks.sh commit-msg <file>` and `skip-checks.sh pre-push <remote> <url>`, with git's
 /// own commands and `sed`, `grep`, `tr` and `awk` (Git Bash has them on Windows).
 const SCRIPT: &str = r#"#!/bin/sh
-# Loft's git hooks for the branches of Deliveries with Loft CI (backend/src/skip_checks.rs). `commit-msg <file>` ends
+# Loft's git hooks for the branches of Deliveries that skip GitHub's CI on the draft (backend/src/skip_checks.rs). `commit-msg <file>` ends
 # the message with the trailer `skip-checks: true` as GitHub asks for it (the last trailer, after two empty lines), so
 # GitHub runs no workflow on the commit; `pre-push <remote> <url>` refuses a push whose last commit doesn't end so. Only
 # on the branches listed in `branches`, beside this file. Loft writes the files of this folder: a change to them is lost.
@@ -123,7 +125,7 @@ pre-push)
 		branch=${rref#refs/heads/}
 		listed "$repo" "$branch" || continue
 		git log -1 --format=%B "$lsha" | ends_marked && continue
-		echo "Loft refused this push: $branch is the branch of a Delivery with Loft CI, where every commit ends with the trailer \`skip-checks: true\` so GitHub runs no workflow on it (Loft CI checks it instead), and $(git rev-parse --short "$lsha"), the last commit pushed, doesn't (GitHub wants it last, after two empty lines). On $branch, Loft's commit hook adds it: amend that commit if it's your own and not pushed yet (\`git commit --amend --no-edit\`), or add one on top (\`git commit --allow-empty -m 'Skip GitHub CI: Loft CI checks this Delivery'\`), then push again." >&2
+		echo "Loft refused this push: $branch is the branch of a Delivery whose commits skip GitHub's workflows until its PR is ready, where every commit ends with the trailer \`skip-checks: true\` so GitHub runs no workflow on it (it runs them once, on the ready PR), and $(git rev-parse --short "$lsha"), the last commit pushed, doesn't (GitHub wants it last, after two empty lines). On $branch, Loft's commit hook adds it: amend that commit if it's your own and not pushed yet (\`git commit --amend --no-edit\`), or add one on top (\`git commit --allow-empty -m 'Skip GitHub CI until the PR is ready'\`), then push again." >&2
 		refused=1
 	done
 	exit $refused
@@ -225,8 +227,7 @@ pub fn agent_env(state: &AppState) -> Vec<(String, String)> {
 const ASK_EVERY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Whether the commits of `d` carry the mark now: a Delivery on GitHub in work whose PR isn't ready yet (the ready PR's
-/// CI is GitHub's to run), in a project with Loft CI that didn't turn on `github_ci_with_loft_ci`. Loft CI is what a
-/// ticket's CI run says, else what Loft read of the project in the last [`ASK_EVERY`], else asked now.
+/// CI is GitHub's to run), whose tickets wait for no CI on GitHub ([`starts_marked`]).
 pub(crate) async fn marks(state: &AppState, d: &Delivery) -> bool {
     !d.branch.is_empty() && in_work(d) && starts_marked(state, d).await
 }
@@ -237,22 +238,42 @@ fn in_work(d: &Delivery) -> bool {
 }
 
 /// Whether `d`'s commits carry the mark once it's in work, as [`marks`] says: for what Loft commits itself as it starts.
+/// By its CI mode as it started (#801), [`skips_github`]: at the end, whatever its recipe (#802); with Loft CI turned
+/// on, once it has one, which is what a ticket's CI run says, else what Loft read of the project in the last
+/// [`ASK_EVERY`], else asked now. Never with Loft CI turned off (#800) and its tickets waiting for GitHub's CI.
 pub(crate) async fn starts_marked(state: &AppState, d: &Delivery) -> bool {
-    if d.local || crate::project_settings::github_ci_with_loft_ci(state, &d.project) {
+    // Whether a recipe applies changes nothing here: at the end alone is marked, Loft CI and GitHub never is.
+    let (at_end, github_too) = (crate::delivery::at_the_end(state, d), crate::delivery::github_too(state, d));
+    if d.local || crate::delivery::loft_ci_chosen(state, d) == Some(false) || at_end != github_too {
+        return skips_github(state, d, false);
+    }
+    let loft = crate::delivery::used_loft_ci(d) || {
+        let key = d.project.trim().to_string();
+        let recent = state.rt.lock().unwrap().loft_ci_asked.get(&key).is_some_and(|at| at.elapsed() < ASK_EVERY);
+        match state.ci.known_recipe(&d.project).filter(|_| recent) {
+            Some(on) => on,
+            None => {
+                state.rt.lock().unwrap().loft_ci_asked.insert(key, std::time::Instant::now());
+                crate::loft_ci::has_recipe(state, &d.project).await.unwrap_or(false)
+            }
+        }
+    };
+    skips_github(state, d, loft)
+}
+
+/// Whether `d`'s tickets wait for no CI on GitHub when `loft`, Loft CI checks them (its recipe applies), so its commits
+/// carry the mark: by its CI mode as it started (#801). With Loft CI, unless GitHub CI with Loft CI asked for GitHub's
+/// runs on every ticket too; without, at the end (#802), unless Loft CI and GitHub is turned on and only waits for its
+/// recipe, whose tickets wait for GitHub's CI once it applies. What the workflows card goes by too.
+pub(crate) fn skips_github(state: &AppState, d: &Delivery, loft: bool) -> bool {
+    if d.local {
         return false;
     }
-    if crate::delivery::used_loft_ci(d) {
-        return true;
+    let chosen = crate::delivery::loft_ci_chosen(state, d);
+    if (loft || chosen == Some(true)) && crate::delivery::github_too(state, d) {
+        return false;
     }
-    let key = d.project.trim().to_string();
-    let recent = state.rt.lock().unwrap().loft_ci_asked.get(&key).is_some_and(|at| at.elapsed() < ASK_EVERY);
-    match state.ci.known_on(&d.project).filter(|_| recent) {
-        Some(on) => on,
-        None => {
-            state.rt.lock().unwrap().loft_ci_asked.insert(key, std::time::Instant::now());
-            crate::loft_ci::is_on(state, &d.project).await.unwrap_or(false)
-        }
-    }
+    loft || crate::delivery::at_the_end(state, d)
 }
 
 /// Writes the branches to mark, those of the Deliveries [`marks`] says, and cancels the workflow runs GitHub started
@@ -271,7 +292,7 @@ pub(crate) async fn follow(state: &AppState) {
     }
     let lines: BTreeSet<String> = marking.iter().map(|d| format!("{}\t{}\n", d.repo.to_lowercase(), d.branch)).collect();
     if let Err(e) = write_branches(state, &lines.into_iter().collect::<String>()) {
-        tracing::warn!("couldn't write the branches whose commits Loft marks for Loft CI: {e}");
+        tracing::warn!("couldn't write the branches whose commits Loft marks: {e}");
     }
     for d in marking {
         if let Err(e) = cancel_runs(state, &d).await {
@@ -334,7 +355,7 @@ pub(crate) async fn cancel_runs(state: &AppState, d: &Delivery) -> Result<(), St
         let sha = r["head_sha"].as_str().unwrap_or_default();
         match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/actions/runs/{id}/cancel", d.repo), None).await {
             Ok(_) => tracing::info!(
-                "delivery {}#{}: cancelled workflow run {id} ({}) of `{}`: with Loft CI its commits skip GitHub's workflows until the PR is ready",
+                "delivery {}#{}: cancelled workflow run {id} ({}) of `{}`: its commits skip GitHub's workflows until the PR is ready",
                 d.repo,
                 d.spec,
                 r["name"].as_str().unwrap_or("?"),
@@ -499,7 +520,7 @@ pub(crate) mod tests {
         // for a mark not as GitHub asks for it.
         git(&work, &env, &["commit", "-q", "--no-verify", "--allow-empty", "-m", "Unmarked"]).unwrap();
         let refused = git(&work, &env, &["push", "-q", "origin", "spec/7-x"]).unwrap_err();
-        assert!(refused.contains("Loft refused this push: spec/7-x is the branch of a Delivery with Loft CI") && refused.contains("(`git commit --amend --no-edit`)"), "{refused}");
+        assert!(refused.contains("Loft refused this push: spec/7-x is the branch of a Delivery whose commits skip GitHub's workflows until its PR is ready") && !refused.contains("Loft CI") && refused.contains("(`git commit --amend --no-edit`)"), "{refused}");
         git(&work, &env, &["commit", "-q", "--amend", "--no-edit", "--allow-empty", "--no-verify", "--trailer", MARK]).unwrap();
         assert_eq!(message(&work, "HEAD"), "Unmarked\n\nskip-checks: true");
         assert!(git(&work, &env, &["push", "-q", "origin", "spec/7-x"]).unwrap_err().contains("Loft refused this push"));
