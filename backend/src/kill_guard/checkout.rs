@@ -66,6 +66,11 @@ pub(super) struct Dirs {
     pub(super) named: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
     /// A command may have set a variable the guard can't name (`read $N`, `source x`): no variable is known after it.
     pub(super) blurred: std::rc::Rc<std::cell::Cell<bool>>,
+    /// A function took the name of a builtin the guard follows (`cd() { builtin cd x; }`): from where, and that command.
+    /// Like `blind`, a change after it asks, but no `cd` clears it.
+    pub(super) redefined: Option<Blind>,
+    /// The text of each `trap` set so far: it may run at any later point (`DEBUG`, `ERR`, a signal, `EXIT`).
+    pub(super) traps: Vec<String>,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -344,17 +349,27 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             out.push(Change { folder: outermost_checkout(&from), command: format!("{TOO_COMPLEX}: {cd}") });
         }
     };
+    // A trap's text may run wherever the shell is by then: before each command, and at the end
+    // (`trap 'git reset --hard' EXIT; cd x`). It runs later, so it follows no variable, and its moves stay in it.
+    let traps = |dirs: &Dirs, out: &mut Vec<Change>| {
+        for t in &dirs.traps {
+            changes(t, &mut Dirs { later: true, traps: vec![], ..dirs.clone() }, depth + 1, out);
+        }
+    };
     let mut since = (out.len(), None);
     for (i, cmd) in cmds.iter().enumerate() {
         let scope = &cmd.scope;
         while saved.last().is_some_and(|(s, _)| !scope.contains(s)) {
+            // A subshell's own traps run as it ends (`(trap '…' EXIT; cd x)`), and end with it.
+            traps(dirs, out);
             *dirs = saved.pop().unwrap().1;
         }
         for &s in &scope[saved.len()..] {
             saved.push((s, dirs.clone()));
         }
+        traps(dirs, out);
         blind(since, out);
-        since = (out.len(), dirs.blind.clone());
+        since = (out.len(), dirs.blind.clone().or(dirs.redefined.clone()));
         let sure = !cmd.maybe && !dirs.unsure && !piped(cmds, cmd);
         dirs.note(cmd, sure);
         // A variable `note` knows is followed where the command runs in the text's order, even if it may not run
@@ -371,6 +386,12 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             for v in all.iter().filter_map(|w| git_env_value(w)) {
                 dirs.set_git_env(v, follow);
             }
+        }
+        // A function named like a builtin the guard follows (`cd() { … }`, `function cd { … }`): it may go anywhere.
+        if redefines(cmd) {
+            let from = dirs.cwd.clone().or(dirs.start.clone()).unwrap_or_default();
+            let named = if cmd.defines { format!("{}()", shown(all)) } else { shown(all) };
+            dirs.redefined = dirs.redefined.take().or(Some((from, named)));
         }
         // A function's name (`cd() { … }`) isn't a command.
         if cmd.defines {
@@ -542,6 +563,11 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 }
                 continue;
             }
+            // The trap's text, past `--`, `-p` and `-l`: read before each later command (`traps`).
+            "trap" => {
+                dirs.traps.extend(args.iter().find(|a| !matches!(a.as_str(), "--" | "-p" | "-l")).cloned());
+                continue;
+            }
             "eval" => {
                 if builtin {
                     let was = (std::mem::replace(&mut dirs.unsure, unsure), std::mem::replace(&mut dirs.later, !follow));
@@ -586,7 +612,22 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         }
         out.extend(folders.into_iter().map(|folder| Change { folder, command: words.join(" ") }));
     }
+    traps(dirs, out);
     blind(since, out);
+}
+
+/// Builtins the guard follows, which a function may take the name of.
+pub(super) const FOLLOWED: &[&str] = &["cd", "chdir", "pushd", "popd", "builtin", "eval"];
+
+/// Whether `cmd` defines a function named like one of `FOLLOWED`: `cd() …`, `cd pushd () …`, `function cd { … }`.
+pub(super) fn redefines(cmd: &Cmd) -> bool {
+    let w = &cmd.words;
+    let named = |n: &String| FOLLOWED.contains(&n.as_str());
+    if cmd.defines {
+        return w.iter().any(named);
+    }
+    // Each `function`'s names, up to a keyword (`{`).
+    (0..w.len()).filter(|&i| w[i] == "function" && !cmd.quoted[i]).any(|i| w[i + 1..].iter().take_while(|n| !KEYWORDS.contains(&n.as_str())).any(named))
 }
 
 /// Whether `cmd` is in a pipeline of more than one command, at any level (`{ cd x; } | cat`): bash runs each in a

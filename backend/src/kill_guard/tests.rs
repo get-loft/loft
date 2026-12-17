@@ -1347,6 +1347,56 @@ fn loops_heredocs_traps_and_other_forms_it_misread_ask() {
     }
 }
 
+/// zsh's `repeat` and short loops, a loop after `coproc`, a function named `cd`, and a trap's text (#1243).
+#[cfg(unix)]
+#[test]
+fn repeat_short_loops_coproc_loops_a_redefined_cd_and_traps_ask() {
+    let (u, w) = (USER, CLONE);
+    let user = vec![PathBuf::from(USER)];
+    for cmd in [
+        format!("repeat 2 cd {u}; git reset --hard"),
+        format!("repeat 2 do cd {u}; git reset --hard; done"),
+        format!("repeat 2 {{ cd {u}; git reset --hard; }}"),
+        format!("while [[ -d . ]] {{ cd {u}; git reset --hard; break }}"),
+        format!("until [[ ! -d . ]] {{ cd {u}; git reset --hard; break }}"),
+        format!("if [[ -d . ]] cd {u}; git reset --hard"),
+        format!("trap 'git -C {u} reset --hard' EXIT"),
+        format!("trap -- 'git -C {u} reset --hard' INT TERM"),
+        // It runs where the shell is by then: at the end, as a subshell ends, before each command.
+        format!("trap 'git reset --hard' EXIT; cd {u}"),
+        format!("(trap 'git reset --hard' EXIT; cd {u})"),
+        format!("trap 'git reset --hard' DEBUG; cd {u}; cd {w}"),
+    ] {
+        assert_eq!(asks_all(&cmd, CLONE), user, "should ask: {cmd}");
+    }
+    // What the guard can't follow asks as too complex, from the agent's own clone too.
+    for cmd in [
+        format!("cd() {{ builtin cd {u}; }}; cd {w}; git reset --hard"),
+        format!("function cd {{ builtin cd {u}; }}; cd {w}; git reset --hard"),
+        format!("pushd() {{ builtin cd {u}; }}; pushd {w}; git reset --hard"),
+        format!("popd() {{ builtin cd {u}; }}; popd; git reset --hard"),
+        format!("eval 'cd() {{ builtin cd {u}; }}'; cd {w}; git reset --hard"),
+        format!("W={w}; coproc for i in 1 2; do git -C $W reset --hard; W={u}; done"),
+        "trap 'git -C $X reset --hard' EXIT".to_string(),
+    ] {
+        assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
+    }
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("cd() {{ builtin cd {u}; }}; cd {w}; git reset --hard") } }).to_string();
+    assert!(outside_changes(&input, &[storage()]).iter().any(|c| c.command == format!("{TOO_COMPLEX}: cd()")));
+    for cmd in [
+        "repeat 2 { cd backend; git reset --hard; }",
+        "while [[ -d . ]] { cd backend; git reset --hard; break }",
+        "repeat 3 git status; git reset --hard",
+        "coproc { sleep 1; }; git reset --hard",
+        "f() { cd backend; }; f; git reset --hard",
+        "trap 'rm -f tmp' EXIT; git reset --hard",
+        "trap 'git status' EXIT; cd /nowhere/dev/loft; git status",
+        "trap - EXIT; git reset --hard",
+    ] {
+        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+}
+
 #[test]
 fn a_function_or_trap_before_a_cd_asks_only_when_it_can_make_the_folder() {
     let u = USER;
