@@ -836,6 +836,16 @@ fn a_git_folder_named_by_a_variable_asks_or_follows_it() {
         ("GIT_DIR=${X}/.git; git reset --hard", "git reset --hard"),
         ("GIT_DIR=`pwd`/.git\ngit reset --hard", "git reset --hard"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; true && export GIT_DIR=$W/.git; git reset --hard", "git reset --hard"),
+        // A word after it the guard can't read past, or another hidden folder option (Reviewer's round 2).
+        ("git -C $X $K reset --hard", "git -C $X $K reset --hard"),
+        ("git -C $X $K", "git -C $X $K"),
+        ("git -C $X -c $K=v reset --hard", "git -C $X -c $K=v reset --hard"),
+        ("git -C $X --config-env=core.worktree=V reset --hard", "git -C $X --config-env=core.worktree=V reset --hard"),
+        ("git -C /nowhere/dev/loft/agent-local-storage/abc/lo* -C $X reset --hard", "git -C /nowhere/dev/loft/agent-local-storage/abc/lo* -C $X reset --hard"),
+        ("git --git-dir=/nowhere/dev/loft/agent-local-storage/abc/lo*/.git -C $X reset --hard", "git --git-dir=/nowhere/dev/loft/agent-local-storage/abc/lo*/.git -C $X reset --hard"),
+        ("git -C $X -C /nowhere/dev/loft/agent-local-storage/abc/lo* reset --hard", "git -C $X -C /nowhere/dev/loft/agent-local-storage/abc/lo* reset --hard"),
+        // A prefix assignment isn't followed, even of a known variable.
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; GIT_DIR=$W/.git git reset --hard", "GIT_DIR=$W/.git git reset --hard"),
     ] {
         assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {shown}") }], "should ask: {cmd}");
     }

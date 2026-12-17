@@ -864,12 +864,26 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
     let mut dirs = outer.clone();
     let literal = named_folders(&dirs, vars, args);
     let (mut tree, mut git_dir) = (None, None);
-    // The first folder option from a variable, a substitution, a glob or braces, and what it may change. Known only to
-    // the shell, so it's asked about once the subcommand is known to change anything.
+    // The folder options from a variable, a substitution, a glob or braces: whether any has no literal start, and what
+    // they may change. Known only to the shell, so they're asked about once the subcommand is known to change anything.
     let mut hidden: Option<(bool, Vec<PathBuf>)> = outer.git_env_unknown.then(|| (true, unknown_in(&dirs, None)));
+    fn hide(hidden: &mut Option<(bool, Vec<PathBuf>)>, dirs: &Dirs, d: &str) {
+        let (lost, found) = hidden.get_or_insert_with(Default::default);
+        *lost |= placeless(d);
+        found.extend(unknown_in(dirs, Some(d)));
+    }
+    // A word the guard can't read past: what git may change is unknown, and the folder options hidden so far still ask.
+    let give_up = |dirs: &Dirs, hidden: &Option<(bool, Vec<PathBuf>)>, path: Option<&str>, lost: &mut bool| {
+        let mut found = unknown_in(dirs, path);
+        if let Some((placeless, h)) = hidden {
+            *lost |= placeless;
+            found.extend(h.iter().cloned());
+        }
+        with_named(found, &literal)
+    };
     for v in vars {
         if let Some(d) = git_env_value(v).filter(|d| folder_expands(d)) {
-            hidden.get_or_insert_with(|| (placeless(d), unknown_in(&dirs, Some(d))));
+            hide(&mut hidden, &dirs, d);
         } else if let Some(d) = v.strip_prefix("GIT_WORK_TREE=") {
             tree = Some(dirs.at(d));
         } else if let Some(d) = v.strip_prefix("GIT_DIR=") {
@@ -877,7 +891,7 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
         }
     }
     // Braces the shell expands before git sees them (`git -C {../..,reset} --hard`).
-    let Some(args) = expand_args(args, live) else { return with_named(unknown_in(&dirs, None), &literal) };
+    let Some(args) = expand_args(args, live) else { return give_up(&dirs, &hidden, None, lost) };
     let hid = |k: usize| args.get(k).is_some_and(|(w, live)| hides(w, *live));
     let mut i = 0;
     let sub = loop {
@@ -890,17 +904,17 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
         let dir_option = matches!(a, "-C" | "--work-tree" | "--git-dir");
         let dir_value = if dir_option { args.get(i).map(|(d, live)| (d.as_str(), *live)) } else { value("--work-tree").or(value("--git-dir")).map(|d| (d, args[i - 1].1)) };
         if let Some((d, _)) = dir_value.filter(|(d, live)| folder_expands(d) || hides(d, *live)) {
-            hidden.get_or_insert_with(|| (placeless(d), unknown_in(&dirs, Some(d))));
+            hide(&mut hidden, &dirs, d);
             i += dir_option as usize;
             continue;
         }
         // An option or subcommand from an expansion (`git $K checkout .`) may be any of them.
         if expands(a) {
-            return with_named(unknown_in(&dirs, None), &literal);
+            return give_up(&dirs, &hidden, None, lost);
         }
         if hid(i - 1) || (takes_value && hid(i)) {
             let path = if takes_value && hid(i) { args.get(i).map(|w| w.0.as_str()) } else { value("--git-dir").or(value("--work-tree")) };
-            return with_named(unknown_in(&dirs, path), &literal);
+            return give_up(&dirs, &hidden, path, lost);
         }
         let mut next = || {
             i += 1;
@@ -927,12 +941,12 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
             "-c" => {
                 // A key from an expansion (`-c $K=x`, `-c $E`) may be `core.worktree`.
                 if args.get(i).is_some_and(|(w, _)| expands(w.split_once('=').map_or(w.as_str(), |(k, _)| k))) {
-                    return with_named(unknown_in(&dirs, None), &literal);
+                    return give_up(&dirs, &hidden, None, lost);
                 }
                 if let Some((_, v)) = args.get(i).and_then(|(w, _)| w.split_once('=')).filter(|(k, _)| k.eq_ignore_ascii_case("core.worktree")) {
                     // A variable or a substitution, as in any folder option.
                     if folder_expands(v) {
-                        hidden.get_or_insert_with(|| (placeless(v), unknown_in(&dirs, Some(v))));
+                        hide(&mut hidden, &dirs, v);
                     } else {
                         tree = Some(dirs.at(v));
                     }
@@ -940,9 +954,9 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
                 i += 1;
             }
             "--config-env" if args.get(i).is_some_and(|(w, _)| w.to_ascii_lowercase().starts_with("core.worktree")) => {
-                return with_named(unknown_in(&dirs, None), &literal);
+                return give_up(&dirs, &hidden, None, lost);
             }
-            _ if a.to_ascii_lowercase().starts_with("--config-env=core.worktree") => return with_named(unknown_in(&dirs, None), &literal),
+            _ if a.to_ascii_lowercase().starts_with("--config-env=core.worktree") => return give_up(&dirs, &hidden, None, lost),
             "--namespace" | "--config-env" | "--super-prefix" => i += 1,
             o if o.starts_with('-') => {}
             sub => break sub,
