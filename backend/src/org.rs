@@ -245,15 +245,12 @@ impl Definition {
         if crate::harness::check(&harness, &model, &effort).is_err() {
             effort.clear();
         }
-        match crate::harness::check(&harness, &model, &effort) {
-            Ok(()) => {
-                if harness != a.harness() {
-                    // One harness can't resume the other's session.
-                    crate::agents::reset_session_fields(a);
-                }
-                (a.harness, a.model, a.effort) = (harness, model, effort);
+        if crate::harness::check(&harness, &model, &effort).is_ok() {
+            if harness != a.harness() {
+                // One harness can't resume the other's session.
+                crate::agents::reset_session_fields(a);
             }
-            Err(e) => tracing::warn!("shared agent {}: keeping its own harness and model: {e}", a.id),
+            (a.harness, a.model, a.effort) = (harness, model, effort);
         }
         a.role = self.role.clone();
         a.allowed_tools = self.allowed_tools.clone();
