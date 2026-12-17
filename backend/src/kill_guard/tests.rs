@@ -1377,6 +1377,7 @@ fn repeat_short_loops_coproc_loops_a_redefined_cd_and_traps_ask() {
         // It runs where the shell is by then: at the end, as a subshell ends, before each command.
         format!("trap 'git reset --hard' EXIT; cd {u}"),
         format!("(trap 'git reset --hard' EXIT; cd {u})"),
+        format!("(trap 'git reset --hard' EXIT; cd {u}); ls"),
         format!("trap 'git reset --hard' DEBUG; cd {u}; cd {w}"),
         // A `cd` the `}` of a short loop or `if` ends may not run (Security's F1), nor one in a short `else`.
         format!("cd {u}; while [[ -d /none ]] {{ cd {w} }}; git reset --hard"),
@@ -1400,6 +1401,10 @@ fn repeat_short_loops_coproc_loops_a_redefined_cd_and_traps_ask() {
         format!("pushd() {{ builtin cd {u}; }}; pushd {w}; git reset --hard"),
         format!("popd() {{ builtin cd {u}; }}; popd; git reset --hard"),
         format!("eval 'cd() {{ builtin cd {u}; }}'; cd {w}; git reset --hard"),
+        format!("eval() {{ builtin cd {u}; }}; eval x; git reset --hard"),
+        format!("builtin() {{ cd {u}; }}; builtin cd {w}; git reset --hard"),
+        format!("chdir() {{ builtin cd {u}; }}; chdir {w}; git reset --hard"),
+        format!("W={w}; trap 'git -C $W reset --hard' EXIT; ls"),
         format!("W={w}; coproc for i in 1 2; do git -C $W reset --hard; W={u}; done"),
         format!("W={w}; repeat 2 {{ git -C $W reset --hard }}; W={u}"),
         format!("if true; then function cd {{ builtin cd {u}; }}; fi; cd {w}; git reset --hard"),
