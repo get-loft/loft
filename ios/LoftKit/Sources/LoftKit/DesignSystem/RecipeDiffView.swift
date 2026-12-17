@@ -13,9 +13,9 @@ public struct RecipeDiffView: View {
         self.font = font
     }
 
-    /// DESIGN.md's `syntax-keyword` (#b99bff) and `syntax-string` (#5fd4b8).
-    static let removed = Color(red: 0xB9 / 255, green: 0x9B / 255, blue: 0xFF / 255)
-    static let added = Color(red: 0x5F / 255, green: 0xD4 / 255, blue: 0xB8 / 255)
+    /// DESIGN.md's `syntax-keyword` and `syntax-string`, deeper in light mode so they read on the grey block.
+    static let removed = Theme.syntaxKeywordInk
+    static let added = Theme.syntaxStringInk
 
     var shown: AttributedString {
         var out = AttributedString()
