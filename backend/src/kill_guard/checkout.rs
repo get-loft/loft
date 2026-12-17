@@ -39,6 +39,9 @@ pub(super) struct Dirs {
     pub(super) moved: bool,
     /// The folders an earlier command of the line set `GIT_DIR` or `GIT_WORK_TREE` to (`export GIT_DIR=x/.git`): git uses them.
     pub(super) git_env: Vec<PathBuf>,
+    /// An earlier command of the line set `GIT_DIR` or `GIT_WORK_TREE` to a folder the guard can't place
+    /// (`export GIT_DIR=$X`): git may use any repository.
+    pub(super) git_env_unknown: bool,
     /// The work the whole command has taken so far, shared by every copy: see `MAX_WORK`.
     pub(super) work: std::rc::Rc<std::cell::Cell<usize>>,
     /// Other folders the shell may be in: where it was before a `cd` that may not have run (`false && cd x`), and the
@@ -108,9 +111,14 @@ impl Dirs {
         }
     }
 
-    /// `GIT_DIR` or `GIT_WORK_TREE` is set to `value`: git uses that folder.
-    pub(super) fn set_git_env(&mut self, value: &str) {
-        if let Some(p) = self.at(value).filter(|_| !folder_expands(value)) {
+    /// `GIT_DIR` or `GIT_WORK_TREE` is set to `value`: git uses that folder. A variable is followed as for `cd $W`,
+    /// only where the command surely runs (`sure`); any other expansion leaves git's folder unknown.
+    pub(super) fn set_git_env(&mut self, value: &str, sure: bool) {
+        let known = self.known(value).filter(|_| sure);
+        let value = known.as_deref().unwrap_or(value);
+        if folder_expands(value) {
+            self.git_env_unknown = true;
+        } else if let Some(p) = self.at(value) {
             self.git_env.push(if p.ends_with(".git") { p.parent().map(Path::to_path_buf).unwrap_or(p) } else { p });
         }
     }
@@ -351,7 +359,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // `export GIT_DIR=x`, `declare -x GIT_DIR=x`, `GIT_DIR=x;`: later git commands use that folder.
         if all.first().is_some_and(|w| matches!(base(w), "export" | "declare" | "typeset" | "readonly" | "local")) || all.iter().all(|w| assignment(w).is_some()) {
             for v in all.iter().filter_map(|w| git_env_value(w)) {
-                dirs.set_git_env(v);
+                dirs.set_git_env(v, sure);
             }
         }
         // A function's name (`cd() { … }`) isn't a command.
@@ -517,7 +525,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 if let Some(t) = shell_script(cmds, i, args) {
                     let mut inner = Dirs { vars: vec![], ..dirs.clone() };
                     for v in vars.iter().filter_map(|v| git_env_value(v)) {
-                        inner.set_git_env(v);
+                        inner.set_git_env(v, false);
                     }
                     inner.enter(&chdir);
                     changes(&t, &mut inner, depth + 1, out);
@@ -858,7 +866,7 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
     let (mut tree, mut git_dir) = (None, None);
     // The first folder option from a variable, a substitution, a glob or braces, and what it may change. Known only to
     // the shell, so it's asked about once the subcommand is known to change anything.
-    let mut hidden: Option<(bool, Vec<PathBuf>)> = None;
+    let mut hidden: Option<(bool, Vec<PathBuf>)> = outer.git_env_unknown.then(|| (true, unknown_in(&dirs, None)));
     for v in vars {
         if let Some(d) = git_env_value(v).filter(|d| folder_expands(d)) {
             hidden.get_or_insert_with(|| (placeless(d), unknown_in(&dirs, Some(d))));

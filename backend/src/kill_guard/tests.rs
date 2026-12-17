@@ -828,11 +828,19 @@ fn a_git_folder_named_by_a_variable_asks_or_follows_it() {
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; true && git -C $W reset --hard", "git -C $W reset --hard"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do git -C $W reset --hard; W=/nowhere/dev/loft; done", "git -C $W reset --hard"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { git -C $W reset --hard; }; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+        // `GIT_DIR` or `GIT_WORK_TREE` set by an earlier command to a folder Loft can't place.
+        ("export GIT_DIR=$X; git reset --hard", "git reset --hard"),
+        ("export GIT_WORK_TREE=\"$X\"; git checkout .", "git checkout ."),
+        ("declare -x GIT_DIR=$X/.git; git reset --hard", "git reset --hard"),
+        ("typeset -x GIT_WORK_TREE=$(pwd); git add -A", "git add -A"),
+        ("GIT_DIR=${X}/.git; git reset --hard", "git reset --hard"),
+        ("GIT_DIR=`pwd`/.git\ngit reset --hard", "git reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; true && export GIT_DIR=$W/.git; git reset --hard", "git reset --hard"),
     ] {
         assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {shown}") }], "should ask: {cmd}");
     }
     // One that only reads runs, as `cd $X && git status` does.
-    for cmd in ["git -C $X status", "git -C \"$X\" log --oneline -3", "git --git-dir=$X/.git diff"] {
+    for cmd in ["git -C $X status", "git -C \"$X\" log --oneline -3", "git --git-dir=$X/.git diff", "export GIT_DIR=$X; git status"] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
     }
     // Followed to the folder it names: the usual checkout rules apply from there.
@@ -841,8 +849,11 @@ fn a_git_folder_named_by_a_variable_asks_or_follows_it() {
         "W=/nowhere/dev; git -C \"$W\"/loft reset --hard",
         "export W=/nowhere/dev; git -C ${W}/loft checkout .",
         "W=/nowhere/dev/loft; git --work-tree=$W reset --hard",
+        "W=/nowhere/dev/loft; export GIT_DIR=$W/.git; git reset --hard",
+        "W=/nowhere/dev/loft; declare -x GIT_WORK_TREE=$W; git checkout .",
         // A literal folder, as before.
         "git -C /nowhere/dev/loft reset --hard",
+        "export GIT_DIR=/nowhere/dev/loft/.git; git reset --hard",
     ] {
         assert_eq!(asks(cmd, CLONE), Some(PathBuf::from(USER)), "should ask about the checkout: {cmd}");
     }
@@ -853,6 +864,8 @@ fn a_git_folder_named_by_a_variable_asks_or_follows_it() {
     ] {
         assert_eq!(asks_all(cmd, USER), Vec::<PathBuf>::new(), "should run: {cmd}");
     }
+    let cmd = "W=/nowhere/dev/loft/agent-local-storage/abc/loft; export GIT_DIR=$W/.git GIT_WORK_TREE=$W; git reset --hard";
+    assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
     // A literal start is asked about, as for `cd /nowhere/dev/$X`.
     assert_eq!(asks("git -C /nowhere/dev/$X reset --hard", CLONE), Some(PathBuf::from("/nowhere/dev")));
 }
