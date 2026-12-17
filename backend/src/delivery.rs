@@ -5620,7 +5620,12 @@ async fn workflow_run_of(state: &AppState, repo: &str, c: &Value) -> Option<i64>
 
 /// The workflow run in check run `c`'s link, an Actions job's. None for any other check.
 fn linked_run(c: &Value) -> Option<i64> {
-    c["details_url"].as_str().and_then(|u| u.split("/actions/runs/").nth(1)).and_then(|r| r.split(['/', '?']).next()).and_then(|r| r.parse().ok())
+    c["details_url"].as_str().and_then(run_in_url)
+}
+
+/// The workflow run in an Actions job's link `url`. None for any other link.
+fn run_in_url(url: &str) -> Option<i64> {
+    url.split("/actions/runs/").nth(1).and_then(|r| r.split(['/', '?']).next()).and_then(|r| r.parse().ok())
 }
 
 /// The billing page on GitHub of `repo`'s owner: an org's own, or the signed-in account's.
@@ -5687,7 +5692,8 @@ async fn infra_failed(state: &AppState, d: &Delivery, failed: &[Value], steps: &
     for (c, j) in failed.iter().zip(jobs.iter_mut()) {
         j.runner_step = c["id"].as_i64().and_then(|id| steps.get(&id)).cloned().unwrap_or_default();
     }
-    let again = d.infra.as_ref().is_some_and(|f| f.head == head && !f.rerun_at.is_empty());
+    // A commit gets one re-run: an earlier infrastructure failure's, or a red CI's (#699) whose jobs now fail so.
+    let again = d.infra.as_ref().is_some_and(|f| f.head == head && !f.rerun_at.is_empty()) || d.ci_rerun.as_ref().is_some_and(|r| r.head == head);
     let mut refused = String::new();
     if !again && !runs.is_empty() {
         match rerun_failed(state, &d.repo, &runs).await {
@@ -5700,7 +5706,16 @@ async fn infra_failed(state: &AppState, d: &Delivery, failed: &[Value], steps: &
         }
     }
     let failure = crate::db::InfraFailure { head: head.into(), runs, checks, rerun_at: String::new(), jobs, passed: false };
-    let d = update(state, &d.repo, d.spec, |d| d.infra = Some(failure.clone())).ok_or("The Delivery record couldn't be saved.")?;
+    // The red CI's re-run of those jobs didn't pass: a pass after Resume lists them with the Infrastructure failures, and
+    // never again as that re-run's.
+    let failed_again = |j: &crate::db::FlakyJob| failed.iter().any(|c| c["name"].as_str() == Some(j.name.as_str()) && linked_run(c).is_some_and(|r| run_in_url(&j.url) == Some(r)));
+    let d = update(state, &d.repo, d.spec, |d| {
+        d.infra = Some(failure.clone());
+        if let Some(r) = d.ci_rerun.as_mut().filter(|r| r.head == head && !r.passed) {
+            r.jobs.retain(|j| !failed_again(j));
+        }
+    })
+    .ok_or("The Delivery record couldn't be saved.")?;
     stall(state, &d, "infra", tickets, None, None);
     let why = if again { "again after Loft re-ran it" } else if refused.is_empty() { "and Loft can't re-run it" } else { "and Loft couldn't re-run it" };
     Ok(format!("\nThe CI of {what} failed for GitHub's infrastructure ({names}) on `{}` {why}{refused}: the Delivery stalled until the user resumes it.", short(head)))
