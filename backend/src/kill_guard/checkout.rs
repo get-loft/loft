@@ -900,8 +900,12 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
             git_dir = Some(dirs.at(d));
         }
     }
-    // Braces the shell expands before git sees them (`git -C {../..,reset} --hard`).
-    let Some(args) = expand_args(args, live) else { return give_up(&dirs, &hidden, None, lost) };
+    // Braces the shell expands before git sees them (`git -C {../..,reset} --hard`). Past the budget, a folder option
+    // may be among the words not read yet (`git -C $X {a,b}…{a,b} reset`): it may be any checkout.
+    let Some(args) = expand_args(args, live) else {
+        *lost = true;
+        return give_up(&dirs, &hidden, None, lost);
+    };
     let hid = |k: usize| args.get(k).is_some_and(|(w, live)| hides(w, *live));
     let mut i = 0;
     let sub = loop {
@@ -963,10 +967,15 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
                 }
                 i += 1;
             }
+            // `--config-env core.worktree=V`: the work tree is in `$V`, which may be any checkout.
             "--config-env" if args.get(i).is_some_and(|(w, _)| w.to_ascii_lowercase().starts_with("core.worktree")) => {
+                *lost = true;
                 return give_up(&dirs, &hidden, None, lost);
             }
-            _ if a.to_ascii_lowercase().starts_with("--config-env=core.worktree") => return give_up(&dirs, &hidden, None, lost),
+            _ if a.to_ascii_lowercase().starts_with("--config-env=core.worktree") => {
+                *lost = true;
+                return give_up(&dirs, &hidden, None, lost);
+            }
             "--namespace" | "--config-env" | "--super-prefix" => i += 1,
             o if o.starts_with('-') => {}
             sub => break sub,
