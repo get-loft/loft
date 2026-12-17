@@ -83,6 +83,14 @@ export function recipeIgnored(ci: Pick<CiModeView, "has_recipe" | "loft_ci">): s
   return ci.has_recipe === true && !ci.loft_ci ? `\`${RECIPE_FILE}\` stays in the repo: Loft ignores it while Loft CI is off.` : null;
 }
 
+/** The line before the CI mode row's notice when Loft can't tell whether the base branch has a recipe (GitHub failing
+ *  and nothing known yet), null otherwise: the mode shown then assumes there's none. */
+export function recipeUnknown(ci: Pick<CiModeView, "has_recipe" | "recipe_error">): string | null {
+  if (ci.has_recipe !== null) return null;
+  const why = ci.recipe_error?.trim().replace(/\.$/, "");
+  return `Loft couldn't tell whether the repo has a CI recipe${why ? ` (${why})` : ""}, so the mode shown may not be the one the next Delivery starts with.`;
+}
+
 /** The warn block of Loft CI waiting for its recipe: its title, its text, and, without a Lead to ask, what to do
  *  instead of the button. */
 export function waitingBlock(lead: string | null | undefined): { title: string; text: string; noLead: string | null } {

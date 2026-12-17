@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { APPLIES_NEXT, ciModeChanged, ciModeOptions, costParts, modeLine, PANEL_CHIP, panelOff, panelState, panelWaiting, recipeIgnored, saveFailed, waitingBlock, type CiModeView } from "../src/lib/ciMode.ts";
+import { APPLIES_NEXT, ciModeChanged, ciModeOptions, costParts, modeLine, PANEL_CHIP, panelOff, panelState, panelWaiting, recipeIgnored, recipeUnknown, saveFailed, waitingBlock, type CiModeView } from "../src/lib/ciMode.ts";
 
 // The server's four modes, in its order (project_settings::CI_MODES).
 const MODES = [
@@ -44,12 +44,19 @@ test("waiting for the recipe says so, who proposes it, and without a Lead how to
   assert.equal(none.noLead, "Add loft-ci.toml to the base branch: docs/loft-ci.md has its format.");
 });
 
-test("the row says a change applies from the next Delivery, that an ignored recipe stays, and why a save failed", () => {
+test("the row says a change applies from the next Delivery, that an ignored recipe stays, when Loft can't tell about the recipe, and why a save failed", () => {
   assert.equal(APPLIES_NEXT, "Applies from the next Delivery. Deliveries under way keep the CI mode they started with.");
   assert.equal(recipeIgnored({ has_recipe: true, loft_ci: false }), "`loft-ci.toml` stays in the repo: Loft ignores it while Loft CI is off.");
   assert.equal(recipeIgnored({ has_recipe: true, loft_ci: true }), null);
   assert.equal(recipeIgnored({ has_recipe: false, loft_ci: false }), null);
   assert.equal(recipeIgnored({ has_recipe: null, loft_ci: false }), null);
+  assert.equal(
+    recipeUnknown({ has_recipe: null, recipe_error: "GitHub answered 403." }),
+    "Loft couldn't tell whether the repo has a CI recipe (GitHub answered 403), so the mode shown may not be the one the next Delivery starts with.",
+  );
+  assert.equal(recipeUnknown({ has_recipe: null }), "Loft couldn't tell whether the repo has a CI recipe, so the mode shown may not be the one the next Delivery starts with.");
+  assert.equal(recipeUnknown({ has_recipe: true, recipe_error: null }), null);
+  assert.equal(recipeUnknown({ has_recipe: false }), null);
   assert.equal(saveFailed("CI mode takes `loft_ci`."), "Couldn't save the CI mode: CI mode takes `loft_ci`.");
 });
 

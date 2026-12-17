@@ -17,7 +17,7 @@ import { Meter } from "../components/Meter";
 import { fmtDateTime, relTime } from "../lib/time";
 import { monthName, percentText, planLabel, usageLine, usagePercent, usageTone } from "../lib/includedUsage";
 import { PROJECT_SETTINGS_PAGES, projectHref, projectSettingsHref, codeParts, type ProjectSettingsPageId } from "../lib/projectPage";
-import { APPLIES_NEXT, CI_MODE_HELP, CI_MODE_KEYS, CI_MODE_LINE, ciModeChanged, ciModeOptions, recipeIgnored, saveFailed, waitingBlock, type CiModeOption, type CiModeView } from "../lib/ciMode";
+import { APPLIES_NEXT, CI_MODE_HELP, CI_MODE_KEYS, CI_MODE_LINE, ciModeChanged, ciModeOptions, recipeIgnored, recipeUnknown, saveFailed, waitingBlock, type CiModeOption, type CiModeView } from "../lib/ciMode";
 import { AskLead } from "../components/AskLead";
 
 const ICONS: Record<ProjectSettingsPageId, LucideIcon> = { delivery: Package, team: Users, github: GitPullRequest, build: Wrench };
@@ -197,6 +197,7 @@ function CiModeRow({ project, setting: s, ci, onSaved }: { project: string; sett
     save.run(async () => onSaved(await api.setProjectSetting(project, "ci_mode", value)));
   };
   const ignored = recipeIgnored(ci);
+  const unknown = recipeUnknown(ci);
   return (
     <div className="grid grid-cols-1 gap-x-6 gap-y-2.5 px-5 py-4 max-md:px-4 max-md:py-3.5 md:grid-cols-[minmax(0,1fr)_auto]" data-ci-mode-row>
       <div className="min-w-0">
@@ -235,6 +236,7 @@ function CiModeRow({ project, setting: s, ci, onSaved }: { project: string; sett
             {codeParts(ignored).map((t, n) => (n % 2 ? <span key={n} className="font-mono text-fg-2">{t}</span> : t))}
           </p>
         )}
+        {unknown && <p className="mt-2.5 text-[12.5px] text-fg-3 [overflow-wrap:anywhere]" data-recipe-unknown>{unknown}</p>}
         <p className="mt-2.5 text-[12.5px] text-fg-3">{APPLIES_NEXT}</p>
         {save.error && <p role="alert" className="mt-1.5 text-[12.5px] text-bad [overflow-wrap:anywhere]">{saveFailed(save.error)}</p>}
       </div>
