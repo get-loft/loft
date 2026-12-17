@@ -424,8 +424,9 @@ pub(crate) async fn run_process(
     };
     let err = tokio::time::timeout(std::time::Duration::from_secs(10), stderr_task).await.ok().and_then(|r| r.ok()).unwrap_or_default();
     if !got_result && !killed {
-        // A thread Codex no longer has: start a new one, as for a Claude session that's gone.
-        if thread.is_some() && !got_items && !status.success() {
+        // A thread Codex no longer has: start a new one, as for a Claude session that's gone. Not when Codex said
+        // what went wrong: that error is the run's, and the thread is still there.
+        if thread.is_some() && !got_items && !status.success() && last_error.is_none() {
             tracing::info!("agent {agent_id}: codex couldn't resume its thread ({status}): starting a new one");
             return Ok(RunOutcome::StaleSession);
         }
@@ -470,6 +471,30 @@ pub(crate) async fn run_process(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_resume_that_fails_with_codexs_own_error_keeps_the_thread() {
+        let (st, mut a) = crate::agents::tests::fake_claude_state();
+        let script = st.cfg.root.join("fake-codex");
+        let mut s = st.settings.get();
+        s.codex_bin = script.to_string_lossy().into();
+        st.settings.save(s).unwrap();
+        (a.harness, a.model, a.session_id) = ("codex".into(), String::new(), Some("thread-1".into()));
+        st.db.save_agent(&a).unwrap();
+        let fake = |body: &str| {
+            std::fs::write(&script, format!("#!/bin/sh\ncat > /dev/null\n{body}\nexit 1\n")).unwrap();
+            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        let resume = || async { run_process(&st, &a.id, "hi", "user", true, false, Arc::new(Notify::new()), true, &mut false).await.unwrap() };
+
+        // Codex said what went wrong: that's the run's error, and the thread stays.
+        fake(r#"echo '{"type":"error","message":"The model gpt-x is not supported"}'"#);
+        assert!(matches!(resume().await, RunOutcome::Done { error: Some(e) } if e.contains("not supported")));
+        // It just failed, saying nothing: the thread is gone, start a new one.
+        fake("");
+        assert!(matches!(resume().await, RunOutcome::StaleSession));
+    }
 
     #[test]
     fn mcp_servers_become_toml_overrides() {

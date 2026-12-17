@@ -512,14 +512,15 @@ pub fn team_defaults(state: &AppState, project: &str) -> Vec<(&'static str, Stri
 }
 
 /// Gives every agent whose main project is `project` the project's team defaults that are set. The agents it
-/// changed; an error when no default is set.
+/// changed; an error when no default is set. They name Claude models: an agent on another harness keeps its own.
 pub fn apply_to_team(state: &AppState, project: &str) -> Result<Vec<Agent>, String> {
     let defaults = team_defaults(state, project);
     if defaults.is_empty() {
         return Err("No team default is set: pick a team model, effort or subagent model first.".into());
     }
     let mut changed = vec![];
-    for mut a in state.db.list_agents().map_err(|e| e.to_string())?.into_iter().filter(|a| !a.builtin && a.project.trim() == project.trim()) {
+    let team = state.db.list_agents().map_err(|e| e.to_string())?.into_iter().filter(|a| !a.builtin && a.project.trim() == project.trim());
+    for mut a in team.filter(|a| a.harness() == crate::harness::CLAUDE) {
         let before = (a.model.clone(), a.effort.clone(), a.subagent_model.clone());
         for (field, v) in &defaults {
             match *field {
