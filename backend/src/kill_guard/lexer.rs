@@ -73,9 +73,9 @@ pub(super) fn command_position(words: &[String], quoted: &[bool]) -> bool {
 }
 
 /// Whether a `cd`, `pushd` or `popd` is the shell's own: what `unwrap` peeled off before it (`prefix`, with `quoted` for each
-/// word) is, in this order, unquoted keywords, `time`, `!`, zsh's `repeat N` and `[[ … ]]` conditions (`while [[ -d x ]] {
-/// cd y }`) (and a `function`'s names), then unquoted assignments to valid names, then at most one of `builtin`, `noglob`,
-/// `nocorrect` and `-`; and its name (`name`, as written) isn't a path. Another program's `cd` (`env cd x`, `/usr/bin/cd
+/// word) is, in this order, unquoted keywords, `time`, `!`, `coproc` (the lexer makes it `maybe`), zsh's `repeat N` and
+/// `[[ … ]]` conditions (`while [[ -d x ]] { cd y }`) (and a `function`'s names), then unquoted assignments to valid
+/// names, then at most one of `builtin`, `noglob`, `nocorrect` and `-`; and its name (`name`, as written) isn't a path. Another program's `cd` (`env cd x`, `/usr/bin/cd
 /// x`, `"time" cd x`) succeeds and the shell stays where it was.
 pub(super) fn shell_builtin(prefix: &[String], quoted: &[bool], name: &str) -> bool {
     if name.contains('/') {
@@ -98,7 +98,7 @@ pub(super) fn shell_builtin(prefix: &[String], quoted: &[bool], name: &str) -> b
             condition = w != "]]";
             continue;
         }
-        let keyword = !q && (KEYWORDS.contains(&w.as_str()) || matches!(w.as_str(), "time" | "function" | "repeat" | "[["));
+        let keyword = !q && (KEYWORDS.contains(&w.as_str()) || matches!(w.as_str(), "time" | "function" | "repeat" | "[[" | "coproc"));
         let assign = !q && assignment(w).is_some_and(|k| !k.starts_with(|c: char| c.is_ascii_digit()));
         let modifier = !q && matches!(w.as_str(), "builtin" | "noglob" | "nocorrect" | "-");
         if keyword && phase == 0 && !(w == "time" && std::mem::replace(&mut timed, true)) {
@@ -403,6 +403,9 @@ impl Level {
                 "while" | "until" | "for" | "select" | "repeat" => self.frames.push(Frame { maybe: true, later: true, list: id, ..Default::default() }),
                 "foreach" => self.frames.push(Frame { foreach: true, maybe: true, later: true, list: id, ..Default::default() }),
                 "case" => self.case_pending = true,
+                // zsh's short `if [[ … ]] { … } else { … }`: the first `}` closed the `if`, so its `else` may not run.
+                // `coproc` runs in another process: what it does may or may not have happened here.
+                "else" | "elif" | "coproc" => p.cmds[id].maybe = true,
                 "}" | "done" | "fi" | "esac" if self.frames.len() > 1 => self.pop(),
                 "end" if self.frames.len() > 1 && self.frame().foreach => self.pop(),
                 _ => {}
@@ -420,6 +423,10 @@ impl Level {
         p.cmds[id].quoted.push(quoted || (word_is_always && !closed));
         if closes {
             if !first {
+                // The command the `}` ends is in the group (`while [[ … ]] { cd x }`): it takes whether it may not run.
+                let (maybe, later) = (self.frame().maybe, self.frame().later);
+                p.cmds[id].maybe |= maybe;
+                p.cmds[id].later |= later;
                 self.pop();
             }
             return self.end(p);

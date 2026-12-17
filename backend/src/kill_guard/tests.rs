@@ -1378,6 +1378,18 @@ fn repeat_short_loops_coproc_loops_a_redefined_cd_and_traps_ask() {
         format!("trap 'git reset --hard' EXIT; cd {u}"),
         format!("(trap 'git reset --hard' EXIT; cd {u})"),
         format!("trap 'git reset --hard' DEBUG; cd {u}; cd {w}"),
+        // A `cd` the `}` of a short loop or `if` ends may not run (Security's F1), nor one in a short `else`.
+        format!("cd {u}; while [[ -d /none ]] {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; until [[ -d . ]] {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; if [[ -d /none ]] {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; repeat $n {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; while [[ -d /none ]] {{ pushd {w} }}; git reset --hard"),
+        format!("cd {u}; while [[ -d /none ]] {{ builtin cd {w} }}; pnpm install"),
+        format!("cd {u}; if [[ -d . ]] {{ ls }} else {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; if [[ -d /none ]] {{ ls }} elif [[ -d . ]] {{ cd {w} }}; git reset --hard"),
+        // `coproc`'s group runs in another process, from where the shell is.
+        format!("coproc {{ cd {u}; git reset --hard; }}"),
+        format!("cd {u}; coproc {{ cd {w} }}; git reset --hard"),
     ] {
         assert_eq!(asks_all(&cmd, CLONE), user, "should ask: {cmd}");
     }
@@ -1389,6 +1401,8 @@ fn repeat_short_loops_coproc_loops_a_redefined_cd_and_traps_ask() {
         format!("popd() {{ builtin cd {u}; }}; popd; git reset --hard"),
         format!("eval 'cd() {{ builtin cd {u}; }}'; cd {w}; git reset --hard"),
         format!("W={w}; coproc for i in 1 2; do git -C $W reset --hard; W={u}; done"),
+        format!("W={w}; repeat 2 {{ git -C $W reset --hard }}; W={u}"),
+        format!("if true; then function cd {{ builtin cd {u}; }}; fi; cd {w}; git reset --hard"),
         "trap 'git -C $X reset --hard' EXIT".to_string(),
     ] {
         assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
@@ -1400,6 +1414,11 @@ fn repeat_short_loops_coproc_loops_a_redefined_cd_and_traps_ask() {
         "while [[ -d . ]] { cd backend; git reset --hard; break }",
         "repeat 3 git status; git reset --hard",
         "coproc { sleep 1; }; git reset --hard",
+        "coproc { cd backend; git status; }; git reset --hard",
+        "if [[ -d . ]] { ls } else { cd backend }; git reset --hard",
+        // `function` as a plain word defines nothing (Security's F2).
+        "echo function cd; git commit -am x",
+        "grep -rn function eval backend/src; git commit -am x",
         "f() { cd backend; }; f; git reset --hard",
         "trap 'rm -f tmp' EXIT; git reset --hard",
         "trap 'git status' EXIT; cd /nowhere/dev/loft; git status",

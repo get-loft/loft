@@ -754,8 +754,8 @@ pub(super) fn redefines(cmd: &Cmd) -> bool {
     if cmd.defines {
         return w.iter().any(named);
     }
-    // Each `function`'s names, up to a keyword (`{`).
-    (0..w.len()).filter(|&i| w[i] == "function" && !cmd.quoted[i]).any(|i| w[i + 1..].iter().take_while(|n| !KEYWORDS.contains(&n.as_str())).any(named))
+    // Each `function`'s names, up to a keyword (`{`), where `function` is a keyword: `echo function cd` defines nothing.
+    (0..w.len()).filter(|&i| w[i] == "function" && !cmd.quoted[i] && command_position(&w[..i], &cmd.quoted[..i])).any(|i| w[i + 1..].iter().take_while(|n| !KEYWORDS.contains(&n.as_str())).any(named))
 }
 
 /// Whether `cmd` is in a pipeline of more than one command, at any level (`{ cd x; } | cat`): bash runs each in a
