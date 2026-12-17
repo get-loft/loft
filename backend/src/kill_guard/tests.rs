@@ -889,9 +889,21 @@ fn a_git_folder_named_by_a_variable_asks_or_follows_it() {
         ("git -C $X -C /nowhere/dev/loft/agent-local-storage/abc/lo* reset --hard", "git -C $X -C /nowhere/dev/loft/agent-local-storage/abc/lo* reset --hard"),
         // A prefix assignment isn't followed, even of a known variable.
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; GIT_DIR=$W/.git git reset --hard", "GIT_DIR=$W/.git git reset --hard"),
+        // A glob after it, or the work tree from the environment, with or without `=` (Reviewer's round 3).
+        ("git -C $X res* --hard", "git -C $X res* --hard"),
+        ("git -C $X --namespace=* reset --hard", "git -C $X --namespace=* reset --hard"),
+        ("git --config-env core.worktree=V reset --hard", "git --config-env core.worktree=V reset --hard"),
+        ("git --config-env=core.worktree=V reset --hard", "git --config-env=core.worktree=V reset --hard"),
+        // In a zsh `foreach`, or a `function` body without parens, it runs after a later reassignment.
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; foreach i (a b)\ngit -C $W reset --hard\nW=/nowhere/dev/loft\nend", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; function f { git -C $W reset --hard; }; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
     ] {
         assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {shown}") }], "should ask: {cmd}");
     }
+    // More braces than the guard expands: the `-C $X` before them is never read (Reviewer's round 3).
+    let braces = "{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z}".repeat(3);
+    let cmd = format!("git -C $X {braces} reset --hard");
+    assert_eq!(outside_changes(&input(&cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {cmd}") }], "should ask: {cmd}");
     // One that only reads runs, as `cd $X && git status` does.
     for cmd in ["git -C $X status", "git -C \"$X\" log --oneline -3", "git --git-dir=$X/.git diff", "export GIT_DIR=$X; git status"] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
