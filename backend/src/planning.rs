@@ -951,11 +951,9 @@ pub(crate) async fn after_tickets(state: &AppState, d: &crate::db::Delivery) -> 
     }
     if d.state == "running" && !d.tickets.is_empty() {
         crate::delivery::note_branch_recipe(state, d).await;
-    }
-    if d.state == "running" && !d.tickets.is_empty()
-        && let Some(line) = crate::delivery::begin_final_review(state, d)
-    {
-        return Ok(Some(line));
+        if let Some(line) = crate::delivery::begin_final_review(state, d) {
+            return Ok(Some(line));
+        }
     }
     if d.local {
         let last = if d.standalone { "" } else { "\nIt was the spec's last open ticket." };
@@ -16253,6 +16251,51 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn without_a_ci_recipe_a_branch_that_adds_one_holds_the_spec_pr_for_the_user() {
         a_recipe_change_without_loft_ci_is_held("lci-none-hold", "", false).await;
+    }
+
+    /// #1238: without Loft CI, a recipe change the branch gets only in final fixes, after the Code Review began on a
+    /// branch that left it alone, still holds the spec PR at the ready step and is asked about in Needs you.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_loft_ci_off_a_recipe_change_made_in_final_fixes_holds_the_spec_pr_for_the_user() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-off-late", "octo/lci-off-late");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
+        spec_issue(&st, &fake, name, slug);
+        fake.route("POST", &format!("/repos/{slug}/issues/500/labels"), 200, json!([]));
+        let file = crate::loft_ci::RECIPE_FILE;
+        let base = crate::loft_ci::tests::recipe(&[], &[("lint", "true", "1m"), ("test", "true", "1m")]);
+        let repo = loft_ci_repo(&st, &fake, name, &base);
+        crate::project_settings::set(&st, name, "ci_mode", &json!("at_the_end"), None).unwrap();
+        crate::project_settings::set(&st, name, "loft_ci", &json!("off"), None).unwrap();
+        as_started_now(&st, slug).await;
+        let blob = |path: String, text: &str| fake.route("GET", &path, 200, json!({ "sha": crate::loft_ci::recipe_version(text) }));
+        blob(format!("/repos/{slug}/contents/{file}"), &base);
+        let on_branch = format!("/repos/{slug}/contents/{file}?ref=spec/40-rounds");
+        blob(on_branch.clone(), &base);
+        let head = |sha: &str| fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": sha } }));
+        for n in [41, 42] {
+            let sha = delivered_with(&fake, slug, &repo, &[(&format!("f{n}.rs"), "work\n")]);
+            head(&sha);
+            tool(&st, &dev, "submit_ticket", json!({ "number": n, "commits": [sha] })).await.unwrap();
+            crate::delivery::follow_all(&st).await;
+        }
+        let cr = &team[0];
+        assert_eq!(delivery(&st, slug).state, "final_review");
+        assert!(delivery(&st, slug).recipe_changes.is_empty() && recipe_items(&st).is_empty(), "nothing to ask about yet");
+
+        // The Code reviewer asks for changes, and the Dev's fix drops a check from the recipe.
+        tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "The total is off by one." })).await.unwrap();
+        let mine = crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]);
+        let fix = delivered_with(&fake, slug, &repo, &[("f41.rs", "fixed\n"), (file, &mine)]);
+        head(&fix);
+        blob(on_branch, &mine);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": [fix] })).await.unwrap();
+        let calls = fake.seen("/graphql").len();
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("The spec PR #500 stays a draft: its last commit `") && out.contains("hasn't approved or refused that yet in Needs you"), "{out}");
+        assert_eq!((delivery(&st, slug).state.as_str(), fake.seen("/graphql").len()), ("final_review", calls));
+        assert_eq!(recipe_items(&st).len(), 1, "asked in Needs you");
     }
 
     #[tokio::test(flavor = "multi_thread")]
