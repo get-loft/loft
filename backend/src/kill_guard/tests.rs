@@ -1490,6 +1490,8 @@ fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
         format!("printf '{d}/a\\nreset\\n--hard\\n' | parallel -m git -C"),
         "parallel -m git -C :::: list".to_string(),
         format!("ls -d {d}/* | parallel --pipe -N1 -m git -C"),
+        // A variable the command names `INPUT` isn't the input.
+        format!("INPUT={CLONE}/repos.txt; cat $INPUT | xargs -I{{}} git -C {{}} reset --hard"),
     ] {
         assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
     }
@@ -1497,6 +1499,15 @@ fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
     // A shell group in parallel's text is commands, not a replacement string.
     for cmd in [format!("GIT_DIR={USER}/.git xargs git reset --hard"), format!("env -C {USER} xargs git reset --hard"), format!("parallel '{{ git -C {USER} reset --hard; }}' ::: x")] {
         assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(USER)], "should ask: {cmd}");
+    }
+    // A word only named `xargs`, or `:::` before `parallel`, or `parallel -I` at the end: the rest is still read.
+    for cmd in [
+        format!("sudo -u xargs git -C {USER} reset --hard"),
+        format!("env -C {USER}/xargs git reset --hard"),
+        format!("nice -n :::1 parallel true; cd {USER} && git reset --hard"),
+        format!("parallel -I; cd {USER} && git reset --hard"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).iter().any(|f| f.starts_with(USER)), "should ask: {cmd}");
     }
     let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("ls -d {d}/* | xargs -I{{}} git -C {{}} pull") } }).to_string();
     assert!(outside_changes(&input, &[storage()]).iter().any(|c| c.command == format!("{TOO_COMPLEX}: git -C $INPUT pull")));

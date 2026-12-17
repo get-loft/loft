@@ -405,6 +405,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         let words = match unwrap(all, &mut false) {
             Run::Words(words) => words,
             Run::Text(text, used) => {
+                let used = used.min(all.len());
                 // Text `env -C <folder> -S '...'` runs is run from that folder.
                 // Another shell: it has none of this one's variables the guard knows.
                 let mut inner = Dirs { vars: vec![], ..dirs.clone() };
@@ -414,8 +415,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                     changes(&text, &mut inner, depth + 1, out);
                     continue;
                 };
-                let w: Vec<String> = all.iter().take_while(|w| !w.starts_with(":::")).cloned().collect();
-                for (from, place) in input_starts(&w, at + 1) {
+                // Its words up to the input it lists (`:::`), counted from past `parallel`: a word before it may start so too.
+                let end = all[at + 1..].iter().position(|w| w.starts_with(":::")).map_or(all.len(), |e| at + 1 + e);
+                let w = &all[..end];
+                for (from, place) in input_starts(w, at + 1) {
                     let mut text = parallel_input(&w[from..].join(" "), place.as_deref());
                     // With none, it adds the input after the words (`-m` several at once, from `:::` or stdin): read it
                     // there when the last word waits for a value (`git -C`).
@@ -441,7 +444,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 }
                 run(&r, &mut input_dirs(dirs), depth + 1, out);
             }
-            continue;
+            // The words are also read as they stand: a word only named `xargs` (`sudo -u xargs git …`) hides nothing.
         }
         let live = &cmd.live[all.len() - words.len()..];
         // `GIT_DIR=x git ...`, `env GIT_WORK_TREE=x git ...`
@@ -653,7 +656,9 @@ pub(super) const INPUT: &str = "$INPUT";
 /// The folders for a command `xargs`, `parallel` or `find` runs: a program of its own, whose words this shell
 /// expanded first. Reading `$INPUT` there blurs none here.
 pub(super) fn input_dirs(dirs: &Dirs) -> Dirs {
-    Dirs { blurred: Default::default(), named: Default::default(), ..dirs.clone() }
+    // `$INPUT` is the input, never a variable the command set (`INPUT=x; … | xargs …`).
+    let vars = dirs.vars.iter().filter(|(n, _)| n != "INPUT").cloned().collect();
+    Dirs { vars, blurred: Default::default(), named: Default::default(), ..dirs.clone() }
 }
 
 /// The string `xargs` or `parallel` puts its input in place of (`-I {}`, `-J %`, `-i`, `-rI{}`, `--replace=R`), how many
@@ -703,7 +708,8 @@ pub(super) fn input_place(opts: &[String]) -> (Option<String>, usize, bool) {
             }
         }
     }
-    (place.filter(|p| !p.is_empty()), i, known)
+    // `-I` as the last word takes no value: its count stops at the words there are.
+    (place.filter(|p| !p.is_empty()), i.min(opts.len()), known)
 }
 
 /// The words in `w` a command `xargs` or `parallel` runs may start at, `from` on: the first, and past an option it
