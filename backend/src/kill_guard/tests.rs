@@ -1461,8 +1461,32 @@ fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
         format!("parallel 'cd {{}} && git pull' ::: {d}/*"),
         format!("parallel -I @@ git -C @@ pull ::: {d}/*"),
         format!("parallel git -C {{//}} pull ::: {d}/*/x"),
+        format!("ls -d {d}/* | xargs -I{{}} -- git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -iX git -C X reset --hard"),
+        format!("find {d} -exec ls {{}} + -exec git -C {{}} reset --hard +"),
+        format!("parallel git -C {{1}} reset --hard ::: {d}/a"),
+        format!("parallel git -C {{.}} reset --hard ::: {d}/a.git"),
+        // Past an option it doesn't know, which may take the next word, the command may start at any later word.
+        format!("ls -d {d}/* | xargs --max-args 1 -I{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs --max-procs 4 -I{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs --delimiter '\\n' -I{{}} git -C {{}} reset --hard"),
+        format!("cat {d}/list | xargs --arg-file list -I{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -rI{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -tI{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -rI {{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -I{{}} --max-args 1 git -C {{}} reset --hard"),
+        format!("parallel -C , git -C {{1}} reset --hard ::: {d}/a,b"),
+        format!("parallel --colsep , git -C {{1}} reset --hard ::: {d}/a,b"),
+        // Any replacement string it can't read is the input too.
+        format!("parallel git -C '{{= s/a/b/ =}}' reset --hard ::: {d}/a"),
+        format!("parallel git -C {{-1}} reset --hard ::: {d}/a"),
+        format!("parallel --plus git -C {{+/}} reset --hard ::: {d}/a"),
     ] {
         assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
+    }
+    // The words before `xargs` hold for the command it runs.
+    for cmd in [format!("GIT_DIR={USER}/.git xargs git reset --hard"), format!("env -C {USER} xargs git reset --hard")] {
+        assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(USER)], "should ask: {cmd}");
     }
     let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("ls -d {d}/* | xargs -I{{}} git -C {{}} pull") } }).to_string();
     assert!(outside_changes(&input, &[storage()]).iter().any(|c| c.command == format!("{TOO_COMPLEX}: git -C $INPUT pull")));
@@ -1478,6 +1502,13 @@ fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
         "find . -name '*.rs' -exec git add {} +".to_string(),
         "find . -exec rm {} ';'".to_string(),
         "ls | xargs -I{} echo {}; W=/nowhere/dev/loft/agent-local-storage/abc/loft; cd $W; git reset --hard".to_string(),
+        // The shell expands `$W` before find runs.
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; find . -name x -exec git -C $W add . ';'".to_string(),
+        "ls -z | xargs -0 git add".to_string(),
+        "ls | xargs --null -n1 -P4 git add".to_string(),
+        "ls | xargs -r -t git add".to_string(),
+        format!("parallel -k --bar git -C {{}} status ::: {d}/*"),
+        "git -C $X --version".to_string(),
     ] {
         assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
     }
@@ -2533,3 +2564,4 @@ fn an_escaped_quote_in_a_backtick_command_in_double_quotes_is_a_quote() {
     }
     assert!(asks_all("echo \"`echo \\\"git status\\\"`\"", CLONE).is_empty());
 }
+
