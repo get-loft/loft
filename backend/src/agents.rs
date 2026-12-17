@@ -1239,14 +1239,13 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
                 fresh_boundary(&state, &agent_id);
             }
             // A Lead that only coordinates is never cleared: before any run, its setting compacts it instead (#1251).
-            if !throwaway && trigger != "compact" && !is_command(&prompt) {
-                compact_if_due(&state, &agent_id, kill.clone()).await;
-            }
+            // A Stop during that compaction stops the run, which then never starts.
+            let stopped = !throwaway && trigger != "compact" && !is_command(&prompt) && compact_if_due(&state, &agent_id, kill.clone()).await;
             if trigger == "grill" {
                 prompt = crate::grill::with_brief(&state, &agent_id, prompt);
             }
             // A slash command must stay the whole prompt, and the avatar run does nothing else: FYIs wait for a real run.
-            let fyis = if !is_command(&prompt) && trigger != "avatar" { state.db.take_pending_fyis(&agent_id).unwrap_or_default() } else { vec![] };
+            let fyis = if !stopped && !is_command(&prompt) && trigger != "avatar" { state.db.take_pending_fyis(&agent_id).unwrap_or_default() } else { vec![] };
             let full = with_fyis(&fyis, &prompt);
             // Before a /compact summarises the Session, it saves what's worth keeping (research/always-on/07).
             if !throwaway && (trigger == "compact" || prompt.trim_start().starts_with("/compact")) {
@@ -1254,9 +1253,9 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             }
             // Automatic recall: the memories relevant to this message go with it. Not with a heartbeat's: its prompt is
             // Loft's same text every time, which only matches memories about heartbeats (#1206).
-            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact" | "schedule") { with_recall(&state, &agent_id, full).await } else { full };
+            let full = if !stopped && !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact" | "schedule") { with_recall(&state, &agent_id, full).await } else { full };
             let mut delivered = false;
-            let failed = match run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered).await {
+            let failed = match if stopped { Ok(None) } else { run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered, &mut false).await } {
                 Ok(error) => error,
                 Err(e) => {
                     end_run_info(&state, &agent_id);
@@ -1517,35 +1516,40 @@ async fn with_recall(state: &AppState, agent_id: &str, full: String) -> String {
 
 /// The memory flush (research/always-on/07): a quiet turn on the agent's Session that asks it to save what matters
 /// before the context is summarised, once per Session: before a /compact, or when the context nears the size where
-/// Claude Code compacts on its own.
-async fn flush_memory(state: &AppState, agent_id: &str, kill: Arc<Notify>, before_compact: bool) {
-    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
+/// Claude Code compacts on its own. Whether a Stop stopped it.
+async fn flush_memory(state: &AppState, agent_id: &str, kill: Arc<Notify>, before_compact: bool) -> bool {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return false };
     if !crate::dream::flush_due(&a, before_compact) {
-        return;
+        return false;
     }
     let _ = state.db.update_agent(agent_id, |a| a.memory_flushed = true);
-    let mut delivered = false;
-    match run_once(state, agent_id, crate::dream::FLUSH_PROMPT, crate::dream::FLUSH_TRIGGER, false, false, kill, &mut delivered).await {
+    let (mut delivered, mut stopped) = (false, false);
+    match run_once(state, agent_id, crate::dream::FLUSH_PROMPT, crate::dream::FLUSH_TRIGGER, false, false, kill, &mut delivered, &mut stopped).await {
         Ok(None) => tracing::info!("agent {agent_id}: memory flushed before compaction"),
         Ok(Some(e)) => tracing::warn!("agent {agent_id}: memory flush failed: {e}"),
         Err(e) => tracing::warn!("agent {agent_id}: memory flush failed: {e}"),
     }
+    stopped
 }
 
 /// Before a run of a Lead that only coordinates: when its Fresh context setting is due (`fresh_due`), compact the
 /// Session first, its memory flush included, so the run starts from the summary. Everyone else is left alone.
-async fn compact_if_due(state: &AppState, agent_id: &str, kill: Arc<Notify>) {
-    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
+/// Whether a Stop stopped the flush or the compaction.
+async fn compact_if_due(state: &AppState, agent_id: &str, kill: Arc<Notify>) -> bool {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return false };
     if a.role != "lead" || crate::delivery::fresh_context_applies(state, &a) || !fresh_due(&a) {
-        return;
+        return false;
     }
-    flush_memory(state, agent_id, kill.clone(), true).await;
-    let mut delivered = false;
-    match run_once(state, agent_id, "/compact", "compact", false, false, kill, &mut delivered).await {
+    if flush_memory(state, agent_id, kill.clone(), true).await {
+        return true;
+    }
+    let (mut delivered, mut stopped) = (false, false);
+    match run_once(state, agent_id, "/compact", "compact", false, false, kill, &mut delivered, &mut stopped).await {
         Ok(None) => {}
         Ok(Some(e)) => tracing::warn!("agent {agent_id}: compaction before the run failed: {e}"),
         Err(e) => tracing::warn!("agent {agent_id}: compaction before the run failed: {e}"),
     }
+    stopped
 }
 
 /// Ends the run in Loft's books however its task ends: after a panic (or any way out that skipped the normal
@@ -2182,12 +2186,16 @@ fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
 /// `delivered` is set once a claude process has the prompt and acts on it (a stale session doesn't).
 /// Whether the run failed: claude reported an error, or exited without a result when nobody stopped it.
 /// `throwaway`: run on a new session that isn't saved, leaving the agent's own Session as it was.
+/// `stopped` is set when a Stop or Restart ended it.
 #[allow(clippy::too_many_arguments)]
-async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str, for_user: bool, throwaway: bool, kill: Arc<Notify>, delivered: &mut bool) -> Result<Option<String>> {
+async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str, for_user: bool, throwaway: bool, kill: Arc<Notify>, delivered: &mut bool, stopped: &mut bool) -> Result<Option<String>> {
     let mut resume = !throwaway;
     loop {
         match run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await? {
-            RunOutcome::Done { error } => return Ok(error),
+            RunOutcome::Done { error, killed } => {
+                *stopped = killed;
+                return Ok(error);
+            }
             RunOutcome::StaleSession if trigger == "compact" => anyhow::bail!("Nothing to compact: the session is gone."),
             RunOutcome::StaleSession if resume => {
                 *delivered = false;
@@ -2224,8 +2232,8 @@ async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process:
 }
 
 enum RunOutcome {
-    /// `error`: what the run ended with when it failed.
-    Done { error: Option<String> },
+    /// `error`: what the run ended with when it failed; `killed`: a Stop or Restart ended it.
+    Done { error: Option<String>, killed: bool },
     StaleSession,
 }
 
@@ -3056,7 +3064,7 @@ async fn run_process(
         let reply = if mirror_after == Some(false) { "" } else { last_text.as_str() };
         crate::mentions::mirror(state, &agent, &mirrors, reply, run_error.is_some());
     }
-    Ok(RunOutcome::Done { error: run_error })
+    Ok(RunOutcome::Done { error: run_error, killed })
 }
 
 // ---- scheduler --------------------------------------------------------
@@ -3605,6 +3613,7 @@ case "$prompt" in *"redraw your sticker"*) cost=0.25 sid=s-redraw;; esac
 : "${cost:=0}" "${sid:=s1}"
 echo '{"type":"system","subtype":"init","session_id":"'"$sid"'","slash_commands":["clear","review","doctor"],"skills":["review"],"terminal_slash_commands":["doctor"]}'
 case "$prompt" in *"redraw your sticker"*) while [ ! -f go ]; do sleep 0.05; done;; esac
+case "$prompt" in /compact*) while [ -f hold-compact ]; do sleep 0.05; done;; *"[Loft: memory flush]"*) while [ -f hold-flush ]; do sleep 0.05; done;; esac
 case "$prompt" in /compact*)
   echo '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":9000,"post_tokens":900}}';;
 esac
@@ -6914,6 +6923,43 @@ esac
         set(&st, &a.id, |a| (a.context_tokens, a.fresh_context) = (Some(120_000), "always".into()));
         assert_eq!(go(&a.id, "builder-beat", "schedule").await.len(), 1, "a Lead that builds");
         assert_eq!(count(&st, &a.id, "compact"), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_during_the_compaction_before_a_run_stops_the_run() {
+        let (st, a) = fake_claude_state();
+        let dev = crate::tasks::tests::agent(&st, "Dev");
+        set(&st, &a.id, |a| (a.role, a.group, a.fresh_context) = ("lead".into(), "team".into(), "always".into()));
+        set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
+        let ws = workspace(&st, &a.id);
+        let prompts = || std::fs::read_to_string(ws.join("prompts.log")).unwrap_or_default();
+        wake(&st, &a.id, "first".into(), "agent");
+        until("first", 60, || !is_running(&st, &a.id) && prompts().contains("first")).await;
+
+        // Stopped in the /compact, then in the memory flush before it: the run's own prompt never goes to Claude.
+        for (hold, step) in [("hold-compact", "/compact"), ("hold-flush", "[Loft: memory flush]")] {
+            set(&st, &a.id, |a| (a.context_tokens, a.memory_flushed) = (Some(120_000), false));
+            std::fs::write(ws.join(hold), "").unwrap();
+            let before = prompts().len();
+            let beat = format!("beat-{hold}");
+            wake(&st, &a.id, beat.clone(), "schedule");
+            until(step, 60, || prompts()[before..].contains(step)).await;
+            assert!(stop(&st, &a.id));
+            until("stopped", 60, || !is_running(&st, &a.id)).await;
+            std::fs::remove_file(ws.join(hold)).unwrap();
+            let p = prompts()[before..].to_string();
+            assert!(!p.contains(&beat), "the run went on after Stop: {p:?}");
+            if hold == "hold-flush" {
+                assert!(!p.contains("/compact"), "{p:?}");
+            }
+        }
+
+        // The next run goes as usual.
+        let before = prompts().len();
+        wake(&st, &a.id, "after".into(), "agent");
+        until("after", 60, || !is_running(&st, &a.id) && prompts().contains("after")).await;
+        assert!(prompts()[before..].contains("/compact"));
     }
 
     #[cfg(unix)]
