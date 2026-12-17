@@ -761,6 +761,11 @@ fn a_cd_through_a_variable_set_to_a_literal_folder_follows_it() {
         ("f() { W=/tmp; }; W=/nowhere/dev/loft; f; cd $W && git reset --hard", "cd $W"),
         ("X='W=1'; W=/nowhere/dev/loft; ((X)); cd $W && git reset --hard", "cd $W"),
         ("W=/nowhere/dev/loft X=W; cd $W && git reset --hard", "cd $W"),
+        // A loop or function body runs after a later reassignment (Reviewer's round 1).
+        ("C=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do cd $C; git reset --hard; C=/nowhere/dev/loft; done", "cd $C"),
+        ("C=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { cd $C && git reset --hard; }; C=/nowhere/dev/loft; f", "cd $C"),
+        // zsh's modifiers: `$W:h` is the folder above.
+        ("W=/nowhere/dev/loft/agent-local-storage/abc; cd $W:h:h && git reset --hard", "cd $W:h:h"),
         // A command that may set a variable Loft can't name.
         ("W=/nowhere/dev/loft; read $N; cd $W && git reset --hard", "cd $W"),
         ("W=/nowhere/dev/loft; read ?; cd $W && git reset --hard", "cd $W"),
