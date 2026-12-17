@@ -280,15 +280,18 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
         </select>
       </Field>
 
-      {/* A Lead that coordinates (its team has a Dev) is never cleared: the setting compacts it before a run instead. */}
-      <Field
-        label={coordinates ? "Compact context before a run" : "Fresh context for each Delivery ticket"}
-        hint={coordinates ? LEAD_COMPACT_HINT : FRESH_CONTEXT_HINT}
-      >
-        <select className="input" value={draft.fresh_context} onChange={(e) => set("fresh_context", e.target.value)}>
-          {FRESH_CONTEXT.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
-        </select>
-      </Field>
+      {/* A Lead that coordinates (its team has a Dev) is never cleared: the setting compacts it before a run instead.
+          Whether one being made Lead will coordinate is only known once it's saved, so the field waits until then. */}
+      {(draft.role !== "lead" || agent.role === "lead") && (
+        <Field
+          label={coordinates ? "Compact context before a run" : "Fresh context for each Delivery ticket"}
+          hint={coordinates ? LEAD_COMPACT_HINT : FRESH_CONTEXT_HINT}
+        >
+          <select className="input" value={draft.fresh_context} onChange={(e) => set("fresh_context", e.target.value)}>
+            {FRESH_CONTEXT.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
+          </select>
+        </Field>
+      )}
 
       {isReviewer(draft.role) && (
         <Field label="What this reviewer can fix" hint={CAN_FIX_HINT}>

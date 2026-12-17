@@ -1238,9 +1238,9 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             if !throwaway {
                 fresh_boundary(&state, &agent_id);
             }
-            // A Lead that only coordinates is never cleared: before any run, its setting compacts it instead (#1251).
-            // A Stop during that compaction stops the run, which then never starts.
-            let stopped = !throwaway && trigger != "compact" && !is_command(&prompt) && compact_if_due(&state, &agent_id, kill.clone()).await;
+            // A Lead that only coordinates is never cleared: before any run of its work, its setting compacts it
+            // instead (#1251); drawing its avatar or a grill round isn't one. A Stop during that compaction stops the run.
+            let stopped = !throwaway && !matches!(trigger, "compact" | "avatar" | "grill") && !is_command(&prompt) && compact_if_due(&state, &agent_id, kill.clone()).await;
             if trigger == "grill" {
                 prompt = crate::grill::with_brief(&state, &agent_id, prompt);
             }
@@ -6912,6 +6912,9 @@ esac
         set(&st, &a.id, |a| a.fresh_context = "always".into());
         assert_eq!(go(&a.id, "msg-3", "user").await.len(), 2, "always, at 900 tokens");
         assert_eq!(go(&a.id, "msg-4", "schedule").await.len(), 2, "always");
+        // Drawing its avatar and a grill round aren't runs of its work: neither compacts.
+        assert_eq!(go(&a.id, "draw-1", "avatar").await.len(), 1, "an avatar run");
+        assert_eq!(go(&a.id, "grill-1", "grill").await.len(), 1, "a grill round");
         set(&st, &a.id, |a| (a.fresh_context, a.context_tokens) = ("off".into(), Some(120_000)));
         assert_eq!(go(&a.id, "msg-5", "schedule").await.len(), 1, "off");
         assert_eq!(count(&st, &a.id, "compact"), 4);

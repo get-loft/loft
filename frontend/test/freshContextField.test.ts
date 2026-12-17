@@ -23,11 +23,18 @@ before(async () => {
 after(() => vite.close());
 
 const base = { id: "a1", name: "Lead", builtin: false, avatar: { svg: "<svg viewBox=\"0 0 100 100\"></svg>" }, personality: "", prompt: "", model: "sonnet", effort: "", group: "team", projects: [], permission_mode: "auto", fresh_context: "above_80k" };
-/** The Fresh context field's label and hint for `agent`, and the setting it shows. */
-function field(agent: object) {
+/** The Fresh context field's label and hint for `agent`, and the setting it shows; with `role`, once the draft's role is that. */
+function field(agent: object, role?: string) {
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
   act(() => root.render(h(MemoryRouter, null, h(Inspector, { agent: { ...base, ...agent }, groups: ["team"], projects: [], perms: [], lastOfTeam: false, onCleared: () => {} }))));
+  if (role) {
+    const roles = [...div.querySelectorAll("select")].find((s) => [...s.options].some((o) => o.value === "lead"))!;
+    act(() => {
+      roles.value = role;
+      roles.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    });
+  }
   const label = [...div.querySelectorAll("label, span, div")].find((e) => /^(Fresh context for each Delivery ticket|Compact context before a run)$/.test(e.textContent?.trim() ?? ""));
   const select = [...div.querySelectorAll("select")].find((s) => [...s.options].some((o) => o.value === "above_80k"));
   const text = div.textContent ?? "";
@@ -49,4 +56,11 @@ test("a Dev, and a Lead that builds the tickets, keep the Fresh context field", 
     assert.equal(f.label, "Fresh context for each Delivery ticket", agent.role);
     assert.doesNotMatch(f.text, /compacts its context/);
   }
+});
+
+test("a Dev being made Lead shows no context field until it's saved", () => {
+  const f = field({ role: "dev", fresh_context_applies: true }, "lead");
+  assert.equal(f.label, undefined);
+  assert.equal(f.value, undefined);
+  assert.doesNotMatch(f.text, /Loft clears its context|compacts its context/);
 });
