@@ -87,6 +87,11 @@ pub struct Session {
     /// ask the CI mode, which doesn't count with Loft CI (see Planning: Loft CI).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub loft_ci_repos: Vec<String>,
+    /// Those of `private_repos` whose user turned Loft CI on with no CI recipe on their base branch yet, as the grill
+    /// started: their CI mode is one of Loft CI's, waiting for its recipe, so their grill doesn't ask it either (see
+    /// Planning: Loft CI waiting for its recipe, #804).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_repos: Vec<String>,
     /// While preparing: when the sweep last saw the agent's run alive (RFC 3339). The preparation deadline counts
     /// from the later of this and `updated_at`, so it only runs while the agent has no run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -123,7 +128,7 @@ fn normal_kind() -> String {
 impl Session {
     /// The private repos read as this grill started, and which of them have Loft CI.
     pub fn private(&self) -> Private {
-        Private { repos: self.private_repos.clone(), loft_ci: self.loft_ci_repos.clone() }
+        Private { repos: self.private_repos.clone(), loft_ci: self.loft_ci_repos.clone(), waiting: self.waiting_repos.clone() }
     }
 
     pub fn is_ui(&self) -> bool {
@@ -399,25 +404,28 @@ pub struct Private {
     pub repos: Vec<String>,
     /// Those of `repos` with a CI recipe on their base branch.
     pub loft_ci: Vec<String>,
+    /// Those of `repos` whose `loft_ci` Project setting the user turned on, with no CI recipe on their base branch yet:
+    /// Loft CI waits for its recipe there.
+    pub waiting: Vec<String>,
 }
 
 impl Private {
     /// `repos` private, none of them with Loft CI.
     pub fn repos(repos: &[&str]) -> Private {
-        Private { repos: repos.iter().map(|r| r.to_string()).collect(), loft_ci: vec![] }
+        Private { repos: repos.iter().map(|r| r.to_string()).collect(), ..Private::default() }
     }
 
-    /// The private repos whose grill asks the CI mode: those without Loft CI.
+    /// The private repos whose grill asks the CI mode: those with Loft CI off, neither on nor waiting for its recipe.
     pub fn asks(&self) -> Vec<String> {
-        self.repos.iter().filter(|p| !self.loft_ci.contains(p)).cloned().collect()
+        self.repos.iter().filter(|p| !self.loft_ci.contains(p) && !self.waiting.contains(p)).cloned().collect()
     }
 }
 
 /// The agent's projects whose GitHub repo is private, read as a grill starts: GitHub bills every Actions minute
 /// there, so the grill asks the project's CI mode (see Planning: CI mode), unless the project has Loft CI, told as
-/// the Delivery tells it (`loft_ci::is_on`: GitHub has the recipe on its base branch), where the CI mode doesn't
-/// count (see Planning: Loft CI). A repo GitHub can't tell about, or not within PRIVATE_WAIT, counts as public; one
-/// whose recipe Loft can't tell about in that time, and never could, counts as having none.
+/// the Delivery tells it (`loft_ci::is_on`: not turned off, and GitHub has the recipe on its base branch), where the
+/// CI mode doesn't count (see Planning: Loft CI). A repo GitHub can't tell about, or not within PRIVATE_WAIT, counts as
+/// public; one whose recipe Loft can't tell about in that time, and never could, counts as having none.
 pub async fn private_projects(state: &AppState, a: &Agent) -> Private {
     private_projects_within(state, a, PRIVATE_WAIT).await
 }
@@ -441,14 +449,19 @@ pub(crate) async fn private_projects_within(state: &AppState, a: &Agent, wait: D
         // Out of time, `is_on`'s own fallback: what Loft last could tell.
         let loft_ci = match tokio::time::timeout_at(deadline, crate::loft_ci::is_on(state, &p)).await {
             Ok(on) => on.unwrap_or(false),
-            Err(_) => state.ci.known_on(&p).unwrap_or(false),
+            Err(_) => crate::project_settings::loft_ci_saved(state, &p) != Some(false) && state.ci.known_recipe(&p).unwrap_or(false),
         };
-        Some((p, loft_ci))
+        // Turned on by the user with no recipe (or none Loft can tell): Loft CI waits for its recipe there.
+        let waiting = !loft_ci && crate::project_settings::loft_ci_saved(state, &p) == Some(true);
+        Some((p, loft_ci, waiting))
     });
     let mut out = Private::default();
-    for (p, loft_ci) in futures::future::join_all(checks).await.into_iter().flatten() {
+    for (p, loft_ci, waiting) in futures::future::join_all(checks).await.into_iter().flatten() {
         if loft_ci {
             out.loft_ci.push(p.clone());
+        }
+        if waiting {
+            out.waiting.push(p.clone());
         }
         out.repos.push(p);
     }
@@ -485,7 +498,12 @@ fn ci_mode_note(private: &Private, several: bool) -> String {
         Some(which) if !several => format!(" {which} private and has Loft CI: don't ask its CI mode (see Planning: Loft CI)."),
         Some(which) => format!(" {which} private and {} Loft CI: a spec there doesn't ask its CI mode (see Planning: Loft CI).", has(&which)),
     };
-    asks + &skips
+    let waits = match private_subject(&private.waiting, several) {
+        None => String::new(),
+        Some(which) if !several => format!(" {which} private and Loft CI waits for its CI recipe there: don't ask its CI mode (see Planning: Loft CI waiting for its recipe)."),
+        Some(which) => format!(" {which} private and Loft CI waits for a CI recipe there: a spec there doesn't ask its CI mode (see Planning: Loft CI waiting for its recipe)."),
+    };
+    asks + &skips + &waits
 }
 
 /// For an agent with several projects: the first round asks which one the grill is about (unless the user said),
@@ -1092,6 +1110,7 @@ fn new_session(agent_id: &str, topic: &str, status: &str) -> Session {
         project: None,
         private_repos: vec![],
         loft_ci_repos: vec![],
+        waiting_repos: vec![],
         run_seen_at: None,
         kind: NORMAL.into(),
         spec: None,
@@ -1500,7 +1519,7 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
             }
             None => new_session(&agent.id, text, "preparing"),
         };
-        (s.private_repos, s.loft_ci_repos) = (private.repos.clone(), private.loft_ci.clone());
+        (s.private_repos, s.loft_ci_repos, s.waiting_repos) = (private.repos.clone(), private.loft_ci.clone(), private.waiting.clone());
         save(state, &mut s).map_err(internal)?;
         meta["grill"] = json!({ "session_id": s.id, "role": "start_request" });
         // Images sent with `/grill` go to the agent with its start.
@@ -2437,30 +2456,51 @@ When the user asks for Loft CI on a project (in chat, or with Ask for a recipe o
 
 3. Try it with `mcp__loft__try_ci_recipe` before you open the PR: Loft shows the user the whole recipe, and once they allow it, runs it on the head of the base branch and answers with each command's result. Each new recipe asks the user again, so fix what you can before trying again; when the user denies one, ask them what they'd change. Fix the recipe until it passes. When a command fails because of the code on the base branch, not the recipe, keep it and say so in the PR. When it fails because the machine lacks a tool, tell the user what to install.
 4. Open the PR (`gh pr create`) from a branch of your own off the base branch, adding only `loft-ci.toml`. Its description lists each command with where it came from (the workflow file, its job and step, or the script) and gives the CI run's result: each command's result and duration, and the end of the log of any that failed. Never merge it.
-5. Tell the user, with the PR's link, that Loft CI starts only once they merge it: until then the project's Deliveries wait for its CI on GitHub as before.
+5. Tell the user, with the PR's link, that Loft CI starts only once they merge it: until then the project's Deliveries wait for its CI on GitHub as before. Loft ignores the recipe while the project's `loft_ci` Project setting is `off` (`mcp__loft__project_settings`): then ask the user, and with their yes turn it `on` with `set_project_setting`. Only the user turns it off.
 
 ## The first CI recipe in a Delivery
-When a Delivery starts in a project on GitHub with workflows and no `loft-ci.toml` on its base branch, Loft's brief asks you to propose the recipe first, ahead of handing out the tickets, once:
+When a Delivery starts in a project on GitHub that turned Loft CI on (its `loft_ci` Project setting) and has no `loft-ci.toml` on its base branch, Loft's brief asks you to propose the recipe first, ahead of handing out the tickets, once:
 1. Write it and try it with `mcp__loft__try_ci_recipe` as in steps 1 to 3 above.
 2. Instead of a PR of its own, commit only `loft-ci.toml` on the spec branch (a commit ending with `Refs #<spec>`), push it, and call `mcp__loft__propose_ci_recipe` with the spec. Loft asks the user to approve it in Needs you; approved, the Delivery's tickets submitted after that get CI runs, and the recipe reaches the base branch when the spec PR merges.
 3. When you can't make one that passes, commit nothing and call `mcp__loft__propose_ci_recipe` with the spec and `none`, saying why: the Delivery goes on with the CI on GitHub.
 4. Either way, hand out the ready tickets right after: they don't wait for the user's approval.
 
 ## The PR that has the heavy jobs skip the draft
-In a project with Loft CI, Loft's warning that the workflows run heavy jobs on the draft spec PR offers the user to ask you for this PR (Ask <Lead> for the PR), or the user asks in chat:
+Where each ticket waits for GitHub's CI (the CI mode GitHub per ticket, or Loft CI and GitHub), Loft's warning that the workflows run heavy jobs on the draft spec PR offers the user to ask you for this PR (Ask <Lead> for the PR), or the user asks in chat:
 1. Change only when the heavy jobs run, never what they check: each named job skips a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types so it runs once the PR is ready), and a `push` trigger that runs on every branch is limited to the base branch (a draft filter doesn't skip a `push` run). Never remove, rename or change a step, a command, a matrix entry or a job, and never let a job continue on an error.
-2. Open it as a PR (`gh pr create`) from a branch of your own off the base branch, saying which jobs now skip the draft, and that Loft CI checks every ticket while GitHub's CI still runs on the ready spec PR. Never merge it: the user does.
+2. Open it as a PR (`gh pr create`) from a branch of your own off the base branch, saying which jobs now skip the draft and run once, on the ready spec PR, while each ticket still waits for the rest. Never merge it: the user does.
 
 Loft never edits the workflows by itself, and you change them only in this PR, when the user asks for it."#;
+
+/// The CI mode's four values, each with what it does and what it costs, as the user's Project settings show them
+/// ([`crate::project_settings::CI_MODES`], #803): `{MODES}` in the grill's CI sections and the planning guide.
+fn ci_modes() -> String {
+    crate::project_settings::CI_MODES.iter().map(|(_, label, does, cost)| format!("- **{label}**: {does} Actions: {cost}.")).collect::<Vec<_>>().join("\n")
+}
+
+/// The CI mode in the planning guide (#804): its four values, and who changes it.
+pub fn ci_mode_guide() -> String {
+    CI_MODE_GUIDE.replace("{MODES}", &ci_modes())
+}
+
+const CI_MODE_GUIDE: &str = r#"# Planning: CI mode
+How each ticket of a Delivery is checked, and what that costs in GitHub Actions minutes, is the project's CI mode: one choice of its Project settings › Delivery, among four:
+{MODES}
+- Loft CI's two modes need a CI recipe (`loft-ci.toml`) on the base branch. Chosen without one, the next Delivery starts with the Lead proposing it, and until it applies the tickets wait for GitHub's CI.
+- With Loft CI or At the end, every commit the Delivery pushes ends with `skip-checks: true`, so GitHub runs no workflow on the draft spec PR. With GitHub per ticket or Loft CI and GitHub, each ticket waits for GitHub's CI, so every push runs the workflows.
+- A Delivery keeps the CI mode it started with: a change counts from the next one.
+- `mcp__loft__project_settings` shows it. A Lead sets GitHub's two with `set_project_setting` (`ci_mode`: `per_ticket` or `at_the_end`, which count while Loft CI is off), and turns Loft CI on (`loft_ci`) only after the user's yes. Only the user turns Loft CI off."#;
 
 /// The CI mode question, only in the instructions of a grill on a private repo without Loft CI, where GitHub bills
 /// every Actions minute: `{WHICH}` names the repo.
 const CI_MODE: &str = r#"
 # Planning: CI mode
-{WHICH} private, so GitHub bills every Actions minute its workflows spend, and each ticket's pushes run them on the draft spec PR.
-- Right after the Test seams question, ask the project's CI mode as a `single_choice` round question whose options are exactly `per_ticket` and `at_the_end`, with one of them as your recommendation: `per_ticket` (each ticket closes only once its CI is green, Loft's default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once, when the spec PR is ready). First read the repo's `.github/workflows` and the project's `ci_mode` Project setting (`mcp__loft__project_settings`): recommend `at_the_end` when the workflows are heavy (jobs of several minutes, a matrix, mobile builds) and `per_ticket` when they're light, and when the setting was already changed, ask whether to keep it.
-- In the same question, suggest the draft pattern for the workflows: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types), so each ticket's pushes only run the light jobs (Loft counts a skipped job as green). Loft never changes the workflows: the user does, if they want to.
-- The project has no CI recipe (`loft-ci.toml`) on its base branch. When it has workflows, say in the same question that the Delivery's start will have the Lead propose its first CI recipe, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run) and the CI mode no longer counts.
+{WHICH} private, so GitHub bills every Actions minute its workflows spend. Its CI mode (Project settings › Delivery) says how each ticket of a Delivery is checked and what that costs, one of four:
+{MODES}
+Loft CI is off there (turned off, or never turned on and no CI recipe, `loft-ci.toml`, on its base branch), so its CI mode is GitHub per ticket or At the end.
+- Right after the Test seams question, ask the project's CI mode as a `single_choice` round question whose options are exactly `per_ticket` and `at_the_end`, with one of them as your recommendation: `per_ticket` (GitHub per ticket: each ticket closes only once its CI on GitHub is green, Loft's default) or `at_the_end` (At the end: tickets close on their reviewers, the draft spends no Actions minutes, and GitHub's CI runs once, on the ready spec PR). First read the repo's `.github/workflows` and the project's `ci_mode` Project setting (`mcp__loft__project_settings`): recommend `at_the_end` when the workflows are heavy (jobs of several minutes, a matrix, mobile builds) and `per_ticket` when they're light, and when the setting was already changed, ask whether to keep it.
+- In the same question, suggest the draft pattern for the workflows with `per_ticket`: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types), so each ticket's pushes only run the light jobs (Loft counts a skipped job as green). Loft never changes the workflows: the user does, if they want to.
+- Say in the same question that the user can choose Loft CI or Loft CI and GitHub in the CI mode of its Project settings, that the next Delivery's start then has the Lead propose its first CI recipe when it has none, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run).
 - Pass the answer as `ci_mode` to `mcp__loft__publish_spec`: Loft saves it in the project's Project settings with `set_project_setting`, as changed by you. When the user left it unanswered, leave `ci_mode` out.
 "#;
 
@@ -2468,10 +2508,23 @@ const CI_MODE: &str = r#"
 /// repo and `{HAS}` agrees with it.
 const LOFT_CI_GRILL: &str = r#"
 # Planning: Loft CI
-{WHICH} private and {HAS} Loft CI: a CI recipe (`loft-ci.toml`) on its base branch. Each ticket closes on its reviewers and its CI run, and GitHub's CI is checked once, on the ready spec PR (unless the project turns on GitHub CI with Loft CI), so the CI mode doesn't count there.
+{WHICH} private and {HAS} Loft CI: a CI recipe (`loft-ci.toml`) on its base branch. Its CI mode (Project settings › Delivery) says how each ticket of a Delivery is checked and what that costs, one of four:
+{MODES}
+With Loft CI on, its CI mode is Loft CI or Loft CI and GitHub: each ticket closes on its reviewers and its CI run. With Loft CI, every commit the Delivery pushes ends with `skip-checks: true`, so the draft spends no Actions minutes and GitHub's CI runs once, on the ready spec PR. With Loft CI and GitHub, each ticket also waits for GitHub's CI.
 - Don't ask its CI mode, and leave `ci_mode` out of `mcp__loft__publish_spec`.
-- Ask no question just to say so: when it matters to the plan, say in one line of a question's text (right after the Test seams question is a good place) that the tickets close on Loft CI and GitHub's CI runs on the ready spec PR.
-- In that line, still suggest the draft pattern for the workflows, since they still run on the draft spec PR and spend minutes on every push: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types). Loft never changes the workflows: the user does, if they want to.
+- Ask no question just to say so: when it matters to the plan, say in one line of a question's text (right after the Test seams question is a good place) how the tickets close in its CI mode, which `mcp__loft__project_settings` shows.
+- Only with Loft CI and GitHub, suggest in that line the draft pattern for the workflows, since each ticket's pushes run them: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types). Loft never changes the workflows: the user does, if they want to.
+"#;
+
+/// Instead of the CI mode question, in the instructions of a grill on a private repo whose user turned Loft CI on with
+/// no CI recipe yet (#804): `{WHICH}` names the repo.
+const LOFT_CI_WAITING: &str = r#"
+# Planning: Loft CI waiting for its recipe
+{WHICH} private, and Loft CI waits for its CI recipe there: the user chose Loft CI or Loft CI and GitHub as its CI mode (`mcp__loft__project_settings` shows which), and there's no CI recipe (`loft-ci.toml`) on its base branch yet. Its CI mode (Project settings › Delivery) says how each ticket of a Delivery is checked and what that costs, one of four:
+{MODES}
+The next Delivery starts with the Lead proposing its first CI recipe. Until it applies, the tickets wait for GitHub's CI, so each ticket's pushes run the workflows on the draft spec PR.
+- Don't ask its CI mode, and leave `ci_mode` out of `mcp__loft__publish_spec`: the user already chose it.
+- Ask no question just to say so: when it matters to the plan, say in one line of a question's text (right after the Test seams question is a good place) that the next Delivery's Lead proposes the CI recipe first, and that until it applies the tickets wait for GitHub's CI.
 "#;
 
 /// The grill instructions in full, for a grill on no private repo.
@@ -2481,17 +2534,18 @@ pub fn brief() -> String {
 }
 
 /// The grill instructions in full, out of `several` of the agent's projects or just one: with the CI mode question
-/// for those whose repo is `private` without Loft CI, and what Loft CI means instead for those with it.
+/// for those whose repo is `private` with Loft CI off, what Loft CI means instead for those with it, and what happens
+/// until its recipe applies for those where it waits for one.
 pub fn brief_for(private: &Private, several: bool) -> String {
     let ask = private.asks();
     let section = |repos: &[String], text: &str| match private_subject(repos, several) {
         None => String::new(),
         Some(which) => {
-            let s = text.replace("{HAS}", has(&which)).replace("{WHICH}", &which);
+            let s = text.replace("{HAS}", has(&which)).replace("{WHICH}", &which).replace("{MODES}", &ci_modes());
             if several { s + "- On a spec for another of your projects, skip this.\n" } else { s }
         }
     };
-    let ci = section(&ask, CI_MODE) + &section(&private.loft_ci, LOFT_CI_GRILL);
+    let ci = section(&ask, CI_MODE) + &section(&private.loft_ci, LOFT_CI_GRILL) + &section(&private.waiting, LOFT_CI_WAITING);
     BRIEF.replace("{SPEC}", SPEC).replace("{CI_MODE}", &ci).replace("{TICKETS}", TICKETS)
 }
 

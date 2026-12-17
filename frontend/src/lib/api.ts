@@ -269,12 +269,12 @@ export type WorkflowCheck = {
   measured: boolean;
   text: string;
   checked_at: string;
-  /** In a project with Loft CI (and GitHub CI with Loft CI off): the Delivery's commits carry `skip-checks: true`, so
+  /** When no ticket waits for its CI on GitHub (Loft CI, or At the end): the Delivery's commits carry `skip-checks: true`, so
    *  the draft spends no Actions minutes, and `text` says so. Absent otherwise, and from an older server. */
   marks?: boolean;
-  /** In a project with Loft CI whose commits aren't marked and whose workflows run heavy jobs on the draft: the team's
-   *  Lead and the message that asks it for the PR making them skip the draft (null with no Lead). Loft never edits the
-   *  workflows itself. Absent otherwise, and from an older server. */
+  /** When the Delivery's commits aren't marked (each ticket waits for GitHub's CI) and its workflows run heavy jobs on the
+   *  draft: the team's Lead and the message that asks it for the PR making them skip the draft (null with no Lead).
+   *  Loft never edits the workflows itself. Absent otherwise, and from an older server. */
   ask_lead?: { agent_id: string; agent_name: string; message: string } | null;
 };
 
@@ -1121,7 +1121,8 @@ export type RegistryComponent = {
   example: unknown;
   fields: { name: string; type: string; optional: boolean; description: string | null }[];
 };
-export type ProjectSettingsView = { project: string; settings: ProjectSetting[] };
+/** A project's settings, and how its Deliveries are checked (`ci`: the CI mode row's state). */
+export type ProjectSettingsView = { project: string; settings: ProjectSetting[]; ci?: import("./ciMode").CiModeView };
 /** The team defaults new agents of a project start on, shown together with "Apply to the team now". */
 export const TEAM_SETTINGS = ["team_model", "team_effort", "team_subagent_model"];
 export type ProjectBranches = { repo: string; default_branch: string; branches: string[] };

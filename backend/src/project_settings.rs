@@ -45,6 +45,21 @@ pub const PER_TICKET: &str = "per_ticket";
 pub const AT_THE_END: &str = "at_the_end";
 /// Whether a project with Loft CI also has each Delivery ticket wait for its CI on GitHub: `off` (the default) or `on`.
 pub const GITHUB_CI_WITH_LOFT_CI: &str = "github_ci_with_loft_ci";
+/// Whether the project's Deliveries use Loft CI: `on` or `off`. Never changed, on when the repo has a CI recipe on its
+/// base branch and off without one (#800). Only the user turns it off.
+pub const LOFT_CI: &str = "loft_ci";
+/// The CI mode of a project with Loft CI, as the page shows it: each ticket waits for its CI run only.
+pub const MODE_LOFT_CI: &str = "loft_ci";
+/// The CI mode of a project with Loft CI and `github_ci_with_loft_ci` on: each ticket waits for both.
+pub const MODE_LOFT_CI_AND_GITHUB: &str = "loft_ci_and_github";
+/// The CI mode as the page shows it, one choice from `loft_ci`, `github_ci_with_loft_ci` and `ci_mode` (#800), in the
+/// page's order: each with its label, what it does and what it costs in GitHub Actions minutes.
+pub const CI_MODES: &[(&str, &str, &str, &str)] = &[
+    (MODE_LOFT_CI, "Loft CI", "The CI recipe runs on your machine for each ticket. GitHub runs once, on the ready PR.", "1 run per Delivery"),
+    (MODE_LOFT_CI_AND_GITHUB, "Loft CI and GitHub", "Each ticket waits for the CI recipe and for GitHub's CI.", "every push"),
+    (PER_TICKET, "GitHub per ticket", "Each ticket waits for GitHub's CI.", "every push"),
+    (AT_THE_END, "At the end", "No CI per ticket: tickets close on their reviewers. GitHub runs once, on the ready PR.", "1 run per Delivery"),
+];
 /// The branch a project's next spec PRs and standalone tickets start from and merge into.
 pub const BASE_BRANCH: &str = "base_branch";
 /// The roles that review each ticket of the project's Deliveries.
@@ -95,7 +110,7 @@ const DEFS: &[Def] = &[
     Def {
         key: CI_MODE,
         label: "CI mode",
-        help: "When a Delivery waits for the CI on GitHub. It only changes what Loft waits for, never which workflows GitHub runs. With Loft CI (a CI recipe in the repo), GitHub CI with Loft CI decides instead.",
+        help: "When a Delivery waits for the CI on GitHub. It only changes what Loft waits for, never which workflows GitHub runs. With Loft CI on, GitHub CI with Loft CI decides instead.",
         choices: &[
             (PER_TICKET, "Per ticket", "Each ticket closes only once its CI is green."),
             (AT_THE_END, "At the end", "Tickets close on their reviewers; the CI is checked once the spec PR is ready."),
@@ -106,11 +121,23 @@ const DEFS: &[Def] = &[
     Def {
         key: GITHUB_CI_WITH_LOFT_CI,
         label: "GitHub CI with Loft CI",
-        help: "With Loft CI (a CI recipe in the repo), each ticket closes on its reviewers and its CI run. This says whether it also waits for its CI on GitHub. Without a recipe, CI mode decides.",
+        help: "With Loft CI on, each ticket closes on its reviewers and its CI run. This says whether it also waits for its CI on GitHub. With Loft CI off, CI mode decides.",
         choices: &[
             ("off", "Off", "The CI on GitHub is checked once, when the spec PR is ready."),
             ("on", "On", "Each ticket also waits for its CI on GitHub before it closes."),
         ],
+        default: "off",
+        kind: Kind::Choice,
+    },
+    Def {
+        key: LOFT_CI,
+        label: "Loft CI",
+        help: "Whether Loft runs the project's CI recipe (loft-ci.toml) on this machine for each ticket of a Delivery. Never changed, it's on when the repo has a recipe on its base branch and off without one. Turned on without a recipe, the next Delivery starts with the Lead proposing it, and tickets wait for GitHub's CI until it applies. Off, Loft ignores the recipe. Only you turn it off.",
+        choices: &[
+            ("off", "Off", "Loft runs no CI recipe: CI mode decides what each ticket waits for."),
+            ("on", "On", "Loft runs the CI recipe for each ticket."),
+        ],
+        // Read from the recipe: see `view`.
         default: "off",
         kind: Kind::Choice,
     },
@@ -374,6 +401,47 @@ pub fn github_ci_with_loft_ci(state: &AppState, project: &str) -> bool {
     !project.trim().is_empty() && value_of(state, project, GITHUB_CI_WITH_LOFT_CI) == "on"
 }
 
+/// `project`'s `loft_ci` once someone changed it: None never changed, when its recipe decides (#800).
+pub fn loft_ci_saved(state: &AppState, project: &str) -> Option<bool> {
+    let project = project.trim();
+    if project.is_empty() {
+        return None;
+    }
+    saved_of(state, project, LOFT_CI).map(|v| v == "on")
+}
+
+/// The CI mode the page shows (one of [`CI_MODES`]) for a project whose Loft CI is `loft_ci`.
+pub fn ci_mode_of(state: &AppState, project: &str, loft_ci: bool) -> &'static str {
+    match (loft_ci, github_ci_with_loft_ci(state, project)) {
+        (true, true) => MODE_LOFT_CI_AND_GITHUB,
+        (true, false) => MODE_LOFT_CI,
+        _ if ci_at_the_end(state, project) => AT_THE_END,
+        _ => PER_TICKET,
+    }
+}
+
+/// How `project`'s Deliveries are checked, as its settings page shows it (#800): whether it has a CI recipe on its base
+/// branch (null when Loft can't tell, with `recipe_error`), whether Loft CI is on (`loft_ci`: as saved, else on with a
+/// recipe) and its default, the CI mode of [`CI_MODES`] with all of them, and whether Loft CI waits for its recipe
+/// (on without one), with the Lead to ask for one now (`ask_lead`, null without a Lead).
+async fn ci_view(state: &AppState, project: &str) -> Value {
+    let recipe = crate::loft_ci::has_recipe(state, project).await;
+    let has = recipe.as_ref().ok().copied();
+    let on = loft_ci_saved(state, project).unwrap_or(has == Some(true));
+    let waiting = on && has == Some(false);
+    let modes: Vec<Value> = CI_MODES.iter().map(|(v, l, h, c)| json!({ "value": v, "label": l, "help": h, "cost": c })).collect();
+    json!({
+        "mode": ci_mode_of(state, project, on),
+        "modes": modes,
+        "loft_ci": on,
+        "loft_ci_default": has == Some(true),
+        "has_recipe": has,
+        "recipe_error": recipe.err(),
+        "waiting_for_recipe": waiting,
+        "ask_lead": if waiting { crate::loft_ci::ask_for_recipe(state, project) } else { None },
+    })
+}
+
 /// Whether `project`'s agents build Rust through sccache (when it's installed): no unless the project turned it on.
 /// Only a saved `on` counts, so a project that had it on by Loft's old default is off.
 pub fn sccache_on(state: &AppState, project: &str) -> bool {
@@ -479,8 +547,10 @@ fn changed_json(state: &AppState, s: &ProjectSetting) -> Value {
     json!({ "at": s.changed_at, "agent": agent })
 }
 
-/// `project`'s settings, each with its choices, Loft's default, its value and, once changed, who changed it and when.
-pub fn view(state: &AppState, project: &str) -> Value {
+/// `project`'s settings, each with its choices, Loft's default, its value and, once changed, who changed it and when,
+/// and how its Deliveries are checked (`ci`, see [`ci_view`]).
+pub async fn view(state: &AppState, project: &str) -> Value {
+    let ci = ci_view(state, project).await;
     let saved = state.db.project_settings(project).unwrap_or_default();
     let settings: Vec<Value> = DEFS
         .iter()
@@ -504,10 +574,14 @@ pub fn view(state: &AppState, project: &str) -> Value {
                 (s["default"], s["value"]) = (json!(d.default.parse::<i64>().unwrap_or_default()), json!(number_of(state, project, d.key)));
                 (s["min"], s["max"], s["unit"]) = (json!(min), json!(max), json!(unit));
             }
+            if d.key == LOFT_CI {
+                let off_on = |b: &Value| json!(if b == true { "on" } else { "off" });
+                (s["default"], s["value"]) = (off_on(&ci["loft_ci_default"]), off_on(&ci["loft_ci"]));
+            }
             s
         })
         .collect();
-    json!({ "project": project.trim(), "settings": settings })
+    json!({ "project": project.trim(), "settings": settings, "ci": ci })
 }
 
 /// Sets `project`'s setting `key` to `value`, recording who: agent `by`, or the user with None.
@@ -643,7 +717,7 @@ pub struct ProjectQuery {
 /// `GET /api/project-settings?project=<name>`: the project's settings.
 pub async fn get(State(state): State<AppState>, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
     let project = known_project(&state, &q.project)?;
-    Ok(Json(view(&state, &project)))
+    Ok(Json(view(&state, &project).await))
 }
 
 /// Whether another project that still exists has sccache on. A project whose folder is missing doesn't count, but
@@ -679,11 +753,37 @@ pub async fn merge_methods(State(state): State<AppState>, Query(q): Query<Projec
     Ok(Json(merge_methods_in(&state, &project).await.map_err(bad)?))
 }
 
-/// `PUT /api/project-settings`: the user changes one setting of a project. Its settings after the change.
+/// `PUT /api/project-settings`: the user changes one setting of a project. Its settings after the change. The CI mode
+/// (`ci_mode`) takes one of the page's four ([`CI_MODES`]) and saves the settings it's made of (#800).
 pub async fn put(State(state): State<AppState>, Json(c): Json<Change>) -> ApiResult<Value> {
     let project = known_project(&state, &c.project)?;
-    save(&state, &project, &c.key, &c.value, None).await.map_err(bad)?;
-    Ok(Json(view(&state, &project)))
+    if c.key.trim() == CI_MODE {
+        save_ci_mode(&state, &project, &c.value).map_err(bad)?;
+    } else {
+        save(&state, &project, &c.key, &c.value, None).await.map_err(bad)?;
+    }
+    Ok(Json(view(&state, &project).await))
+}
+
+/// The user picks `project`'s CI mode, one of [`CI_MODES`]: saved as the settings it's made of. Loft CI's modes turn
+/// it on, say whether GitHub's CI counts per ticket too, and put `ci_mode` per ticket, so no `at the end` stays behind
+/// the mode the page shows (#811); GitHub's turn it off.
+fn save_ci_mode(state: &AppState, project: &str, mode: &Value) -> Result<(), String> {
+    let mode = mode.as_str().map(str::trim).unwrap_or_default();
+    let keys: &[(&str, &str)] = match mode {
+        MODE_LOFT_CI => &[(LOFT_CI, "on"), (GITHUB_CI_WITH_LOFT_CI, "off"), (CI_MODE, PER_TICKET)],
+        MODE_LOFT_CI_AND_GITHUB => &[(LOFT_CI, "on"), (GITHUB_CI_WITH_LOFT_CI, "on"), (CI_MODE, PER_TICKET)],
+        PER_TICKET => &[(LOFT_CI, "off"), (CI_MODE, PER_TICKET)],
+        AT_THE_END => &[(LOFT_CI, "off"), (CI_MODE, AT_THE_END)],
+        _ => {
+            let (last, rest) = CI_MODES.split_last().expect("CI modes");
+            return Err(format!("CI mode takes {} or {}.", rest.iter().map(|m| quoted(m.0)).collect::<Vec<_>>().join(", "), quoted(last.0)));
+        }
+    };
+    for (key, value) in keys {
+        set(state, project, key, &json!(value), None)?;
+    }
+    Ok(())
 }
 
 /// Checks a change against GitHub, saves it, and carries it to what already depends on it: the open PRs' Merge
@@ -714,7 +814,7 @@ pub struct ProjectBody {
 pub async fn apply_team(State(state): State<AppState>, Json(b): Json<ProjectBody>) -> ApiResult<Value> {
     let project = known_project(&state, &b.project)?;
     let changed = apply_to_team(&state, &project).map_err(bad)?;
-    let mut v = view(&state, &project);
+    let mut v = view(&state, &project).await;
     v["applied"] = json!(changed.iter().map(|a| json!({ "id": a.id, "name": a.name })).collect::<Vec<_>>());
     Ok(Json(v))
 }
@@ -768,7 +868,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "set_project_setting",
-            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. In a project with Loft CI (a CI recipe in the repo) `ci_mode` doesn't count: each ticket closes on its reviewers and its CI run, and `github_ci_with_loft_ci` is `off` (GitHub's CI is checked once the spec PR is ready, the default) or `on` (each ticket also waits for its CI on GitHub). `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers`, the roles that review each ticket, only the user changes. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these three (`sccache` and `auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub. `design_md` is `on` (the default) or `off`: whether the Designer keeps the project's DESIGN.md and `attach_design` takes it; off, a DESIGN.md already in the repo is still read by UI tickets. Only the user turns it on. As the project's Designer, this is the one setting you change: turn `design_md` `off` when the user says no to the file.",
+            "description": "As a project's Lead: change one of its Project settings, only once the user said yes to that change. Loft records you as who changed it, and when, on the project's settings page. Settings: `ci_mode` is `per_ticket` (each ticket closes only once its CI is green, the default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready); it never changes which workflows GitHub runs. `loft_ci` is `on` or `off`: whether Loft runs the project's CI recipe (loft-ci.toml) for each ticket; never changed, it's on when the repo has a recipe on its base branch and off without one. Turned on without a recipe, the next Delivery starts with you proposing it, and tickets wait for GitHub's CI until it applies. You can only turn it `on`, once the user said yes: only the user turns it off. With Loft CI on, `ci_mode` doesn't count: each ticket closes on its reviewers and its CI run, and `github_ci_with_loft_ci` is `off` (GitHub's CI is checked once the spec PR is ready, the default) or `on` (each ticket also waits for its CI on GitHub). Deliveries already under way keep the CI mode and Loft CI they started with. `base_branch` is one of the repo's branches, the one the next spec PRs and standalone tickets start from and merge into, or empty for the repo's default branch on GitHub (the default); Deliveries already under way keep theirs. `ticket_reviewers`, the roles that review each ticket, only the user changes. `max_rounds` is how many rounds of changes a ticket, or the final review, gets before the Delivery waits for the user, from 1 to 5 (default 3), counted from the next round on. `ci_grace_minutes` is how many minutes a commit with no check at all waits for one when the repo has workflows before Loft takes it as \"no CI ran\", from 1 to 120 (default 10). `team_model`, `team_effort` and `team_subagent_model` are what new agents of the project start on: a model (`sonnet`, `opus`, `fable`, `haiku`), an effort (`low`, `medium`, `high`, `xhigh`, `max`) and the model their subagents run on, or empty for each agent's own (the default); the agents the team has keep theirs until the user applies them to the team on the settings page. `sccache` is `off` (the default) or `on`: whether the project's agents build Rust through the shared sccache, one cache all agents share. `auto_publish` is `off` (the default) or `on`: whether each new Loft issue of the project becomes a GitHub issue as it's made. `comment_approval` is which comments on the project's GitHub issues go straight to GitHub: `ask` (every one waits for the user's approval, the default), `own` (the user's go straight, agents' wait) or `all`. You can only narrow these three (`sccache` and `auto_publish` to `off`, `comment_approval` toward `ask`): only the user widens them, on the project's settings page. `merge_method` is how Merge on the project's pull request cards merges: `squash` (the default), `merge` or `rebase`, only one the repo allows on GitHub. `design_md` is `on` (the default) or `off`: whether the Designer keeps the project's DESIGN.md and `attach_design` takes it; off, a DESIGN.md already in the repo is still read by UI tickets. Only the user turns it on. As the project's Designer, this is the one setting you change: turn `design_md` `off` when the user says no to the file.",
             "inputSchema": { "type": "object", "properties": {
                 "project": { "type": "string", "description": "The project; your main project when omitted." },
                 "key": { "type": "string", "description": "The setting, like `ci_mode`." },
@@ -790,8 +890,10 @@ pub(crate) fn project_arg(me: &Agent, args: &Value) -> Result<String, String> {
     Ok(project)
 }
 
-/// The settings as tool text: one line each, with its value, Loft's default, its choices and who last changed it.
-fn tool_text(state: &AppState, project: &str) -> String {
+/// The settings as tool text: one line each, with its value, Loft's default, its choices and who last changed it, then
+/// the CI mode they make, as the user's settings page shows it.
+async fn tool_text(state: &AppState, project: &str) -> String {
+    let ci = ci_view(state, project).await;
     let saved = state.db.project_settings(project).unwrap_or_default();
     let lines: Vec<String> = DEFS
         .iter()
@@ -819,19 +921,31 @@ fn tool_text(state: &AppState, project: &str) -> String {
                 (list(&ticket_reviewers(state, project)), list(DEFAULT_REVIEWERS))
             } else if matches!(d.kind, Kind::Number { .. }) {
                 (format!("`{}`", number_of(state, project, d.key)), format!("`{}`", d.default))
+            } else if d.key == LOFT_CI {
+                (quoted(if ci["loft_ci"] == true { "on" } else { "off" }), "`on` with a CI recipe on the base branch, `off` without".to_string())
             } else {
                 (shown(&value_of(state, project, d.key)), shown(d.default))
             };
             format!("- {} (`{}`): {value}. Loft's default: {default}. Choices: {choices}.{changed}", d.label, d.key)
         })
         .collect();
-    format!("Project settings of {project}:\n{}", lines.join("\n"))
+    let mode = CI_MODES.iter().find(|m| ci["mode"] == m.0).map_or("", |m| m.1);
+    let recipe = match ci["has_recipe"].as_bool() {
+        Some(true) => "it has a CI recipe on its base branch",
+        Some(false) if ci["waiting_for_recipe"] == true => "Loft CI waits for its first CI recipe: the next Delivery starts with the Lead proposing it",
+        Some(false) => "it has no CI recipe on its base branch",
+        None => "Loft couldn't tell whether it has a CI recipe",
+    };
+    format!("Project settings of {project}:\n{}\nCI mode, as the user's settings page shows it: {mode}; {recipe}.", lines.join("\n"))
 }
 
 /// Handle the Project settings tools. None when `name` isn't one of them.
 pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Option<Result<String, String>> {
     match name {
-        "project_settings" => Some(project_arg(me, args).map(|p| tool_text(state, &p))),
+        "project_settings" => Some(match project_arg(me, args) {
+            Ok(p) => Ok(tool_text(state, &p).await),
+            Err(e) => Err(e),
+        }),
         "set_project_setting" => Some(set_tool(state, me, args).await),
         _ => None,
     }
@@ -840,7 +954,7 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
 /// `set_project_setting`: the project's Lead changes one setting, or its Designer turns DESIGN.md off.
 async fn set_tool(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
     let project = if me.role == "designer" { designer_change(state, me, args).await? } else { lead_change(state, me, args).await? };
-    Ok(format!("Saved, as changed by you now.\n{}", tool_text(state, &project)))
+    Ok(format!("Saved, as changed by you now.\n{}", tool_text(state, &project).await))
 }
 
 /// The CI mode the user answered in `me`'s grill, saved when its spec is published, with `me` as who changed it:
@@ -880,6 +994,10 @@ pub async fn lead_change(state: &AppState, me: &Agent, args: &Value) -> Result<S
     // They shape the project's LoftFlow, which decides the checks a change gets before it merges (ADR 0009).
     if key == TICKET_REVIEWERS {
         return Err(format!("Only the user changes who reviews {project}'s tickets, in its LoftFlow on {project}'s Project settings page: ask them."));
+    }
+    // Off, Loft ignores the recipe that checks every ticket: an agent could make its CI pass by turning it off (#800).
+    if key == LOFT_CI && args["value"].as_str().map(str::trim) == Some("off") {
+        return Err(format!("Only the user turns {project}'s Loft CI off, in the CI mode on {project}'s Project settings page: ask them. You can only turn it on, once they said yes."));
     }
     if let Some((_, order)) = USER_WIDENS.iter().find(|(k, _)| *k == key) {
         let rank = |v: &str| order.iter().position(|o| *o == v.trim());
