@@ -61,7 +61,7 @@ fn mcp_overrides(state: &AppState, a: &Agent) -> Vec<String> {
             if let Some(h) = server["headers"].as_object().filter(|h| !h.is_empty()) {
                 t.insert("http_headers".into(), Value::Object(h.clone()));
             }
-            // Loft's own: its instance token, read from the run's environment.
+            // Header names and the environment variables Codex reads their values from (Loft's own instance token).
             if let Some(h) = server["env_http_headers"].as_object() {
                 t.insert("env_http_headers".into(), Value::Object(h.clone()));
             }
@@ -128,7 +128,8 @@ fn write_profile(state: &AppState, a: &Agent) -> Result<String> {
     // Created anew, so an older file's looser mode doesn't carry over.
     let _ = std::fs::remove_file(&path);
     let mut f = crate::owner_only::options().write(true).create_new(true).open(&path)?;
-    std::io::Write::write_all(&mut f, lines.join("\n").as_bytes())?;
+    // JSON leaves DEL raw in a string; TOML refuses it, and Codex won't start on a profile it can't parse.
+    std::io::Write::write_all(&mut f, lines.join("\n").replace('\u{7f}', "\\u007f").as_bytes())?;
     Ok(name)
 }
 
@@ -137,11 +138,12 @@ fn build_command(state: &AppState, a: &Agent, resume: Option<&str>, throwaway: b
     crate::org::link_files(state, a);
     let ports = crate::ports::range(state, &a.id)?;
     let mut cmd = crate::sys::async_command(crate::sys::program(&state.settings.get().codex_bin));
-    cmd.current_dir(workspace(state, &a.id)).arg("exec");
+    // `--profile` is an option of `exec` only: after `resume`, Codex refuses it.
+    cmd.current_dir(workspace(state, &a.id)).args(["exec", "--profile", &write_profile(state, a)?]);
     if let Some(thread) = resume {
         cmd.args(["resume", thread]);
     }
-    cmd.args(["--json", "--skip-git-repo-check", "--profile", &write_profile(state, a)?]);
+    cmd.args(["--json", "--skip-git-repo-check"]);
     if throwaway {
         cmd.arg("--ephemeral");
     }
@@ -563,7 +565,7 @@ mod tests {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
         let a = st.db.update_agent(&a.id, |a| {
-            a.prompt = "Standing instructions: be careful".into();
+            a.prompt = "Standing instructions: be careful\u{7f}".into();
             a.permission_mode = "bypassPermissions".into();
             a.mcp_servers = json!({
                 "fs": { "command": "npx", "args": ["fs"], "env": { "API_KEY": "env-secret-123" } },
@@ -581,7 +583,7 @@ mod tests {
         assert!(line.contains(r#"sandbox_mode="workspace-write""#), "Bypass keeps the sandbox: {line}");
         assert!(!line.contains("danger-full-access"), "{line}");
         let name = format!("loft-{}", a.id);
-        assert!(argv.windows(2).any(|w| w[0] == "--profile" && w[1] == name), "{line}");
+        assert_eq!(argv[..3], ["exec".to_string(), "--profile".into(), name.clone()], "{line}");
 
         // Codex gets all of it from the owner-only profile it reads by that name.
         let path = profile_path(&st, &a.id);
@@ -591,15 +593,18 @@ mod tests {
         }
         // The instance token is never written down: Codex reads it from the run's environment.
         assert!(profile.contains(r#""env_http_headers" = {"x-loft-instance" = "LOFT_INSTANCE_TOKEN"}"#), "{profile}");
+        // TOML takes no raw DEL: it is escaped, so the profile parses.
+        assert!(!profile.contains('\u{7f}') && profile.contains("be careful\\u007f"), "{profile}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
 
-        // A resumed run reads the same profile.
+        // A resumed run reads the same profile, given to `exec` before `resume` (Codex refuses it after).
         let resumed: Vec<String> = build_command(&st, &a, Some("t1"), false).unwrap().as_std().get_args().map(|s| s.to_string_lossy().into_owned()).collect();
-        assert!(resumed.starts_with(&["exec".into(), "resume".into(), "t1".into()]) && resumed.windows(2).any(|w| w[0] == "--profile" && w[1] == name), "{resumed:?}");
+        assert_eq!(resumed[..5], ["exec".to_string(), "--profile".into(), name.clone(), "resume".into(), "t1".into()], "{resumed:?}");
+        assert_eq!(resumed.iter().filter(|x| *x == "--profile").count(), 1, "{resumed:?}");
     }
 
     #[tokio::test]
