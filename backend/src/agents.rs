@@ -919,17 +919,21 @@ pub(crate) fn fresh_boundary(state: &AppState, agent_id: &str) {
     }
 }
 
-/// At a ticket boundary: clear the agent's context if its setting says so. Off never, Always whenever it
-/// has a session, and Above Nk (Above 80k is the default) when its context is at N thousand tokens or above.
-fn fresh_if_due(state: &AppState, agent_id: &str) {
-    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
-    let due = a.session_id.is_some()
+/// Whether the agent's Fresh context setting says its context goes now. Off never, Always whenever it has a
+/// session, and Above Nk (Above 80k is the default) when its context is at N thousand tokens or above.
+fn fresh_due(a: &Agent) -> bool {
+    a.session_id.is_some()
         && match a.fresh_context.as_str() {
             "off" => false,
             "always" => true,
             setting => a.context_tokens.is_some_and(|n| n >= fresh_threshold(setting)),
-        };
-    if due {
+        }
+}
+
+/// At a ticket boundary: clear the agent's context if its setting says so (`fresh_due`).
+fn fresh_if_due(state: &AppState, agent_id: &str) {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
+    if fresh_due(&a) {
         clear_context(state, agent_id, "Context cleared for a new ticket. Long-term memory carries over.", json!({ "fresh_context": a.fresh_context }));
     }
 }
@@ -1234,6 +1238,10 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             if !throwaway {
                 fresh_boundary(&state, &agent_id);
             }
+            // A Lead that only coordinates is never cleared: before any run, its setting compacts it instead (#1251).
+            if !throwaway && trigger != "compact" && !is_command(&prompt) {
+                compact_if_due(&state, &agent_id, kill.clone()).await;
+            }
             if trigger == "grill" {
                 prompt = crate::grill::with_brief(&state, &agent_id, prompt);
             }
@@ -1521,6 +1529,22 @@ async fn flush_memory(state: &AppState, agent_id: &str, kill: Arc<Notify>, befor
         Ok(None) => tracing::info!("agent {agent_id}: memory flushed before compaction"),
         Ok(Some(e)) => tracing::warn!("agent {agent_id}: memory flush failed: {e}"),
         Err(e) => tracing::warn!("agent {agent_id}: memory flush failed: {e}"),
+    }
+}
+
+/// Before a run of a Lead that only coordinates: when its Fresh context setting is due (`fresh_due`), compact the
+/// Session first, its memory flush included, so the run starts from the summary. Everyone else is left alone.
+async fn compact_if_due(state: &AppState, agent_id: &str, kill: Arc<Notify>) {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
+    if a.role != "lead" || crate::delivery::fresh_context_applies(state, &a) || !fresh_due(&a) {
+        return;
+    }
+    flush_memory(state, agent_id, kill.clone(), true).await;
+    let mut delivered = false;
+    match run_once(state, agent_id, "/compact", "compact", false, false, kill, &mut delivered).await {
+        Ok(None) => {}
+        Ok(Some(e)) => tracing::warn!("agent {agent_id}: compaction before the run failed: {e}"),
+        Err(e) => tracing::warn!("agent {agent_id}: compaction before the run failed: {e}"),
     }
 }
 
@@ -6839,6 +6863,57 @@ esac
         set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
         assert!(!crate::delivery::fresh_context_applies(&st, &lead), "a Lead that only coordinates");
         assert!(crate::delivery::fresh_context_applies(&st, &st.db.get_agent(&dev.id).unwrap().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_coordinating_lead_is_compacted_before_a_run_past_its_fresh_context_size() {
+        let (st, a) = fake_claude_state();
+        let dev = crate::tasks::tests::agent(&st, "Dev");
+        set(&st, &a.id, |a| (a.role, a.group) = ("lead".into(), "team".into()));
+        set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
+        let prompts = |id: &str| std::fs::read_to_string(workspace(&st, id).join("prompts.log")).unwrap_or_default();
+        // Runs `text` as `trigger` to its end, and gives the prompts Claude got for it.
+        let go = async |id: &str, text: &str, trigger: &'static str| {
+            let before = prompts(id).len();
+            wake(&st, id, text.into(), trigger);
+            until(text, 60, || !is_running(&st, id) && prompts(id).contains(text)).await;
+            prompts(id)[before..].split("\n---\n").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>()
+        };
+        go(&a.id, "first", "agent").await;
+        assert_eq!(count(&st, &a.id, "compact"), 0, "a new session is small");
+
+        // Below Above 80k nothing happens; above it, a heartbeat first flushes memory, then compacts, then runs.
+        set(&st, &a.id, |a| a.context_tokens = Some(CONTEXT_WARN_AT - 1));
+        assert_eq!(go(&a.id, "beat-1", "schedule").await.len(), 1, "below 80k");
+        set(&st, &a.id, |a| a.context_tokens = Some(120_000));
+        let p = go(&a.id, "beat-2", "schedule").await;
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(p[0].starts_with("[Loft: memory flush]"), "{p:?}");
+        assert_eq!(p[1], "/compact");
+        assert!(p[2].contains("beat-2"), "{p:?}");
+        assert_eq!(count(&st, &a.id, "compact"), 1);
+        assert_eq!(count(&st, &a.id, "clear"), 0, "never cleared");
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().context_tokens, Some(900), "the run started from the compacted session");
+        assert_eq!(go(&a.id, "msg-1", "agent").await.len(), 1, "small again");
+
+        // Any kind of run: an agent's message too. Always compacts before every run, Off never.
+        set(&st, &a.id, |a| a.context_tokens = Some(200_000));
+        assert_eq!(go(&a.id, "msg-2", "agent").await[1], "/compact");
+        set(&st, &a.id, |a| a.fresh_context = "always".into());
+        assert_eq!(go(&a.id, "msg-3", "user").await.len(), 2, "always, at 900 tokens");
+        assert_eq!(go(&a.id, "msg-4", "schedule").await.len(), 2, "always");
+        set(&st, &a.id, |a| (a.fresh_context, a.context_tokens) = ("off".into(), Some(120_000)));
+        assert_eq!(go(&a.id, "msg-5", "schedule").await.len(), 1, "off");
+        assert_eq!(count(&st, &a.id, "compact"), 4);
+
+        // A Dev, and a Lead that builds (120k: under the size where Loft flushes memory on its own, `dream::FLUSH_AT`) the tickets (no Dev in its team), are left as they are.
+        set(&st, &dev.id, |d| (d.session_id, d.context_tokens, d.fresh_context) = (Some("s1".into()), Some(120_000), "always".into()));
+        assert_eq!(go(&dev.id, "dev-beat", "schedule").await.len(), 1, "a Dev");
+        set(&st, &dev.id, |d| d.group = "other".into());
+        set(&st, &a.id, |a| (a.context_tokens, a.fresh_context) = (Some(120_000), "always".into()));
+        assert_eq!(go(&a.id, "builder-beat", "schedule").await.len(), 1, "a Lead that builds");
+        assert_eq!(count(&st, &a.id, "compact"), 4);
     }
 
     #[cfg(unix)]
