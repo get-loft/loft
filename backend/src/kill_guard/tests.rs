@@ -783,6 +783,8 @@ fn a_cd_through_a_variable_set_to_a_literal_folder_follows_it() {
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; while cd $W; do git reset --hard; W=/nowhere/dev/loft; done", "cd $W"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do eval \"cd $W && git reset --hard\"; W=/nowhere/dev/loft; done", "cd $W"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() ( :; cd $W && git reset --hard ); W=/nowhere/dev/loft; f", "cd $W"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() if true; then cd $W; git reset --hard; fi; W=/nowhere/dev/loft; f", "cd $W"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() case a in a) cd $W && git reset --hard;; esac; W=/nowhere/dev/loft; f", "cd $W"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do diff <(cd $W && git reset --hard) x; W=/nowhere/dev/loft; done", "cd $W"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; function f\n{\n:; cd $W && git reset --hard\n}\nW=/nowhere/dev/loft; f", "cd $W"),
         // zsh reads what follows the name: `$W:h` is the folder above (Reviewer's and Security's round 1).
@@ -849,6 +851,10 @@ fn a_git_folder_named_by_a_variable_asks_or_follows_it() {
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do eval \"git -C $W reset --hard\"; W=/nowhere/dev/loft; done", "git -C $W reset --hard"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do cat <<EOF\n$(git -C $W reset --hard)\nEOF\nW=/nowhere/dev/loft; done", "git -C $W reset --hard"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() ( :; git -C $W reset --hard ); W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+        // A function's body with no braces (Security's F4).
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() if true; then git -C $W reset --hard; fi; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() case a in a) git -C $W reset --hard;; esac; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() if true; then export GIT_DIR=$W/.git; fi; W=/nowhere/dev/loft; f; git reset --hard", "git reset --hard"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { export GIT_DIR=$W/.git; }; W=/nowhere/dev/loft; f; git reset --hard", "git reset --hard"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do git -C $W reset --hard; W=/nowhere/dev/loft; done", "git -C $W reset --hard"),
         ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { git -C $W reset --hard; }; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
@@ -926,6 +932,7 @@ fn a_git_folder_named_by_a_variable_asks_or_follows_it() {
         // Past a function's body, the command runs in order again.
         "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() ( : ); git -C $W reset --hard",
         "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { :; }; cd $W && git reset --hard",
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() if true; then :; fi; if true; then git -C $W reset --hard; fi",
     ] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
     }

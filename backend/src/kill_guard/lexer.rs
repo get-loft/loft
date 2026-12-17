@@ -387,7 +387,8 @@ impl Level {
                     cmd.later |= function;
                     self.frames.push(Frame { maybe: cmd.maybe, later: cmd.later, list: id, ..Default::default() });
                 }
-                "if" => self.frames.push(Frame { maybe: true, list: id, ..Default::default() }),
+                // A function's body with no braces (`f() if …; fi`) runs when it is called.
+                "if" => self.frames.push(Frame { maybe: true, later: p.cmds[id].later, list: id, ..Default::default() }),
                 "while" | "until" | "for" | "select" | "repeat" => self.frames.push(Frame { maybe: true, later: true, list: id, ..Default::default() }),
                 "foreach" => self.frames.push(Frame { foreach: true, maybe: true, later: true, list: id, ..Default::default() }),
                 "case" => self.case_pending = true,
@@ -414,8 +415,9 @@ impl Level {
         }
         if opens_case {
             self.case_pending = false;
+            let later = p.cmds[id].later;
             self.end(p);
-            self.frames.push(Frame { pattern: Some(true), maybe: true, list: p.cmds.len(), ..Default::default() });
+            self.frames.push(Frame { pattern: Some(true), maybe: true, later, list: p.cmds.len(), ..Default::default() });
         }
     }
 
