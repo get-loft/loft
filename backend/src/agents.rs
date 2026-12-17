@@ -674,7 +674,7 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 - The user's projects live in `{projects}`. Never edit them in place. To work on one, clone it into your workspace (`git clone {projects}/<name>` or clone from its remote) and work on the clone.
 - Keep that one clone per project and reuse it for every ticket and review: make a branch per ticket in it, and to check a PR run `git fetch origin pull/<N>/head` and `git checkout --detach <sha>` (the SHA your verdict names). Never clone a project again for a ticket or a review while that clone exists; if it's gone (Loft deletes a clone or worktree once no file in it has changed for {clone_days} and nothing in it is uncommitted, unpushed or stashed), clone the project again first and carry on. Never name a folder after a PR. If you need two branches at once, `git worktree add` from your own clone.
 - Run git only inside your clone (`git -C {ws}/<repo>`), never from the workspace root; if the clone is missing, clone it first, in a command of its own: run git on the new clone in the next command, not in the same one (`git clone x t && git -C t …` asks the user, because the guard can't know yet what the clone brought).
-- Write git commands with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
+- Write git commands, and every `cd` before a change (a git command, a build, an install), with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
 - Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command: the checkout guard asks for those.
 - Before each new branch, `git fetch origin` and create it from the remote: `git switch -c <branch> origin/<base>`, where `<base>` is the branch named in the ticket's `## Branch` section, or otherwise the default branch (`origin/HEAD`, whether it's `main` or `master`). Before each build or review round, `git fetch origin` and `git pull --ff-only` on your branch. Never build a ticket on a local default branch you haven't fetched.
 - Before you submit a ticket, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, re-run the tests, then push. Loft refuses a submission whose branch is behind its base.
@@ -3360,7 +3360,7 @@ pub(crate) mod tests {
         let a = crate::tasks::tests::agent(&st, "Worker");
         let p = system_prompt(&st, &a);
         assert!(p.contains(&format!("Run git only inside your clone (`git -C {}/<repo>`), never from the workspace root", crate::sys::forward_slashes(&workspace(&st, &a.id)))), "{p}");
-        assert!(p.contains("Write git commands with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them."), "{p}");
+        assert!(p.contains("Write git commands, and every `cd` before a change (a git command, a build, an install), with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them."), "{p}");
         assert!(p.contains("Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command"), "{p}");
     }
 
