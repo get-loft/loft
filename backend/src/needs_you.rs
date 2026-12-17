@@ -1160,14 +1160,15 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 Value::Null,
             ),
         };
-        // Its measures: short in the reason, whole (with the Change rounds by role, the Actions weights and the flaky CI jobs) in its text.
+        // Its measures: short in the reason, whole (with the Change rounds by role, the Actions weights, the flaky CI jobs and the
+        // Infrastructure failures re-run) in its text.
         // Then the Follow-ups it left: how many of each severity at the end of the reason, kept whole past its clip, and one
         // line each in its text.
         let left = crate::follow_ups::left_by(state, &d);
         let reason = [Some(text(&[Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" "), MAX_REASON)), crate::follow_ups::left_short(&left)];
         let reason = reason.into_iter().flatten().collect::<Vec<_>>().join(" ");
         let left = crate::follow_ups::left_list(&left, |t| t.title.clone());
-        let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d), left].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d), crate::delivery::infra_line(&d), left].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
