@@ -414,6 +414,10 @@ pub struct CiRerun {
 pub struct FlakyJob {
     pub name: String,
     pub url: String,
+    /// The runner's step it failed in (`Set up job`, `Initialize containers`) when it failed setting up its runner, an
+    /// Infrastructure failure: a pass lists it in `Delivery::infra_failures`, never as flaky. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runner_step: String,
 }
 
 /// See [`Delivery::flaky`] and [`Delivery::infra_failures`]: a CI job that failed on commit `head` and passed on Loft's
