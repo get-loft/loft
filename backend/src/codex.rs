@@ -105,6 +105,17 @@ fn codex_home(state: &AppState) -> std::path::PathBuf {
     if cfg!(test) { state.cfg.storage_dir.join(".codex") } else { crate::harness::codex_home() }
 }
 
+/// The agent's Codex profile: `<name>.config.toml` in Codex's home, read with `--profile <name>` (Codex 0.134.0 on;
+/// older Codex reads `--profile` as a `[profiles.<name>]` table and fails the run).
+fn profile_path(state: &AppState, agent_id: &str) -> std::path::PathBuf {
+    codex_home(state).join(format!("loft-{agent_id}.config.toml"))
+}
+
+/// Removes the agent's Codex profile, with the MCP secrets it holds, when the agent is deleted.
+pub(crate) fn remove_profile(state: &AppState, agent_id: &str) {
+    let _ = std::fs::remove_file(profile_path(state, agent_id));
+}
+
 /// Writes the agent's Codex profile, owner-only: its system prompt and MCP servers (with the user's MCP secrets).
 /// Passed by name with `--profile`, so none of it is on Codex's command line, where any user of the machine reads it
 /// and an agent's `pkill -f vite` would match the brief.
@@ -112,9 +123,8 @@ fn write_profile(state: &AppState, a: &Agent) -> Result<String> {
     let name = format!("loft-{}", a.id);
     let mut lines = vec![format!("developer_instructions = {}", Value::String(system_prompt(state, a)))];
     lines.extend(mcp_overrides(state, a));
-    let home = codex_home(state);
-    std::fs::create_dir_all(&home)?;
-    let path = home.join(format!("{name}.config.toml"));
+    let path = profile_path(state, &a.id);
+    std::fs::create_dir_all(path.parent().unwrap())?;
     // Created anew, so an older file's looser mode doesn't carry over.
     let _ = std::fs::remove_file(&path);
     let mut f = crate::owner_only::options().write(true).create_new(true).open(&path)?;
@@ -574,7 +584,7 @@ mod tests {
         assert!(argv.windows(2).any(|w| w[0] == "--profile" && w[1] == name), "{line}");
 
         // Codex gets all of it from the owner-only profile it reads by that name.
-        let path = codex_home(&st).join(format!("{name}.config.toml"));
+        let path = profile_path(&st, &a.id);
         let profile = std::fs::read_to_string(&path).unwrap();
         for text in ["env-secret-123", "header-secret-456", "Standing instructions", "vite --host", "# Identity"] {
             assert!(profile.contains(text), "{text:?} isn't in the profile:\n{profile}");
@@ -586,5 +596,21 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         }
+
+        // A resumed run reads the same profile.
+        let resumed: Vec<String> = build_command(&st, &a, Some("t1"), false).unwrap().as_std().get_args().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert!(resumed.starts_with(&["exec".into(), "resume".into(), "t1".into()]) && resumed.windows(2).any(|w| w[0] == "--profile" && w[1] == name), "{resumed:?}");
+    }
+
+    #[tokio::test]
+    async fn deleting_the_agent_removes_its_codex_profile() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        build_command(&st, &a, None, false).unwrap();
+        assert!(profile_path(&st, &a.id).exists());
+        let uri: axum::http::Uri = "/?purge_files=false".parse().unwrap();
+        let opts = axum::extract::Query::try_from_uri(&uri).unwrap();
+        let _ = crate::api::delete_agent(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone()), opts).await.ok().unwrap();
+        assert!(!profile_path(&st, &a.id).exists(), "its MCP secrets are left behind");
     }
 }
