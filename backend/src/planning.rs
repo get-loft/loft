@@ -999,8 +999,37 @@ async fn mark_ready(state: &AppState, d: &crate::db::Delivery) -> Result<Option<
             return Ok(None);
         }
     }
-    // Already ready (it couldn't go back to draft, or the user marked it ready): followed all the same.
-    if p["draft"] == true {
+    // With Loft CI its commits skipped GitHub's workflows (crate::skip_checks): an empty commit without the mark on top
+    // runs them once, now that the PR is ready, and is the commit Loft follows. Marked ready first, so the workflows
+    // that skip drafts run too; pushed first, the PR still a draft, when a workflow runs on `ready_for_review`, so
+    // marking it ready starts that run on the ready commit, not one on the old head the ready commit's would cancel.
+    // Already ready (it couldn't go back to draft, or the user marked it ready): followed all the same, in that order.
+    let draft = p["draft"] == true;
+    let branch = p["head"]["ref"].as_str().filter(|b| !b.is_empty()).unwrap_or(&d.branch);
+    let head = p["head"]["sha"].as_str();
+    let tree = match head {
+        Some(head) => crate::skip_checks::ready_tree(state, d, head).await,
+        None => Ok(None),
+    };
+    // The ready commit an earlier try pushed first, then couldn't mark the PR ready: the head still, it's the one.
+    let pushed = head.filter(|h| d.final_ci.is_empty() && d.final_ci_fix == *h);
+    let base = p["base"]["ref"].as_str().map(String::from).or_else(|| crate::delivery::pr_base(state, d)).unwrap_or_else(|| "main".into());
+    let first = pushed.is_none() && draft && matches!(tree, Ok(Some(_))) && crate::workflows::listens_ready(state, slug, branch, &base).await;
+    let push = |tree: Result<Option<String>, String>| async move {
+        let (Some(head), Some(tree)) = (head, tree?) else { return Ok(None) };
+        let record = |sha: &str| {
+            crate::delivery::update(state, slug, spec, |d| d.final_ci_fix = sha.to_string());
+        };
+        let sha = crate::skip_checks::push_ready(state, d, branch, head, &tree, record).await?;
+        tracing::info!("delivery {slug}#{spec}: pushed `{}` to {branch}, an empty commit without `skip-checks: true`, so GitHub's CI runs on the ready PR", &sha[..sha.len().min(7)]);
+        Ok::<_, String>(Some(sha))
+    };
+    let added = |e: String| format!("couldn't add the commit that runs the CI of spec PR #{pr}: {e}");
+    let mut ready_commit = pushed.map(String::from);
+    if first {
+        ready_commit = push(tree.clone()).await.map_err(added)?;
+    }
+    if draft {
         let query = "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }";
         let v = crate::github::request(state, reqwest::Method::POST, "/graphql", Some(json!({ "query": query, "variables": { "id": p["node_id"] } })))
             .await
@@ -1009,23 +1038,9 @@ async fn mark_ready(state: &AppState, d: &crate::db::Delivery) -> Result<Option<
             return Err(format!("couldn't mark spec PR #{pr} ready for review: {}", e["message"].as_str().unwrap_or("GitHub refused")));
         }
     }
-    // With Loft CI its commits skipped GitHub's workflows (crate::skip_checks): an empty commit without the mark on top
-    // runs them once, now that the PR is ready, and is the commit Loft follows. Marked ready first, so the workflows
-    // that skip drafts run too.
-    let ready_commit = match p["head"]["sha"].as_str() {
-        Some(head) => {
-            let branch = p["head"]["ref"].as_str().filter(|b| !b.is_empty()).unwrap_or(&d.branch);
-            let record = |sha: &str| {
-                crate::delivery::update(state, slug, spec, |d| d.final_ci_fix = sha.to_string());
-            };
-            let made = crate::skip_checks::ready_commit(state, d, branch, head, record).await.map_err(|e| format!("couldn't add the commit that runs the CI of spec PR #{pr}: {e}"))?;
-            if let Some(sha) = &made {
-                tracing::info!("delivery {slug}#{spec}: pushed `{}` to {branch}, an empty commit without `skip-checks: true`, so GitHub's CI runs on the ready PR", &sha[..sha.len().min(7)]);
-            }
-            made
-        }
-        None => None,
-    };
+    if pushed.is_none() && !first {
+        ready_commit = push(tree).await.map_err(added)?;
+    }
     // Ready, but done only once its CI is green: Loft follows it from now on, on the ready commit once the PR has it.
     let Some(d) = crate::delivery::update(state, slug, spec, |d| {
         d.state = "ready".into();
@@ -15527,6 +15542,167 @@ pub(crate) mod tests {
         assert_eq!(fake.seen(&format!("/repos/{slug}/git/refs/heads/spec/40-rounds")).len(), 1, "nothing pushed again");
     }
 
+    /// A workflow whose heavy job skips the draft and runs once the PR is marked ready: it listens to `ready_for_review`.
+    const ON_READY: &str = "on:\n  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\njobs:\n  test:\n    if: github.event.pull_request.draft == false\n    runs-on: ubuntu-latest\n    steps:\n      - run: make test\n";
+
+    /// Spec #40's Delivery in its final review with Loft CI, both tickets closed, and its spec PR #500 on the fake at
+    /// `CI_HEAD`, a draft or not, into `main`: as it goes ready, Loft adds the ready commit `READY_COMMIT` (#782).
+    fn ready_with_loft_ci(st: &AppState, fake: &Fake, slug: &str, draft: bool) {
+        delivery_40(st, slug);
+        crate::delivery::update(st, slug, 40, |d| {
+            d.state = "final_review".into();
+            for t in d.tickets.iter_mut() {
+                (t.state, t.loft_ci) = ("closed".into(), format!("ci-{}", t.number));
+            }
+        });
+        pr_500_at(fake, slug, CI_HEAD, draft);
+        fake.route("GET", &format!("/repos/{slug}/git/commits/{CI_HEAD}"), 200, json!({ "sha": CI_HEAD, "message": "API\n\n\nskip-checks: true", "tree": { "sha": "7ree" } }));
+        fake.route("POST", &format!("/repos/{slug}/git/commits"), 201, json!({ "sha": READY_COMMIT }));
+        fake.route("PATCH", &format!("/repos/{slug}/git/refs/heads/spec/40-rounds"), 200, json!({ "object": { "sha": READY_COMMIT } }));
+        fake.route("POST", "/graphql", 200, json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }));
+    }
+
+    fn pr_500_at(fake: &Fake, slug: &str, head: &str, draft: bool) {
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": draft, "head": { "ref": "spec/40-rounds", "sha": head }, "base": { "ref": "main" } }));
+    }
+
+    /// What Loft asked GitHub to make the PR ready, in order: `commit` (the ready commit made), `push` (the branch moved
+    /// to it) and `ready` (the PR marked ready for review).
+    fn ready_calls(fake: &Fake, slug: &str) -> Vec<&'static str> {
+        fake.seen("/")
+            .into_iter()
+            .filter_map(|s| match (s.method.as_str(), s.path.as_str()) {
+                ("POST", p) if p == format!("/repos/{slug}/git/commits") => Some("commit"),
+                ("PATCH", p) if p == format!("/repos/{slug}/git/refs/heads/spec/40-rounds") => Some("push"),
+                ("POST", "/graphql") if s.body["query"].as_str().is_some_and(|q| q.contains("markPullRequestReadyForReview")) => Some("ready"),
+                ("POST", "/graphql") => Some("other graphql"),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_a_workflow_on_ready_for_review_the_ready_commit_is_pushed_before_the_pr_is_marked_ready() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ready-first";
+        ready_with_loft_ci(&st, &fake, slug, true);
+        workflow_on(&fake, slug, true, ON_READY);
+        assert_eq!(ready_if_done(&st, &delivery(&st, slug)).await, Ok(Some(500)));
+        // The PR still a draft, the push runs only the jobs that don't skip drafts; marking it ready then starts the
+        // `ready_for_review` run on the ready commit: one run, none cancelled.
+        assert_eq!(ready_calls(&fake, slug), ["commit", "push", "ready"]);
+        assert_eq!(fake.seen(&format!("/repos/{slug}/contents/.github/workflows?ref=spec/40-rounds")).len(), 1, "read at the branch's tip");
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_ci.as_str(), d.final_ci_fix.as_str()), ("ready", "following", READY_COMMIT));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_workflow_on_ready_for_review_the_pr_is_marked_ready_before_the_ready_commit_is_pushed() {
+        // `ready_for_review` nowhere, or only on a PR into another base: today's order, so the jobs that skip drafts run
+        // on the ready commit.
+        let into_release = ON_READY.replace("  pull_request:\n", "  pull_request:\n    branches: [release]\n");
+        for (n, ci) in ["on:\n  pull_request:\njobs:\n  test:\n    runs-on: ubuntu-latest\n", "on: [push, pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n", &into_release].into_iter().enumerate() {
+            let st = state();
+            let fake = own_fake(&st);
+            let slug = &format!("octo/ready-after-{n}");
+            ready_with_loft_ci(&st, &fake, slug, true);
+            workflow_on(&fake, slug, true, ci);
+            assert_eq!(ready_if_done(&st, &delivery(&st, slug)).await, Ok(Some(500)));
+            assert_eq!(ready_calls(&fake, slug), ["ready", "commit", "push"], "{ci}");
+            assert_eq!(fake.seen(&format!("/repos/{slug}/contents/.github/workflows/ci.yml")).len(), 1, "read");
+            assert_eq!(delivery(&st, slug).final_ci_fix, READY_COMMIT);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn workflows_loft_cant_read_keep_todays_order() {
+        for listing in [500, 403] {
+            let st = state();
+            let fake = own_fake(&st);
+            let slug = &format!("octo/ready-unread-{listing}");
+            ready_with_loft_ci(&st, &fake, slug, true);
+            workflow_on(&fake, slug, true, ON_READY);
+            fake.route("GET", &format!("/repos/{slug}/contents/.github/workflows"), listing, json!({ "message": "Server Error" }));
+            assert_eq!(ready_if_done(&st, &delivery(&st, slug)).await, Ok(Some(500)));
+            assert_eq!(fake.seen(&format!("/repos/{slug}/contents/.github/workflows?")).len(), 1, "asked");
+            assert_eq!(ready_calls(&fake, slug), ["ready", "commit", "push"]);
+        }
+        // A workflow file GitHub won't give: unread too.
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ready-unread-file";
+        ready_with_loft_ci(&st, &fake, slug, true);
+        workflow_on(&fake, slug, true, ON_READY);
+        fake.route("GET", &format!("/repos/{slug}/contents/.github/workflows/ci.yml"), 502, json!({ "message": "Bad Gateway" }));
+        assert_eq!(ready_if_done(&st, &delivery(&st, slug)).await, Ok(Some(500)));
+        assert_eq!(ready_calls(&fake, slug), ["ready", "commit", "push"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spec_pr_already_ready_gets_its_ready_commit_as_today_and_never_goes_back_to_draft() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ready-already";
+        ready_with_loft_ci(&st, &fake, slug, false);
+        workflow_on(&fake, slug, true, ON_READY);
+        assert_eq!(ready_if_done(&st, &delivery(&st, slug)).await, Ok(Some(500)));
+        // No GraphQL at all: neither marked ready again nor turned back into a draft to push first.
+        assert_eq!(ready_calls(&fake, slug), ["commit", "push"]);
+        assert!(fake.seen("/graphql").is_empty());
+        assert!(fake.seen(&format!("/repos/{slug}/contents/.github/workflows")).is_empty(), "no order to choose");
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_ci_fix.as_str()), ("ready", READY_COMMIT));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_public_repos_workflows_are_read_too_and_choose_the_order_alike() {
+        for (n, ci, order) in [(0, ON_READY, ["commit", "push", "ready"]), (1, "on: [pull_request]\njobs:\n  test:\n    runs-on: ubuntu-latest\n", ["ready", "commit", "push"])] {
+            let st = state();
+            let fake = own_fake(&st);
+            let slug = &format!("octo/ready-public-{n}");
+            ready_with_loft_ci(&st, &fake, slug, true);
+            workflow_on(&fake, slug, false, ci);
+            assert_eq!(ready_if_done(&st, &delivery(&st, slug)).await, Ok(Some(500)));
+            assert_eq!(fake.seen(&format!("/repos/{slug}/contents/.github/workflows/ci.yml?ref=spec/40-rounds")).len(), 1, "read though public");
+            assert_eq!(ready_calls(&fake, slug), order, "{ci}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_safety_net_leaves_the_runs_of_a_ready_commit_pushed_on_the_draft_alone_and_a_retry_reuses_it() {
+        use crate::skip_checks::tests::run;
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ready-net";
+        ready_with_loft_ci(&st, &fake, slug, true);
+        workflow_on(&fake, slug, true, ON_READY);
+        // Pushed first, then GitHub refuses to mark the PR ready: the Delivery is still in work, its commits still marked.
+        fake.route("POST", "/graphql", 200, json!({ "errors": [{ "message": "Something went wrong" }] }));
+        assert!(ready_if_done(&st, &delivery(&st, slug)).await.unwrap_err().contains("couldn't mark spec PR #500 ready for review: Something went wrong"));
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_ci.as_str(), d.final_ci_fix.as_str(), d.ready_retry), ("final_review", "", READY_COMMIT, true));
+        assert!(crate::skip_checks::marks(&st, &d).await);
+        // The ready commit's runs on the draft (its push, the PR's `synchronize`) stay; a leaked commit's are cancelled.
+        let runs = json!({ "workflow_runs": [
+            run(951, "in_progress", "push", "spec/40-rounds", READY_COMMIT),
+            run(952, "queued", "pull_request", "spec/40-rounds", READY_COMMIT),
+            run(953, "in_progress", "push", "spec/40-rounds", "aaa1111"),
+        ] });
+        fake.route("GET", &format!("/repos/{slug}/actions/runs?branch=spec/40-rounds&per_page=50"), 200, runs);
+        fake.route("POST", &format!("/repos/{slug}/actions/runs/953/cancel"), 202, json!({}));
+        crate::skip_checks::follow(&st).await;
+        assert_eq!(cancelled(&fake, slug), [format!("/repos/{slug}/actions/runs/953/cancel")]);
+
+        // The retry finds the ready commit at the head: it marks the PR ready, with no second empty commit.
+        pr_500_at(&fake, slug, READY_COMMIT, true);
+        fake.route("POST", "/graphql", 200, json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }));
+        assert_eq!(ready_if_done(&st, &delivery(&st, slug)).await, Ok(Some(500)));
+        assert_eq!(ready_calls(&fake, slug), ["commit", "push", "ready", "ready"]);
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_ci.as_str(), d.final_ci_fix.as_str(), d.ready_retry), ("ready", "following", READY_COMMIT, false));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_project_without_a_ci_recipe_waits_for_its_ci_on_github_as_before_and_gets_no_checkout() {
         let (fake, st) = (fake_github(), state());
@@ -16612,7 +16788,7 @@ pub(crate) mod tests {
         let d = delivery(&st, slug);
         assert!(!crate::delivery::used_loft_ci(&d) && !crate::skip_checks::starts_marked(&st, &d).await);
         fake.route("GET", &format!("/repos/{slug}/git/commits/{CI_HEAD}"), 200, head("Build #42\n\nRefs #42"));
-        assert_eq!(crate::skip_checks::ready_commit(&st, &d, "spec/40-rounds", CI_HEAD, |_| panic!("not wanted")).await, Ok(None), "a head without the mark");
+        assert_eq!(crate::skip_checks::ready_tree(&st, &d, CI_HEAD).await, Ok(None), "a head without the mark");
         fake.route("GET", &format!("/repos/{slug}/git/commits/{CI_HEAD}"), 200, head(&crate::skip_checks::with_mark("Build #42\n\nRefs #42")));
         fake.route("POST", &format!("/repos/{slug}/git/commits"), 201, json!({ "sha": READY_COMMIT }));
         fake.route("PATCH", &format!("/repos/{slug}/git/refs/heads/spec/40-rounds"), 200, json!({ "object": { "sha": READY_COMMIT } }));
