@@ -55,6 +55,8 @@ pub(super) struct Dirs {
     pub(super) cleared: Option<(Option<Blind>, Vec<PathBuf>)>,
     /// The text being followed may not run (`false && eval 'cd x'`): a move in it may leave the shell where it was.
     pub(super) unsure: bool,
+    /// The text being followed may run later or more than once (`for …; do eval "cd $W"; done`): see `Cmd::later`.
+    pub(super) later: bool,
     /// Other folders a `cd -` may go back to: the `old` a move that may not have run replaced (`cd x; [ -d b ] &&
     /// cd b; cd -` goes back to where it was before `cd x` when `b` is missing). A move that surely runs drops them.
     pub(super) olds: Vec<PathBuf>,
@@ -112,9 +114,9 @@ impl Dirs {
     }
 
     /// `GIT_DIR` or `GIT_WORK_TREE` is set to `value`: git uses that folder. A variable is followed as for `cd $W`,
-    /// only where the command surely runs (`sure`); any other expansion leaves git's folder unknown.
-    pub(super) fn set_git_env(&mut self, value: &str, sure: bool) {
-        let known = self.known(value).filter(|_| sure);
+    /// where the command runs in the text's order (`follow`); any other expansion leaves git's folder unknown.
+    pub(super) fn set_git_env(&mut self, value: &str, follow: bool) {
+        let known = self.known(value).filter(|_| follow);
         let value = known.as_deref().unwrap_or(value);
         if folder_expands(value) {
             self.git_env_unknown = true;
@@ -355,11 +357,19 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         since = (out.len(), dirs.blind.clone());
         let sure = !cmd.maybe && !dirs.unsure && !piped(cmds, cmd);
         dirs.note(cmd, sure);
+        // A variable `note` knows is followed where the command runs in the text's order, even if it may not run
+        // (`a && cd $W`): not in a loop or a function's body, which may run after a later command changed it.
+        let follow = !cmd.later && !dirs.later;
         let all = &cmd.words;
-        // `export GIT_DIR=x`, `declare -x GIT_DIR=x`, `GIT_DIR=x;`: later git commands use that folder.
-        if all.first().is_some_and(|w| matches!(base(w), "export" | "declare" | "typeset" | "readonly" | "local")) || all.iter().all(|w| assignment(w).is_some()) {
+        // `export GIT_DIR=x`, `declare -x GIT_DIR=x`, `GIT_DIR=x;`, also past keywords and wrappers (`{ export …`,
+        // `then GIT_DIR=x`, `builtin export …`): later git commands use that folder.
+        let sets = match unwrap(all, &mut false) {
+            Run::Words(past) => past.first().is_none_or(|w| matches!(base(w), "export" | "declare" | "typeset" | "readonly" | "local")),
+            Run::Text(..) => false,
+        };
+        if sets {
             for v in all.iter().filter_map(|w| git_env_value(w)) {
-                dirs.set_git_env(v, sure);
+                dirs.set_git_env(v, follow);
             }
         }
         // A function's name (`cd() { … }`) isn't a command.
@@ -446,9 +456,9 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 let (physical, i) = dir_word(args);
                 // zsh's `cd old new` swaps `old` for `new` in the path.
                 let two_words = args.iter().filter(|a| !a.starts_with('-') && *a != "}").count() >= 2;
-                // `cd $W/x` with `W` known (`note` saw this command): the folder it names. Only for a `cd` that surely runs
-                // here: one in a loop or a function's body may run after `W` changes.
-                let known = i.filter(|_| !unsure).and_then(|i| dirs.known(&args[i]));
+                // `cd $W/x` with `W` known (`note` saw this command): the folder it names. Not in a loop or a function's
+                // body, which may run after `W` changes (`follow`).
+                let known = i.filter(|_| follow).and_then(|i| dirs.known(&args[i]));
                 match i.map(|i| (known.as_deref().unwrap_or(&args[i]), live[i])) {
                     None => dirs.cd(dirs::home_dir()),
                     Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => {
@@ -534,11 +544,11 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             }
             "eval" => {
                 if builtin {
-                    let was = std::mem::replace(&mut dirs.unsure, unsure);
+                    let was = (std::mem::replace(&mut dirs.unsure, unsure), std::mem::replace(&mut dirs.later, !follow));
                     changes(&args.join(" "), dirs, depth + 1, out);
-                    dirs.unsure = was;
+                    (dirs.unsure, dirs.later) = was;
                 } else {
-                    changes(&args.join(" "), &mut dirs.clone(), depth + 1, out);
+                    changes(&args.join(" "), &mut Dirs { later: !follow, ..dirs.clone() }, depth + 1, out);
                 }
                 continue;
             }
@@ -546,10 +556,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 // `env -C <folder> cmd` runs cmd there. Where the guard can't tell, each folder it may be in, and where a
                 // `cd` that may not have run left it.
                 let places = std::iter::once(dirs.cwd.clone()).chain(dirs.maybe.iter().cloned().map(Some));
-                // `git -C $W` with `W` known (`note` saw this command): the folder it names. Only for a git that surely
-                // runs here, as for `cd $W`.
+                // `git -C $W` with `W` known (`note` saw this command): the folder it names, where it's followed (`follow`),
+                // as for `cd $W`.
                 let followed: Vec<String>;
-                let args = if name == "git" && !unsure {
+                let args = if name == "git" && follow {
                     followed = args.iter().map(|a| dirs.known_word(a).unwrap_or_else(|| a.clone())).collect();
                     &followed[..]
                 } else {
@@ -966,8 +976,10 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
     if git_reads(sub, &rest) || (sub == "config" && rest.iter().any(|a| matches!(*a, "--global" | "--system"))) {
         return vec![];
     }
-    if let Some((placeless, found)) = hidden {
+    if let Some((placeless, mut found)) = hidden {
         *lost |= placeless;
+        // A literal `-C` after a hidden option still moves git (`--work-tree=./$S -C ../..`).
+        found.extend(unknown_in(&dirs, None));
         return with_named(found, &literal);
     }
     // GIT_DIR or GIT_WORK_TREE anywhere in the command: git may use a repository the guard can't follow. A relative

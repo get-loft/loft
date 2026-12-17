@@ -231,6 +231,9 @@ pub(super) struct Cmd {
     /// It may not run, or runs in the background: it comes after `&&` or `||`, before `&`, or in an `if`, a loop, a
     /// `case` or a function's body. A `cd` there may leave the shell where it was.
     pub(super) maybe: bool,
+    /// It may run after a later command of the text, or more than once: in a loop (its condition too) or a function's
+    /// body, or in a substitution of such a command. A variable it reads may hold what a later command set.
+    pub(super) later: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -253,6 +256,8 @@ pub(super) struct Frame {
     pub(super) foreach: bool,
     /// Its commands may not run: an `if`, a loop, a `case`, or a `{` group that may not (after `&&`, a function's body).
     pub(super) maybe: bool,
+    /// Its commands may run later or more than once (`Cmd::later`): a loop or a function's body.
+    pub(super) later: bool,
     /// The first command of the list being lexed in it, since its last `;`, newline or `&`: a `&` runs the whole list in
     /// the background (bash; zsh only its last pipeline).
     pub(super) list: usize,
@@ -311,12 +316,14 @@ pub(super) struct Level {
     pub(super) paren_cmd: Option<usize>,
     /// A `&&` or `||`, or a function's `()`, came before the next command: it may not run.
     pub(super) chained: bool,
+    /// A function's `()` (or `function f` and a newline) came before the next command: it is the function's body.
+    pub(super) body: bool,
 }
 
 impl Level {
     /// `list`: the next command's index, where its first list starts.
     pub(super) fn new(list: usize) -> Self {
-        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame { list, ..Default::default() }], heredocs: vec![], quoted: false, reads: 0, closed: false, paren_cmd: None, case_pending: false, chained: false }
+        Level { cur: None, word: String::new(), in_word: false, live: false, redirect: None, frames: vec![Frame { list, ..Default::default() }], heredocs: vec![], quoted: false, reads: 0, closed: false, paren_cmd: None, case_pending: false, chained: false, body: false }
     }
 
     pub(super) fn frame(&mut self) -> &mut Frame {
@@ -326,7 +333,7 @@ impl Level {
     /// The command being lexed, started if need be.
     pub(super) fn cmd(&mut self, p: &mut Parse) -> usize {
         *self.cur.get_or_insert_with(|| {
-            p.cmds.push(Cmd { scope: p.scope.clone(), maybe: self.chained, ..Default::default() });
+            p.cmds.push(Cmd { scope: p.scope.clone(), maybe: self.chained, later: std::mem::take(&mut self.body), ..Default::default() });
             p.cmds.len() - 1
         })
     }
@@ -375,11 +382,14 @@ impl Level {
                 // body (`function f { cd x; }`), may not run.
                 "{" => {
                     let cmd = &mut p.cmds[id];
-                    cmd.maybe |= cmd.words.iter().zip(&cmd.quoted).any(|(w, q)| w == "function" && !q);
-                    self.frames.push(Frame { maybe: cmd.maybe, list: id, ..Default::default() });
+                    let function = cmd.words.iter().zip(&cmd.quoted).any(|(w, q)| w == "function" && !q);
+                    cmd.maybe |= function;
+                    cmd.later |= function;
+                    self.frames.push(Frame { maybe: cmd.maybe, later: cmd.later, list: id, ..Default::default() });
                 }
-                "while" | "until" | "if" | "for" | "select" | "repeat" => self.frames.push(Frame { maybe: true, list: id, ..Default::default() }),
-                "foreach" => self.frames.push(Frame { foreach: true, maybe: true, list: id, ..Default::default() }),
+                "if" => self.frames.push(Frame { maybe: true, list: id, ..Default::default() }),
+                "while" | "until" | "for" | "select" | "repeat" => self.frames.push(Frame { maybe: true, later: true, list: id, ..Default::default() }),
+                "foreach" => self.frames.push(Frame { foreach: true, maybe: true, later: true, list: id, ..Default::default() }),
                 "case" => self.case_pending = true,
                 "}" | "done" | "fi" | "esac" if self.frames.len() > 1 => self.pop(),
                 "end" if self.frames.len() > 1 && self.frame().foreach => self.pop(),
@@ -419,6 +429,12 @@ impl Level {
         self.end_word(p);
         if let Some(id) = self.cur.take() {
             p.cmds[id].maybe |= self.frames.iter().any(|f| f.maybe);
+            // The commands of its substitutions, lexed after it, run when it does.
+            if p.cmds[id].later || self.frames.iter().any(|f| f.later) {
+                for c in &mut p.cmds[id..] {
+                    c.later = true;
+                }
+            }
             for f in &mut self.frames {
                 let pipe = *f.pipe.get_or_insert_with(|| {
                     p.pipes += 1;
@@ -646,7 +662,8 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 let named = if l.in_word { Some(l.cmd(p)) } else { l.cur };
                 l.end(p);
                 l.paren_cmd = named;
-                l.frames.push(Frame { list: p.cmds.len(), ..Default::default() });
+                // A function's body in a subshell (`f() ( … )`) runs when it is called.
+                l.frames.push(Frame { later: l.body, list: p.cmds.len(), ..Default::default() });
                 p.open_scope();
             }
             ')' if stop == Some(')') && depth == 0 => break,
@@ -663,6 +680,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                     p.cmds[id].defines = true;
                     // Its body runs only when the function is called.
                     l.chained = true;
+                    l.body = true;
                 }
                 if l.frames.len() > 1 {
                     l.frames.pop();
@@ -735,6 +753,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                     l.frame().list = p.cmds.len();
                 }
                 l.chained |= body_next;
+                l.body |= body_next;
                 i = read_heredocs(p, c, i, &mut l.heredocs);
             }
             '<' | '>' => {
