@@ -14441,14 +14441,13 @@ pub(crate) mod tests {
         assert_eq!((&base(&v)["value"], &base(&v)["changed"]["agent"]), (&json!("develop"), &Value::Null));
         assert_eq!(base_branch(&st, name).as_deref(), Some("develop"));
 
-        // The Lead's tool checks the same, and empty goes back to the default branch.
+        // Only the user changes it: the Lead's tool refuses any value (F4, #1241).
         let lead = busy(&st, "Lead", name, "lead");
-        let err = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "base_branch", "value": "gone" })).await.unwrap_err();
-        assert_eq!(err, "`gone` isn't a branch of octo/base-pick on GitHub.");
-        let out = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "base_branch", "value": "" })).await.unwrap();
-        let line = "- Base branch (`base_branch`): `` (the repo's default branch on GitHub). Loft's default: `` (the repo's default branch on GitHub). Choices: one of the repo's branches, or empty for its default branch on GitHub. Changed by Lead at ";
-        assert!(out.contains(line), "{out}");
-        assert_eq!(base_branch(&st, name), None);
+        for value in ["", "develop", "spec/40-rounds"] {
+            let err = settings_tool(&st, &lead, "set_project_setting", json!({ "key": "base_branch", "value": value })).await.unwrap_err();
+            assert_eq!(err, "Only the user changes base-pick's base branch, on base-pick's Project settings page: ask them.");
+        }
+        assert_eq!(base_branch(&st, name).as_deref(), Some("develop"));
     }
 
     #[tokio::test]
@@ -16227,6 +16226,11 @@ pub(crate) mod tests {
         assert_eq!(delivery(&st, slug).state, "final_fixes");
         let put_back = if base.is_empty() { format!("Remove `{file}`") } else { format!("Put `{file}` back as `main` has it") };
         assert!(woken(&st, &dev).last().unwrap().contains(&put_back), "{put_back}");
+        if base.is_empty() {
+            // A ticket added it, not the Lead (#1241).
+            let reason = recipe_items(&st).into_iter().find(|i| i["id"] == json!(format!("ci_recipe_none:{slug}:40"))).expect("No Loft CI item")["reason"].clone();
+            assert_eq!(reason, "You refused the CI recipe the branch adds. The Delivery waits for the CI on GitHub, and Loft doesn't ask again.");
+        }
         let back = if base.is_empty() {
             std::fs::remove_file(repo.work.join(file)).unwrap();
             repo.commit(&[], "Remove the recipe")
@@ -16296,6 +16300,71 @@ pub(crate) mod tests {
         assert!(out.contains("The spec PR #500 stays a draft: its last commit `") && out.contains("hasn't approved or refused that yet in Needs you"), "{out}");
         assert_eq!((delivery(&st, slug).state.as_str(), fake.seen("/graphql").len()), ("final_review", calls));
         assert_eq!(recipe_items(&st).len(), 1, "asked in Needs you");
+    }
+
+    /// F4 (#1241): the spec PR of `slug` merges into `main`, and the `base_branch` setting then names the Delivery's own
+    /// branch, as a Lead's tool could before.
+    fn base_moved_to_the_branch(st: &AppState, fake: &Fake, name: &str, slug: &str) {
+        let mut pr = st.db.list_pull_requests(None).unwrap().into_iter().find(|p| p.slug == slug && p.number == 500).expect("the spec PR is tracked");
+        pr.base_ref = "main".into();
+        st.db.save_pull_request(&pr).unwrap();
+        fake.route("GET", &format!("/repos/{slug}/compare/main...spec/40-rounds"), 200, json!({ "status": "ahead", "ahead_by": 1, "behind_by": 0 }));
+        crate::project_settings::set(st, name, "base_branch", &json!("spec/40-rounds"), None).unwrap();
+    }
+
+    /// F4 (#1241): with Loft CI on, a branch's recipe change still runs its PR's base's recipe and is asked about,
+    /// though the `base_branch` setting now names the branch itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_loft_ci_on_a_base_branch_setting_naming_the_deliverys_branch_still_runs_the_pr_bases_recipe_and_asks() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-on-moved", "octo/lci-on-moved");
+        let (dev, _team) = building(&st, &fake, name, &["qa"]).await;
+        let file = crate::loft_ci::RECIPE_FILE;
+        let base = crate::loft_ci::tests::recipe(&[], &[("base", "true", "1m")]);
+        let repo = loft_ci_project(&st, &fake, name, &base).await;
+        base_moved_to_the_branch(&st, &fake, name, slug);
+        let mine = crate::loft_ci::tests::recipe(&[], &[("base", "true", "1m"), ("mine", "true", "1m")]);
+        let sha = delivered_with(&fake, slug, &repo, &[("store.rs", "work\n"), (file, &mine)]);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let run = ci_run_ended(&st, slug, 41).await;
+        assert_eq!((ran(&run), run.approved), (vec!["base"], false), "main's recipe, not the branch's");
+        assert_eq!(recipe_items(&st).len(), 1, "asked in Needs you");
+    }
+
+    /// F4 (#1241): with Loft CI off, a branch's recipe change still holds the spec PR for the user, though the
+    /// `base_branch` setting now names the branch itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_loft_ci_off_a_base_branch_setting_naming_the_deliverys_branch_still_holds_its_recipe_change() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-off-moved", "octo/lci-off-moved");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
+        spec_issue(&st, &fake, name, slug);
+        let file = crate::loft_ci::RECIPE_FILE;
+        let base = crate::loft_ci::tests::recipe(&[], &[("lint", "true", "1m"), ("test", "true", "1m")]);
+        let repo = loft_ci_repo(&st, &fake, name, &base);
+        crate::project_settings::set(&st, name, "ci_mode", &json!("at_the_end"), None).unwrap();
+        crate::project_settings::set(&st, name, "loft_ci", &json!("off"), None).unwrap();
+        as_started_now(&st, slug).await;
+        base_moved_to_the_branch(&st, &fake, name, slug);
+        let mine = crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]);
+        let blob = |on: &str, text: &str| fake.route("GET", &format!("/repos/{slug}/contents/{file}?ref={on}"), 200, json!({ "sha": crate::loft_ci::recipe_version(text) }));
+        blob("main", &base);
+        blob("spec/40-rounds", &mine);
+        let head = |sha: &str| fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": sha } }));
+        for (n, files) in [(41, vec![("store.rs", "work\n"), (file, mine.as_str())]), (42, vec![("api.rs", "work\n")])] {
+            let sha = delivered_with(&fake, slug, &repo, &files);
+            head(&sha);
+            tool(&st, &dev, "submit_ticket", json!({ "number": n, "commits": [sha] })).await.unwrap();
+            crate::delivery::follow_all(&st).await;
+        }
+        assert_eq!(delivery(&st, slug).state, "final_review");
+        let cr = &team[0];
+        assert!(woken(&st, cr).last().unwrap().contains("- The branch changed `loft-ci.toml` (on `"), "the Code reviewer hears of it");
+        assert_eq!(recipe_items(&st).len(), 1, "asked in Needs you");
+        let out = tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert!(out.contains("The spec PR #500 stays a draft: its last commit `"), "{out}");
+        assert_eq!(delivery(&st, slug).state, "final_review");
     }
 
     #[tokio::test(flavor = "multi_thread")]
