@@ -408,10 +408,26 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 // Another shell: it has none of this one's variables the guard knows.
                 let mut inner = Dirs { vars: vec![], ..dirs.clone() };
                 inner.enter(&env_chdir(&all[..used]));
+                // `parallel` puts its input in place of `{}` (`{.}`, `{1}`, `-I`'s string), or after the command.
+                let text = match all[..used].iter().position(|w| program(w) == "parallel") {
+                    Some(at) => {
+                        inner = input_dirs(&inner);
+                        parallel_input(&text, input_place(&all[at + 1..used]).0.as_deref())
+                    }
+                    None => text,
+                };
                 changes(&text, &mut inner, depth + 1, out);
                 continue;
             }
         };
+        // A command `xargs` or `find -exec` runs with words from its input (`xargs -I{} git -C {} pull`): followed with
+        // the input as `$INPUT`, which may be any folder.
+        if let Some(runs) = input_runs(cmd, all.len() - words.len()) {
+            for r in runs {
+                run(&r, &mut input_dirs(dirs), depth + 1, out);
+            }
+            continue;
+        }
         let live = &cmd.live[all.len() - words.len()..];
         // `GIT_DIR=x git ...`, `env GIT_WORK_TREE=x git ...`
         let vars: Vec<&String> = all[..all.len() - words.len()].iter().filter(|w| assignment(w).is_some()).collect();
@@ -614,6 +630,118 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
     }
     traps(dirs, out);
     blind(since, out);
+}
+
+/// What `xargs`, `parallel` or `find` reads its input into: a word that may be any folder.
+pub(super) const INPUT: &str = "$INPUT";
+
+/// The folders for a command `xargs`, `parallel` or `find` runs: a program of its own, with none of this shell's
+/// variables. Reading `$INPUT` there blurs none here.
+pub(super) fn input_dirs(dirs: &Dirs) -> Dirs {
+    Dirs { vars: vec![], blurred: Default::default(), named: Default::default(), ..dirs.clone() }
+}
+
+/// The string `xargs` or `parallel` puts its input in place of (`-I {}`, `-J %`, `-i`, `--replace=R`), and how many of
+/// `opts`, the words after it, are its options.
+pub(super) fn input_place(opts: &[String]) -> (Option<String>, usize) {
+    let (mut place, mut i) = (None, 0);
+    while let Some(o) = opts.get(i).filter(|o| o.starts_with('-')) {
+        i += 1;
+        match o.as_str() {
+            "--" => break,
+            "-I" | "-J" => {
+                place = opts.get(i).cloned();
+                i += 1;
+            }
+            "-i" | "--replace" => place = Some("{}".into()),
+            "-n" | "-L" | "-P" | "-s" | "-E" | "-R" | "-S" | "-d" | "-a" | "-j" | "-N" | "--jobs" | "--delay" | "--timeout" => i += 1,
+            o => {
+                if let Some(p) = o.strip_prefix("--replace=").or(o.strip_prefix("-I")).or(o.strip_prefix("-J")).or(o.strip_prefix("-i")) {
+                    place = Some(p.into());
+                }
+            }
+        }
+    }
+    (place.filter(|p| !p.is_empty()), i)
+}
+
+/// The commands `cmd` runs with words from its input, when `xargs` or `find` runs them: each `xargs` or `find -exec`
+/// command, past the words before `start` (assignments, `env -C`), with `{}` (or `xargs`' own string) as `$INPUT`, or
+/// `$INPUT` after it when `xargs` has none. `-execdir` runs in the folder of what it found: a `cd $INPUT` first.
+pub(super) fn input_runs(cmd: &Cmd, start: usize) -> Option<Vec<Vec<Cmd>>> {
+    let w = &cmd.words;
+    // `cmd` with the words at `keep`, the place `from` on as `$INPUT`, and `$INPUT` added after when it has no place.
+    let input_cmd = |keep: Vec<usize>, from: usize, place: Option<&str>| {
+        let mut c = Cmd { maybe: cmd.maybe, later: cmd.later, ..Default::default() };
+        for i in keep {
+            c.words.push(match place {
+                Some(p) if i >= from => w[i].replace(p, INPUT),
+                _ => w[i].clone(),
+            });
+            c.live.push(cmd.live[i]);
+            c.quoted.push(cmd.quoted[i]);
+            c.plain.push(cmd.plain[i]);
+        }
+        if place.is_none() {
+            c.words.push(INPUT.into());
+            c.live.push(false);
+            c.quoted.push(false);
+            c.plain.push(true);
+        }
+        c
+    };
+    if let Some(at) = w[..start].iter().position(|a| program(a) == "xargs") {
+        let (place, n) = input_place(&w[at + 1..]);
+        let from = at + 1 + n;
+        return Some(vec![vec![input_cmd((0..at).chain(from..w.len()).collect(), from, place.as_deref())]]);
+    }
+    if !w.get(start).is_some_and(|a| program(a) == "find") {
+        return None;
+    }
+    let mut runs = vec![];
+    let mut i = start + 1;
+    while i < w.len() {
+        let exec = &w[i];
+        i += 1;
+        if !matches!(exec.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            continue;
+        }
+        let from = i;
+        while w.get(i).is_some_and(|a| a != ";" && a != "+") {
+            i += 1;
+        }
+        let mut r = vec![input_cmd((0..start).chain(from..i).collect(), from, Some("{}"))];
+        if exec.ends_with("dir") {
+            let cd = Cmd { words: vec!["cd".into(), INPUT.into()], live: vec![false; 2], quoted: vec![false; 2], plain: vec![true; 2], maybe: cmd.maybe, later: cmd.later, ..Default::default() };
+            r.insert(0, cd);
+        }
+        runs.push(r);
+    }
+    Some(runs)
+}
+
+/// `text` (what `parallel` runs) with each of its replacement strings (`place`, or `{}`, `{.}`, `{/}`, `{//}`, `{#}`,
+/// `{1}`, …) as `$INPUT`. Input parallel adds after a command with none isn't followed: its `:::` words are in sight.
+pub(super) fn parallel_input(text: &str, place: Option<&str>) -> String {
+    if let Some(p) = place {
+        return text.replace(p, INPUT);
+    }
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find('{') {
+        let end = rest[at..].find('}').map(|e| at + e);
+        match end.filter(|&e| !rest[..at].ends_with('$') && rest[at + 1..e].chars().all(|c| c.is_ascii_digit() || "./#%".contains(c))) {
+            Some(e) => {
+                out.push_str(&rest[..at]);
+                out.push_str(INPUT);
+                rest = &rest[e + 1..];
+            }
+            None => {
+                out.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    out + rest
 }
 
 /// Builtins the guard follows, which a function may take the name of.
@@ -946,7 +1074,11 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
     let hid = |k: usize| args.get(k).is_some_and(|(w, live)| hides(w, *live));
     let mut i = 0;
     let sub = loop {
-        let Some((a, _)) = args.get(i) else { return vec![] };
+        // No subcommand but past a folder from an expansion: it may be several words (`xargs -L1 git -C` adds
+        // `<folder> reset --hard`, bash splits an unquoted `$X`), the subcommand among them.
+        let Some((a, _)) = args.get(i) else {
+            return if hidden.is_some() && args.last().is_some_and(|(w, _)| folder_expands(w)) { give_up(&dirs, &hidden, None, lost) } else { vec![] };
+        };
         i += 1;
         let a = a.as_str();
         let value = |o: &str| a.strip_prefix(o).and_then(|r| r.strip_prefix('='));

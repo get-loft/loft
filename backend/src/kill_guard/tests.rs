@@ -1397,6 +1397,56 @@ fn repeat_short_loops_coproc_loops_a_redefined_cd_and_traps_ask() {
     }
 }
 
+/// git run by `xargs`, `find -exec` or `parallel` gets its folder from the input: a change asks as too complex (#1244).
+#[cfg(unix)]
+#[test]
+fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
+    let d = "/nowhere/dev";
+    for cmd in [
+        format!("ls -d {d}/*/ | xargs -I{{}} git -C {{}} pull"),
+        format!("find {d} -maxdepth 1 -type d -exec git -C {{}} reset --hard \\;"),
+        format!("find {d} -maxdepth 1 -type d -exec git -C {{}} reset --hard +"),
+        format!("find {d} -name .git -execdir git reset --hard ';'"),
+        format!("find {d} -name .git -okdir git reset --hard ';'"),
+        format!("find {d} -maxdepth 1 -exec sh -c 'git -C \"$1\" reset --hard' _ {{}} ';'"),
+        format!("ls -d {d}/* | xargs -IX git -C X pull"),
+        format!("ls -d {d}/* | xargs -J % git -C % reset --hard"),
+        format!("ls -d {d}/* | xargs -i git -C {{}} pull"),
+        format!("ls -d {d}/* | xargs --replace=D git -C D pull"),
+        format!("ls -d {d}/* | xargs -0 -n 1 -I {{}} git -C {{}} pull"),
+        format!("ls -d {d}/* | xargs -I{{}} sh -c 'cd {{}} && git reset --hard'"),
+        format!("ls -d {d}/* | xargs -I{{}} sudo git -C {{}} pull"),
+        // Without a place for it, xargs adds the input after the command's words.
+        format!("ls -d {d}/* | sed 's/$/ pull/' | xargs -L1 git -C"),
+        format!("ls -d {d}/* | xargs -n1 sh -c 'git -C \"$0\" pull'"),
+        format!("ls -d {d}/* | xargs -n1 sh -c 'cd \"$1\" && git pull' _"),
+        format!("parallel git -C {{}} pull ::: {d}/*"),
+        format!("ls -d {d}/* | parallel git -C {{}} pull"),
+        format!("parallel 'cd {{}} && git pull' ::: {d}/*"),
+        format!("parallel -I @@ git -C @@ pull ::: {d}/*"),
+        format!("parallel git -C {{//}} pull ::: {d}/*/x"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
+    }
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("ls -d {d}/* | xargs -I{{}} git -C {{}} pull") } }).to_string();
+    assert!(outside_changes(&input, &[storage()]).iter().any(|c| c.command == format!("{TOO_COMPLEX}: git -C $INPUT pull")));
+    // A folder the command names is still asked about by name.
+    assert_eq!(asks_all(&format!("GIT_DIR={USER}/.git find . -exec git reset --hard ';'"), CLONE), vec![PathBuf::from(USER)]);
+    // Reads, and changes in the folder the command runs in.
+    for cmd in [
+        format!("ls -d {d}/* | xargs -I{{}} git -C {{}} status"),
+        format!("find {d} -maxdepth 1 -exec git -C {{}} log -1 ';'"),
+        format!("parallel git -C {{}} fetch --dry-run ::: {d}/*"),
+        format!("find {d} -name .git -execdir git status ';'"),
+        "ls | xargs git add".to_string(),
+        "find . -name '*.rs' -exec git add {} +".to_string(),
+        "find . -exec rm {} ';'".to_string(),
+        "ls | xargs -I{} echo {}; W=/nowhere/dev/loft/agent-local-storage/abc/loft; cd $W; git reset --hard".to_string(),
+    ] {
+        assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+}
+
 #[test]
 fn a_function_or_trap_before_a_cd_asks_only_when_it_can_make_the_folder() {
     let u = USER;
