@@ -57,8 +57,10 @@ pub(super) struct Dirs {
     pub(super) olds: Vec<PathBuf>,
     /// The variables a command surely set to a literal folder (`W=/x/clone; cd $W/backend`), by name: see `note`.
     pub(super) vars: Vec<(String, String)>,
-    /// The names a variable of `vars` may have, from the whole command (`trusted`).
-    pub(super) trusted: std::rc::Rc<std::collections::HashSet<String>>,
+    /// Every name the command has used so far other than to read it (`W=x`, `read W`, `X='W=1'`), shared by every copy.
+    pub(super) named: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
+    /// A command may have set a variable the guard can't name (`read $N`, `source x`): no variable is known after it.
+    pub(super) blurred: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -126,18 +128,74 @@ impl Dirs {
         self.lose();
     }
 
-    /// Follows the variables `cmd` sets, before it runs: one of the `trusted` names it surely sets (`sure`) to a literal
-    /// folder (`W=/x/clone`, `export W=~/x`) is known from then on.
+    /// Follows the variables `cmd` sets, before it runs. One it surely sets (`sure`) to a literal folder (`W=/x/clone`,
+    /// `export W=~/x`), named nowhere else in the command so far, is known from then on; a later command that names it
+    /// (`read W`, `W=y`, `X='W=1'`) makes it unknown again. A command that may set a variable the guard can't name leaves
+    /// none known, for good: one that expands anything but a known variable or `$HOME` (`read $N`, `$(…)`, `'$W'`), has
+    /// a glob (`read ?`), sets `IFS` (the shell would split `$W`) or sources a file (`blur`).
     pub(super) fn note(&mut self, cmd: &Cmd, sure: bool) {
+        let mut used = vec![];
+        let mut blurs = false;
+        for (i, w) in cmd.words.iter().enumerate() {
+            blurs |= (w.contains('$') && !cmd.plain[i]) || (hides(w, cmd.live[i]) && !matches!(w.as_str(), "[" | "]"));
+            blurs |= !self.names_in(w, &mut used);
+        }
+        for t in cmd.targets.iter().chain([&cmd.expands]) {
+            blurs |= !self.names_in(t, &mut used);
+        }
+        if blurs || used.iter().any(|n| n == "IFS") {
+            self.blur();
+        }
+        self.vars.retain(|(n, _)| !used.contains(n));
         let export = cmd.words.first().is_some_and(|w| w == "export") && cmd.words.len() > 1;
-        if sure && cmd.words[export as usize..].iter().all(|w| assignment(w).is_some()) {
+        if sure && !self.blurred.get() && cmd.words[export as usize..].iter().all(|w| assignment(w).is_some()) {
             for (w, &quoted) in cmd.words.iter().zip(&cmd.quoted).skip(export as usize) {
                 let Some((name, value)) = w.split_once('=') else { continue };
-                if self.trusted.contains(name) && literal_value(value, quoted) {
+                let once = used.iter().filter(|n| *n == name).count() == 1 && !self.named.borrow().contains(name);
+                if once && !shell_sets(name) && literal_value(value, quoted) {
                     self.vars.push((name.to_string(), value.to_string()));
                 }
             }
         }
+        self.named.borrow_mut().extend(used);
+    }
+
+    /// No variable is known from here on.
+    pub(super) fn blur(&mut self) {
+        self.blurred.set(true);
+        self.vars.clear();
+    }
+
+    /// Adds the names `text` has to `used`, but those it reads (`$W`, `${W}`). False when it expands anything but a
+    /// known variable or `$HOME`.
+    pub(super) fn names_in(&self, text: &str, used: &mut Vec<String>) -> bool {
+        let mut rest = text;
+        while let Some(at) = rest.find(|c: char| starts_name(c) || matches!(c, '$' | '`')) {
+            rest = &rest[at..];
+            let read = rest.strip_prefix('$');
+            let braced = read.and_then(|r| r.strip_prefix('{'));
+            let name_end = |r: &str| r.find(|c: char| !starts_name(c)).unwrap_or(r.len());
+            let (name, after) = match (read, braced) {
+                (_, Some(r)) => match r.split_once('}') {
+                    Some((n, a)) if !n.is_empty() && n.chars().all(starts_name) => (n, a),
+                    _ => return false,
+                },
+                (Some(r), None) if r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => r.split_at(name_end(r)),
+                (Some(_), None) => return false,
+                _ if rest.starts_with('`') => return false,
+                _ => {
+                    let (n, a) = rest.split_at(name_end(rest));
+                    used.push(n.to_string());
+                    rest = a;
+                    continue;
+                }
+            };
+            if name != "HOME" && !self.vars.iter().any(|(n, _)| n == name) {
+                return false;
+            }
+            rest = after;
+        }
+        true
     }
 
     /// `word` with the known variable it starts with put in (`$W/x`, `${W}/x` is `/x/clone/x`): None when it starts with
@@ -149,7 +207,7 @@ impl Dirs {
             None => rest.split_at(rest.find(|c: char| !starts_name(c)).unwrap_or(rest.len())),
         };
         let value = &self.vars.iter().find(|(n, _)| n == name)?.1;
-        // zsh reads `$W:h` as the folder above.
+        // zsh reads what follows the name: `$W:h` is the folder above, `$W[1,5]` a part of it.
         Some(format!("{value}{rest}")).filter(|w| (rest.is_empty() || rest.starts_with('/')) && !folder_expands(w))
     }
 
@@ -157,76 +215,6 @@ impl Dirs {
     pub(super) fn visited(&self) -> Vec<PathBuf> {
         self.stack.iter().flatten().chain(self.old.iter()).chain(&self.maybe).cloned().collect()
     }
-}
-
-/// The names a variable may be known by in `command` (`Dirs::trusted`): each the command names once, in an assignment
-/// that surely runs, in this shell, to a literal folder (`W=/x/clone`): any other mention (`read W`, `X='W=1'; ((X))`,
-/// a loop or function body that runs later) could change it. None at all when a command anywhere may set a variable
-/// the guard can't name: one that expands anything but one of these or `$HOME` (`read $N`, `$(…)`, `'$W'`), has a
-/// glob (`read ?`), sources a file, or sets `IFS` (the shell would split `$W`).
-pub(super) fn trusted_names(command: &str) -> std::collections::HashSet<String> {
-    let none = std::collections::HashSet::new();
-    // One the walk won't read either (`MAX_WORK`) asks anyway.
-    let Some(cmds) = (command.len() + TEXT_WORK <= MAX_WORK).then(|| parse(command)).flatten() else { return none };
-    let (mut used, mut reads, mut assigned) = (vec![], vec![], std::collections::HashSet::new());
-    for cmd in &cmds {
-        for (i, w) in cmd.words.iter().enumerate() {
-            if (w.contains('$') && !cmd.plain[i]) || (hides(w, cmd.live[i]) && !matches!(w.as_str(), "[" | "]")) || !names_in(w, &mut used, &mut reads) {
-                return none;
-            }
-        }
-        if cmd.targets.iter().chain([&cmd.expands]).any(|t| !names_in(t, &mut used, &mut reads)) {
-            return none;
-        }
-        if let Run::Words(words) = unwrap(&cmd.words, &mut false)
-            && words.first().is_some_and(|w| matches!(w.as_str(), "source" | "."))
-        {
-            return none;
-        }
-        let export = cmd.words.first().is_some_and(|w| w == "export") && cmd.words.len() > 1;
-        let sure = !cmd.maybe && cmd.scope.is_empty() && !piped(&cmds, cmd);
-        if sure && cmd.words[export as usize..].iter().all(|w| assignment(w).is_some()) {
-            for (w, &quoted) in cmd.words.iter().zip(&cmd.quoted).skip(export as usize) {
-                if let Some((name, _)) = w.split_once('=').filter(|(n, v)| !shell_sets(n) && literal_value(v, quoted)) {
-                    assigned.insert(name.to_string());
-                }
-            }
-        }
-    }
-    let trusted: std::collections::HashSet<String> = assigned.into_iter().filter(|n| used.iter().filter(|u| *u == n).count() == 1).collect();
-    if used.iter().any(|u| u == "IFS") || reads.iter().any(|r| r != "HOME" && !trusted.contains(r)) {
-        return none;
-    }
-    trusted
-}
-
-/// Adds the names `text` has to `used`, and those it reads (`$W`, `${W}`) to `reads`. False when it expands anything
-/// else (`$(…)`, `${W:-x}`, `$1`, a backtick).
-pub(super) fn names_in(text: &str, used: &mut Vec<String>, reads: &mut Vec<String>) -> bool {
-    let name_end = |r: &str| r.find(|c: char| !starts_name(c)).unwrap_or(r.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(|c: char| starts_name(c) || matches!(c, '$' | '`')) {
-        rest = &rest[at..];
-        let read = rest.strip_prefix('$');
-        let (name, after) = match (read, read.and_then(|r| r.strip_prefix('{'))) {
-            (_, Some(r)) => match r.split_once('}') {
-                Some((n, a)) if !n.is_empty() && n.chars().all(starts_name) => (n, a),
-                _ => return false,
-            },
-            (Some(r), None) if r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => r.split_at(name_end(r)),
-            (Some(_), None) => return false,
-            _ if rest.starts_with('`') => return false,
-            _ => {
-                let (n, a) = rest.split_at(name_end(rest));
-                used.push(n.to_string());
-                rest = a;
-                continue;
-            }
-        };
-        reads.push(name.to_string());
-        rest = after;
-    }
-    true
 }
 
 /// Whether the shell sets or ties the variable `name` itself (`PWD`, `RANDOM`, zsh's `path`), or it isn't one a word
@@ -283,8 +271,7 @@ pub(crate) fn checkout_changes(command: &str, cwd: &Path, ceiling: &[PathBuf]) -
     let start = Some(cwd.to_path_buf());
     let ceiling: Vec<PathBuf> = ceiling.iter().filter(|c| c.is_absolute()).map(|c| real(c.clone())).collect();
     let ceiling = if plain_git(command, cwd, &ceiling) { ceiling } else { vec![] };
-    let trusted = std::rc::Rc::new(trusted_names(command));
-    changes(command, &mut Dirs { start: start.clone(), cwd: start, ceiling, trusted, ..Default::default() }, 0, &mut found);
+    changes(command, &mut Dirs { start: start.clone(), cwd: start, ceiling, ..Default::default() }, 0, &mut found);
     let mut out: Vec<Change> = vec![];
     for c in found {
         // A symlink into a user's checkout counts as that checkout.
@@ -392,6 +379,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // `source` runs a script in this shell: one from stdin (a heredoc) is read here; a file named by an expansion
         // or stdin may end anywhere.
         if matches!(name.as_str(), "source" | ".") {
+            dirs.blur();
             let body = shell_script(cmds, i, &["-s".to_string()]).unwrap_or_default();
             let unsure = dirs.unsure || cmd.maybe || piped(cmds, cmd);
             let was = std::mem::replace(&mut dirs.unsure, unsure);
@@ -440,8 +428,9 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 let (physical, i) = dir_word(args);
                 // zsh's `cd old new` swaps `old` for `new` in the path.
                 let two_words = args.iter().filter(|a| !a.starts_with('-') && *a != "}").count() >= 2;
-                // `cd $W/x` with `W` known (`note` saw this command): the folder it names.
-                let known = i.and_then(|i| dirs.known(&args[i]));
+                // `cd $W/x` with `W` known (`note` saw this command): the folder it names. Only for a `cd` that surely runs
+                // here: one in a loop or a function's body may run after `W` changes.
+                let known = i.filter(|_| !unsure).and_then(|i| dirs.known(&args[i]));
                 match i.map(|i| (known.as_deref().unwrap_or(&args[i]), live[i])) {
                     None => dirs.cd(dirs::home_dir()),
                     Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => {
