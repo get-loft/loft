@@ -40,7 +40,7 @@ test("a Lead that coordinates sees the setting as compacting", () => {
   const f = field({ role: "lead", fresh_context_applies: false });
   assert.equal(f.label, "Compact context before a run");
   assert.equal(f.value, "above_80k");
-  assert.match(f.text, /compacts its context rather than clearing it/);
+  assert.match(f.text, /compacts its context instead of clearing it/);
 });
 
 test("a Dev, and a Lead that builds the tickets, keep the Fresh context field", () => {

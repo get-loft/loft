@@ -128,7 +128,7 @@ export const roleHint = (team: string) =>
     : "What it does in its group's team. Only an agent with a group can be Lead: set one first.";
 
 export const LEAD_COMPACT_HINT =
-  "This Lead coordinates, so Loft compacts its context rather than clearing it: before any run, always, or with Above 80k or a higher threshold once its context reaches it. Claude Code summarises the session, so the Lead keeps the thread, and long-term memory is saved first.";
+  "This Lead coordinates, so Loft compacts its context instead of clearing it. Always does it before every run; Above 80k or a higher threshold only once its context reaches that size. Claude Code summarises the session, so the Lead keeps the thread, and long-term memory is saved first.";
 
 export const FRESH_CONTEXT_HINT =
   "Before Delivery starts it on a new ticket, Loft clears its context like Clear context does: always, or with Above 80k (the smart zone) or a higher threshold only once its context reaches it. Long-term memory carries over, /resume brings the old session back, and review rounds of the same ticket keep their context.";
