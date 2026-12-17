@@ -5986,18 +5986,10 @@ pub(crate) async fn recipe_hold(state: &AppState, d: &Delivery) -> Result<Option
         update(state, &d.repo, d.spec, |d| d.ready_retry = true);
         e
     };
-    if !used_loft_ci(&d) && d.recipe_changes.is_empty() {
-        if d.recipe_step.is_empty() {
-            return Ok(None);
-        }
-        // Asked for a first recipe (#783) and none recorded: the branch may hold one all the same (the Lead committed
-        // it without proposing it). Read through GitHub, so a project that may have no Loft CI gets no checkout of it.
-        let path = format!("/repos/{}/contents/{file}?ref={}", d.repo, crate::workflows::encode(&d.branch));
-        match crate::github::get(state, &path).await {
-            Err(e) if crate::github::is_gone(&e) => return Ok(None),
-            Err(e) => return Err(held(format!("Loft couldn't read {file} on `{}` on GitHub: {e}", d.branch))),
-            Ok(_) => {}
-        }
+    // Without Loft CI (turned off, or no recipe yet) no CI run recorded a change, yet the branch may change or add one
+    // all the same (#1238, and a first recipe the Lead committed without proposing it, #783).
+    if !used_loft_ci(&d) && d.recipe_changes.is_empty() && !branch_changes_recipe(state, &d).await.map_err(held)? {
+        return Ok(None);
     }
     let head = branch_head(state, &d).await.map_err(|e| held(format!("Loft couldn't read the last commit of `{}` on GitHub, to check its {file}: {e}", d.branch)))?;
     let change = crate::loft_ci::recipe_change(state, &d.project, &head, first_recipe(&d).unwrap_or("")).await.map_err(|e| held(format!("Loft couldn't check {file} on `{}`: {}", short(&head), e.message())))?;
@@ -6024,6 +6016,37 @@ pub(crate) async fn recipe_hold(state: &AppState, d: &Delivery) -> Result<Option
             let what = if d.standalone { "PR" } else { "spec PR" };
             Ok(Some(if again { String::new() } else { format!("\nThe {what}{pr} stays a draft: its last commit `{}` changes `{file}`, and the user hasn't approved or refused that yet in Needs you. Loft marks it ready once they approve it.", short(&head)) }))
         }
+    }
+}
+
+/// Whether `d`'s branch has a CI recipe other than its base branch's, as GitHub tells it (the file's blob, or one side
+/// without one): read through GitHub, so a project that may have no Loft CI gets no checkout of it. Err says what Loft
+/// couldn't read.
+async fn branch_changes_recipe(state: &AppState, d: &Delivery) -> Result<bool, String> {
+    let file = crate::loft_ci::RECIPE_FILE;
+    let base = crate::project_settings::base_branch(state, &d.project);
+    let mut blobs = vec![];
+    for (on, branch) in [(Some(d.branch.as_str()), d.branch.as_str()), (base.as_deref(), base.as_deref().unwrap_or("the default branch"))] {
+        let at = on.map(|b| format!("?ref={}", crate::workflows::encode(b))).unwrap_or_default();
+        blobs.push(match crate::github::get(state, &format!("/repos/{}/contents/{file}{at}", d.repo)).await {
+            Ok(f) => Some(f["sha"].as_str().unwrap_or_default().to_string()),
+            Err(e) if crate::github::is_gone(&e) => None,
+            Err(e) => return Err(format!("Loft couldn't read {file} on `{branch}` on GitHub: {e}")),
+        });
+    }
+    Ok(blobs[0] != blobs[1])
+}
+
+/// Before the final Code Review of `d` begins, without Loft CI: a recipe its branch changes or adds is recorded, so it
+/// is asked about in Needs you and the Code reviewer's brief tells of it, as Loft CI's runs do (#1238). What Loft
+/// couldn't read is left to [`recipe_hold`], which reads it again before the PR goes ready.
+pub(crate) async fn note_branch_recipe(state: &AppState, d: &Delivery) {
+    if d.local || used_loft_ci(d) || !d.recipe_changes.is_empty() || !matches!(branch_changes_recipe(state, d).await, Ok(true)) {
+        return;
+    }
+    let Ok(head) = branch_head(state, d).await else { return };
+    if let Ok(Some(c)) = crate::loft_ci::recipe_change(state, &d.project, &head, first_recipe(d).unwrap_or("")).await {
+        note_recipe(state, d, 0, &head, c);
     }
 }
 
@@ -9754,20 +9777,21 @@ mod tests {
         assert_eq!(asks_for_recipe(&st, &second).await.map(|d| d.recipe_step), Some("asked".into()));
     }
 
-    /// A Delivery asked for its first CI recipe (#783) that recorded none, the Lead's step unanswered or answered with
-    /// none: its branch is read for a recipe through GitHub, and without one nothing holds its PR and nothing is checked
-    /// out. One Loft couldn't read holds it, to try again.
+    /// A Delivery without Loft CI that recorded no recipe (never asked for a first one, #1238, or the Lead's step #783
+    /// unanswered or answered with none): its branch's recipe and its base branch's are read through GitHub, and with
+    /// neither nothing holds its PR and nothing is checked out. One Loft couldn't read holds it, to try again.
     #[tokio::test]
     async fn a_delivery_asked_for_a_first_recipe_that_recorded_none_reads_the_branch_on_github_only() {
         let st = crate::planning::tests::state();
         let fake = crate::github::tests::own_fake(&st);
         record_spec(&st, "octo/norecipe", 40, "norecipe", "", "spec/40-none");
-        let read = "/repos/octo/norecipe/contents/loft-ci.toml?ref=spec/40-none";
-        for step in ["none", "asked"] {
+        let (read, base) = ("/repos/octo/norecipe/contents/loft-ci.toml?ref=spec/40-none", "/repos/octo/norecipe/contents/loft-ci.toml");
+        // Never asked (Loft CI off or no recipe, #1238) reads it too.
+        for step in ["", "none", "asked"] {
             let d = update(&st, "octo/norecipe", 40, |d| (d.state, d.recipe_step) = ("final_review".into(), step.into())).unwrap();
             assert_eq!(recipe_hold(&st, &d).await, Ok(None), "{step}");
         }
-        assert_eq!(fake.seen("/").iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), [read, read]);
+        assert_eq!(fake.seen("/").iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), [read, base, read, base, read, base]);
         assert!(!crate::loft_ci::root(&st).exists(), "no checkout");
         fake.route("GET", read, 502, serde_json::json!({ "message": "Bad gateway" }));
         let d = st.db.get_delivery("octo/norecipe", 40).unwrap().unwrap();
