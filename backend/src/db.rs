@@ -236,7 +236,8 @@ pub struct Delivery {
     pub local: bool,
     #[serde(default)]
     pub spec_id: String,
-    /// For a plan kept in Loft: the branch the spec branch started from and merges into.
+    /// For a plan kept in Loft: the branch the spec branch started from and merges into. On GitHub: the base Loft
+    /// opened the PR to, whose CI recipe the Delivery keeps (#1241).
     #[serde(default)]
     pub base: String,
     /// For a plan kept in Loft whose tickets name repos inside the project folder: each repo's base, by the

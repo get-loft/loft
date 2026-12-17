@@ -701,7 +701,7 @@ pub(crate) async fn branch_and_pr(state: &AppState, slug: &str, n: i64, title: &
             made["number"].as_i64().ok_or_else(|| format!("GitHub opened the {kind} PR but didn't return its number"))?
         }
     };
-    if let Some(d) = crate::delivery::update(state, slug, n, |d| d.pr = Some(pr)) {
+    if let Some(d) = crate::delivery::update(state, slug, n, |d| (d.pr, d.base) = (Some(pr), base.clone())) {
         crate::delivery::track_pr(state, &d).await;
     }
     Ok((pr, docs_note, chosen))
@@ -14472,6 +14472,9 @@ pub(crate) mod tests {
         assert_eq!(posts(&fake, slug, "git/commits").last().unwrap(), &json!({ "message": "Start spec #41", "tree": "develop-tree", "parents": ["develop-sha"] }));
         let pulls = posts(&fake, slug, "pulls");
         assert_eq!((pulls.len(), &pulls[0]["base"], &pulls[1]["base"], &pulls[1]["head"]), (2, &json!("main"), &json!("develop"), &json!("spec/41-after")));
+        // Each Delivery keeps the base Loft opened its PR to: its CI recipe's base (#1241).
+        let based = |n: i64| st.db.get_delivery(slug, n).unwrap().unwrap().base;
+        assert_eq!((based(40), based(41)), ("main".to_string(), "develop".to_string()));
 
         // The Delivery already under way keeps its spec PR to `main`: publishing it again opens nothing.
         let out = publish(&st, &a, "Before").await.unwrap();
@@ -16302,20 +16305,21 @@ pub(crate) mod tests {
         assert_eq!(recipe_items(&st).len(), 1, "asked in Needs you");
     }
 
-    /// F4 (#1241): the spec PR of `slug` merges into `main`, and the `base_branch` setting then names the Delivery's own
-    /// branch, as a Lead's tool could before.
+    /// F4 and F5 (#1241): Loft opened the spec PR of `slug` to `main`, then the `base_branch` setting (as a Lead's tool
+    /// could before) and the PR's base on GitHub (as any agent's `gh pr edit --base` can) name the Delivery's own branch.
     fn base_moved_to_the_branch(st: &AppState, fake: &Fake, name: &str, slug: &str) {
+        crate::delivery::update(st, slug, 40, |d| d.base = "main".into()).unwrap();
         let mut pr = st.db.list_pull_requests(None).unwrap().into_iter().find(|p| p.slug == slug && p.number == 500).expect("the spec PR is tracked");
-        pr.base_ref = "main".into();
+        pr.base_ref = "spec/40-rounds".into();
         st.db.save_pull_request(&pr).unwrap();
-        fake.route("GET", &format!("/repos/{slug}/compare/main...spec/40-rounds"), 200, json!({ "status": "ahead", "ahead_by": 1, "behind_by": 0 }));
+        fake.route("GET", &format!("/repos/{slug}/compare/spec/40-rounds...spec/40-rounds"), 200, json!({ "status": "identical", "ahead_by": 0, "behind_by": 0 }));
         crate::project_settings::set(st, name, "base_branch", &json!("spec/40-rounds"), None).unwrap();
     }
 
-    /// F4 (#1241): with Loft CI on, a branch's recipe change still runs its PR's base's recipe and is asked about,
-    /// though the `base_branch` setting now names the branch itself.
+    /// F4 and F5 (#1241): with Loft CI on, a branch's recipe change still runs the recipe of the base Loft opened its
+    /// PR to and is asked about, though the setting and the PR's base now name the branch itself.
     #[tokio::test(flavor = "multi_thread")]
-    async fn with_loft_ci_on_a_base_branch_setting_naming_the_deliverys_branch_still_runs_the_pr_bases_recipe_and_asks() {
+    async fn with_loft_ci_on_a_base_moved_to_the_deliverys_branch_still_runs_the_recipe_of_the_base_loft_chose_and_asks() {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("lci-on-moved", "octo/lci-on-moved");
         let (dev, _team) = building(&st, &fake, name, &["qa"]).await;
@@ -16331,10 +16335,10 @@ pub(crate) mod tests {
         assert_eq!(recipe_items(&st).len(), 1, "asked in Needs you");
     }
 
-    /// F4 (#1241): with Loft CI off, a branch's recipe change still holds the spec PR for the user, though the
-    /// `base_branch` setting now names the branch itself.
+    /// F4 and F5 (#1241): with Loft CI off, a branch's recipe change still holds the spec PR for the user, though the
+    /// setting and the PR's base now name the branch itself.
     #[tokio::test(flavor = "multi_thread")]
-    async fn with_loft_ci_off_a_base_branch_setting_naming_the_deliverys_branch_still_holds_its_recipe_change() {
+    async fn with_loft_ci_off_a_base_moved_to_the_deliverys_branch_still_holds_its_recipe_change() {
         let st = state();
         let fake = own_fake(&st);
         let (name, slug) = ("lci-off-moved", "octo/lci-off-moved");

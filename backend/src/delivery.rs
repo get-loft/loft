@@ -3723,7 +3723,7 @@ pub(crate) async fn final_loft_ci(state: &AppState, d: &Delivery) -> Result<crat
     let head = branch_head(state, d).await.map_err(|e| format!("Loft couldn't read the last commit of `{}` on GitHub: {e}", d.branch))?;
     let changes = state.db.get_delivery(&d.repo, d.spec).ok().flatten().map_or_else(|| d.recipe_changes.clone(), |d| d.recipe_changes);
     let approved: Vec<String> = changes.iter().filter(|c| c.state == "approved").map(|c| c.version.clone()).collect();
-    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, &head, github_of(d), &approved, first_of(&changes), pr_base(state, d).as_deref()).await.map_err(|e| e.message())?;
+    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, &head, github_of(d), &approved, first_of(&changes), recipe_base(d)).await.map_err(|e| e.message())?;
     // A change made in the final fixes is asked about like a ticket's, and holds the ready step until it's decided.
     if let Some(c) = changed {
         note_recipe(state, d, 0, &run.sha, c);
@@ -3782,7 +3782,7 @@ async fn propose_recipe(state: &AppState, me: &crate::db::Agent, args: &Value) -
         return Ok("Recorded: this Delivery goes on with the CI on GitHub, and Needs you tells the user why. Now hand out the ready tickets.".into());
     }
     let head = branch_head(state, &d).await.map_err(|e| format!("Loft couldn't read the last commit of `{}` on GitHub: {e}. Call again.", d.branch))?;
-    let change = crate::loft_ci::recipe_change(state, &d.project, &head, "", pr_base(state, &d).as_deref()).await.map_err(|e| format!("Loft couldn't read {file} on `{}`: {}", short(&head), e.message()))?;
+    let change = crate::loft_ci::recipe_change(state, &d.project, &head, "", recipe_base(&d)).await.map_err(|e| format!("Loft couldn't read {file} on `{}`: {}", short(&head), e.message()))?;
     let Some(c) = change else {
         return Err(format!("The last commit of `{}`, `{}`, has no {file} the base branch doesn't: commit it on the {} and push it, then call again.", d.branch, short(&head), branch_name(&d)));
     };
@@ -3849,6 +3849,13 @@ pub(crate) fn tracked_pr(state: &AppState, d: &Delivery) -> Option<crate::db::Pu
 /// The branch the Delivery's PR merges into, once Loft has read it.
 pub(crate) fn pr_base(state: &AppState, d: &Delivery) -> Option<String> {
     tracked_pr(state, d).map(|p| p.base_ref).filter(|b| !b.is_empty())
+}
+
+/// The branch whose CI recipe is `d`'s base: the one Loft opened its PR to, not the PR's base on GitHub now, which any
+/// agent can change (F5, #1241). None for a Delivery that recorded none: the `base_branch` setting, which only the
+/// user changes, or the repo's default branch.
+fn recipe_base(d: &Delivery) -> Option<&str> {
+    Some(d.base.as_str()).filter(|b| !b.is_empty())
 }
 
 /// Refuses a submission whose branch is behind the base of its PR, by GitHub's compare (Loft runs no git in
@@ -5901,7 +5908,7 @@ async fn loft_ci_request(state: &AppState, d: &Delivery, n: i64, sha: &str) -> R
     // Read again: the user may have approved a change since `d` was read.
     let changes = state.db.get_delivery(&d.repo, d.spec).ok().flatten().map_or_else(|| d.recipe_changes.clone(), |d| d.recipe_changes);
     let approved: Vec<String> = changes.iter().filter(|c| c.state == "approved").map(|c| c.version.clone()).collect();
-    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved, first_of(&changes), pr_base(state, d).as_deref()).await.map_err(|e| e.message())?;
+    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved, first_of(&changes), recipe_base(d)).await.map_err(|e| e.message())?;
     if let Some(c) = changed {
         note_recipe(state, d, n, &run.sha, c);
     }
@@ -5992,7 +5999,7 @@ pub(crate) async fn recipe_hold(state: &AppState, d: &Delivery) -> Result<Option
         return Ok(None);
     }
     let head = branch_head(state, &d).await.map_err(|e| held(format!("Loft couldn't read the last commit of `{}` on GitHub, to check its {file}: {e}", d.branch)))?;
-    let change = crate::loft_ci::recipe_change(state, &d.project, &head, first_recipe(&d).unwrap_or(""), pr_base(state, &d).as_deref()).await.map_err(|e| held(format!("Loft couldn't check {file} on `{}`: {}", short(&head), e.message())))?;
+    let change = crate::loft_ci::recipe_change(state, &d.project, &head, first_recipe(&d).unwrap_or(""), recipe_base(&d)).await.map_err(|e| held(format!("Loft couldn't check {file} on `{}`: {}", short(&head), e.message())))?;
     let version = change.as_ref().map(crate::loft_ci::Changed::version);
     if let Some(c) = change {
         note_recipe(state, &d, 0, &head, c);
@@ -6024,7 +6031,7 @@ pub(crate) async fn recipe_hold(state: &AppState, d: &Delivery) -> Result<Option
 /// couldn't read.
 async fn branch_changes_recipe(state: &AppState, d: &Delivery) -> Result<bool, String> {
     let file = crate::loft_ci::RECIPE_FILE;
-    let base = pr_base(state, d).or_else(|| crate::project_settings::base_branch(state, &d.project));
+    let base = recipe_base(d).map(str::to_string).or_else(|| crate::project_settings::base_branch(state, &d.project));
     let mut blobs = vec![];
     for (on, branch) in [(Some(d.branch.as_str()), d.branch.as_str()), (base.as_deref(), base.as_deref().unwrap_or("the default branch"))] {
         let at = on.map(|b| format!("?ref={}", crate::workflows::encode(b))).unwrap_or_default();
@@ -6045,7 +6052,7 @@ pub(crate) async fn note_branch_recipe(state: &AppState, d: &Delivery) {
         return;
     }
     let Ok(head) = branch_head(state, d).await else { return };
-    if let Ok(Some(c)) = crate::loft_ci::recipe_change(state, &d.project, &head, first_recipe(d).unwrap_or(""), pr_base(state, d).as_deref()).await {
+    if let Ok(Some(c)) = crate::loft_ci::recipe_change(state, &d.project, &head, first_recipe(d).unwrap_or(""), recipe_base(d)).await {
         note_recipe(state, d, 0, &head, c);
     }
 }
@@ -6220,7 +6227,7 @@ fn tell_moved(state: &AppState, d: &Delivery, moved: &str) {
 async fn first_recipe_request(state: &AppState, d: &Delivery, n: i64, sha: &str) -> Result<crate::loft_ci::CiRun, String> {
     let changes = state.db.get_delivery(&d.repo, d.spec).ok().flatten().map_or_else(|| d.recipe_changes.clone(), |d| d.recipe_changes);
     let approved: Vec<String> = changes.iter().filter(|c| c.state == "approved").map(|c| c.version.clone()).collect();
-    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved, first_of(&changes), pr_base(state, d).as_deref()).await.map_err(|e| e.message())?;
+    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved, first_of(&changes), recipe_base(d)).await.map_err(|e| e.message())?;
     if let Some(c) = changed.filter(|c| !c.text.is_empty()) {
         note_recipe(state, d, n, &run.sha, c);
     }
