@@ -394,11 +394,17 @@ pub fn sync(state: &AppState) {
     }
     // A copy whose agent is no longer shared: someone stopped sharing it, or deleted it.
     for a in local.iter().filter(|a| a.shared_by.is_some() && !shared.iter().any(|d| d.id == a.id)) {
-        crate::agents::stop(state, &a.id);
-        let _ = state.db.delete_agent(&a.id);
-        crate::grill::agent_deleted(state, &a.id);
-        state.emit(Event::AgentDeleted { agent_id: a.id.clone() });
+        remove_copy(state, &a.id);
     }
+}
+
+/// Deletes a copy whose agent is no longer shared, with the files its runs were started with (their MCP secrets).
+pub(crate) fn remove_copy(state: &AppState, id: &str) {
+    crate::agents::stop(state, id);
+    let _ = state.db.delete_agent(id);
+    crate::grill::agent_deleted(state, id);
+    crate::agents::remove_agent_files(state, id);
+    state.emit(Event::AgentDeleted { agent_id: id.to_string() });
 }
 
 pub async fn syncer(state: AppState) {

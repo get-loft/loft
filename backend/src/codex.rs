@@ -617,5 +617,13 @@ mod tests {
         let opts = axum::extract::Query::try_from_uri(&uri).unwrap();
         let _ = crate::api::delete_agent(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone()), opts).await.ok().unwrap();
         assert!(!profile_path(&st, &a.id).exists(), "its MCP secrets are left behind");
+
+        // So does a shared copy that is no longer shared (org sync).
+        let b = crate::tasks::tests::agent(&st, "Copy");
+        let b = st.db.update_agent(&b.id, |x| x.shared_by = Some("alice".into())).unwrap().unwrap();
+        build_command(&st, &b, None, false).unwrap();
+        crate::org::remove_copy(&st, &b.id);
+        assert!(st.db.get_agent(&b.id).unwrap().is_none());
+        assert!(!profile_path(&st, &b.id).exists(), "the copy's MCP secrets are left behind");
     }
 }
