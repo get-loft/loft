@@ -416,7 +416,13 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 };
                 let w: Vec<String> = all.iter().take_while(|w| !w.starts_with(":::")).cloned().collect();
                 for (from, place) in input_starts(&w, at + 1) {
-                    changes(&parallel_input(&w[from..].join(" "), place.as_deref()), &mut input_dirs(&inner), depth + 1, out);
+                    let mut text = parallel_input(&w[from..].join(" "), place.as_deref());
+                    // With none, it adds the input after the words (`-m` several at once, from `:::` or stdin): read it
+                    // there when the last word waits for a value (`git -C`).
+                    if !text.contains(INPUT) && text.rsplit(' ').next().is_some_and(|l| l.starts_with('-')) {
+                        text = format!("{text} {INPUT}");
+                    }
+                    changes(&text, &mut input_dirs(&inner), depth + 1, out);
                 }
                 continue;
             }
@@ -425,6 +431,14 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // the input as `$INPUT`, which may be any folder.
         if let Some(runs) = input_runs(cmd, all.len() - words.len()) {
             for r in runs {
+                // Each reading is read in full, and one may hold another (`xargs -n1 xargs -n1 …`): count it as a text.
+                let work = dirs.work.get() + r.iter().flat_map(|c| &c.words).map(|w| w.len() + 1).sum::<usize>() + TEXT_WORK;
+                dirs.work.set(work);
+                if work > MAX_WORK {
+                    let folder = dirs.start.as_deref().map(outermost_checkout).unwrap_or_default();
+                    out.push(Change { folder, command: TOO_COMPLEX.into() });
+                    break;
+                }
                 run(&r, &mut input_dirs(dirs), depth + 1, out);
             }
             continue;
@@ -671,7 +685,19 @@ pub(super) fn input_place(opts: &[String]) -> (Option<String>, usize, bool) {
                         i += 1;
                     }
                     Some('I' | 'J') => place = Some(value.into()),
-                    Some(_) => known = false,
+                    // A flag it doesn't know (`parallel -kI@@`, `-vI@@`): the place may still be in the rest.
+                    Some(_) => {
+                        known = false;
+                        if let Some(at) = o.find(['I', 'J']) {
+                            match &o[at + 1..] {
+                                "" => {
+                                    place = opts.get(i).cloned();
+                                    i += 1;
+                                }
+                                v => place = Some(v.into()),
+                            }
+                        }
+                    }
                     None => {}
                 }
             }

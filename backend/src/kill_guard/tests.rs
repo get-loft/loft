@@ -1481,11 +1481,21 @@ fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
         format!("parallel git -C '{{= s/a/b/ =}}' reset --hard ::: {d}/a"),
         format!("parallel git -C {{-1}} reset --hard ::: {d}/a"),
         format!("parallel --plus git -C {{+/}} reset --hard ::: {d}/a"),
+        // A bundle with a flag it doesn't know, then the place.
+        format!("parallel -kI@@ git -C @@ reset --hard ::: {d}/a"),
+        format!("parallel -vI @@ git -C @@ reset --hard ::: {d}/a"),
+        // With no place, parallel adds the input after the words, several at once with `-m` or `-X`.
+        format!("parallel -m git -C ::: {d}/a reset --hard"),
+        format!("parallel -X git -C ::: {d}/a reset --hard"),
+        format!("printf '{d}/a\\nreset\\n--hard\\n' | parallel -m git -C"),
+        "parallel -m git -C :::: list".to_string(),
+        format!("ls -d {d}/* | parallel --pipe -N1 -m git -C"),
     ] {
         assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
     }
     // The words before `xargs` hold for the command it runs.
-    for cmd in [format!("GIT_DIR={USER}/.git xargs git reset --hard"), format!("env -C {USER} xargs git reset --hard")] {
+    // A shell group in parallel's text is commands, not a replacement string.
+    for cmd in [format!("GIT_DIR={USER}/.git xargs git reset --hard"), format!("env -C {USER} xargs git reset --hard"), format!("parallel '{{ git -C {USER} reset --hard; }}' ::: x")] {
         assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(USER)], "should ask: {cmd}");
     }
     let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("ls -d {d}/* | xargs -I{{}} git -C {{}} pull") } }).to_string();
@@ -1509,9 +1519,16 @@ fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
         "ls | xargs -r -t git add".to_string(),
         format!("parallel -k --bar git -C {{}} status ::: {d}/*"),
         "git -C $X --version".to_string(),
+        "parallel -m git add ::: a b".to_string(),
+        format!("parallel git -C {CLONE} add ::: a b"),
     ] {
         assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
     }
+    // Each reading counts toward `MAX_WORK`, and one may hold more (`xargs -n1 xargs -n1 …`): it asks, quickly.
+    let start = std::time::Instant::now();
+    let nested = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("{}git status", "xargs -n1 ".repeat(40)) } }).to_string();
+    assert_eq!(outside_changes(&nested, &[storage()]).into_iter().map(|c| c.command).collect::<Vec<_>>(), vec![TOO_COMPLEX]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
 }
 
 #[test]
@@ -2564,4 +2581,3 @@ fn an_escaped_quote_in_a_backtick_command_in_double_quotes_is_a_quote() {
     }
     assert!(asks_all("echo \"`echo \\\"git status\\\"`\"", CLONE).is_empty());
 }
-
