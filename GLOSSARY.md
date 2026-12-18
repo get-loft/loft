@@ -302,6 +302,10 @@ _Avoid_: Finding, tech debt, out-of-scope issue, pendência
 The one branch a spec is built on, `spec/<N>-<slug>`, which Loft creates when it publishes the spec on GitHub: from the grill's docs commits when there are any, otherwise from the base branch. Every ticket of the spec is one or more commits on it.
 _Avoid_: Feature branch, shared branch
 
+**Human ticket**:
+A ticket of a spec that a person does, not a Dev, labelled `ready-for-human` instead of `ready-for-agent`. A Delivery never hands it to a Dev nor wakes the Lead for it: it waits for the user, who closes it when done or defers it, which takes it off the spec, still open, so the Delivery can finish without it.
+_Avoid_: Manual ticket, human task, needs human (that is a ticket waiting for the user after its rounds)
+
 **Spec PR**:
 The one pull request from a spec branch to the base branch, opened as a draft with `Closes #<spec>` when the spec is published. The spec ships when it merges.
 _Avoid_: Feature PR, epic PR
