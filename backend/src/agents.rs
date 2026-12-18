@@ -1400,13 +1400,10 @@ pub struct HeldRun {
     pub msg: Option<i64>,
     pub throwaway: bool,
     /// How the image markers in `prompt` start (`uploads::mark`): the next process makes its own, so `take_held`
-    /// swaps it in. A file from before the token has none: its markers were the plain `[loft-image:`.
-    #[serde(default = "plain_mark")]
+    /// swaps it in. A file from before the token has none, and nothing is swapped: its images, held across that one
+    /// update, reach the agent as text (Lead's call on #1264), so outside text can never pick up the live token.
+    #[serde(default)]
     pub mark: String,
-}
-
-fn plain_mark() -> String {
-    "[loft-image:".into()
 }
 
 /// Starts a held run: past the hold (`now`) when the hold ends, else as any new work.
@@ -6410,9 +6407,10 @@ esac
     }
 
     /// A held run's images survive the restart: the next process makes its own marker token, so the saved one is
-    /// swapped for it. A file from before the token (no `mark`) had plain `[loft-image:` markers. Other text stays (#1264).
-    #[test]
-    fn a_held_runs_images_survive_the_restarts_new_marker() {
+    /// swapped for it, and other text stays. A file from before the token (no `mark`) is left as it is: its plain
+    /// `[loft-image:` markers stay text, so no text in it can take the live token (#1264).
+    #[tokio::test]
+    async fn a_held_runs_images_survive_the_restarts_new_marker() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
         let run = |prompt: &str, mark: Option<&str>| {
@@ -6427,7 +6425,8 @@ esac
         let taken = take_held(&st);
         let prompts: Vec<&str> = taken.iter().map(|h| h.prompt.as_str()).collect();
         let m = crate::uploads::marker;
-        assert_eq!(prompts, vec![format!("see [loft-image:x.png]{}", m("a.png")), format!("look{}", m("b.png"))]);
+        assert_eq!(prompts, vec![format!("see [loft-image:x.png]{}", m("a.png")), "look\n[loft-image:b.png]".to_string()]);
+        assert_eq!(crate::uploads::stdin_line(&st, &a.id, prompts[1]).await, None, "the old file's marker stays text");
     }
 
     /// A chat message with an image, held for an update's restart, still brings its image after it: the next process
