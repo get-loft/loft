@@ -490,8 +490,12 @@ pub fn plain_markers(prompt: &str) -> String {
         out.push_str(&format!("{}[{kind} attached: uploads/{file}]", &rest[..i]));
         rest = &after[end + 1..];
     }
-    out + rest
+    // A marker that never closes is text, without the token.
+    out + &rest.replace(mark, PLAIN_MARK)
 }
+
+/// What a marker that never closes is shown as: the plain start, so the token never reaches an agent.
+pub const PLAIN_MARK: &str = "[loft-image:";
 
 /// The prompt for a user message: its text, then a marker per image in `meta.images`, then a line per file in
 /// `meta.files` with its path, name and size, marked as untrusted. Markers survive queueing (prompts are joined as
@@ -586,7 +590,7 @@ pub async fn stdin_line(state: &AppState, agent_id: &str, prompt: &str) -> Optio
         }
         rest = &after[end + 1..];
     }
-    text.push_str(rest);
+    text.push_str(&rest.replace(mark, PLAIN_MARK));
     if !text.trim().is_empty() {
         content.push(json!({ "type": "text", "text": text }));
     }
@@ -989,13 +993,14 @@ mod tests {
         }
     }
 
-    /// A marker with no `]` stays as text, once: the text before it isn't sent twice.
+    /// A marker with no `]` stays as text, once: the text before it isn't sent twice, and the token isn't sent at all.
     #[tokio::test]
     async fn a_marker_that_never_closes_is_text() {
         let (st, a) = crate::agents::tests::fake_claude_state();
         let line = stdin_line(&st, &a.id, &format!("a {} b {}abc", marker("x.png").trim(), mark())).await.unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(msg["message"]["content"], json!([{ "type": "text", "text": format!("a [An image was attached but has since been deleted.] b {}abc", mark()) }]));
+        assert_eq!(msg["message"]["content"], json!([{ "type": "text", "text": "a [An image was attached but has since been deleted.] b [loft-image:abc" }]));
+        assert_eq!(plain_markers(&format!("a{} b {}abc", marker("x.png"), mark())), "a\n[Image attached: uploads/x.png] b [loft-image:abc");
     }
 
     /// `attach_design` and grill previews read files by a path the agent gives: only from its workspace, never
