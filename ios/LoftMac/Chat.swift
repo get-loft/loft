@@ -707,7 +707,15 @@ private struct Composer: View {
             attach(taken)
             return !taken.isEmpty
         }
-        .task { fileTypes = await store.uploadTypes() }
+        .task {
+            fileTypes = await store.uploadTypes()
+            #if DEBUG
+            // `-fixture-files <path>,<path>`: as if those files were picked (screenshots; the picker is another process).
+            if let paths = FixtureAPI.launchText("fixture-files"), attachments.isEmpty {
+                attach(paths.split(separator: ",").map { URL(fileURLWithPath: String($0)) })
+            }
+            #endif
+        }
     }
 
     /// Tap for Talk, hold to dictate into the field (let go to stop).
@@ -872,10 +880,12 @@ private struct AttachmentChip: View {
             } else {
                 Image(systemName: attachment.isFile ? "doc.text" : "photo")
             }
-            Text(attachment.file.lastPathComponent).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140)
+            // Its own width up to 140, never squeezed by a neighbour's refusal.
+            Text(attachment.file.lastPathComponent).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140).fixedSize()
             // Why it can't go, as the server said it (a type Settings doesn't allow, not text, over 10 MB).
             if let failure = attachment.failure {
-                Text(failure).foregroundStyle(Theme.failureInk).lineLimit(2).frame(maxWidth: 260, alignment: .leading)
+                // A set width to wrap at, every line shown.
+                Text(failure).foregroundStyle(Theme.failureInk).frame(width: 300, alignment: .leading)
             }
             Button(action: remove) { Image(systemName: "xmark.circle.fill") }
                 .buttonStyle(.borderless)
@@ -885,7 +895,8 @@ private struct AttachmentChip: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .foregroundStyle(WebTheme.fg2)
-        .overlay(Capsule().strokeBorder(WebTheme.line))
+        // A capsule while it's one line; a wrapped refusal gets rounded corners instead.
+        .overlay(RoundedRectangle(cornerRadius: attachment.failure == nil ? 12 : 8, style: .continuous).strokeBorder(WebTheme.line))
     }
 }
 
