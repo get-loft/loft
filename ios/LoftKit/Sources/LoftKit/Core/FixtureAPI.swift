@@ -807,7 +807,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         if mode == .failSends { throw APIError.timeout }
         // As the server answers a type Settings doesn't allow (#1260).
         if let name, let ext = name.split(separator: ".").last.map({ $0.lowercased() }), !FileAttachment.defaultTypes.contains(ext) {
-            throw APIError.server(status: 400, message: ".\(ext) files can't be attached. Allowed: images, videos and .log, .txt, .json; Settings → Chat adds more types")
+            throw APIError.server(status: 400, message: ".\(ext) files can't be attached. Allowed: images, videos and .log, .txt, .json; Settings → General → Chat adds more types")
         }
         for p in [0.25, 0.5, 0.75, 1] {
             try await Task.sleep(for: .milliseconds(200))
