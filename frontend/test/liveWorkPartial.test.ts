@@ -1,4 +1,4 @@
-// Live work, the Live view and Needs you render when `GET /api/deliveries/live` comes back without its lists (#1254):
+// Live work, Needs you and the LoftFlow Live tickets render when `GET /api/deliveries/live` comes back without its lists (#1254):
 // a 200 that isn't JSON reads as `{}`, and Home went down on `work.deliveries.length`. In jsdom against a stubbed API.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
@@ -26,17 +26,21 @@ before(async () => {
 });
 after(() => { vite.close(); dom.window.close(); });
 
-async function render(file: string, name: string) {
+/** A module's export, for `render`. */
+async function load(file: string, name: string) {
+  return (await vite.ssrLoadModule(file))[name];
+}
+
+async function render(component: any) {
   const { createRoot } = await import("react-dom/client");
   const { MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts");
-  const mod = await vite.ssrLoadModule(file);
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
   const errors: unknown[] = [];
   const onError = (e: ErrorEvent) => { errors.push(e.error); e.preventDefault(); };
   dom.window.addEventListener("error", onError);
   try {
-    act(() => root.render(h(MemoryRouter, null, h(mod[name]))));
+    act(() => root.render(h(MemoryRouter, null, h(component))));
     await act(() => new Promise((r) => setTimeout(r, 200)));
     return { text: div.textContent ?? "", errors };
   } finally {
@@ -55,7 +59,7 @@ const REPLIES: [string, string][] = [
 for (const [what, body] of REPLIES) {
   test(`Live work shows its empty state for ${what}`, async () => {
     live = body;
-    const { text, errors } = await render("/src/pages/home/LiveWork.tsx", "LiveWork");
+    const { text, errors } = await render(await load("/src/pages/home/LiveWork.tsx", "LiveWork"));
     assert.deepEqual(errors, []);
     assert.match(text, /No Delivery is running\./);
   });
@@ -63,15 +67,20 @@ for (const [what, body] of REPLIES) {
 
 test("Needs you's empty list counts no Delivery for an empty object", async () => {
   live = "{}";
-  const { text, errors } = await render("/src/pages/NeedsYou.tsx", "NothingNeedsYou");
+  const { text, errors } = await render(await load("/src/pages/NeedsYou.tsx", "NothingNeedsYou"));
   assert.deepEqual(errors, []);
   assert.match(text, /Nothing needs you\./);
   assert.doesNotMatch(text, /Loading what's running/);
 });
 
-test("the Live view renders for an empty object", async () => {
+test("the LoftFlow Live tickets read an empty object", async () => {
   live = "{}";
-  const { text, errors } = await render("/src/pages/LiveView.tsx", "default");
+  const useFlowLive = await load("/src/components/LoftFlowLive.tsx", "useFlowLive");
+  const Probe = () => {
+    const { tickets } = useFlowLive("p");
+    return h("p", null, tickets ? `${tickets.moving.length} moving` : "loading");
+  };
+  const { text, errors } = await render(Probe);
   assert.deepEqual(errors, []);
-  assert.ok(text.length > 0, "something rendered");
+  assert.equal(text, "0 moving");
 });
