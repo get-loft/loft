@@ -53,6 +53,10 @@ test("in the composer a file shows its name and size, spins while it uploads, an
   assert.equal(done.textContent, "app.log1.2 KB");
   assert.ok(done.querySelector('button[aria-label="Remove app.log"]'));
   const refused = tile({ error: "a .log file must be text (UTF-8, no NUL bytes)" });
-  assert.match(refused.textContent!, /app\.loga \.log file must be text/);
+  assert.equal(refused.textContent, "app.loga .log file must be text (UTF-8, no NUL bytes)");
   assert.equal(refused.querySelector('[aria-label="Uploading file"]'), null);
+  // The reason wraps in full, never cut to a tooltip: touch and keyboard users read it too.
+  const reason = [...refused.querySelectorAll("span")].find((s) => s.textContent?.startsWith("a .log file"))!;
+  assert.equal(reason.closest(".truncate"), null);
+  assert.equal(refused.querySelector("[title]"), null);
 });
