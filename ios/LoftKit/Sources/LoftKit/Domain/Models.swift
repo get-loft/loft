@@ -124,6 +124,13 @@ public struct Agent: Codable, Identifiable, Hashable {
     /// Leads its team; it wears a captain hat.
     public var isLead: Bool { role == "lead" }
 
+    /// A Lead that coordinates (its team has a Dev): Loft compacts its context before a run instead of clearing it
+    /// for each Delivery ticket, so its Fresh context setting reads "Compact context before a run" (#1251).
+    public var compactsBeforeRun: Bool { isLead && freshContextApplies == false }
+
+    /// The web's hint for that setting (`LEAD_COMPACT_HINT` in `frontend/src/pages/agents/Inspector.tsx`).
+    public static let leadCompactHint = "This Lead coordinates, so Loft compacts its context instead of clearing it. Always does it before every run; Above 80k or a higher threshold only once its context reaches that size. Claude Code summarises the session, so the Lead keeps the thread, and long-term memory is saved first."
+
     /// Every role and how the user sees it, in the backend's order (`planning::ROLES`).
     public static let roles: [(id: String, label: String)] = [("lead", "Lead"), ("dev", "Dev"), ("code_reviewer", "Code reviewer"),
                                                        ("qa", "QA"), ("security", "Security"), ("designer", "Designer"), ("custom", "Custom")]
