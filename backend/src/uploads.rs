@@ -725,6 +725,8 @@ mod tests {
             assert!(clean(&[t]).is_err(), "{t}");
         }
         assert_eq!(Settings::default().upload_types, ["log", "txt", "json"]);
+        // The 10 MB cap the ticket sets, and the clients show.
+        assert_eq!(MAX_FILE_BYTES, 10_000_000);
         // Stored names: a UUID and an allowed-looking type, never an image's or a preview's.
         assert_eq!(file_type("2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.log"), Some("log"));
         for f in ["2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.png", "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.html", "notes.log", "../2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.log"] {
