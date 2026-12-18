@@ -328,6 +328,8 @@ struct FileChip: View {
                     Text(why).font(.caption).foregroundStyle(Theme.failureInk)
                 }
             }
+            // Room above and below, so a refusal over a few lines doesn't touch the chip's edges.
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             Button(action: remove) {
                 Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(.secondary).frame(width: 44, height: 44)
