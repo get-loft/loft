@@ -32,9 +32,11 @@ public enum FileAttachment {
         return a.compactMap(\.stringValue)
     }
 
-    /// What the file pickers accept: images, videos and files of those extensions.
+    /// What the file pickers accept: images, videos and files of those extensions. An extension the system has no
+    /// type for opens the picker to any file (`.data`); the type check before upload refuses the others.
     public static func pickerTypes(_ extensions: [String]) -> [UTType] {
-        [.image, .movie] + extensions.compactMap { UTType(filenameExtension: $0) }
+        let types = extensions.map { UTType(filenameExtension: $0) }
+        return [.image, .movie] + types.compactMap { $0 } + (types.contains(nil) ? [.data] : [])
     }
 
     /// A picked file that goes up as an attached file, not as a photo or video: one of the allowed `types` first

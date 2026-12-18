@@ -542,6 +542,8 @@ private struct Attachment: Identifiable {
     var failure: String?
     /// Goes up as an attached file, with its name, not as an image or video (by the allowed types when picked).
     let isFile: Bool
+    /// Its size, shown on a file's chip.
+    var bytes = 0
 }
 
 /// A file sent in the chat (#1260): its name and size, no preview.
@@ -639,10 +641,18 @@ private struct Composer: View {
                 ReplyBar(quote: q) { replyingTo = nil }
             }
             if !attachments.isEmpty {
-                HStack {
-                    ForEach(attachments) { a in
-                        AttachmentChip(attachment: a) { attachments.removeAll { $0.id == a.id } }
+                // Scrolls sideways when the chips are wider than the pane, so they never widen the chat.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        ForEach(attachments.filter { $0.failure == nil }) { a in
+                            AttachmentChip(attachment: a) { attachments.removeAll { $0.id == a.id } }
+                        }
                     }
+                }
+                .accessibilityIdentifier("draftAttachments")
+                // A refused one on a line of its own, its reason wrapped in full at the pane's width.
+                ForEach(attachments.filter { $0.failure != nil }) { a in
+                    AttachmentChip(attachment: a) { attachments.removeAll { $0.id == a.id } }
                 }
                 if attachments.contains(where: { $0.failure != nil }) {
                     Text(FileAttachment.removeFailed).font(.system(size: 11)).foregroundStyle(WebTheme.fg2)
@@ -705,11 +715,10 @@ private struct Composer: View {
         .fileImporter(isPresented: $picksFiles, allowedContentTypes: FileAttachment.pickerTypes(fileTypes), allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { attach(urls) }
         }
+        // Any dropped file is taken: a type Settings doesn't allow shows why on its chip, as from the picker.
         .dropDestination(for: URL.self) { urls, _ in
-            let types = FileAttachment.pickerTypes(fileTypes)
-            let taken = urls.filter { u in UTType(filenameExtension: u.pathExtension).map { t in types.contains { t.conforms(to: $0) } } == true }
-            attach(taken)
-            return !taken.isEmpty
+            attach(urls)
+            return !urls.isEmpty
         }
         .task {
             fileTypes = await store.uploadTypes()
@@ -822,7 +831,11 @@ private struct Composer: View {
 
     private func attach(_ urls: [URL]) {
         for url in urls {
-            var a = Attachment(file: url, isFile: FileAttachment.isFile(url, types: fileTypes))
+            // A picked file is readable only inside its security scope (the app is sandboxed).
+            let scoped = url.startAccessingSecurityScopedResource()
+            let bytes = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            var a = Attachment(file: url, isFile: FileAttachment.isFile(url, types: fileTypes), bytes: bytes)
             // A type Settings doesn't allow never goes up: the picker offers anything the system counts as text.
             if a.isFile, let why = FileAttachment.refusal(name: url.lastPathComponent, types: fileTypes) {
                 a.failure = why
@@ -834,7 +847,7 @@ private struct Composer: View {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
-                    if a.isFile, let why = FileAttachment.refusal(bytes: (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) {
+                    if a.isFile, let why = FileAttachment.refusal(bytes: a.bytes) {
                         throw APIError.server(status: 413, message: why)
                     }
                     let name = try await store.upload(url, name: a.isFile ? url.lastPathComponent : nil, to: agent.id) { _ in }
@@ -892,10 +905,13 @@ private struct AttachmentChip: View {
             }
             // Its own width up to 140, never squeezed by a neighbour's refusal.
             Text(attachment.file.lastPathComponent).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140).fixedSize()
+            if attachment.isFile, attachment.failure == nil {
+                Text(FileAttachment.size(attachment.bytes)).foregroundStyle(WebTheme.fg2.opacity(0.7)).fixedSize()
+            }
             // Why it can't go, as the server said it (a type Settings doesn't allow, not text, over 10 MB).
             if let failure = attachment.failure {
-                // A set width to wrap at, every line shown.
-                Text(failure).foregroundStyle(Theme.failureInk).frame(width: 300, alignment: .leading)
+                // Every line shown, wrapped at the pane's width (the chip is on a line of its own).
+                Text(failure).foregroundStyle(Theme.failureInk).frame(maxWidth: .infinity, alignment: .leading)
             }
             Button(action: remove) { Image(systemName: "xmark.circle.fill") }
                 .buttonStyle(.borderless)
