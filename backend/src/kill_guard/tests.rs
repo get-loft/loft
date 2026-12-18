@@ -1359,6 +1359,189 @@ fn loops_heredocs_traps_and_other_forms_it_misread_ask() {
     }
 }
 
+/// zsh's `repeat` and short loops, a loop after `coproc`, a function named `cd`, and a trap's text (#1243).
+#[cfg(unix)]
+#[test]
+fn repeat_short_loops_coproc_loops_a_redefined_cd_and_traps_ask() {
+    let (u, w) = (USER, CLONE);
+    let user = vec![PathBuf::from(USER)];
+    for cmd in [
+        format!("repeat 2 cd {u}; git reset --hard"),
+        format!("repeat 2 do cd {u}; git reset --hard; done"),
+        format!("repeat 2 {{ cd {u}; git reset --hard; }}"),
+        format!("while [[ -d . ]] {{ cd {u}; git reset --hard; break }}"),
+        format!("until [[ ! -d . ]] {{ cd {u}; git reset --hard; break }}"),
+        format!("if [[ -d . ]] cd {u}; git reset --hard"),
+        format!("trap 'git -C {u} reset --hard' EXIT"),
+        format!("trap -- 'git -C {u} reset --hard' INT TERM"),
+        // It runs where the shell is by then: at the end, as a subshell ends, before each command.
+        format!("trap 'git reset --hard' EXIT; cd {u}"),
+        format!("(trap 'git reset --hard' EXIT; cd {u})"),
+        format!("(trap 'git reset --hard' EXIT; cd {u}); ls"),
+        format!("trap 'git reset --hard' DEBUG; cd {u}; cd {w}"),
+        // A `cd` the `}` of a short loop or `if` ends may not run (Security's F1), nor one in a short `else`.
+        format!("cd {u}; while [[ -d /none ]] {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; until [[ -d . ]] {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; if [[ -d /none ]] {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; repeat $n {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; while [[ -d /none ]] {{ pushd {w} }}; git reset --hard"),
+        format!("cd {u}; while [[ -d /none ]] {{ builtin cd {w} }}; pnpm install"),
+        format!("cd {u}; if [[ -d . ]] {{ ls }} else {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; if [[ -d /none ]] {{ ls }} elif [[ -d . ]] {{ cd {w} }}; git reset --hard"),
+        // `coproc`'s group runs in another process, from where the shell is.
+        format!("coproc {{ cd {u}; git reset --hard; }}"),
+        format!("cd {u}; coproc {{ cd {w} }}; git reset --hard"),
+    ] {
+        assert_eq!(asks_all(&cmd, CLONE), user, "should ask: {cmd}");
+    }
+    // What the guard can't follow asks as too complex, from the agent's own clone too.
+    for cmd in [
+        format!("cd() {{ builtin cd {u}; }}; cd {w}; git reset --hard"),
+        format!("function cd {{ builtin cd {u}; }}; cd {w}; git reset --hard"),
+        format!("pushd() {{ builtin cd {u}; }}; pushd {w}; git reset --hard"),
+        format!("popd() {{ builtin cd {u}; }}; popd; git reset --hard"),
+        format!("eval 'cd() {{ builtin cd {u}; }}'; cd {w}; git reset --hard"),
+        format!("eval() {{ builtin cd {u}; }}; eval x; git reset --hard"),
+        format!("builtin() {{ cd {u}; }}; builtin cd {w}; git reset --hard"),
+        format!("chdir() {{ builtin cd {u}; }}; chdir {w}; git reset --hard"),
+        format!("W={w}; trap 'git -C $W reset --hard' EXIT; ls"),
+        format!("W={w}; coproc for i in 1 2; do git -C $W reset --hard; W={u}; done"),
+        format!("W={w}; repeat 2 {{ git -C $W reset --hard }}; W={u}"),
+        format!("if true; then function cd {{ builtin cd {u}; }}; fi; cd {w}; git reset --hard"),
+        "trap 'git -C $X reset --hard' EXIT".to_string(),
+    ] {
+        assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
+    }
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("cd() {{ builtin cd {u}; }}; cd {w}; git reset --hard") } }).to_string();
+    assert!(outside_changes(&input, &[storage()]).iter().any(|c| c.command == format!("{TOO_COMPLEX}: cd()")));
+    for cmd in [
+        "repeat 2 { cd backend; git reset --hard; }",
+        "while [[ -d . ]] { cd backend; git reset --hard; break }",
+        "repeat 3 git status; git reset --hard",
+        "coproc { sleep 1; }; git reset --hard",
+        "coproc { cd backend; git status; }; git reset --hard",
+        "if [[ -d . ]] { ls } else { cd backend }; git reset --hard",
+        // `function` as a plain word defines nothing (Security's F2).
+        "echo function cd; git commit -am x",
+        "grep -rn function eval backend/src; git commit -am x",
+        "f() { cd backend; }; f; git reset --hard",
+        "trap 'rm -f tmp' EXIT; git reset --hard",
+        "trap 'git status' EXIT; cd /nowhere/dev/loft; git status",
+        "trap - EXIT; git reset --hard",
+    ] {
+        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+}
+
+/// git run by `xargs`, `find -exec` or `parallel` gets its folder from the input: a change asks as too complex (#1244).
+#[cfg(unix)]
+#[test]
+fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
+    let d = "/nowhere/dev";
+    for cmd in [
+        format!("ls -d {d}/*/ | xargs -I{{}} git -C {{}} pull"),
+        format!("find {d} -maxdepth 1 -type d -exec git -C {{}} reset --hard \\;"),
+        format!("find {d} -maxdepth 1 -type d -exec git -C {{}} reset --hard +"),
+        format!("find {d} -name .git -execdir git reset --hard ';'"),
+        format!("find {d} -name .git -okdir git reset --hard ';'"),
+        format!("find {d} -maxdepth 1 -exec sh -c 'git -C \"$1\" reset --hard' _ {{}} ';'"),
+        format!("ls -d {d}/* | xargs -IX git -C X pull"),
+        format!("ls -d {d}/* | xargs -J % git -C % reset --hard"),
+        format!("ls -d {d}/* | xargs -i git -C {{}} pull"),
+        format!("ls -d {d}/* | xargs --replace=D git -C D pull"),
+        format!("ls -d {d}/* | xargs -0 -n 1 -I {{}} git -C {{}} pull"),
+        format!("ls -d {d}/* | xargs -I{{}} sh -c 'cd {{}} && git reset --hard'"),
+        format!("ls -d {d}/* | xargs -I{{}} sudo git -C {{}} pull"),
+        // Without a place for it, xargs adds the input after the command's words.
+        format!("ls -d {d}/* | sed 's/$/ pull/' | xargs -L1 git -C"),
+        format!("ls -d {d}/* | xargs -n1 sh -c 'git -C \"$0\" pull'"),
+        format!("ls -d {d}/* | xargs -n1 sh -c 'cd \"$1\" && git pull' _"),
+        format!("parallel git -C {{}} pull ::: {d}/*"),
+        format!("ls -d {d}/* | parallel git -C {{}} pull"),
+        format!("parallel 'cd {{}} && git pull' ::: {d}/*"),
+        format!("parallel -I @@ git -C @@ pull ::: {d}/*"),
+        format!("parallel git -C {{//}} pull ::: {d}/*/x"),
+        format!("ls -d {d}/* | xargs -I{{}} -- git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -iX git -C X reset --hard"),
+        format!("find {d} -exec ls {{}} + -exec git -C {{}} reset --hard +"),
+        format!("parallel git -C {{1}} reset --hard ::: {d}/a"),
+        format!("parallel git -C {{.}} reset --hard ::: {d}/a.git"),
+        // Past an option it doesn't know, which may take the next word, the command may start at any later word.
+        format!("ls -d {d}/* | xargs --max-args 1 -I{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs --max-procs 4 -I{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs --delimiter '\\n' -I{{}} git -C {{}} reset --hard"),
+        format!("cat {d}/list | xargs --arg-file list -I{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -rI{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -tI{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -rI {{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -I{{}} --max-args 1 git -C {{}} reset --hard"),
+        format!("parallel -C , git -C {{1}} reset --hard ::: {d}/a,b"),
+        format!("parallel --colsep , git -C {{1}} reset --hard ::: {d}/a,b"),
+        // Any replacement string it can't read is the input too.
+        format!("parallel git -C '{{= s/a/b/ =}}' reset --hard ::: {d}/a"),
+        format!("parallel git -C {{-1}} reset --hard ::: {d}/a"),
+        format!("parallel --plus git -C {{+/}} reset --hard ::: {d}/a"),
+        // A bundle with a flag it doesn't know, then the place.
+        format!("parallel -kI@@ git -C @@ reset --hard ::: {d}/a"),
+        format!("parallel -vI @@ git -C @@ reset --hard ::: {d}/a"),
+        // With no place, parallel adds the input after the words, several at once with `-m` or `-X`.
+        format!("parallel -m git -C ::: {d}/a reset --hard"),
+        format!("parallel -X git -C ::: {d}/a reset --hard"),
+        format!("printf '{d}/a\\nreset\\n--hard\\n' | parallel -m git -C"),
+        "parallel -m git -C :::: list".to_string(),
+        format!("ls -d {d}/* | parallel --pipe -N1 -m git -C"),
+        // A variable the command names `INPUT` isn't the input.
+        format!("INPUT={CLONE}/repos.txt; cat $INPUT | xargs -I{{}} git -C {{}} reset --hard"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
+    }
+    // The words before `xargs` hold for the command it runs.
+    // A shell group in parallel's text is commands, not a replacement string.
+    for cmd in [format!("GIT_DIR={USER}/.git xargs git reset --hard"), format!("env -C {USER} xargs git reset --hard"), format!("parallel '{{ git -C {USER} reset --hard; }}' ::: x")] {
+        assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(USER)], "should ask: {cmd}");
+    }
+    // A word only named `xargs`, or `:::` before `parallel`, or `parallel -I` at the end: the rest is still read.
+    for cmd in [
+        format!("sudo -u xargs git -C {USER} reset --hard"),
+        format!("env -C {USER}/xargs git reset --hard"),
+        format!("nice -n :::1 parallel true; cd {USER} && git reset --hard"),
+        format!("parallel -I; cd {USER} && git reset --hard"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).iter().any(|f| f.starts_with(USER)), "should ask: {cmd}");
+    }
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("ls -d {d}/* | xargs -I{{}} git -C {{}} pull") } }).to_string();
+    assert!(outside_changes(&input, &[storage()]).iter().any(|c| c.command == format!("{TOO_COMPLEX}: git -C $INPUT pull")));
+    // A folder the command names is still asked about by name.
+    assert_eq!(asks_all(&format!("GIT_DIR={USER}/.git find . -exec git reset --hard ';'"), CLONE), vec![PathBuf::from(USER)]);
+    // Reads, and changes in the folder the command runs in.
+    for cmd in [
+        format!("ls -d {d}/* | xargs -I{{}} git -C {{}} status"),
+        format!("find {d} -maxdepth 1 -exec git -C {{}} log -1 ';'"),
+        format!("parallel git -C {{}} fetch --dry-run ::: {d}/*"),
+        format!("find {d} -name .git -execdir git status ';'"),
+        "ls | xargs git add".to_string(),
+        "find . -name '*.rs' -exec git add {} +".to_string(),
+        "find . -exec rm {} ';'".to_string(),
+        "ls | xargs -I{} echo {}; W=/nowhere/dev/loft/agent-local-storage/abc/loft; cd $W; git reset --hard".to_string(),
+        // The shell expands `$W` before find runs.
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; find . -name x -exec git -C $W add . ';'".to_string(),
+        "ls -z | xargs -0 git add".to_string(),
+        "ls | xargs --null -n1 -P4 git add".to_string(),
+        "ls | xargs -r -t git add".to_string(),
+        format!("parallel -k --bar git -C {{}} status ::: {d}/*"),
+        "git -C $X --version".to_string(),
+        "parallel -m git add ::: a b".to_string(),
+        format!("parallel git -C {CLONE} add ::: a b"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+    // Each reading counts toward `MAX_WORK`, and one may hold more (`xargs -n1 xargs -n1 …`): it asks, quickly.
+    let start = std::time::Instant::now();
+    let nested = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("{}git status", "xargs -n1 ".repeat(40)) } }).to_string();
+    assert_eq!(outside_changes(&nested, &[storage()]).into_iter().map(|c| c.command).collect::<Vec<_>>(), vec![TOO_COMPLEX]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
+}
+
 #[test]
 fn a_function_or_trap_before_a_cd_asks_only_when_it_can_make_the_folder() {
     let u = USER;
