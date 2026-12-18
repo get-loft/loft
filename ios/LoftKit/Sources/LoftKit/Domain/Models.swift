@@ -288,8 +288,9 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     /// Whether Always allow can save something. A Kill's rule is only ever one Loft made for a program it can
     /// name (the backend checks it), so an empty rule means none.
     public var canAlwaysAllow: Bool {
-        // A change to the user's checkout, and a new heartbeat probe or watch command, are only ever allowed once.
-        toolName != "Checkout" && toolName != "Probe" && (toolName != "Kill" || !(rule ?? "").isEmpty)
+        // A change to the user's checkout, a new heartbeat probe or watch command, and a CI recipe a Lead tries, are only
+        // ever allowed once.
+        !["Checkout", "Probe", "LoftCiTry"].contains(toolName) && (toolName != "Kill" || !(rule ?? "").isEmpty)
     }
 
     /// A new heartbeat probe or watch command: allowing it is remembered for the agent, so its button says Allow, not
@@ -406,6 +407,9 @@ public struct HBTask: Codable, Identifiable, Hashable {
     public var owner: String? = nil
     /// The GitHub issue it mirrors; nil for a Loft-only issue.
     public var github: GitHubLink? = nil
+    /// A Follow-up's record (an issue labelled `follow-up`, spec #733): its severity, who found it and where. Nil on other
+    /// issues and from older servers.
+    public var followUp: FollowUp? = nil
 
     /// Where a mirrored Loft issue lives on GitHub (backend db.rs `GithubLink`).
     public struct GitHubLink: Codable, Hashable {

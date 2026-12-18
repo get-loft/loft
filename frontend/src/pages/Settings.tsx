@@ -506,9 +506,14 @@ export default function SettingsPage() {
               <Field label="Projects folder" hint="Where your repos live." help="Type a path or a folder's name to see suggestions." restart>
                 {(id) => <FolderField id={id} value={draft.projects_dir} onChange={(v) => set("projects_dir", v)} />}
               </Field>
-              <Field label="Claude command" hint="What agents run.">
+              <Field label="Claude command" hint="What agents on Claude Code run.">
                 {(id) => <input id={id} className="input font-mono" value={draft.claude_bin} onChange={(e) => set("claude_bin", e.target.value)} />}
               </Field>
+              {draft.codex_bin !== undefined && (
+                <Field label="Codex command" hint="What agents on Codex run.">
+                  {(id) => <input id={id} className="input font-mono" value={draft.codex_bin} onChange={(e) => set("codex_bin", e.target.value)} />}
+                </Field>
+              )}
               <Field label="SSH host" hint={`Leave empty if you only use Loft on this ${mac}.`} help="How other machines reach this one, e.g. loft. /code from them then opens VS Code over Remote-SSH (VS Code only).">
                 {(id) => <input id={id} className="input font-mono" placeholder="none" value={draft.ssh_host} onChange={(e) => set("ssh_host", e.target.value)} />}
               </Field>

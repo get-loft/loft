@@ -1438,6 +1438,25 @@ public final class LoftStore {
         return t
     }
 
+    /// A Follow-up's severity, Dismiss and Reopen from its page (#744): the issue comes back as it is now.
+    @discardableResult
+    public func followUp(_ id: String, _ action: FollowUpEdit) async throws -> HBTask {
+        let t = try await requireTasks().followUp(id: id, action)
+        upsert(&tasks, t)
+        return t
+    }
+
+    /// Start delivery or Fix in this Delivery on a Follow-up: the project's Lead has it, and its page says so at once.
+    @discardableResult
+    public func startFollowUp(_ id: String, _ action: FollowUpStart) async throws -> FollowUpReply {
+        let r = try await requireTasks().startFollowUp(id: id, action)
+        upsert(&tasks, r.task)
+        return r
+    }
+
+    /// The specs Fix in this Delivery offers for a Follow-up; none when no spec of its project has its PR open.
+    public func fixChoices(_ id: String) async throws -> [FixChoice] { try await requireTasks().fixChoices(id: id) }
+
     /// The user opened a finished issue: its result to look at leaves Needs you (an older server ignores it).
     public func issueOpened(_ id: String) async {
         guard let api = try? requireTasks() else { return }

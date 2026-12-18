@@ -167,6 +167,11 @@ struct NeedsYouRow: View {
     @State private var answering: String?
     @State private var busy = false
     @State private var error: APIError?
+    // A Follow-up's Fix in this Delivery and Dismiss ask first, as on its page.
+    @State private var choices: [FixChoice] = []
+    @State private var picksFix = false
+    @State private var asksDismiss = false
+    @State private var reason = ""
 
     private var color: Color {
         switch item.urgency {
@@ -190,6 +195,8 @@ struct NeedsYouRow: View {
                         .background(Theme.accent.opacity(0.15), in: Capsule())
                         .accessibilityIdentifier("needsYouNew")
                 }
+                // A Follow-up's severity leads its title (DESIGN.md `severity-chip`).
+                if let s = item.followUpSeverity { SeverityBadge(severity: s).accessibilityIdentifier("needsYouSeverity") }
                 Text(item.title).font(.subheadline.weight(isNew ? .semibold : .regular)).lineLimit(2)
                     .foregroundStyle(isNew ? .primary : .secondary)
                 Spacer(minLength: 0)
@@ -209,6 +216,8 @@ struct NeedsYouRow: View {
                     .accessibilityIdentifier("needsYouReason")
             }
             if item.changesWorkflows { WorkflowWarningLabel(text: item.workflowWarning) }
+            // A change to the CI recipe: its diff whole, above Approve, which makes exactly this count.
+            if let d = item.shownDiff { RecipeDiffView(d) }
             if let cmd = item.shownCommand(store.permissions) {
                 // The command is shown whole, on every surface: Allow once runs exactly this.
                 Text(cmd).font(.footnote.monospaced()).textSelection(.enabled)
@@ -251,6 +260,11 @@ struct NeedsYouRow: View {
                 reply(a, text: text, agentId: agentId)
             }
         }
+        .modifier(FollowUpQuestions(picksFix: $picksFix, asksDismiss: $asksDismiss, reason: $reason, choices: choices, fix: { c in
+            followUp { try await store.startFollowUp($0, .fix(repo: c.repo, spec: c.spec)) }
+        }, dismiss: { why in
+            followUp { try await store.followUp($0, .dismiss(reason: why)) }
+        }))
         .errorAlert($error)
     }
 
@@ -294,9 +308,18 @@ struct NeedsYouRow: View {
                     Button(a.label) { answering = a.draft }.buttonStyle(.accent).controlSize(.small)
                 case "deny":
                     Button(a.label, role: .destructive) { run(a) }.buttonStyle(.bordered).failureInkWhenEnabled().controlSize(.small).disabled(busy)
+                case _ where a.followUpAsk == .dismiss:
+                    Button("\(a.label)…", role: .destructive) { reason = ""; asksDismiss = true }
+                        .buttonStyle(.bordered).failureInkWhenEnabled().controlSize(.small)
+                        .disabled(busy || !store.canWrite)
+                        .accessibilityIdentifier("needsYouFollowUpDismiss")
+                case _ where a.followUpAsk == .fix:
+                    Button("\(a.label)…") { pickFix() }.buttonStyle(.bordered).controlSize(.small)
+                        .disabled(busy || !store.canWrite)
+                        .accessibilityIdentifier("needsYouFollowUpFix")
                 default:
                     Button(a.label) { run(a) }
-                        .buttonStyle(a.kind == "approve" || a.kind == "merge" || a.kind == "reopen" ? AnyButtonStyle(.accent) : AnyButtonStyle(.bordered))
+                        .buttonStyle(["approve", "approve_recipe", "merge", "reopen"].contains(a.kind) ? AnyButtonStyle(.accent) : AnyButtonStyle(.bordered))
                         .controlSize(.small)
                         .disabled(busy || !store.canWrite)
                 }
@@ -329,6 +352,32 @@ struct NeedsYouRow: View {
             defer { busy = false }
             do {
                 if try await !store.perform(a, text: text) { store.needsYouNotice = "Already done" }
+            } catch { self.error = APIError.from(error) }
+        }
+    }
+
+    /// Fix in this Delivery asks which spec, read now (the item only names the server's first guess). None left: it says so.
+    private func pickFix() {
+        guard let id = item.taskId else { return }
+        Task {
+            busy = true
+            defer { busy = false }
+            do {
+                choices = try await store.fixChoices(id)
+                if choices.isEmpty { store.needsYouNotice = FollowUps.noFixLeft } else { picksFix = true }
+            } catch { self.error = APIError.from(error) }
+        }
+    }
+
+    /// Runs a Follow-up's answered action on its issue, then reads the list again (the item leaves).
+    private func followUp(_ f: @escaping (String) async throws -> Void) {
+        guard let id = item.taskId else { return }
+        Task {
+            busy = true
+            defer { busy = false }
+            do {
+                try await f(id)
+                await store.refreshNeedsYou()
             } catch { self.error = APIError.from(error) }
         }
     }

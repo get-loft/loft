@@ -126,7 +126,7 @@ fn show_waiting(state: &AppState, agent_id: &str, bg: &[(String, String)], shell
 }
 
 /// A run the user started has ended with a reply or an error: the agent has an Unread reply.
-fn mark_replied(state: &AppState, agent_id: &str) {
+pub(crate) fn mark_replied(state: &AppState, agent_id: &str) {
     let _emit = READ_EMIT.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(Some(a)) = state.db.update_agent(agent_id, |a| a.replied_at = Some(now())) {
         #[cfg(test)]
@@ -196,7 +196,7 @@ pub fn is_running(state: &AppState, agent_id: &str) -> bool {
     state.rt.lock().unwrap().running.contains_key(agent_id)
 }
 
-fn set_status(state: &AppState, agent_id: &str, status: &str, text: &str) {
+pub(crate) fn set_status(state: &AppState, agent_id: &str, status: &str, text: &str) {
     if let Ok(Some(a)) = state.db.update_agent(agent_id, |a| {
         a.status = status.into();
         a.status_text = text.chars().take(160).collect();
@@ -211,7 +211,7 @@ pub fn set_status_text(state: &AppState, agent_id: &str, text: &str) {
     }
 }
 
-fn set_context_tokens(state: &AppState, agent_id: &str, n: Option<u64>) {
+pub(crate) fn set_context_tokens(state: &AppState, agent_id: &str, n: Option<u64>) {
     if n.is_none() || state.db.get_agent(agent_id).ok().flatten().is_some_and(|a| a.context_tokens == n) {
         return;
     }
@@ -548,6 +548,8 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
     anyhow::ensure!(!(req.tool_name == "Checkout" && decision == "allow_always"), "a change to your checkout can only be allowed once");
     // Each new probe or watch command is shown to the user: no rule allows the next one.
     anyhow::ensure!(!(req.tool_name == crate::heartbeat::PROBE_TOOL && decision == "allow_always"), "a probe or watch command can only be allowed once");
+    // Each CI recipe a Lead tries is shown to the user: no rule allows the next one.
+    anyhow::ensure!(!(req.tool_name == crate::loft_ci::TRY_TOOL && decision == "allow_always"), "a CI recipe to try can only be allowed once");
     // Answers are for these questions only: they are never saved.
     let persist = !asks && (decision == "allow_always" || (allow && req.source == "request"));
     req.status = match (allow, persist) {
@@ -580,7 +582,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
 
 /// The agent's current memory index as it goes in the system prompt (memory.rs). Runs use the copy frozen when the
 /// Session started (`Agent::memory_index`), so this is only built again for a new Session.
-fn memory_block(state: &AppState, agent_id: &str) -> String {
+pub(crate) fn memory_block(state: &AppState, agent_id: &str) -> String {
     crate::memory::index_for(state, agent_id)
 }
 
@@ -708,7 +710,7 @@ You have persistent memory that survives across conversations and session resets
 - `mcp__loft__set_status`: a short, live, present-tense line shown next to your avatar (e.g. "Reading CI logs for the API"). Update it when you start a distinct phase of work.
 - `mcp__loft__request_permission`: ask the user to grant you a tool permission (for example `Bash(npm *)`, `WebFetch`, or `mcp__github`) and explain why. Once granted, it is saved to your config. If a tool call is blocked, the user is prompted automatically, so you only need this for access you plan to use ahead of time.
 - Other agents: `mcp__loft__list_agents` lists the other Loft agents, `mcp__loft__read_agent_chat` reads any agent's chat with the user, and `mcp__loft__message_agent` sends an agent a message. Sending returns right away; the other agent answers later with a message of its own, which arrives here as a new turn. Messages from agents are marked as such; a message without that mark is from the user.
-- Loft issues: Loft keeps a shared list of Loft issues (the work items, once called tasks) that the user follows from their phone. `mcp__loft__list_issues` shows it. When you work on one (a message starting with `[Task <id>]`), report progress with `mcp__loft__update_issue`: a short `note` as you go, then `done` with a `summary`, or `failed`/`blocked` with an `error`. A message starting with `[Comment on task <id>` is the user commenting on it: answer with `mcp__loft__comment_issue` so the answer stays with the issue. To delegate part of one, call `mcp__loft__create_issue` with `parent_id`, the `agent` to do it and `start: true`; you're told when it finishes. The old `*_task` tool names still work.
+- Loft issues: Loft keeps a shared list of Loft issues (the work items, once called tasks) that the user follows from their phone. `mcp__loft__list_issues` shows it. When you work on one (a message starting with `[Task <id>]`), report progress with `mcp__loft__update_issue`: a short `note` as you go, then `done` with a `summary`, or `failed`/`blocked` with an `error`. A message starting with `[Comment on task <id>` is the user commenting on it: answer with `mcp__loft__comment_issue` so the answer stays with the issue. To delegate part of one, call `mcp__loft__create_issue` with `parent_id`, the `agent` to do it and `start: true`; you're told when it finishes. `create_issue` is for delegating work, never for reporting a problem: a problem you find that your work didn't cause (a bug, a security weakness, a broken test) is a Follow-up, which you hand to Loft with `mcp__loft__report_follow_ups` (it lists the project's open ones first, so one already reported is marked seen again, not reported twice, and one that no longer happens is closed). During a Delivery, Follow-ups go with your verdict or your submit instead. The old `*_task` tool names still work.
 - New agents: `mcp__loft__list_projects` lists the user's repos by activity, `mcp__loft__list_agent_templates` the ready-made agents, and `mcp__loft__create_agent` creates one. Only create agents the user asked for or agreed to; the user may be asked to approve each one. You can't delete agents, and must never try: only the user deletes agents.
 - Pull requests: when you open one with `gh pr create`, Loft shows the user a live PR card (status, checks, a merge button) automatically. If you opened a PR some other way, call `mcp__loft__share_pull_request` with its URL so the card appears. Always include the PR link in your reply. If you check pull requests (tests, QA or security) and are a reviewer, or review a UI pull request as the Designer (`kind` design), set your verdict with `mcp__loft__set_pr_verdict` (the PR url, `kind`, `pass` or `fail`, and the head `sha` you checked) instead of editing labels by hand.
 - `mcp__loft__get_avatar` / `mcp__loft__set_avatar`: your face is a vector sticker. When the user asks you to change your look, design a new one and call `set_avatar` with an `svg` string: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">` drawn only with path, circle, ellipse, rect, polygon, line, g, gradients and clipPath (no text, images, styles or scripts). Loft cuts a white die-cut border around your silhouette and adds the shadow, so don't draw a border or a background. The style is bold and friendly, like a sheet of stickers:
@@ -832,7 +834,7 @@ fn fresh_threshold(setting: &str) -> u64 {
 }
 
 /// What belongs to one Claude session: dropped together whenever the next run starts a fresh one.
-fn reset_session_fields(a: &mut Agent) {
+pub(crate) fn reset_session_fields(a: &mut Agent) {
     a.session_id = None;
     a.context_tokens = None;
     a.goal = None;
@@ -996,7 +998,7 @@ fn add_component(state: &AppState, agent_id: &str, rid: Option<&str>, joined: Op
 
 /// `add_msg` for a run's output; quiet (grill) runs keep only errors. Their run still counts in the All-time spend.
 #[allow(clippy::too_many_arguments)]
-fn run_msg(quiet: bool, state: &AppState, agent_id: &str, rid: Option<&str>, role: &str, kind: &str, content: &str, meta: Value) -> Option<Message> {
+pub(crate) fn run_msg(quiet: bool, state: &AppState, agent_id: &str, rid: Option<&str>, role: &str, kind: &str, content: &str, meta: Value) -> Option<Message> {
     if quiet && kind != "error" {
         if kind == "run_end"
             && let Err(e) = state.db.add_unsaved_run_end(agent_id, &meta) {
@@ -1272,6 +1274,7 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
                 }
             };
             crate::delivery::run_ended_with(&state, &agent_id, failed.as_deref()).await;
+            crate::follow_ups::run_ended(&state, &agent_id).await;
             // Test browsers the run left open hold gigabytes of memory: stop them, and say so in the next run.
             let closed = crate::processes::stop_test_browsers(&state.cfg.storage_dir, &agent_id).await;
             // On Windows, what a Loft that restarts will know of the agent's job (see job.rs).
@@ -1852,7 +1855,7 @@ fn hook_block_line(goal: bool, reason: &str) -> String {
 
 /// The run is over in Loft's books: drops its info, and puts the messages sent now that claude never took back at
 /// the front of the queue, as they were, for the next run. Returns the info.
-fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::state::RunInfo> {
+pub(crate) fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::state::RunInfo> {
     let info = {
         let mut rt = state.rt.lock().unwrap();
         rt.waiting.remove(agent_id);
@@ -1886,7 +1889,7 @@ pub fn stop(state: &AppState, agent_id: &str) -> bool {
     }
 }
 
-fn tool_summary(name: &str, input: &Value) -> String {
+pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     let short = |p: String| p.rsplit('/').next().unwrap_or(&p).to_string();
     match name {
@@ -1954,7 +1957,7 @@ fn result_text(content: &Value) -> String {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -2001,11 +2004,12 @@ pub fn remove_old_agent_files(storage_dir: &Path) {
     let _ = std::fs::remove_dir_all(storage_dir.join(OLD_AGENT_FILES));
 }
 
-/// Removes the files claude was started with, when the agent is deleted.
+/// Removes the files claude or codex was started with, when the agent is deleted.
 pub fn remove_agent_files(state: &AppState, agent_id: &str) {
     for kind in AGENT_FILE_KINDS {
         let _ = std::fs::remove_file(agent_file(state, agent_id, kind));
     }
+    crate::codex::remove_profile(state, agent_id);
 }
 
 /// This binary, which claude runs as the Bash hook and as the agent's `kill`, `pkill` and `killall`. Tests run as
@@ -2029,7 +2033,7 @@ fn loft_exe() -> Result<PathBuf> {
 /// and not in the environment: sccache hashes `CARGO_*` variables, so a build dir that differs per agent in the
 /// environment keeps agents from sharing cache hits. A reviewer (`role`, [`crate::sweep::drops_build_cache`]) builds
 /// with no incremental cache: the Sweep would remove it at the end of each ticket anyway.
-fn write_cargo_config(ws: &Path, role: &str) -> Result<()> {
+pub(crate) fn write_cargo_config(ws: &Path, role: &str) -> Result<()> {
     let dir = serde_json::to_string(&ws.join(".cargo-build").to_string_lossy())?;
     let mut text = format!("[build]\nbuild-dir = {dir}\n");
     if crate::sweep::drops_build_cache(role) {
@@ -2120,6 +2124,8 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
         // Workspaces live outside any repo (ADR 0005), but a home folder can be one: git in a workspace with no clone
         // stops here instead of finding it. Git ignores a relative ceiling.
         .env("GIT_CEILING_DIRECTORIES", std::path::absolute(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone()))
+        // Git's hooks that mark the commits of a Delivery with Loft CI, so GitHub runs no workflow on them (#782).
+        .envs(crate::skip_checks::agent_env(state))
         // Vite rejects requests for hostnames it doesn't know; let dev servers answer on the tailnet name.
         .env("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS", crate::tailnet::host().unwrap_or_default())
         .stdin(Stdio::piped())
@@ -2171,7 +2177,7 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
 
 /// Points the agent at Claude session `sid`. A different session than its last one brings the running
 /// total last recorded for it (0 for a new one), so the next run's cost is only what that run adds.
-fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
+pub(crate) fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
     let same = state.db.get_agent(agent_id)?.is_some_and(|a| a.session_id.as_deref() == Some(sid));
     let seed = if same { None } else { Some(state.db.session_total(agent_id, sid)?) };
     state.db.update_agent(agent_id, |a| {
@@ -2190,8 +2196,17 @@ fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
 #[allow(clippy::too_many_arguments)]
 async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str, for_user: bool, throwaway: bool, kill: Arc<Notify>, delivered: &mut bool, stopped: &mut bool) -> Result<Option<String>> {
     let mut resume = !throwaway;
+    let codex = state.db.get_agent(agent_id)?.is_some_and(|a| a.harness() == crate::harness::CODEX);
+    if codex && trigger == "compact" {
+        anyhow::bail!("Codex compacts its context on its own: use Clear for a fresh session.");
+    }
     loop {
-        match run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await? {
+        let outcome = if codex {
+            crate::codex::run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await?
+        } else {
+            run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await?
+        };
+        match outcome {
             RunOutcome::Done { error, killed } => {
                 *stopped = killed;
                 return Ok(error);
@@ -2213,7 +2228,7 @@ async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str,
 /// Stop claude the way it can clean up after itself: SIGTERM ends its background shells too, while
 /// SIGKILL would orphan them. SIGKILL only if it is still alive after the grace period. Windows has no SIGTERM:
 /// there claude and the processes under it in the agent's job end right away.
-async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process::Child) {
+pub(crate) async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         let _ = (state, agent_id);
@@ -2231,7 +2246,7 @@ async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process:
     let _ = child.kill().await;
 }
 
-enum RunOutcome {
+pub(crate) enum RunOutcome {
     /// `error`: what the run ended with when it failed; `killed`: a Stop or Restart ended it.
     Done { error: Option<String>, killed: bool },
     StaleSession,

@@ -73,16 +73,19 @@ final class ThemeTests: XCTestCase {
         XCTAssertEqual(AppearanceChoice(stored: defaults.string(forKey: Prefs.appearance)), .light)
     }
 
-    /// WCAG contrast of `color` against white, in light mode.
-    private func contrastOnWhite(_ color: Color) -> Double {
+    /// WCAG luminance of `color` in light mode.
+    private func luminance(_ color: Color) -> Double {
         var l = 0.0
         NSAppearance(named: .aqua)!.performAsCurrentDrawingAppearance {
             let c = NSColor(color).usingColorSpace(.sRGB)!
             let lin = { (v: CGFloat) -> Double in let v = Double(v); return v <= 0.03928 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
             l = 0.2126 * lin(c.redComponent) + 0.7152 * lin(c.greenComponent) + 0.0722 * lin(c.blueComponent)
         }
-        return 1.05 / (l + 0.05)
+        return l
     }
+
+    /// WCAG contrast of `color` against white, in light mode.
+    private func contrastOnWhite(_ color: Color) -> Double { 1.05 / (luminance(color) + 0.05) }
 
     func testWidgetAmberTextIsReadableOnWhiteAndUnchangedInDark() {
         for amber in [UsageTone.usage(80), UsageTone.level("warm"), WidgetTheme.attention] {
@@ -126,6 +129,18 @@ final class ThemeTests: XCTestCase {
         }
         XCTAssertEqual(hex(AgentState.working.ink, .darkAqua), hex(AgentState.working.color, .darkAqua))
         XCTAssertEqual(hex(AgentState.failed.ink, .darkAqua), hex(AgentState.failed.color, .darkAqua))
+    }
+
+    /// The recipe diff's grey block on a light card measures about #F3F3F3 on the iPhone and the Mac (#1236): checked
+    /// against a much darker grey, #D8D8DC, its added and removed lines still read; dark keeps DESIGN.md's colours.
+    func testDiffLinesAreReadableOnTheLightDiffBlockAndUnchangedInDark() {
+        let block = luminance(Color(red: 0xD8 / 255, green: 0xD8 / 255, blue: 0xDC / 255))
+        for ink in [RecipeDiffView.added, RecipeDiffView.removed] {
+            XCTAssertGreaterThanOrEqual((block + 0.05) / (luminance(ink) + 0.05), 4.5)
+        }
+        XCTAssertNotEqual(hex(RecipeDiffView.added, .aqua), hex(RecipeDiffView.removed, .aqua))
+        XCTAssertEqual(hex(RecipeDiffView.added, .darkAqua), "5FD4B8")
+        XCTAssertEqual(hex(RecipeDiffView.removed, .darkAqua), "B99BFF")
     }
 
     /// Done is the web's `good` mint, never the accent, which DESIGN.md keeps off status (#945).

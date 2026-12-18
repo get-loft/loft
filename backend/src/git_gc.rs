@@ -142,7 +142,12 @@ async fn run(repo: &Path, git: &Path, limit: Duration) -> Result<(), String> {
 }
 
 /// Runs `cmd` to its end, with the first 8 KB of its errors; past `limit` it is stopped, with every process it started.
-async fn limited(mut cmd: tokio::process::Command, limit: Duration) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+async fn limited(cmd: tokio::process::Command, limit: Duration) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
+    within(cmd, limit).await?.ok_or_else(|| format!("stopped after {}: past its time limit", took(limit)))
+}
+
+/// [`limited`], with `None` when it was stopped past `limit`. Also the updater's `git fetch`, whose ssh it stops too.
+pub(crate) async fn within(mut cmd: tokio::process::Command, limit: Duration) -> Result<Option<(std::process::ExitStatus, Vec<u8>)>, String> {
     use tokio::io::AsyncReadExt;
     cmd.stderr(std::process::Stdio::piped()).kill_on_drop(true);
     // Its own process group (a job on Windows), so the time limit reaches every git it starts.
@@ -180,10 +185,10 @@ async fn limited(mut cmd: tokio::process::Command, limit: Duration) -> Result<(s
                 job.end();
                 let _ = child.wait().await;
             }
-            return Err(format!("stopped after {}: past its time limit", took(limit)));
+            return Ok(None);
         }
     };
-    Ok((status, err))
+    Ok(Some((status, err)))
 }
 
 /// Ends `child`'s process group: SIGTERM, then SIGKILL to whatever is left after [`GRACE`].

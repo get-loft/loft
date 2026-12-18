@@ -17,6 +17,7 @@ mod design_md;
 mod derived_data;
 mod file_search;
 mod folders;
+mod follow_ups;
 mod devices;
 mod git_check;
 mod git_gc;
@@ -37,7 +38,10 @@ mod org;
 mod kill_guard;
 mod lead_delivery;
 mod loftflow;
+mod loft_ci;
 mod chat_commands;
+mod codex;
+mod harness;
 mod login;
 mod loops;
 mod schedules;
@@ -60,6 +64,7 @@ mod sessions;
 mod settings;
 mod setup;
 mod signing;
+mod skip_checks;
 mod simulator;
 mod state;
 mod stats;
@@ -165,6 +170,10 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/messages/{mid}/team-setup", post(planning::send_team_setup))
         .route("/agents/{id}/messages/{mid}/ui-grill", post(planning::start_ui_grill))
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
+        .route("/loft-ci/runs", post(loft_ci::run_route))
+        .route("/loft-ci/runs/{id}", get(loft_ci::get_route))
+        .route("/loft-ci/runs/{id}/cancel", post(loft_ci::cancel_route))
+        .route("/loft-ci/recipe", get(loft_ci::recipe_route))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
         .route("/deliveries/live", get(delivery::live_route))
@@ -172,6 +181,7 @@ fn api_routes() -> Router<AppState> {
         .route("/deliveries/resume", post(delivery::resume_route))
         .route("/deliveries/reopen", post(delivery::reopen_route))
         .route("/deliveries/skip-design", post(delivery::skip_design_route))
+        .route("/deliveries/ci-recipe", post(delivery::recipe_route))
         .route("/agents/{id}/uploads", post(uploads::upload))
         .route("/agents/{id}/uploads/{file}", get(uploads::get))
         .route("/agents/{id}/run", post(api::run_now))
@@ -186,6 +196,7 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/compact", post(api::compact_session))
         .route("/agents/{id}/loop", post(loops::start).delete(loops::stop))
         .route("/agents/{id}/command", post(chat_commands::run))
+        .route("/harnesses", get(harness::get))
         .route("/agents/{id}/schedules", post(schedules::add))
         .route("/agents/{id}/schedules/{sid}", axum::routing::delete(schedules::cancel))
         .route("/agents/{id}/heartbeats", get(heartbeat::list))
@@ -343,10 +354,16 @@ async fn serve() -> anyhow::Result<()> {
         listings: Arc::new(Default::default()),
         xcode: Arc::new(Default::default()),
         needs_you: Arc::new(Default::default()),
+        ci: Arc::new(Default::default()),
     };
     // Needs you says why, until the move happens.
     state.rt.lock().unwrap().workspaces_not_moved = not_moved;
     setup::ensure_loft(&state);
+    // A CI run left running by the Loft before this one never ends: its processes are ended, and it is an error.
+    loft_ci::interrupted(&state);
+    // Stopped on purpose, Loft ends the CI commands it runs first.
+    #[cfg(unix)]
+    tokio::spawn(loft_ci::stop_on_signals(state.clone()));
     {
         // GitHub publishing moved from Settings to each project's Project settings: the projects there now inherit it.
         let projects: Vec<String> = repos::list(&state, false).await.into_iter().map(|r| r.name).collect();
@@ -359,6 +376,10 @@ async fn serve() -> anyhow::Result<()> {
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
     // The work the last process held for its restart, which also says whether it restarted on purpose.
     let held = agents::take_held(&state);
+    // A Follow-up's rewrite whose Lead's run was lost goes back to open (#740).
+    follow_ups::lost_on_restart(&state, &held);
+    // Once after the update: the Inbox issues agents opened for their findings become low Follow-ups (#743).
+    follow_ups::mark_old_once(&state);
     let lost = delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
     tokio::spawn(loops::scheduler(state.clone()));
@@ -401,6 +422,7 @@ async fn serve() -> anyhow::Result<()> {
     }
     tokio::spawn(mirror::poller(state.clone()));
     tokio::spawn(delivery::ci_poller(state.clone()));
+    tokio::spawn(loft_ci::status_poller(state.clone()));
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));

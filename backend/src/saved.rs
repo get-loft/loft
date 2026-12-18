@@ -130,12 +130,8 @@ pub async fn export(State(state): State<AppState>, Path(id): Path<i64>, Json(b):
         Err(e) if crate::github::is_gone(&e) => None,
         Err(e) => return Err(failed(e)),
     };
-    let port = state.cfg.port;
-    let link = match tokio::task::spawn_blocking(move || crate::tailnet::web_url(port)).await.ok().flatten() {
-        Some(web) => format!("[{}]({web}/saved/{id})", item.title),
-        None => format!("{} (saved item {id})", item.title),
-    };
-    let doc = format!("{}\n\n---\n\n_From Loft's Saved: {link}._\n", item.content.trim_end());
+    // No Loft address: the file is committed to the repo, and the tailnet's name isn't for it.
+    let doc = format!("{}\n\n---\n\n_From Loft's Saved: {} (saved item {id})._\n", item.content.trim_end(), item.title);
     use base64::Engine;
     let mut put = json!({
         "message": format!("Docs: {} from Loft's Saved", item.title),
@@ -465,8 +461,8 @@ mod tests {
         let puts: Vec<Value> = fake.seen(&format!("{r}/contents/")).into_iter().filter(|s| s.method == "PUT").map(|s| s.body).collect();
         assert_eq!((puts[0]["branch"].as_str(), puts[0].get("sha")), (Some(branch.as_str()), None));
         let doc = decoded(&puts[0]);
-        assert!(doc.starts_with("Run `./start.sh`.\n\n---\n\n_From Loft's Saved: "), "{doc}");
-        assert!(doc.contains(&format!("saved item {}", i.id)) || doc.contains(&format!("/saved/{})", i.id)), "a line back to the item: {doc}");
+        // A line back to the item, without Loft's address.
+        assert_eq!(doc, format!("Run `./start.sh`.\n\n---\n\n_From Loft's Saved: How to deploy! (saved item {})._\n", i.id));
         let pulls: Vec<Value> = fake.seen(&format!("{r}/pulls")).into_iter().filter(|s| s.method == "POST").map(|s| s.body).collect();
         assert_eq!(pulls[0], json!({ "title": "Docs: How to deploy!", "head": branch, "base": "trunk", "body": "Adds `docs/how-to-deploy.md` with \"How to deploy!\", kept in Loft's Saved." }));
 

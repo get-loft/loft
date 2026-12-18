@@ -551,6 +551,27 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
             png(args.contains("-fixture-design-holds") ? "issue-design-holds" : "ticket-design-wait")
             nav.issuePath = []
         }
+        // Follow-ups (#744, `-fixture-follow-ups`): an open one's page, and the Lead rewriting it, asking, dismissed and
+        // closed by an agent.
+        if args.contains("-fixture-follow-ups") {
+            nav.section = .issues
+            for id in ["f1", "f5", "f6", "f7", "f8"] {
+                nav.issuePath = [id]
+                try? await Task.sleep(for: .seconds(2))
+                png("follow-up-\(id)")
+            }
+            nav.issuePath = []
+            // Its Needs you item, with the severity first, and what Fix in this Delivery… and Dismiss… ask.
+            if let item = store.needsYou?.items.first(where: { $0.type == "follow_up" }) {
+                png(NeedsYouRow(item: item).frame(width: 560), "needs-you-follow-up")
+            }
+            if let choices = try? await store.fixChoices("f1") { png(FixSheet(choices: choices) { _ in }, "needs-you-follow-up-fix") }
+            png(DismissSheet { _ in }, "needs-you-follow-up-dismiss")
+        }
+        // A change to the CI recipe (#710, `-fixture-ci-recipe`): its Needs you row, the diff whole above Approve.
+        if args.contains("-fixture-ci-recipe"), let item = store.needsYou?.items.first(where: { $0.type == "ci_recipe" }) {
+            png(NeedsYouRow(item: item).frame(width: 560), "needs-you-ci-recipe")
+        }
         // Saved (spec #675): an item's page, its edit form and the Save form for a chat message.
         nav.section = .saved
         nav.savedPath = [1]

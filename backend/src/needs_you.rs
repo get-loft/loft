@@ -61,6 +61,10 @@ pub(crate) struct Item {
     command: Option<(String, Option<String>)>,
     /// Permission items: the tool asked about, apart from the title, which is clipped.
     tool: Option<String>,
+    /// Follow-up items: its severity, medium or high.
+    severity: Option<&'static str>,
+    /// A change to the CI recipe: the file, and the diff from the base branch's recipe, whole (never clipped).
+    diff: Option<(String, String)>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -247,6 +251,8 @@ fn permission_text(tool: &str, input: &Value) -> String {
             let p = s("processes");
             if p.is_empty() { format!("$ {}", s("command")) } else { format!("$ {}\n{p}", s("command")) }
         }
+        // A CI recipe the Lead tries: the recipe itself, every `run` in it.
+        crate::loft_ci::TRY_TOOL => s("command"),
         "Edit" | "Write" | "MultiEdit" | "Read" => s("file_path"),
         "WebFetch" => s("url"),
         crate::agents::ASK_TOOL => question_texts(input).join("\n"),
@@ -286,14 +292,19 @@ pub(crate) fn permission_command(p: &PermissionRequest) -> Option<(String, Optio
         "Kill" => Some((s("command"), Some(s("processes")).filter(|p| !p.is_empty()))),
         // A change to the user's checkout: the sentence names the folder, so the box holds the command alone.
         "Checkout" => Some((s("command"), None)),
+        // A CI recipe the Lead tries: the box holds the whole recipe, every `run` in it.
+        crate::loft_ci::TRY_TOOL => Some((s("command"), None)),
         _ => None,
     }
 }
 
 /// What a `Probe` ask is, in the user's words: a watch (its `description` is heartbeat's "watch, every …") or a
-/// heartbeat probe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>". Only Loft's
+/// heartbeat probe; a `LoftCiTry` ask is a Lead trying a CI recipe. The tool name means nothing to the user; any other ask keeps "wants to use <tool>". Only Loft's
 /// own ask counts: an agent's request_permission names its tool freely ("Probe" too), and must not get Loft's title.
 fn permission_asks(p: &PermissionRequest) -> Option<&'static str> {
+    if p.tool_name == crate::loft_ci::TRY_TOOL && p.source == "prompt" && p.input["command"].is_string() {
+        return Some("try a Loft CI recipe");
+    }
     (p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" && p.input["command"].is_string())
         .then(|| if p.input["description"].as_str().is_some_and(|d| d.starts_with("watch")) { "watch a command" } else { "add a heartbeat probe" })
 }
@@ -345,6 +356,8 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         loftflow: None,
         command: None,
         tool: None,
+        severity: None,
+        diff: None,
     }
 }
 
@@ -386,6 +399,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
         });
     }
 
@@ -415,6 +430,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: Some(crate::loftflow::proposal_view(state, &p)),
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
         });
     }
 
@@ -430,7 +447,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // ever allowed once.
         let always = match p.tool_name.as_str() {
             "Kill" => crate::processes::kill_spec(&p.rule).is_some(),
-            "Checkout" | crate::heartbeat::PROBE_TOOL => false,
+            "Checkout" | crate::heartbeat::PROBE_TOOL | crate::loft_ci::TRY_TOOL => false,
             _ => true,
         };
         // Allow only allows what the card shows: a command cut or with a part redacted is allowed from the chat,
@@ -478,6 +495,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command,
             tool: Some(p.tool_name.clone()),
+            severity: None,
+            diff: None,
         });
     }
 
@@ -496,6 +515,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         }
         let (urgency, reason) = match t.status.as_str() {
             "waiting_approval" => (3, if t.note.is_empty() { "Waiting for your approval.".to_string() } else { t.note.clone() }),
+            // The Lead rewriting a Follow-up as a ticket asks the user something (#740).
+            "blocked" if crate::follow_ups::rewriting(t) && !t.error.is_empty() => (2, format!("{} asks: {}", t.agent_id.as_deref().map_or("The Lead".to_string(), who_name), first_line(&t.error))),
             "blocked" => (2, if t.error.is_empty() { "Blocked: needs your input.".to_string() } else { format!("Blocked: {}", first_line(&t.error)) }),
             "failed" => (1, if t.error.is_empty() { "Failed.".to_string() } else { format!("Failed: {}", first_line(&t.error)) }),
             _ => continue,
@@ -540,6 +561,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
         });
     }
 
@@ -569,6 +592,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
         });
     }
 
@@ -602,6 +627,53 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
+        });
+    }
+
+    // Follow-ups, medium or high, the moment they're handed in: what the user does with each (Dismiss, or open it). No
+    // Done: one leaves when it turns low, is dismissed, closes or becomes a ticket. A low one doesn't interrupt.
+    // Read once for them all, and only when there's one: this runs every few seconds.
+    let interrupting: Vec<&crate::db::Task> = tasks.iter().filter(|t| crate::follow_ups::interrupts(t)).collect();
+    let (deliveries, prs) = if interrupting.is_empty() { Default::default() } else { crate::follow_ups::fix_reads(state) };
+    for t in interrupting {
+        let fu = t.follow_up.clone().unwrap_or_default();
+        let severity: &'static str = if crate::follow_ups::severity_of(t) == "high" { "high" } else { "medium" };
+        let found = crate::follow_ups::found_line(state, t, &tasks);
+        let reason = [found.clone(), crate::follow_ups::first_problem_sentence(t)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
+        let finder = name(&fu.found_by).or_else(|| (!fu.found_by.is_empty()).then(|| (fu.found_by.clone(), fu.found_by_name.clone())));
+        items.push(Item {
+            id: format!("follow_up:{}", t.id),
+            kind: "follow_up",
+            urgency: 2,
+            agent: finder,
+            task_id: Some(t.id.clone()),
+            title: text(&t.title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: String::new(),
+            created_at: t.created_at.clone(),
+            links: vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })],
+            actions: [
+                // The Lead checks it still happens and rewrites it as a ticket, whose Delivery then starts (#740).
+                Some(action("start_follow_up", "Start delivery", "POST", format!("/api/issues/{}/start-delivery", t.id), json!({}))),
+                // While a spec of the project has its PR open, one more ticket of it (#741). The body names the first
+                // choice, the Delivery that found it when it can: the web asks which in a dialog.
+                crate::follow_ups::fix_choices_in(t, &deliveries, &prs).first().map(|d| action("fix_follow_up", "Fix in this Delivery", "POST", format!("/api/issues/{}/fix-in-delivery", t.id), json!({ "repo": d.repo, "spec": d.spec }))),
+                Some(action("dismiss_follow_up", "Dismiss", "POST", format!("/api/issues/{}/dismiss", t.id), json!({ "reason": "" }))),
+                Some(open_task(&t.id)),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            push: (format!("{} Follow-up: {}", if severity == "high" { "High" } else { "Medium" }, t.title), found),
+            project: (!t.project.is_empty()).then(|| t.project.clone()),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            severity: Some(severity),
+            diff: None,
         });
     }
 
@@ -629,6 +701,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -662,6 +736,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 loftflow: None,
                 command: None,
                 tool: None,
+                severity: None,
+                diff: None,
             });
         }
 
@@ -714,6 +790,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     loftflow: None,
                     command: None,
                     tool: None,
+                    severity: None,
+                    diff: None,
                     id,
                 });
             }
@@ -758,6 +836,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     loftflow: None,
                     command: None,
                     tool: None,
+                    severity: None,
+                    diff: None,
                     id,
                 });
             }
@@ -781,6 +861,11 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             ),
             // A Billing block's (or an infrastructure failure's) reason is long: the item says what to do, and its text
             // has where it stopped too.
+            // Loft CI couldn't run a CI run: the command that failed and the end of its log.
+            None if d.stall_reason == "loft_ci" => {
+                let (reason, body) = crate::delivery::loft_ci_cant_run(state, &d);
+                (reason, body, title.clone())
+            }
             None if crate::db::ci_stall(&d.stall_reason) => {
                 let all = crate::delivery::stalled_reason(state, &d);
                 (all.split(" Stopped at:").next().unwrap_or_default().to_string(), all, title.clone())
@@ -805,6 +890,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // waits, and can re-run it too.
         let infra = d.stall_reason == "infra";
         let queued = d.stall_reason == "ci_queued";
+        let loft_ci = d.stall_reason == "loft_ci";
         if let Some(url) = crate::delivery::checks_url(&d).filter(|_| infra || queued) {
             links.push(json!({ "label": "Checks on GitHub", "url": url }));
         }
@@ -813,6 +899,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             Some(_) => (format!("GitHub Actions blocked by billing: {title}"), ("GitHub Actions blocked by billing".to_string(), title)),
             None if infra => (format!("CI failed for GitHub's infrastructure: {title}"), ("CI failed for GitHub's infrastructure".to_string(), title)),
             None if queued => (format!("CI queued, not started: {title}"), ("CI queued, not started".to_string(), title)),
+            None if loft_ci => (format!("Loft CI can't run: {title}"), ("Loft CI can't run".to_string(), title)),
             None => (format!("Delivery stalled: {title}"), ("Delivery stalled".to_string(), push)),
         };
         items.push(Item {
@@ -832,6 +919,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -891,6 +980,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 loftflow: None,
                 command: None,
                 tool: None,
+                severity: None,
+                diff: None,
                 id,
             });
         }
@@ -940,6 +1031,106 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
+            id,
+        });
+    }
+
+    // A Delivery's branch changed the CI recipe (spec #703): one item a version of it, until the user approves or refuses
+    // it. Its CI runs keep the base branch's recipe meanwhile. There is no Done: only a decision takes it out.
+    for d in crate::delivery::IN_WORK.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        for c in d.recipe_changes.iter().filter(|c| c.state == "asked") {
+            let id = format!("ci_recipe:{}:{}:{}", d.repo, d.spec, &c.version[..c.version.len().min(16)]);
+            let issue = crate::delivery::delivery_task(state, &d);
+            let what = if d.standalone { format!("#{}", d.spec) } else { format!("spec #{}", d.spec) };
+            let whose = if d.standalone { "The ticket's branch" } else { "The spec branch" };
+            // The first recipe of a Delivery whose base branch has none (#783): the Lead's, from the repo's workflows.
+            let (title, reason) = match c.base.is_empty() {
+                true => (
+                    format!("Approve the CI recipe: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()))),
+                    format!("{whose} adds a CI recipe, so Loft CI checks this Delivery's tickets. Until you approve it, they wait for the CI on GitHub."),
+                ),
+                false => (
+                    format!("Approve the CI recipe change: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()))),
+                    format!("{whose} changes the CI recipe. Until you approve it, CI runs keep using the version on {}.", c.branch),
+                ),
+            };
+            let decide = |approve: bool| json!({ "repo": d.repo, "spec": d.spec, "version": c.version, "approve": approve });
+            let mut actions = vec![
+                action("approve_recipe", "Approve", "POST", "/api/deliveries/ci-recipe".into(), decide(true)),
+                action("refuse_recipe", "Refuse", "POST", "/api/deliveries/ci-recipe".into(), decide(false)),
+            ];
+            if let Some(pr) = d.pr.filter(|_| !d.local) {
+                actions.push(json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": format!("https://github.com/{}/pull/{pr}", d.repo) } }));
+            }
+            // Whole: the user approves what it shows. The branch's recipe was checked to have nothing a redaction would
+            // hide; the base branch's lines are the user's own.
+            let diff = redact(&crate::loft_ci::diff(&c.base, &c.text));
+            items.push(Item {
+                kind: "ci_recipe",
+                urgency: 2,
+                agent: None,
+                task_id: issue.as_ref().map(|t| t.id.clone()),
+                title: text(&title, MAX_TITLE),
+                reason: text(&reason, MAX_REASON),
+                text: String::new(),
+                created_at: c.at.clone(),
+                links: vec![],
+                actions,
+                push: (title, reason),
+                project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+                pr: None,
+                loftflow: None,
+                command: None,
+                tool: None,
+                severity: None,
+                diff: Some((crate::loft_ci::RECIPE_FILE.to_string(), diff)),
+                id,
+            });
+        }
+    }
+
+    // Deliveries that went without the first CI recipe Loft asked their Lead for (#783): the Lead couldn't make one
+    // that passes, or it was refused. It holds nothing, and Done hides it for good.
+    for d in crate::delivery::IN_WORK.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        let refused = d.recipe_changes.iter().rev().find(|c| c.base.is_empty() && c.state == "refused" && c.why != crate::delivery::MOOT);
+        let why = match (d.recipe_step.as_str(), refused) {
+            ("none", _) => format!("The Lead couldn't make a CI recipe that passes: {}.", d.recipe_step_why.trim_end_matches('.')),
+            ("proposed", Some(c)) if c.why.is_empty() => "You refused the CI recipe the Lead proposed.".to_string(),
+            (_, Some(c)) if c.why.is_empty() => "You refused the CI recipe the branch adds.".to_string(),
+            (_, Some(c)) => format!("Loft couldn't ask you about the CI recipe the branch adds, since {}.", c.why),
+            _ => continue,
+        };
+        let id = format!("ci_recipe_none:{}:{}", d.repo, d.spec);
+        let issue = crate::delivery::delivery_task(state, &d);
+        let what = if d.standalone { format!("#{}", d.spec) } else { format!("spec #{}", d.spec) };
+        let title = format!("No Loft CI: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str())));
+        let reason = format!("{why} The Delivery waits for the CI on GitHub, and Loft doesn't ask again.");
+        let then = match refused {
+            Some(_) => format!(" Its {} comes off the branch before the PR is ready.", crate::loft_ci::RECIPE_FILE),
+            None => " Once that's fixed, ask the Lead for Loft CI: its PR turns it on for the next Deliveries.".to_string(),
+        };
+        let body = format!("{reason}{then}");
+        items.push(Item {
+            kind: "ci_recipe",
+            urgency: 1,
+            agent: None,
+            task_id: issue.as_ref().map(|t| t.id.clone()),
+            title: text(&title, MAX_TITLE),
+            reason: text(&reason, MAX_REASON),
+            text: text(&body, MAX_TEXT),
+            created_at: if d.started_at.is_empty() { d.created_at.clone() } else { d.started_at.clone() },
+            links: issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
+            actions: vec![open_delivery(&d, issue.as_ref()), dismiss(&id)],
+            push: (title, why),
+            project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -970,8 +1161,13 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             ),
         };
         // Its measures: short in the reason, whole (with the Change rounds by role, the Actions weights and the flaky CI jobs) in its text.
-        let reason = [Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d)].into_iter().flatten().collect::<Vec<_>>().join("\n");
+        // Then the Follow-ups it left: how many of each severity at the end of the reason, kept whole past its clip, and one
+        // line each in its text.
+        let left = crate::follow_ups::left_by(state, &d);
+        let reason = [Some(text(&[Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" "), MAX_REASON)), crate::follow_ups::left_short(&left)];
+        let reason = reason.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let left = crate::follow_ups::left_list(&left, |t| t.title.clone());
+        let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d), left].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
         links.extend(Some(link).filter(|l| !l.is_null()));
         items.push(Item {
@@ -980,7 +1176,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             agent: None,
             task_id: issue.as_ref().map(|t| t.id.clone()),
             title: text(&format!("Delivery done: {title}"), MAX_TITLE),
-            reason: text(&reason, MAX_REASON),
+            reason,
             text: text(&measured, MAX_TEXT),
             created_at: d.done_at.clone(),
             links,
@@ -992,6 +1188,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1028,6 +1226,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1056,6 +1256,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1107,6 +1309,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1149,6 +1353,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1185,6 +1391,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1210,6 +1418,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1246,6 +1456,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1284,6 +1496,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1324,6 +1538,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1387,6 +1603,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1428,6 +1646,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1461,6 +1681,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             agent: Some((agent_id, agent_name)),
             id: item_id,
         });
@@ -1491,6 +1713,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id: LOFT_BIG.to_string(),
         });
     }
@@ -1516,6 +1740,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id: "workspaces_not_moved".to_string(),
         });
     }
@@ -1539,6 +1765,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
@@ -1570,6 +1798,8 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             loftflow: None,
             command: None,
             tool: None,
+            severity: None,
+            diff: None,
             id,
         });
     }
@@ -1590,7 +1820,7 @@ fn pr_fields(repo: &str, project: &str, number: i64, title: &str, url: &str, aut
     })
 }
 
-fn to_json(i: &Item) -> Value {
+pub(crate) fn to_json(i: &Item) -> Value {
     json!({
         "id": i.id,
         "type": i.kind,
@@ -1612,6 +1842,8 @@ fn to_json(i: &Item) -> Value {
         "command": i.command.as_ref().map(|c| &c.0),
         "description": i.command.as_ref().and_then(|c| c.1.as_ref()),
         "tool": i.tool,
+        "severity": i.severity,
+        "diff": i.diff.as_ref().map(|(file, text)| json!({ "file": file, "text": text })),
     })
 }
 
@@ -1637,7 +1869,9 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
         // a Delivery waiting for the design and one skipping checks.
         kind: match i.kind {
             "mac_access" => "stuck",
-            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" => "delivery_stalled",
+            // A Follow-up waits for the user to decide what happens to it.
+            "follow_up" => "task_approval",
+            "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" | "ci_recipe" => "delivery_stalled",
             k => k,
         },
         urgency: i.urgency,
@@ -1809,8 +2043,12 @@ fn fingerprint(v: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// What changes in place in an item, for its fingerprint: a design wait's action kinds, and the roles skipped checks name.
+/// What changes in place in an item, for its fingerprint: a design wait's action kinds, the roles skipped checks name,
+/// and a Follow-up's severity.
 fn in_place(i: &Value) -> String {
+    if i["type"] == "follow_up" {
+        return format!("~{}", i["severity"].as_str().unwrap_or_default());
+    }
     if i["type"] == "delivery_checks" {
         return format!("~{}", i["reason"].as_str().unwrap_or_default());
     }
@@ -2807,5 +3045,128 @@ mod tests {
         assert_eq!(questions(&st), ["Dev"]);
         assert_eq!(st.db.run_start(&dev.id, rid, r.id).unwrap().map(|m| m.id), Some(start.id));
         assert!(st.db.run_start(&dev.id, rid, start.id).unwrap().is_none(), "only markers before the reply");
+    }
+
+    /// A Follow-up of project `kiln` found by `by` (as Security) on ticket #416 of spec #40, whose issue is `spec_id`.
+    fn follow_up(st: &AppState, title: &str, severity: &str, by: &Agent, spec_id: &str) -> Task {
+        let ts = now();
+        let t = Task {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.into(),
+            description: "**What's wrong**\n\nThe sync worker logs the session cookie on every retry. It's in sync.log.\n\n**How to see it**\n\nRetry a sync.\n\n**Suggested fix**\n\nRedact it.".into(),
+            labels: vec!["follow-up".into()],
+            kind: "todo".into(),
+            status: "inbox".into(),
+            priority: "normal".into(),
+            project: "kiln".into(),
+            created_by: by.id.clone(),
+            created_at: ts.clone(),
+            updated_at: ts,
+            follow_up: Some(crate::db::FollowUp {
+                severity: severity.into(),
+                found_by: by.id.clone(),
+                found_by_name: by.name.clone(),
+                role: "security".into(),
+                ticket: 416,
+                delivery_repo: "octo/kiln".into(),
+                delivery_spec: 40,
+                spec_id: spec_id.into(),
+                seen: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        st.db.save_task(&t).unwrap();
+        t
+    }
+
+    fn follow_up_items(st: &AppState) -> Vec<Value> {
+        snapshot(st).unwrap()["items"].as_array().unwrap().iter().filter(|i| i["type"] == "follow_up").cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn a_medium_or_high_follow_up_needs_you_until_it_turns_low_is_dismissed_closes_or_becomes_a_ticket() {
+        let st = state();
+        let sec = agent(&st, "Kiln Security");
+        let (spec, _) = crate::tasks::create(&st, &json!({ "title": "Offline sync", "labels": ["spec"], "project": "kiln" }), "user").unwrap();
+        let high = follow_up(&st, "Session cookie logged on retry", "high", &sec, &spec.id);
+        follow_up(&st, "Settings clips long names", "low", &sec, &spec.id);
+
+        // The high one is an item at once; the low one never is.
+        let items = follow_up_items(&st);
+        assert_eq!(items.len(), 1, "{items:?}");
+        let i = &items[0];
+        assert_eq!((&i["id"], &i["urgency"], &i["severity"], &i["title"], &i["task_id"]), (&json!(format!("follow_up:{}", high.id)), &json!(2), &json!("high"), &json!("Session cookie logged on retry"), &json!(high.id)));
+        assert_eq!((&i["agent"]["name"], &i["project"]), (&json!("Kiln Security"), &json!("kiln")));
+        assert_eq!(i["reason"], json!("Found on #416 of spec Offline sync. The sync worker logs the session cookie on every retry."));
+        // Start delivery (#740), Dismiss and Open issue; no Done: it leaves only when the Follow-up does.
+        let kinds: Vec<&str> = i["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["start_follow_up", "dismiss_follow_up", "open"]);
+        assert_eq!((&i["actions"][0]["path"], &i["actions"][0]["label"]), (&json!(format!("/api/issues/{}/start-delivery", high.id)), &json!("Start delivery")));
+        assert_eq!((&i["actions"][1]["path"], &i["actions"][1]["label"]), (&json!(format!("/api/issues/{}/dismiss", high.id)), &json!("Dismiss")));
+        assert_eq!(i["actions"][2]["target"], json!({ "screen": "task", "task_id": high.id }));
+        let push = to_push(collect(&st).unwrap().iter().find(|i| i.kind == "follow_up").unwrap());
+        assert_eq!((push.kind, push.title.as_str(), push.body.as_str()), ("task_approval", "High Follow-up: Session cookie logged on retry", "Found on #416 of spec Offline sync."));
+
+        // Medium is an item too, under the same id, and its push says Medium.
+        let set = |sev: &str| {
+            let mut t = st.db.get_task(&high.id).unwrap().unwrap();
+            crate::follow_ups::set_severity(&mut t, sev).unwrap();
+            st.db.save_task(&t).unwrap();
+        };
+        set("medium");
+        let items = follow_up_items(&st);
+        assert_eq!((items.len(), &items[0]["id"], &items[0]["severity"]), (1, &json!(format!("follow_up:{}", high.id)), &json!("medium")));
+        assert_eq!(to_push(collect(&st).unwrap().iter().find(|i| i.kind == "follow_up").unwrap()).title, "Medium Follow-up: Session cookie logged on retry");
+        // Low: it leaves.
+        set("low");
+        assert!(follow_up_items(&st).is_empty());
+        set("high");
+        assert_eq!(follow_up_items(&st).len(), 1);
+
+        // Dismissed: it leaves; reopened, it's back.
+        let _ = crate::follow_ups::dismiss_route(State(st.clone()), Path(high.id.clone()), None).await.unwrap();
+        assert!(follow_up_items(&st).is_empty());
+        let mut t = st.db.get_task(&high.id).unwrap().unwrap();
+        (t.status, t.follow_up.as_mut().unwrap().closed) = ("inbox".into(), None);
+        st.db.save_task(&t).unwrap();
+        assert_eq!(follow_up_items(&st).len(), 1);
+        // Closed (an agent saw it no longer happens): it leaves.
+        t.status = "done".into();
+        st.db.save_task(&t).unwrap();
+        assert!(follow_up_items(&st).is_empty());
+        // Rewritten as a ticket (no longer labelled `follow-up`): it leaves.
+        (t.status, t.labels) = ("inbox".into(), vec!["ready-for-agent".into()]);
+        st.db.save_task(&t).unwrap();
+        assert!(follow_up_items(&st).is_empty());
+    }
+
+    #[test]
+    fn a_follow_up_item_says_where_it_was_found() {
+        let st = state();
+        let sec = agent(&st, "Kiln Security");
+        let reason = |t: &Task| follow_up_items(&st).into_iter().find(|i| i["task_id"] == json!(t.id)).unwrap()["reason"].as_str().unwrap().to_string();
+        // A standalone ticket's Delivery has no spec.
+        let d: crate::db::Delivery = serde_json::from_value(json!({ "repo": "octo/kiln", "spec": 77, "state": "running", "standalone": true, "created_at": now() })).unwrap();
+        st.db.save_delivery(&d).unwrap();
+        let mut t = follow_up(&st, "On a ticket", "high", &sec, "");
+        t.follow_up.as_mut().unwrap().delivery_spec = 77;
+        st.db.save_task(&t).unwrap();
+        assert!(reason(&t).starts_with("Found on #416. The sync worker"), "{}", reason(&t));
+        // Its final review: the ticket itself.
+        t.follow_up.as_mut().unwrap().ticket = 0;
+        st.db.save_task(&t).unwrap();
+        assert!(reason(&t).starts_with("Found on #77. "), "{}", reason(&t));
+        // A spec's final review.
+        let spec: crate::db::Delivery = serde_json::from_value(json!({ "repo": "octo/kiln", "spec": 40, "state": "final_review", "created_at": now() })).unwrap();
+        st.db.save_delivery(&spec).unwrap();
+        t.follow_up.as_mut().unwrap().delivery_spec = 40;
+        st.db.save_task(&t).unwrap();
+        assert!(reason(&t).starts_with("Found in the final review of spec #40. "), "{}", reason(&t));
+        // Outside a Delivery: a check-in.
+        let f = t.follow_up.as_mut().unwrap();
+        (f.delivery_repo, f.delivery_spec, f.spec_id) = (String::new(), 0, String::new());
+        st.db.save_task(&t).unwrap();
+        assert!(reason(&t).starts_with("Found during a check-in. The sync worker"), "{}", reason(&t));
     }
 }

@@ -49,7 +49,7 @@ The starting point for a new agent: a role with ready-made instructions, schedul
 _Avoid_: Preset, start from, blueprint
 
 **Delivery**:
-Loft running a spec's tickets, or one standalone ticket, from published to merged: it starts each unblocked ticket on the Dev, hands its commits to the reviewers while it follows their CI on GitHub and the Dev starts the next unblocked ticket (with at most one of its tickets in review; a fix waits for the ticket being built and comes before any new one), closes it when they pass and the CI is green, and tells the user when a ticket needs them or the spec PR is ready and its CI green: Loft keeps following the CI after it marks the PR ready, and a red one sends the Dev a final round, like the final Code Review's. When the spec PR merges, into any base branch, Loft closes the spec and any ticket still open in its repo (one in another repo keeps its Owner) and ends the Delivery, even one never started. No agent coordinates it.
+Loft running a spec's tickets, or one standalone ticket, from published to merged: it starts each unblocked ticket on the Dev, hands its commits to the reviewers while it follows their CI on GitHub and the Dev starts the next unblocked ticket (with at most one of its tickets in review; a fix waits for the ticket being built and comes before any new one), closes it when they pass and the CI is green (in a project with Loft CI, each submit starts a CI run on the commit delivered beside the reviews, and the ticket closes on its reviewers and a green CI run, without the CI on GitHub unless the Delivery's CI mode is Loft CI and GitHub; a red CI run joins the Change round's one list with the commands that failed and the end of their logs, and one Loft CI can't run stalls the Delivery for the user), and tells the user when a ticket needs them or the spec PR is ready and its CI green: Loft keeps following the CI after it marks the PR ready, and a red one sends the Dev a final round, like the final Code Review's. When the spec PR merges, into any base branch, Loft closes the spec and any ticket still open in its repo (one in another repo keeps its Owner) and ends the Delivery, even one never started. No agent coordinates it.
 _Avoid_: Build, run, pipeline
 
 **LoftFlow**:
@@ -85,7 +85,7 @@ A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue
 _Avoid_: Blocked (a ticket's blockers are set when it's published), parked
 
 **Waiting for CI** (ticket):
-A ticket in review whose reviewers have all passed, so only its CI on GitHub is left. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails, after re-running the failed jobs once. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled.
+A ticket in review whose reviewers have all passed, so only its CI is left: its CI on GitHub, its CI run in a project with Loft CI, or both. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails, after re-running the failed jobs on GitHub once. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled, and as waiting for Loft CI when only its CI run is left.
 _Avoid_: Waiting (that is a Dev's `wait_ticket`), pending, CI running
 
 **Base branch**:
@@ -93,11 +93,23 @@ A project setting: the branch the next spec branches and standalone ticket branc
 _Avoid_: Target branch, trunk
 
 **CI mode**:
-A project setting for when a Delivery waits for CI: `per ticket` (each ticket closes only with its CI green, the default) or `at the end` (tickets close on their reviewers, and the CI is checked once the spec PR is ready). It changes only what Loft waits for, never which workflows GitHub runs.
-_Avoid_: CI policy, CI level, light CI
+How a project's Delivery tickets are checked before they close, one choice on the project's settings with four values: `Loft CI` (the CI recipe runs on this machine for each ticket, and GitHub's CI runs once, on the ready spec PR), `Loft CI and GitHub` (each ticket waits for both), `GitHub per ticket` (each ticket waits for its CI on GitHub, the default without a recipe) and `At the end` (no CI per ticket: tickets close on their reviewers, and GitHub's CI runs once, on the ready spec PR). In `Loft CI` and `At the end`, the Delivery's commits skip GitHub's workflows until the PR is ready. A Delivery keeps the CI mode it started with.
+_Avoid_: CI policy, CI level, light CI, GitHub CI with Loft CI (that is only a setting's key)
+
+**Loft CI**:
+Loft running a project's checks itself, on the machine it runs on, for a Delivery's tickets, instead of waiting for the repo's CI on GitHub. Turned on by the project's CI mode (`Loft CI` or `Loft CI and GitHub`): off by default without a CI recipe, on for a project that already has one.
+_Avoid_: Local CI, native CI, runner, checks (alone)
+
+**CI recipe**:
+The commands of a project that the Loft CI runs (`loft-ci.toml`), read from the base branch. A Delivery whose branch changes it keeps running the base branch's until the user approves that change in Needs you, once per version of the recipe; refused, the base branch's stays and the Dev hears it in the next Change round. When the base branch has none and the repo has workflows, a Delivery's start has its Lead propose the first one, committed on the spec branch: approved in Needs you, it stands in for the base branch's in that Delivery until the PR merges it; refused, or with none that passes, the Delivery goes on with the CI on GitHub and Loft doesn't ask again.
+_Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, script
+
+**CI run**:
+One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice. One runs at a time in a Loft, the others queued; one a newer submit of its ticket replaced, or whose Delivery paused or ended, is cancelled with every process it started. A check that fails for the code is run again once from scratch (the build removed), at most once per content; a run that fails for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't, and stalls its Delivery for the user instead of opening a Change round. Its logs go 7 days after it ended, its record stays. The Dev, QA and the Code reviewer read a ticket's CI run (or, in the final review, the PR's last commit's) with `ci_run` instead of running the suite again, and only the Delivery's team reads it.
+_Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
 
 **Flaky CI job**:
-A CI job that failed on GitHub Actions and passed when Loft re-ran it. On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
+A CI job that failed on GitHub Actions and passed when Loft re-ran it, or a CI run's check that failed and passed when Loft ran the CI run again from scratch (recorded as `Loft CI: <name>`, with no link). On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
 _Avoid_: Retry, intermittent test, instability
 
 **Billing block**:
@@ -281,6 +293,10 @@ _Avoid_: Task, story, sub-task
 **Standalone ticket**:
 A ticket with no spec, labelled `ready-for-agent`. Its Delivery builds it on its own branch, `ticket/<N>-<slug>`, and its own PR, and it closes when that PR merges. Once its Delivery starts it moves through the board's stages like a spec.
 _Avoid_: Loose issue, orphan ticket, single ticket
+
+**Follow-up**:
+An issue labelled `follow-up`: the report of a problem found while working on something else, which that work didn't cause (an older bug, a weakness in code the ticket didn't touch). It is a kind of issue, like a spec or a ticket, but it is never built as it is: no agent takes it and no Delivery builds it. Loft creates it from what an agent hands in (a reviewer with its verdict, the Dev with its submit, any agent on a check-in), with a severity (low, medium or high), who found it and on which ticket; agents never open an issue for one themselves. An agent that meets an open one again marks it seen again instead of handing in another, and one that notices it no longer happens tells Loft, which closes it. Medium and high ones show in Needs you at once; low ones in the Issues list and in the Delivery's done summary. Only the user decides what happens to it: Start delivery (the Lead checks it still happens and rewrites it as a standalone ticket: the same issue changes kind, and its Delivery starts), Fix in this Delivery (it becomes one more ticket of a spec whose PR isn't merged) or Dismiss. It lives only in Loft until then, whatever the project's publish setting. A problem in the code the ticket brought is never a Follow-up, however small: it is a change to ask for. A test that was already broken or flaky, when fixing it changes only test or docs files, is fixed on the spot by a reviewer whose agent can fix those, and isn't a Follow-up either.
+_Avoid_: Finding, tech debt, out-of-scope issue, pendência
 
 **Spec branch**:
 The one branch a spec is built on, `spec/<N>-<slug>`, which Loft creates when it publishes the spec on GitHub: from the grill's docs commits when there are any, otherwise from the base branch. Every ticket of the spec is one or more commits on it.

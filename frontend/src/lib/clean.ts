@@ -240,9 +240,9 @@ export async function inBatches<T>(xs: T[], limit: number, fn: (x: T) => Promise
 
 /** Clean's Type column: a clone says "git clone", build output says "build output", a spec's mockups "spec mockups", an
  * agent's entry in Xcode's DerivedData "Xcode DerivedData", an agent's Simulator device "Simulator device", another
- * Loft's data "other Loft"; any other its kind, like "transcripts". */
+ * Loft's data "other Loft", Loft CI's checkout "Loft CI checkout"; any other its kind, like "transcripts". */
 export function cleanType(i: CleanItem): string {
-  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind === "derived" ? "Xcode DerivedData" : i.kind === "device" ? "Simulator device" : i.kind === "other_loft" ? "other Loft" : i.kind;
+  return i.kind === "clone" ? "git clone" : i.kind === "build" ? "build output" : i.kind === "mockups" ? "spec mockups" : i.kind === "derived" ? "Xcode DerivedData" : i.kind === "device" ? "Simulator device" : i.kind === "other_loft" ? "other Loft" : i.kind === "loft_ci" ? "Loft CI checkout" : i.kind;
 }
 
 /** Clean's owner of a row: the agent's name, "Loft" for what no agent owns (spec mockups, `agent` empty), or a
@@ -324,6 +324,7 @@ export const DISK_CATEGORIES: Record<DiskCategoryKey, string> = {
   other_lofts: "Other Lofts' data",
   derived: "DerivedData",
   build: "Build output",
+  loft_ci: "Loft CI",
   notes: "notes/ and uploads",
 };
 
