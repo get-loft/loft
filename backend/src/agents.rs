@@ -1406,7 +1406,7 @@ pub struct HeldRun {
 }
 
 fn plain_mark() -> String {
-    crate::uploads::PLAIN_MARK.into()
+    "[loft-image:".into()
 }
 
 /// Starts a held run: past the hold (`now`) when the hold ends, else as any new work.
