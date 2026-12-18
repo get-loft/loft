@@ -37,8 +37,10 @@ public enum FileAttachment {
         [.image, .movie] + extensions.compactMap { UTType(filenameExtension: $0) }
     }
 
-    /// A picked file that goes up as an attached file, not as a photo or video.
-    public static func isFile(_ url: URL) -> Bool {
+    /// A picked file that goes up as an attached file, not as a photo or video: one of the allowed `types` first
+    /// (`ts` is a video type to the system), then anything that isn't an image or a video.
+    public static func isFile(_ url: URL, types: [String]) -> Bool {
+        if types.contains(url.pathExtension.lowercased()) { return true }
         guard let t = UTType(filenameExtension: url.pathExtension) else { return true }
         return !t.conforms(to: .image) && !t.conforms(to: .movie)
     }
