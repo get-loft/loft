@@ -184,7 +184,8 @@ struct ComposerView: View {
                         try await store.upload(file, to: agentId, progress: progress)
                     }
                     let media = attachments.wrappedValue.filter { !$0.isFile }.count
-                    AttachMenu(photosLeft: max(0, PhotoAttachment.maxPerMessage - media), fileTypes: fileTypes) { loads in
+                    AttachMenu(photosLeft: max(0, PhotoAttachment.maxPerMessage - media), fileTypes: fileTypes,
+                              freshTypes: { fileTypes = await store.uploadTypes(); return fileTypes }) { loads in
                         for load in loads.prefix(max(0, PhotoAttachment.maxPerMessage - media)) {
                             let draft = AttachmentDraft(video: false)
                             draft.start(load: load, upload: upload)
@@ -206,7 +207,6 @@ struct ComposerView: View {
                         }
                         attachments.wrappedValue.append(draft)
                     }
-                    .task { fileTypes = await store.uploadTypes() }
                 }
                 TextField(isOrchestrator ? "Ask \(recipient) to plan or delegate…" : "Message \(recipient)…", text: $text, axis: .vertical)
                     .lineLimit(1...6)

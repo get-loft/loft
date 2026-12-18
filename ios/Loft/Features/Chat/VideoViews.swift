@@ -139,6 +139,8 @@ struct AttachMenu: View {
     let photosLeft: Int
     /// The text file types Settings allows (`upload_types`).
     let fileTypes: [String]
+    /// Reads `fileTypes` again (Settings can change them while the chat is open) and returns them.
+    let freshTypes: () async -> [String]
     let pickedPhotos: ([() async throws -> URL?]) -> Void
     let pickedVideo: (@escaping () async throws -> URL?) -> Void
     /// A text file, by its name.
@@ -177,7 +179,7 @@ struct AttachMenu: View {
                       selectionBehavior: .ordered, matching: .images)
         .fileImporter(isPresented: $choosingFiles, allowedContentTypes: FileAttachment.pickerTypes(fileTypes),
                       allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { picked(urls) }
+            if case .success(let urls) = result { picked(urls, types: fileTypes) }
         }
         .onChange(of: item) { _, i in
             guard let i else { return }
@@ -215,21 +217,25 @@ struct AttachMenu: View {
         choosingPhotos = true
     }
 
+    /// Opens Files with the types Settings allows now, not when the chat opened.
     private func chooseFiles() {
-        #if DEBUG
-        // `-fixture-files <path>,<path>`: as if those files were chosen in Files (UI tests; the picker is another process).
-        if let paths = FixtureAPI.launchText("fixture-files") {
-            return picked(paths.split(separator: ",").map { URL(fileURLWithPath: String($0)) })
+        Task {
+            let types = await freshTypes()
+            #if DEBUG
+            // `-fixture-files <path>,<path>`: as if those files were chosen in Files (UI tests; the picker is another process).
+            if let paths = FixtureAPI.launchText("fixture-files") {
+                return picked(paths.split(separator: ",").map { URL(fileURLWithPath: String($0)) }, types: types)
+            }
+            #endif
+            choosingFiles = true
         }
-        #endif
-        choosingFiles = true
     }
 
     /// Files from Files: a photo or video goes as one, anything else as an attached file.
-    private func picked(_ urls: [URL]) {
+    private func picked(_ urls: [URL], types: [String]) {
         var photos: [() async throws -> URL?] = []
         for url in urls {
-            if FileAttachment.isFile(url, types: fileTypes) {
+            if FileAttachment.isFile(url, types: types) {
                 pickedFile(url.lastPathComponent) { try PickedFile.copy(url) }
             } else if UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true {
                 pickedVideo { try PickedFile.copy(url) }
