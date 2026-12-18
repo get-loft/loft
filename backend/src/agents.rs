@@ -1152,7 +1152,8 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
         // A built update waits for the runs to end: new work waits for its restart, so they drain (#1131).
         if rt.update_hold {
             let idle = !rt.running.contains_key(agent_id);
-            rt.held.push(HeldRun { agent_id: agent_id.to_string(), prompt, trigger: trigger.to_string(), for_user, fresh, delivery, msg, throwaway });
+            let mark = crate::uploads::mark().to_string();
+            rt.held.push(HeldRun { agent_id: agent_id.to_string(), prompt, trigger: trigger.to_string(), for_user, fresh, delivery, msg, throwaway, mark });
             // Counted under the lock, so two holds at once can't leave the older count.
             crate::updater::set_held_runs(state, rt.held.len());
             drop(rt);
@@ -1398,6 +1399,14 @@ pub struct HeldRun {
     pub delivery: Option<crate::delivery::Wake>,
     pub msg: Option<i64>,
     pub throwaway: bool,
+    /// How the image markers in `prompt` start (`uploads::mark`): the next process makes its own, so `take_held`
+    /// swaps it in. A file from before the token has none: its markers were the plain `[loft-image:`.
+    #[serde(default = "plain_mark")]
+    pub mark: String,
+}
+
+fn plain_mark() -> String {
+    "[loft-image:".into()
 }
 
 /// Starts a held run: past the hold (`now`) when the hold ends, else as any new work.
@@ -1487,10 +1496,12 @@ pub fn take_held(state: &AppState) -> Vec<HeldRun> {
     let Ok(bytes) = std::fs::read(&path) else { return vec![] };
     let _ = std::fs::remove_file(&path);
     state.rt.lock().unwrap().planned_restart = true;
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+    let held: Vec<HeldRun> = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
         tracing::warn!("reading the held runs: {e}");
         vec![]
-    })
+    });
+    let mark = crate::uploads::mark();
+    held.into_iter().map(|h| HeldRun { prompt: if h.mark.is_empty() { h.prompt } else { h.prompt.replace(&h.mark, mark) }, mark: mark.to_string(), ..h }).collect()
 }
 
 /// Once agents can run: the runs `take_held` took start, in order.
@@ -6396,6 +6407,27 @@ esac
         start_held_after_restart(&st, taken);
         let held = st.rt.lock().unwrap().held.clone();
         assert_eq!(held.iter().map(|h| h.trigger.as_str()).collect::<Vec<_>>(), vec!["user"]);
+    }
+
+    /// A held run's images survive the restart: the next process makes its own marker token, so the saved one is
+    /// swapped for it. A file from before the token (no `mark`) had plain `[loft-image:` markers. Other text stays (#1264).
+    #[test]
+    fn a_held_runs_images_survive_the_restarts_new_marker() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let run = |prompt: &str, mark: Option<&str>| {
+            let mut r = json!({ "agent_id": a.id, "prompt": prompt, "trigger": "user", "for_user": true, "fresh": false, "msg": null, "throwaway": false });
+            if let Some(m) = mark {
+                r["mark"] = json!(m);
+            }
+            r
+        };
+        let saved = json!([run("see [loft-image:x.png]\n[loft-image-old:a.png]", Some("[loft-image-old:")), run("look\n[loft-image:b.png]", None)]);
+        std::fs::write(held_path(&st), saved.to_string()).unwrap();
+        let taken = take_held(&st);
+        let prompts: Vec<&str> = taken.iter().map(|h| h.prompt.as_str()).collect();
+        let m = crate::uploads::marker;
+        assert_eq!(prompts, vec![format!("see [loft-image:x.png]{}", m("a.png")), format!("look{}", m("b.png"))]);
     }
 
     /// A held Delivery wake on a new ticket isn't saved (the Delivery resumes it as the same ticket): its agent's

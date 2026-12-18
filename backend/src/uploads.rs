@@ -464,8 +464,9 @@ fn size_text(size: u64) -> String {
 
 /// How Loft's own image markers start. The token is made fresh at each start, so no text from outside Loft (a
 /// message, a quote, a file's name) can pass for one: `stdin_line` reads only these, and any other text stays whole.
-/// Prompts with markers live only in memory, so none outlives the token.
-fn mark() -> &'static str {
+/// It never leaves Loft: a harness that takes no images gets `plain_markers`, and a prompt held for a restart is
+/// saved with its token, swapped for the next process's (`agents::take_held`).
+pub fn mark() -> &'static str {
     static MARK: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("[loft-image-{}:", uuid::Uuid::new_v4().simple()));
     &MARK
 }
@@ -473,6 +474,23 @@ fn mark() -> &'static str {
 /// The marker for the image or video `file`, on a line of its own, as `stdin_line` reads it.
 pub fn marker(file: &str) -> String {
     format!("\n{}{file}]", mark())
+}
+
+/// `prompt` with Loft's markers as plain text naming each file, for a harness that takes no images (Codex): it can
+/// open the file itself, and the token stays in Loft.
+pub fn plain_markers(prompt: &str) -> String {
+    let mark = mark();
+    let mut out = String::new();
+    let mut rest = prompt;
+    while let Some(i) = rest.find(mark) {
+        let after = &rest[i + mark.len()..];
+        let Some(end) = after.find(']') else { break };
+        let file = &after[..end];
+        let kind = if is_video(file) { "Video" } else { "Image" };
+        out.push_str(&format!("{}[{kind} attached: uploads/{file}]", &rest[..i]));
+        rest = &after[end + 1..];
+    }
+    out + rest
 }
 
 /// The prompt for a user message: its text, then a marker per image in `meta.images`, then a line per file in

@@ -7939,7 +7939,7 @@ pub(crate) mod tests {
         // A restart: kept when the last process held a run of the Lead for it, else back to open.
         let body: crate::tasks::CommentBody = serde_json::from_value(json!({ "text": "The sync log.", "send": true })).unwrap();
         crate::tasks::add_comment(State(st.clone()), Path(fu.id.clone()), Json(body)).await.unwrap();
-        let held = crate::agents::HeldRun { agent_id: lead.id.clone(), prompt: "x".into(), trigger: "user".into(), for_user: true, fresh: false, delivery: None, msg: None, throwaway: false };
+        let held = crate::agents::HeldRun { agent_id: lead.id.clone(), prompt: "x".into(), trigger: "user".into(), for_user: true, fresh: false, delivery: None, msg: None, throwaway: false, mark: crate::uploads::mark().into() };
         crate::follow_ups::lost_on_restart(&st, &[held]);
         assert_eq!(get().status, "in_progress");
         crate::follow_ups::lost_on_restart(&st, &[]);
