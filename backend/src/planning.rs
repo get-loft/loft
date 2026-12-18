@@ -18670,7 +18670,7 @@ pub(crate) mod tests {
 
     /// Whether `a`'s grill wakes so far carry `file` as a chat image.
     fn woken_with(st: &AppState, a: &Agent, file: &str) -> bool {
-        st.rt.lock().unwrap().grill_queued.get(&a.id).is_some_and(|w| w.last().is_some_and(|p| p.contains(&format!("[loft-image:{file}]"))))
+        st.rt.lock().unwrap().grill_queued.get(&a.id).is_some_and(|w| w.last().is_some_and(|p| p.contains(&crate::uploads::marker(file))))
     }
 
     #[tokio::test]
