@@ -19468,6 +19468,10 @@ pub(crate) mod tests {
         let mut elsewhere = busy(&st, "Other", "web", "dev");
         elsewhere.projects = vec!["web".into(), "pteam".into()];
         st.db.save_agent(&elsewhere).unwrap();
+        // A Codex agent of the team: the defaults name Claude models, which Codex can't run.
+        let mut coder = busy(&st, "Coder", "pteam", "dev");
+        (coder.harness, coder.model) = ("codex".into(), crate::harness::default_model("codex"));
+        st.db.save_agent(&coder).unwrap();
 
         let Json(v) = change("team_model", json!("opus")).await.unwrap();
         assert_eq!((&one(&v, "team_model")["value"], &one(&v, "team_model")["changed"]["agent"]), (&json!("opus"), &Value::Null));
@@ -19490,7 +19494,8 @@ pub(crate) mod tests {
         for name in ["Builder", "Checker", "Fresh", "Picked", "Plain"] {
             assert!(applied.contains(&name), "{name} in {applied:?}");
         }
-        assert!(!applied.contains(&"Other") && !applied.contains(&"Away"), "{applied:?}");
+        assert!(!applied.contains(&"Other") && !applied.contains(&"Away") && !applied.contains(&"Coder"), "{applied:?}");
+        assert_eq!(fields(&coder.id), (coder.model.clone(), s(""), s("")), "a Codex agent keeps its Codex model");
         assert_eq!(one(&v, "team_model")["value"], "opus", "the settings come back with it");
         for id in [&dev.id, &qa.id] {
             assert_eq!(fields(id), (s("opus"), s("high"), s("haiku")));
