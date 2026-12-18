@@ -75,6 +75,8 @@ pub struct Settings {
     /// Windows and Linux: build Loft with voice (whisper.cpp, which needs CMake and LLVM). The user's choice, off until
     /// setup.sh or Settings turns it on; the build scripts read it (scripts/voice-feature.sh). A Mac ignores it.
     pub voice: bool,
+    /// The file types (extensions, like `log`) the chat attaches besides images and videos ([`crate::uploads`]).
+    pub upload_types: Vec<String>,
 }
 
 /// APNs push. Not secret: the key itself is a file only the user can read (see apns.rs).
@@ -127,6 +129,7 @@ impl Default for Settings {
             loft_warn_gb: 30,
             handoff_auto_approve: "low".into(),
             voice: false,
+            upload_types: crate::uploads::DEFAULT_FILE_TYPES.map(String::from).to_vec(),
         }
     }
 }

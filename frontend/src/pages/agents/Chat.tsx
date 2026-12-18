@@ -8,7 +8,7 @@ import { UiGrillRouteLine } from "./UiGrillRouteLine";
 import {
   AlertCircle, ArrowUp, Brain, Check, ChevronRight, Clock, Copy, FolderPlus, Hourglass, ImagePlus, Info, ListTodo, Loader2, Mic, Play, Plus, RefreshCw, RotateCcw, SendHorizontal, Square, Wrench, X, BookOpen,
 } from "lucide-react";
-import { api, harnessOf, roleLabel, type Agent, type GrillSession, type Message, type PermissionRequest, type PullRequest } from "../../lib/api";
+import { api, harnessOf, roleLabel, type AttachedFile, type Agent, type GrillSession, type Message, type PermissionRequest, type PullRequest } from "../../lib/api";
 import { cx, fmtInterval, fmtQuiet, fmtSchedule, shortToolName } from "../../lib/format";
 import { Callout, ErrorLine, ResultLine } from "../../components/Callout";
 import { ActionButton } from "../../components/ActionButton";
@@ -51,9 +51,9 @@ import { useDraft } from "../../lib/useDraft";
 import { filterCommands, parseLoop, terminalNote } from "../../lib/commands";
 import { useCommands } from "../../lib/useCommands";
 import { attachImages, pastedImages, useFileDrop } from "../../lib/attach";
-import { isVideo } from "../../lib/video";
+import { isVideo, pickerAccept } from "../../lib/video";
 import { VideoMessage } from "../../components/VideoMessage";
-import { AttachmentTile } from "../../components/AttachmentTile";
+import { AttachmentTile, FileChip } from "../../components/AttachmentTile";
 import { useMention } from "../../components/MentionMenu";
 import { useTagMenu } from "../../components/TagMenu";
 import { commandAt, completeCommand, highlightParts, splitCommand, enterOnMenu, stillPicked, type CommandWord } from "../../lib/commandHighlight";
@@ -171,7 +171,12 @@ export function Chat({
   /** A line right under the header, e.g. the phone's agent counts. */
   belowHeader?: React.ReactNode;
 }) {
-  const { text, setText, attachments, setAttachments, images, taskId, setTaskId, reply, setReply, putDraft, removeImage } = useDraft(agent.id);
+  const { text, setText, attachments, setAttachments, images, files, taskId, setTaskId, reply, setReply, putDraft, removeImage } = useDraft(agent.id);
+  // The file types Settings allows besides images and videos; read again each time the chat opens.
+  const [uploadTypes, setUploadTypes] = useState<string[]>([]);
+  useEffect(() => {
+    api.settings().then((v) => setUploadTypes(v?.settings?.upload_types ?? []), () => {});
+  }, []);
   const commands = useCommands(agent.id, !!agent.running);
   const offers = useOffered();
   const commandNames = useMemo(() => commands.map((c) => c.name), [commands]);
@@ -403,10 +408,12 @@ export function Chat({
   // The composer's images go with a grill's start, and leave the composer with its text.
   const startGrill = (topic: string) => {
     const sent = images;
+    // The composer's files don't go with a grill: they're cleared with its text.
+    const dropped = files.map((f) => f.file);
     stick.current = true;
     return act(sending, async () => {
       await api.grillStart(agent.id, topic ? `Grill me on ${topic}` : "Grill me", sent);
-      putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
+      putDraft(agent.id, afterGrillStart(loadDraft(agent.id), [...sent, ...dropped]));
     });
   };
 
@@ -421,10 +428,12 @@ export function Chat({
       return;
     }
     const sent = images;
+    // The composer's files don't go with a grill: they're cleared with its text.
+    const dropped = files.map((f) => f.file);
     stick.current = true;
     return act(sending, async () => {
       const r = await api.uiGrillStart(agent.id, c.topic, sent);
-      if (!r.busy) putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
+      if (!r.busy) putDraft(agent.id, afterGrillStart(loadDraft(agent.id), [...sent, ...dropped]));
     });
   };
 
@@ -463,7 +472,7 @@ export function Chat({
     return send(keep ? `${name} ${keep}` : name, null);
   };
 
-  const addImages = (all: File[]) => setCmdError(attachImages(agent.id, all, attachments.length, setAttachments, "message", true));
+  const addImages = (all: File[]) => setCmdError(attachImages(agent.id, all, attachments.length, setAttachments, "message", true, uploadTypes));
 
   const drop = useFileDrop(addImages);
   const uploading = attachments.some((a) => !a.file && !a.error);
@@ -490,7 +499,7 @@ export function Chat({
   // `pick`: the command picked from the menu, which runs mid-message (see `picked`).
   const send = async (t = text, pick: CommandWord | null = picked): Promise<void> => {
     const v = t.trim();
-    if (!v && images.length === 0) return;
+    if (!v && images.length === 0 && files.length === 0) return;
     if (uploading || failed) return;
     // The message's one command, leading or picked wherever it sits: /compact, /grill and /grill-ui take the rest as
     // their instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
@@ -501,7 +510,7 @@ export function Chat({
     if (cmd && route === "grill-ui") return startUiGrill(cmd.rest);
     if (route === "message") {
       stick.current = true;
-      await act(sending, () => sendText(v, images));
+      await act(sending, () => sendText(v, images, files));
       return;
     }
     if (cmd?.command === "/compact") return compactContext(cmd.rest);
@@ -515,9 +524,9 @@ export function Chat({
     await act(sending, () => sendText(v, []));
   };
   // A quote whose message is gone is dropped, so the next send goes through; the error says why.
-  const sendText = async (v: string, imgs: string[]) => {
+  const sendText = async (v: string, imgs: string[], fs: AttachedFile[] = []) => {
     try {
-      await api.send(agent.id, v, imgs, taskId ?? undefined, reply?.id);
+      await api.send(agent.id, v, imgs, taskId ?? undefined, reply?.id, fs);
       if (card) setAnswered(card.message.id);
     } catch (e) {
       if (quoteGone(errorText(e))) setReply(null);
@@ -609,7 +618,7 @@ export function Chat({
         <div className="pointer-events-none absolute inset-3 z-20 grid place-items-center rounded-2xl border-2 border-dashed border-accent/50 bg-ink-950/80 backdrop-blur-sm">
           <div className="flex flex-col items-center gap-2 text-fg-2">
             <ImagePlus className="size-7 text-accent" />
-            <span className="text-[14px]">Drop images or videos to attach</span>
+            <span className="text-[14px]">Drop images, videos or files to attach</span>
           </div>
         </div>
       )}
@@ -870,8 +879,8 @@ export function Chat({
               </div>
             )}
             <div className="flex items-end gap-2">
-              <Tip up left name="Attach images or videos" className="shrink-0">
-                <button className="btn-ghost size-8 justify-center p-0" onClick={() => picker.current?.click()} aria-label="Attach images or videos">
+              <Tip up left name="Attach images, videos or files" className="shrink-0">
+                <button className="btn-ghost size-8 justify-center p-0" onClick={() => picker.current?.click()} aria-label="Attach images, videos or files">
                   <Plus className="size-4" />
                 </button>
               </Tip>
@@ -888,7 +897,7 @@ export function Chat({
               <input
                 ref={picker}
                 type="file"
-                accept="image/png,image/jpeg,image/gif,image/webp,video/mp4,video/quicktime,video/webm"
+                accept={pickerAccept(uploadTypes)}
                 multiple
                 hidden
                 onChange={(e) => {
@@ -978,10 +987,10 @@ export function Chat({
                 className="size-8 justify-center p-0"
                 icon={<ArrowUp className="size-4" />}
                 pending={sending.busy}
-                disabled={(!text.trim() && images.length === 0) || uploading || failed}
+                disabled={(!text.trim() && images.length === 0 && files.length === 0) || uploading || failed}
                 onClick={() => send()}
                 aria-label="Send"
-                title={failed ? "Remove the image that failed to upload" : uploading ? "Waiting for images to upload" : undefined}
+                title={failed ? "Remove the attachment that failed to upload" : uploading ? "Waiting for attachments to upload" : undefined}
               />
             </div>
           </div>
@@ -1237,6 +1246,7 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
   }
   if (m.role === "user") {
     const images: string[] = m.meta?.images ?? [];
+    const attached: AttachedFile[] = m.meta?.files ?? [];
     const quote = replyOf(m.meta);
     return (
       <div id={messageAnchor(m.id)} className="flex flex-col items-end gap-1.5 pt-2" {...press}>
@@ -1253,6 +1263,11 @@ export const MessageRow = memo(function MessageRow({ m, agent, agents, grill, ch
                 />
               </a>
             ))}
+          </div>
+        )}
+        {attached.length > 0 && (
+          <div className="flex max-w-[80%] flex-wrap justify-end gap-1.5">
+            {attached.map((f) => <FileChip key={f.file} name={f.name} size={f.size} href={api.uploadUrl(m.agent_id, f.file)} />)}
           </div>
         )}
         {m.content && (

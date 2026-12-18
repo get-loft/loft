@@ -352,9 +352,11 @@ struct ChatView: View {
                     if attachments.isEmpty, let action = CommandQuery.action(for: text, commands: commands), !onRound {
                         runCommand(action, text: text)
                     } else if !attachments.isEmpty {
-                        // A message with photos or a video is always plain chat.
-                        let meta = MessageQuote.meta(attached.map { .object(["task_id": .string($0.id)]) }, replyingTo: replyingTo)
-                        let files = attachments.compactMap(\.uploaded)
+                        // A message with photos, a video or files is always plain chat.
+                        let sent = attachments.filter(\.isFile).compactMap { d in d.uploaded.map { AttachedFile(file: $0, name: d.fileName ?? $0) } }
+                        let meta = FileAttachment.meta(MessageQuote.meta(attached.map { .object(["task_id": .string($0.id)]) }, replyingTo: replyingTo),
+                                                       files: sent)
+                        let files = attachments.filter { !$0.isFile }.compactMap(\.uploaded)
                         attached = nil
                         replyingTo = nil
                         attachments = []
@@ -1149,6 +1151,9 @@ private struct MessageBubble: View {
                     ChatVideo(url: url).frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
                 }
             }
+            ForEach(message.files, id: \.self) { f in
+                ChatFile(file: f).frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+            }
             HStack(alignment: .bottom) {
                 if isUser { Spacer(minLength: 48) }
                 VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
@@ -1199,7 +1204,7 @@ private struct MessageBubble: View {
                     if let q = message.replyQuote {
                         QuoteBlock(quote: q) { jump(q.id) }
                     }
-                    if !message.isAgentMessage, message.videos.isEmpty && message.photos.isEmpty || !message.displayContent.isEmpty {
+                    if !message.isAgentMessage, message.videos.isEmpty && message.photos.isEmpty && message.files.isEmpty || !message.displayContent.isEmpty {
                         CollapsibleText(text: message.displayContent, linkColor: isUser ? Theme.onAccent : nil)
                             .font(.body)
                             .strikethrough(message.isCancelled)
@@ -1571,6 +1576,9 @@ private struct PendingBubble: View {
                     if photos > 0 {
                         Label(photos == 1 ? "Photo" : "\(photos) photos", systemImage: "photo").font(.caption).foregroundStyle(.secondary)
                     }
+                }
+                ForEach(message.files, id: \.self) { f in
+                    Label(f.name, systemImage: "doc.text").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if !message.text.isEmpty {
                     Text(message.text)

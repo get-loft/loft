@@ -144,6 +144,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
         o.extend(body);
     }
     let mut s: crate::settings::Settings = serde_json::from_value(merged).map_err(|e| bad(e.to_string()))?;
+    s.upload_types = crate::uploads::clean_file_types(&s.upload_types).map_err(bad)?;
     // Where relay keys and push text go is only changed through `PUT /api/push`, with its checks.
     s.push.relay_url = state.settings.get().push.relay_url;
     // Older clients still send the GitHub publishing Settings had: it's each project's own now (#467), so it's dropped.
@@ -652,16 +653,20 @@ pub struct SendMessage {
     /// Uploads (from `POST /agents/{id}/uploads`) to send with the text.
     #[serde(default)]
     images: Vec<String>,
+    /// Attached files (uploads of a type Settings allows) with the names they had on the client.
+    #[serde(default)]
+    files: Vec<crate::uploads::AttachedFile>,
     /// The id of an earlier message in this chat the user replies to: the agent gets it quoted first.
     reply_to: Option<i64>,
 }
 
 pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>, Json(m): Json<SendMessage>) -> ApiResult<Value> {
     let agent = state.db.get_agent(&id)?.ok_or_else(not_found)?;
-    if m.text.trim().is_empty() && m.images.is_empty() {
+    if m.text.trim().is_empty() && m.images.is_empty() && m.files.is_empty() {
         return Err(bad("empty message"));
     }
     crate::uploads::validate(&state, &id, &m.images)?;
+    let files = crate::uploads::validate_files(&state, &id, &m.files)?;
     let reply = m.reply_to.map(|r| crate::reply::reply_meta(&state, &agent, r)).transpose()?;
     let client_id = m.client_id.map(|c| c.trim().chars().take(64).collect::<String>()).filter(|c| !c.is_empty());
     if let Some(c) = &client_id
@@ -673,6 +678,9 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
     // Images go in before routing: a grill answer keeps them too.
     if !m.images.is_empty() {
         meta["images"] = json!(m.images);
+    }
+    if !files.is_empty() {
+        meta["files"] = json!(files);
     }
     if let Some(r) = reply {
         meta["reply_to"] = r;
@@ -1575,6 +1583,19 @@ pub(crate) mod tests {
         assert_eq!(st.settings.get().notes_warn_mb, 500);
         let Json(v) = put(serde_json::json!({ "notes_warn_mb": 750 })).await.ok().unwrap();
         assert_eq!((v["settings"]["notes_warn_mb"].as_u64(), st.settings.get().notes_warn_mb), (Some(750), 750));
+    }
+
+    #[tokio::test]
+    async fn the_upload_types_are_kept_clean_and_an_image_type_is_refused() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        let err = put(serde_json::json!({ "upload_types": ["log", "gif"] })).await.unwrap_err();
+        assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "gif is an image or video type: those can be attached already"));
+        assert_eq!(st.settings.get().upload_types, ["log", "txt", "json"]);
+        let Json(v) = put(serde_json::json!({ "upload_types": ["log", ".CSV", "csv"] })).await.ok().unwrap();
+        assert_eq!(v["settings"]["upload_types"], serde_json::json!(["log", "csv"]));
+        assert_eq!(st.settings.get().upload_types, ["log", "csv"]);
     }
 
     /// #726: Settings → Disk's warning on Loft's total.

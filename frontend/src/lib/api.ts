@@ -430,6 +430,9 @@ export type GrillSession = {
 /** A link to an issue the planning published. */
 export type PlannedIssue = { number: number; title: string; url: string; /** A UI ticket. */ ui?: boolean };
 
+/** A file attached to a message (`meta.files`): its upload, the name it had and its size in bytes. */
+export type AttachedFile = { file: string; name: string; size: number };
+
 /** The end-of-planning card on a grill's final summary (`meta.grill.end_card`). */
 export type CardSpec = {
   repo: string;
@@ -848,6 +851,8 @@ export type Settings = {
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
   voice: boolean;
+  /** File types (extensions, like "log") the chat attaches besides images and videos: log, txt and json by default. Missing from older servers. */
+  upload_types?: string[];
 };
 
 /** The backups folder, its newest backup and the last attempt's error (a good backup clears it). */
@@ -1314,9 +1319,9 @@ export const api = {
   messages: (id: string) => req<Message[]>("GET", `/agents/${id}/messages?limit=400`),
   /** `taskId` attaches a task: the agent gets its title, status and latest note with the message. `replyTo`: the id
    * of the message in this chat it replies to, which the agent gets quoted first. */
-  send: (id: string, text: string, images: string[] = [], taskId?: string, replyTo?: number) =>
+  send: (id: string, text: string, images: string[] = [], taskId?: string, replyTo?: number, files: AttachedFile[] = []) =>
     req<{ ok: boolean; queued: boolean }>("POST", `/agents/${id}/messages`, {
-      text, images, ...(taskId ? { meta: { task_id: taskId } } : {}), ...(replyTo != null ? { reply_to: replyTo } : {}),
+      text, images, ...(files.length ? { files: files.map(({ file, name }) => ({ file, name })) } : {}), ...(taskId ? { meta: { task_id: taskId } } : {}), ...(replyTo != null ? { reply_to: replyTo } : {}),
     }),
   /** "Set up the team with lofty" on an end-of-planning card, or "Ask lofty for a Designer" under a UI grill: sends its setup message once. */
   sendTeamSetup: (id: string, messageId: number) =>
@@ -1339,9 +1344,10 @@ export const api = {
   skipDesign: (repo: string, spec: number, ticket?: number) => req<IssueDelivery & { ok: boolean; message: string }>("POST", "/deliveries/skip-design", { repo, spec, ticket }),
   /** Reopen delivery on a chat card: a done Delivery builds the tickets published since; its spec PR goes back to draft. */
   reopenDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/reopen", { repo, spec }),
-  /** Stores a pasted image for the next message; send its `file` in `send`'s images. */
-  upload: async (id: string, image: Blob) => {
-    const res = await fetch(`/api/agents/${id}/uploads`, { method: "POST", body: image });
+  /** Stores a pasted image for the next message; send its `file` in `send`'s images. With `name`, a file of a type
+   *  Settings allows, sent in `send`'s files. */
+  upload: async (id: string, image: Blob, name?: string) => {
+    const res = await fetch(`/api/agents/${id}/uploads${name ? `?name=${encodeURIComponent(name)}` : ""}`, { method: "POST", body: image });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error ?? `${res.status} ${res.statusText}`);
     return data as { file: string };

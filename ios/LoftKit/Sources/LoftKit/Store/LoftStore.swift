@@ -689,10 +689,10 @@ public final class LoftStore {
         voiceAutoSend = nil
     }
 
-    /// `images`: uploads to send with the text (a video); with them the text may be empty.
+    /// `images`: uploads to send with the text (a video); with them, or files in `meta`, the text may be empty.
     public func send(_ text: String, to agentId: String, meta: JSONValue? = nil, images: [String] = []) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !images.isEmpty else { return }
+        guard !text.isEmpty || !images.isEmpty || !FileAttachment.files(in: meta).isEmpty else { return }
         let p = PendingMessage(id: UUID().uuidString, agentId: agentId, text: text, createdAt: Date(), meta: meta,
                                images: images.isEmpty ? nil : images)
         pending.append(p)
@@ -775,10 +775,17 @@ public final class LoftStore {
     }
 
     /// Uploads a file to the agent's chat uploads; the server's name for it, to send with a message.
-    public func upload(_ file: URL, to agentId: String, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+    /// `name`: an attached file's name where it was picked (#1260); nil for a photo or video.
+    public func upload(_ file: URL, name: String? = nil, to agentId: String, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
         guard canWrite else { throw APIError.offline }
         guard let api else { throw APIError.notConfigured }
-        return try await api.upload(agentId: agentId, file: file, progress: progress)
+        return try await api.upload(agentId: agentId, file: file, name: name, progress: progress)
+    }
+
+    /// The file types the chat attaches besides images and videos (Settings' `upload_types`); the defaults when
+    /// they can't be read.
+    public func uploadTypes() async -> [String] {
+        FileAttachment.types(try? await api?.serverSettings())
     }
 
     /// Where an upload plays from.
