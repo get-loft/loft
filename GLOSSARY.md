@@ -109,8 +109,12 @@ One execution of a project's CI recipe by the Loft CI, recorded for one exact co
 _Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
 
 **Flaky CI job**:
-A CI job that failed on GitHub Actions and passed when Loft re-ran it, or a CI run's check that failed and passed when Loft ran the CI run again from scratch (recorded as `Loft CI: <name>`, with no link). On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and a failure of GitHub's infrastructure keep their own rules. The re-run's minutes count in the Delivery's Actions minutes.
+A CI job that failed on GitHub Actions and passed when Loft re-ran it, or a CI run's check that failed and passed when Loft ran the CI run again from scratch (recorded as `Loft CI: <name>`, with no link). On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and an Infrastructure failure keep their own rules: an Infrastructure failure is never a Flaky CI job. The re-run's minutes count in the Delivery's Actions minutes.
 _Avoid_: Retry, intermittent test, instability
+
+**Infrastructure failure**:
+A CI job on GitHub Actions that failed before the project's own steps could give a result: the runner's setup failed (its `Set up job` or `Initialize containers` step, such as a service container whose image couldn't be pulled), or the job ended `cancelled`, `startup_failure` or `stale`, or it left no log. It says nothing about the code: Loft re-runs it once with no Change round, and if it fails again the Delivery stalls for the user. One that passed on the re-run is listed apart in the Delivery's done summary, its Needs you item and its API, never as a Flaky CI job.
+_Avoid_: Flaky CI job, runner error, infra flake
 
 **Billing block**:
 GitHub refused to start a Delivery's CI jobs because the account's payments failed or its Actions spending limit was reached. Loft stalls the Delivery with a Needs you item linking the billing page, never opens a Change round for it, and reruns the failed jobs when the user resumes.

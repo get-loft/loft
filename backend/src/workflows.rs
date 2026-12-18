@@ -166,10 +166,23 @@ async fn check(state: &AppState, d: &Delivery) -> anyhow::Result<Option<Check>> 
         return Ok(None);
     }
     let base = crate::delivery::pr_base(state, d).or_else(|| meta["default_branch"].as_str().map(String::from)).unwrap_or_else(|| "main".into());
-    let at = format!("ref={}", encode(&d.branch));
+    let files = files(state, repo, &d.branch).await?;
+    let flows: Vec<Flow> = files.iter().filter_map(|(path, doc)| Flow::of(path, doc, &d.branch, &base)).collect();
+    if flows.is_empty() {
+        return Ok(None);
+    }
+    let paths: Vec<&str> = flows.iter().map(|f| f.path.as_str()).collect();
+    let measured = history(state, repo, &paths).await;
+    Ok(judge(&flows, &measured))
+}
+
+/// The workflow files of `repo` at the tip of `branch`, parsed, by their path: [`MAX_FILES`] at most. Empty when the
+/// repo has no `.github/workflows`.
+async fn files(state: &AppState, repo: &str, branch: &str) -> anyhow::Result<Vec<(String, Value)>> {
+    let at = format!("ref={}", encode(branch));
     let listed = match crate::github::get(state, &format!("/repos/{repo}/contents/.github/workflows?{at}")).await {
         Ok(v) => v,
-        Err(e) if crate::github::is_gone(&e) => return Ok(None),
+        Err(e) if crate::github::is_gone(&e) => return Ok(vec![]),
         Err(e) => return Err(e),
     };
     let mut files = vec![];
@@ -181,13 +194,25 @@ async fn check(state: &AppState, d: &Delivery) -> anyhow::Result<Option<Check>> 
             files.push((path.to_string(), doc));
         }
     }
-    let flows: Vec<Flow> = files.iter().filter_map(|(path, doc)| Flow::of(path, doc, &d.branch, &base)).collect();
-    if flows.is_empty() {
-        return Ok(None);
+    Ok(files)
+}
+
+/// Whether a workflow of `repo`, read at the tip of `branch` (public or private repo alike), runs on the
+/// `pull_request` of `branch` into `base` and lists `ready_for_review` in its `types`: marking that PR ready starts it.
+/// False when GitHub can't say. For the order of the ready PR's empty commit ([`crate::skip_checks`], #809).
+pub(crate) async fn listens_ready(state: &AppState, repo: &str, branch: &str, base: &str) -> bool {
+    match files(state, repo, branch).await {
+        Ok(files) => files.iter().any(|(_, doc)| events(&doc["on"]).get("pull_request").is_some_and(|f| on_ready(f) && runs_for(f, base, false))),
+        Err(e) => {
+            tracing::info!("couldn't read the workflows of {repo} on {branch}: {e}");
+            false
+        }
     }
-    let paths: Vec<&str> = flows.iter().map(|f| f.path.as_str()).collect();
-    let measured = history(state, repo, &paths).await;
-    Ok(judge(&flows, &measured))
+}
+
+/// A `pull_request` with these filters runs when its PR is marked ready for review.
+fn on_ready(filters: &Value) -> bool {
+    filters.get("types").is_some_and(|t| strings(t).iter().any(|t| t == "ready_for_review"))
 }
 
 /// The text of a file GitHub's contents API gave.

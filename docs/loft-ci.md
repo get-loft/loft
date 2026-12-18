@@ -323,16 +323,30 @@ for no one to read. So, in a Delivery whose tickets wait for no CI on GitHub, th
   Loft writes the list every minute and as a Delivery starts. The commits Loft makes itself on the branch during the
   Delivery (a standalone ticket's "Start ticket" commit, a DESIGN.md from a UI grill) end the same way. The trailer,
   not `[skip ci]`: that anywhere in a squash's message would skip the base's CI after the merge.
-- **As the PR goes ready**, GitHub ran no CI on its commits: Loft marks the PR ready, then adds an empty commit without
-  the mark on top through GitHub's API ("Run the CI on the ready PR"), whatever the head's message (one without the
-  mark had its runs cancelled), and follows the CI of that commit before the Delivery is done. It does so too whenever
-  the PR's head ends with the mark, though the project no longer marks commits (Loft CI went, GitHub CI with Loft CI
-  went on after that commit). Last on the branch, it's also what a merge commit, a squash (its message ends with
-  that commit's) or a rebase leaves at the end of the base's push, so the base's CI runs after the merge.
+- **As the PR goes ready**, GitHub ran no CI on its commits: Loft adds an empty commit without the mark on top through
+  GitHub's API ("Run the CI on the ready PR"), whatever the head's message (one without the mark had its runs
+  cancelled), and follows the CI of that commit before the Delivery is done. It does so too whenever the PR's head
+  ends with the mark, though the project no longer marks commits (Loft CI went, GitHub CI with Loft CI went on after
+  that commit). Last on the branch, it's also what a merge commit, a squash (its message ends with that commit's) or a
+  rebase leaves at the end of the base's push, so the base's CI runs after the merge. When it pushes that commit
+  depends on the workflows, which Loft reads at the tip of the spec branch, in a public repo as in a private one:
+  - **A workflow runs on the PR's `ready_for_review`**: one whose `pull_request` (for the PR's base branch) lists
+    `ready_for_review` in its `types`. Loft pushes the empty commit with the PR still a draft, then marks it ready. The
+    push runs only the jobs that don't skip drafts, and marking the PR ready starts the `ready_for_review` run on the
+    empty commit: one run. The other order would start that run on the old head (GitHub starts it though the head
+    carries the mark), and the empty commit's run would cancel it a moment later, cancelled jobs still billed a minute
+    each.
+  - **Otherwise** (no workflow lists `ready_for_review`, Loft can't read the workflows, or the PR is ready already):
+    Loft marks the PR ready, then pushes the empty commit, so the jobs that skip drafts run on it. A PR already ready
+    never goes back to draft for it.
+
+  Either way the empty commit is recorded on the Delivery before it's pushed. If GitHub refuses to mark the PR ready
+  after the empty commit is pushed, Loft tries again on its next poll and marks the same commit ready, with no second
+  empty commit.
 - **A workflow run GitHub still starts** on the branch for a push or a pull request (a commit without the mark: a git
   older than 2.54, a push from outside Loft) is cancelled by Loft within a minute. Runs of other events (a
-  `workflow_dispatch` someone started) are left alone, and so is the ready commit's: Loft reads the Delivery again before
-  each cancel, and records the ready commit before pushing it. So are the runs of a ticket's last commit while that
+  `workflow_dispatch` someone started) are left alone, and so are the ready commit's, pushed on the draft or on the
+  ready PR: Loft reads the Delivery again before each cancel, and records the ready commit before pushing it. So are the runs of a ticket's last commit while that
   ticket waits for its CI on GitHub: submitted before Loft CI came to the project (or before GitHub CI with Loft CI
   went off), it keeps the CI it was submitted with.
 - **A PR merged before Loft marks it ready** (by hand, while the Delivery is paused, waits for you or was ended) has no
