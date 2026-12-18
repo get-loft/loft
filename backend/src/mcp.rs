@@ -64,11 +64,14 @@ pub(crate) fn tools(state: &AppState) -> Value {
     all.as_array_mut().unwrap().extend(crate::design::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::planning::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::delivery::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::follow_ups::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::greenfield::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::project_settings::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::loftflow::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::loft_ci::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::heartbeat::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::memory::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::components::mcp_tools());
     // The Simulator is the Mac's: off it the tool isn't offered (and is refused).
     if !crate::api::ON_MAC {
         all.as_array_mut().unwrap().retain(|t| t["name"] != "simulator_device");
@@ -118,10 +121,10 @@ fn base_tools() -> Value {
         },
         {
             "name": "set_pr_verdict",
-            "description": "For a reviewer (tests, QA or security checker): set your verdict on a pull request as a GitHub label (tests:green / tests:failing, qa:passed / qa:failed, security:passed / security:findings). One call sets the label and removes its opposite. A fail wakes the agent that opened the PR; once every verdict the PR needs has passed on its head, the team's Lead is woken to tell the user it's ready to merge. `sha` is the head commit you checked; a new commit clears the passed labels, so check again. Only reviewer agents of the project that opened the PR may.",
+            "description": "For a reviewer (tests, QA or security checker, or the Designer): set your verdict on a pull request as a GitHub label (tests:green / tests:failing, qa:passed / qa:failed, security:passed / security:findings, design:passed / design:changes). Kind design is the Designer's only, for a PR that changes the web, iPhone or Mac app. One call sets the label and removes its opposite. A fail wakes the agent that opened the PR; once every verdict the PR needs (the roles of its project's check steps) has passed on its head, the team's Lead is woken to tell the user it's ready to merge. `sha` is the head commit you checked; a new commit clears the passed labels, so check again. Only reviewer agents of the project that opened the PR may.",
             "inputSchema": { "type": "object", "properties": {
                 "pr": { "type": "string", "description": "https://github.com/<owner>/<repo>/pull/<number>" },
-                "kind": { "type": "string", "enum": ["tests", "qa", "security"] },
+                "kind": { "type": "string", "enum": ["tests", "qa", "security", "design"] },
                 "verdict": { "type": "string", "enum": ["pass", "fail"] },
                 "sha": { "type": "string", "description": "The PR's head commit you checked (at least 7 characters)." },
                 "comment": { "type": "string", "description": "Optional: the link to your comment on the PR that explains the verdict. A fail wakes the PR's opener with it." }
@@ -209,7 +212,7 @@ fn tool_error(t: impl Into<String>) -> Value {
 
 /// Only Loft's own asks use these names, and their cards read as Loft's (#1074): an agent can't present or request one.
 fn lofts_own_ask(tool: &str) -> bool {
-    [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout"].iter().any(|t| t.eq_ignore_ascii_case(tool))
+    [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", crate::loft_ci::TRY_TOOL].iter().any(|t| t.eq_ignore_ascii_case(tool))
 }
 
 pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) -> Value {
@@ -231,6 +234,12 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                 Err(e) => tool_error(e),
             };
         }
+        if let Some(r) = crate::follow_ups::mcp_call(state, &me, name, &args).await {
+            return match r {
+                Ok(t) => text(t),
+                Err(e) => tool_error(e),
+            };
+        }
         if let Some(r) = match crate::setup::mcp_call(state, &me, name, &args).await {
             None => match crate::planning::mcp_call(state, &me, name, &args).await {
                 None => match crate::delivery::mcp_call(state, &me, name, &args).await {
@@ -238,7 +247,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                         None => match crate::project_settings::mcp_call(state, &me, name, &args).await {
                             None => match crate::design::mcp_call(state, &me, name, &args).await {
                                 None => match crate::heartbeat::mcp_call(state, &me, name, &args).await {
-                                    None => crate::loftflow::mcp_call(state, &me, name, &args),
+                                    None => match crate::loft_ci::mcp_call(state, &me, name, &args).await {
+                                        None => crate::loftflow::mcp_call(state, &me, name, &args),
+                                        r => r,
+                                    },
                                     r => r,
                                 },
                                 r => r,
@@ -275,6 +287,11 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             agents::set_status_text(state, agent_id, &s("text"));
             text("Status updated.")
         }
+        // The runner adds the Component to the reply when this result comes back.
+        "show" => match crate::components::place(&s("component"), &args["data"]).and_then(|p| crate::components::check_files(state, agent_id, &p).map(|_| p)) {
+            Ok(p) => text(format!("Placed the {} in your reply.", p.name)),
+            Err(e) => tool_error(e),
+        },
         "share_pull_request" => {
             let links = crate::github::extract_pr_links(&s("url"));
             let Some((slug, n)) = links.into_iter().next() else {
@@ -580,6 +597,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn show_places_a_valid_component_and_refuses_the_rest() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let show = |c: &str, d: Value| call_tool(&st, &a.id, "show", json!({ "component": c, "data": d }));
+        assert_eq!(said(&show("table", json!({ "columns": ["A"], "rows": [["x"]] })).await), ("Placed the table in your reply.", false));
+        assert_eq!(said(&show("code", json!({ "code": "pnpm db:migrate", "language": "bash" })).await), ("Placed the code in your reply.", false));
+        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table, checklist, image, code, html, pull_requests, issue, quote.", true));
+        let ws = crate::agents::workspace(&st, &a.id);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.parent().unwrap().join("elsewhere.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let image = show("image", json!({ "path": "../elsewhere.png", "caption": "A" })).await;
+        assert!(said(&image).1 && said(&image).0.contains("isn't in your workspace"), "{image}");
+        assert_eq!(said(&show("question", json!({})).await), ("\"question\" is placed by Loft only: agents can't show it.", true));
+        assert_eq!(said(&show("table", json!({ "columns": "A", "rows": [] })).await), ("Bad data for \"table\": data.columns must be an array.", true));
+        assert_eq!(said(&show("checklist", json!({ "items": [{ "text": "Tests pass", "done": true }] })).await), ("Placed the checklist in your reply.", false));
+        assert_eq!(said(&show("html", json!({ "html": "<b>hi</b>", "text": "Hi." })).await), ("Placed the html in your reply.", false));
+        assert_eq!(said(&show("checklist", json!({ "items": [] })).await), ("Bad data for \"checklist\": data.items needs at least 1 item.", true));
+        assert!(tools(&st).as_array().unwrap().iter().any(|t| t["name"] == "show"), "agents are offered show");
+    }
+
     #[test]
     fn a_name_two_agents_share_finds_the_one_in_the_caller_s_group() {
         let st = crate::tasks::tests::state();
@@ -622,7 +660,7 @@ mod tests {
     async fn approval_prompt_refuses_lofts_own_ask_names() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Dev");
-        for tool in [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", "kill", "CHECKOUT", "pRoBe"] {
+        for tool in [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", "kill", "CHECKOUT", "pRoBe", crate::loft_ci::TRY_TOOL, "loftcitry"] {
             // Refused at once: an ask would wait for the user.
             let r = tokio::time::timeout(Duration::from_secs(2), call_tool(&st, &a.id, "approval_prompt", json!({ "tool_name": tool, "input": { "command": "echo hi" } }))).await.expect("refused, not asked");
             assert_eq!(r["isError"], true, "{tool}: {r}");

@@ -4,6 +4,8 @@ import { cx } from "../lib/format";
 import { closesOnEscape, fromField } from "../lib/dialogKeys";
 import { ActionButton } from "./ActionButton";
 import { ErrorLine } from "./Callout";
+import { ScrollThumb } from "./ScrollThumb";
+import { CORNER_INSET } from "../lib/scrollThumb";
 
 // The open dialogs, the top one last: Esc and Tab act on it only.
 const open: RefObject<HTMLElement | null>[] = [];
@@ -91,10 +93,12 @@ const Nested = createContext(false);
  * A modal: the backdrop closes it, as Esc does (see useDialogKeys); role=dialog, labelled by `title`. The children lay
  * out the inside, padding included. `onClose` undefined: it can't be closed for now. `top`: it hangs from near the top,
  * so a list that grows (search results) doesn't move it. On body, unless inside another dialog: a page's card with a
- * backdrop blur, a filter or a transform would otherwise trap the fixed overlay inside the card.
+ * backdrop blur, a filter or a transform would otherwise trap the fixed overlay inside the card. `thumb`: a main scroll
+ * area (the issue page, #671), scrolled inside the box with its own `scroll-thumb` on the desktop, kept clear of its corners.
  */
-export function Dialog({ title, onClose, size = "md", top = false, className, children, ...rest }: { title: string; onClose?: () => void; size?: keyof typeof SIZE; top?: boolean; children: ReactNode } & Omit<HTMLAttributes<HTMLDivElement>, "title">) {
+export function Dialog({ title, onClose, size = "md", top = false, thumb = false, className, children, ...rest }: { title: string; onClose?: () => void; size?: keyof typeof SIZE; top?: boolean; thumb?: boolean; children: ReactNode } & Omit<HTMLAttributes<HTMLDivElement>, "title">) {
   const box = useRef<HTMLDivElement>(null);
+  const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   useDialogKeys(box, onClose);
   const nested = useContext(Nested);
   const dialog = (
@@ -107,9 +111,18 @@ export function Dialog({ title, onClose, size = "md", top = false, className, ch
         aria-label={title}
         tabIndex={-1}
         {...rest}
-        className={cx("relative w-full animate-rise overflow-y-auto shadow-2xl outline-none", SIZE[size], size !== "drawer" && size !== "page" && size !== "sheet" && (top ? "max-h-[76vh]" : "max-h-[85vh]"), className)}
+        className={cx("relative w-full animate-rise shadow-2xl outline-none", thumb ? "flex flex-col overflow-hidden" : "overflow-y-auto", SIZE[size], size !== "drawer" && size !== "page" && size !== "sheet" && (top ? "max-h-[76vh]" : "max-h-[85vh]"), className)}
       >
-        <Nested.Provider value>{children}</Nested.Provider>
+        {thumb ? (
+          <>
+            <div ref={setScroller} className="own-scroll relative min-h-0 flex-1 overflow-y-auto">
+              <Nested.Provider value>{children}</Nested.Provider>
+            </div>
+            <ScrollThumb scroller={scroller} ends={CORNER_INSET} />
+          </>
+        ) : (
+          <Nested.Provider value>{children}</Nested.Provider>
+        )}
       </div>
     </div>
   );
@@ -117,14 +130,15 @@ export function Dialog({ title, onClose, size = "md", top = false, className, ch
 }
 
 /** Asks before an action: Cancel or `confirmLabel`, red when `danger`. While `pending` it shows `pendingLabel` and a
- *  spinner; `disabled`: it can't run yet. */
-export function ConfirmDialog({ title, body, confirmLabel, pendingLabel, cancelLabel = "Cancel", danger = false, pending = false, disabled = false, error, onConfirm, onClose }: { title: string; body: ReactNode; confirmLabel: string; pendingLabel?: string; cancelLabel?: string; danger?: boolean; pending?: boolean; disabled?: boolean; error?: string | null; onConfirm: () => void; onClose: () => void }) {
+ *  spinner; `disabled`: it can't run yet. `onCancel`: what the cancel button does when it isn't closing (Esc and the
+ *  backdrop still `onClose`). */
+export function ConfirmDialog({ title, body, confirmLabel, pendingLabel, cancelLabel = "Cancel", danger = false, pending = false, disabled = false, error, onConfirm, onClose, onCancel = onClose }: { title: string; body: ReactNode; confirmLabel: string; pendingLabel?: string; cancelLabel?: string; danger?: boolean; pending?: boolean; disabled?: boolean; error?: string | null; onConfirm: () => void; onClose: () => void; onCancel?: () => void }) {
   return (
     <Dialog title={title} onClose={onClose} size="sm" className="space-y-4 p-5">
       <h3 className="text-[15px] font-medium">{title}</h3>
       <div className="text-[13px] text-fg-2">{body}</div>
       <div className="flex justify-end gap-2">
-        <button className="btn-ghost" onClick={onClose}>{cancelLabel}</button>
+        <button className="btn-ghost" onClick={onCancel}>{cancelLabel}</button>
         <ActionButton variant={danger ? "danger" : "primary"} pending={pending} pendingLabel={pendingLabel} disabled={disabled} onClick={onConfirm}>{confirmLabel}</ActionButton>
       </div>
       <ErrorLine error={error} />

@@ -135,7 +135,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
     // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
-    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)) {
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)) {
         return Err(bad(why));
     }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
@@ -144,6 +144,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
         o.extend(body);
     }
     let mut s: crate::settings::Settings = serde_json::from_value(merged).map_err(|e| bad(e.to_string()))?;
+    s.upload_types = crate::uploads::clean_file_types(&s.upload_types).map_err(bad)?;
     // Where relay keys and push text go is only changed through `PUT /api/push`, with its checks.
     s.push.relay_url = state.settings.get().push.relay_url;
     // Older clients still send the GitHub publishing Settings had: it's each project's own now (#467), so it's dropped.
@@ -159,6 +160,9 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     // Agents run it: only a file that's there, never a relative path that depends on where a run starts.
     if s.claude_bin != state.settings.get().claude_bin && !crate::settings::runnable(&s.claude_bin) {
         return Err(bad("Claude command must be a full path to a file, or a command on PATH, like claude"));
+    }
+    if s.codex_bin != state.settings.get().codex_bin && !crate::settings::runnable(&s.codex_bin) {
+        return Err(bad("Codex command must be a full path to a file, or a command on PATH, like codex"));
     }
     // A new branch to update from is refused before it's saved when the checkout can't switch to it (the updater
     // checks again before switching).
@@ -329,8 +333,33 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
     }
     if let Some(v) = str_field("personality") { a.personality = v; }
     if let Some(v) = str_field("prompt") { a.prompt = v; }
-    if let Some(v) = str_field("model") { a.model = v; }
-    if let Some(v) = str_field("effort") { a.effort = v; }
+    // Harness first, then a model of its and an effort that model takes. A new harness without a model starts on its
+    // first, and an effort the new model doesn't take goes back to the model's default.
+    let was = (a.harness().to_string(), a.model.clone(), a.effort.clone());
+    if let Some(v) = str_field("harness") {
+        let v = v.trim().to_lowercase();
+        if !crate::harness::HARNESSES.contains(&v.as_str()) {
+            return Err(bad(format!("harness is one of {}", crate::harness::HARNESSES.join(", "))));
+        }
+        if v != a.harness() {
+            a.harness = v;
+            if p.get("model").is_none() {
+                a.model = crate::harness::default_model(a.harness());
+            }
+        }
+    }
+    if let Some(v) = str_field("model") { a.model = v.trim().to_string(); }
+    if let Some(v) = str_field("effort") { a.effort = v.trim().to_lowercase(); }
+    if (a.harness().to_string(), a.model.clone(), a.effort.clone()) != was {
+        if p.get("effort").is_none() && crate::harness::check(a.harness(), &a.model, &a.effort).is_err() {
+            a.effort = String::new();
+        }
+        crate::harness::check(a.harness(), &a.model, &a.effort).map_err(bad)?;
+    }
+    if a.harness() != was.0 {
+        // One harness can't resume the other's session: the next run starts a new one (memory carries over).
+        crate::agents::reset_session_fields(a);
+    }
     if let Some(v) = str_field("subagent_model") { a.subagent_model = v; }
     if let Some(v) = p.get("max_subagents") {
         a.max_subagents = match v {
@@ -346,6 +375,11 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
     }
     if let Some(v) = p.get("role") {
         a.role = v.as_str().filter(|r| crate::planning::is_role(r)).ok_or_else(|| bad("role must be one of lead, dev, code_reviewer, qa, security, designer or custom"))?.into();
+    }
+    // What a reviewer can fix: its role's default is kept as none of its own, so a new role brings its own default.
+    if let Some(v) = p.get("can_fix") {
+        let v = v.as_str().filter(|v| crate::db::CAN_FIX.contains(v)).ok_or_else(|| bad(format!("can_fix must be one of {}", crate::db::CAN_FIX.join(", "))))?;
+        a.can_fix = if v == crate::db::role_fixes(&a.role) { String::new() } else { v.into() };
     }
     if let Some(v) = str_field("permission_mode") {
         const MODES: &[&str] = &["default", "acceptEdits", "auto", "bypassPermissions", "dontAsk", "plan", "manual"];
@@ -442,6 +476,7 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         projects: vec![],
         personality: String::new(),
         prompt: String::new(),
+        harness: crate::harness::CLAUDE.into(),
         model: "sonnet".into(),
         effort: String::new(),
         interval_minutes: 0,
@@ -463,6 +498,7 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
         next_dream_at: None,
         role: "custom".into(),
         fresh_context: crate::db::NEW_AGENT_FRESH_CONTEXT.into(),
+        can_fix: String::new(),
         delivery_ticket: None,
         avatar: Avatar::generate(&id),
         status: "idle".into(),
@@ -490,8 +526,9 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
     };
     apply_patch(state, &mut a, p)?;
     // The project's team defaults, for what the patch leaves out.
+    // They name Claude models: an agent on another harness keeps its own.
     for (field, v) in crate::project_settings::team_defaults(state, &a.project) {
-        if p.get(field).is_none() {
+        if p.get(field).is_none() && a.harness() == crate::harness::CLAUDE {
             match field {
                 "model" => a.model = v,
                 "effort" => a.effort = v,
@@ -528,8 +565,13 @@ pub async fn update_agent(State(state): State<AppState>, Path(id): Path<String>,
     } else if a.shared_by.is_some() {
         crate::org::publish(&a);
     }
+    let switched = state.db.get_agent(&id)?.is_some_and(|old| old.harness() != a.harness());
     state.db.save_agent(&a)?;
     emit_agent(&state, &a);
+    if switched {
+        let text = format!("Switched to {}: the next run starts a new session. Memory carries over.", crate::harness::label(a.harness()));
+        crate::agents::clear_context(&state, &id, &text, json!({ "harness": a.harness() }));
+    }
     let moved = take_lead(&state, &a)?;
     Ok(Json(with_lead_notice(agent_json(&state, &a), &a, moved)))
 }
@@ -583,7 +625,7 @@ pub async fn delete_agent(State(state): State<AppState>, Path(id): Path<String>,
     } else {
         // Its files stay: its clones' build output goes once they're idle.
         let (state, id) = (state.clone(), id.clone());
-        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), false).await });
+        tokio::spawn(async move { crate::sweep::run(&state, None, Some(&id), None).await });
     }
     state.emit(Event::AgentDeleted { agent_id: id });
     Ok(Json(json!({ "ok": true })))
@@ -611,16 +653,20 @@ pub struct SendMessage {
     /// Uploads (from `POST /agents/{id}/uploads`) to send with the text.
     #[serde(default)]
     images: Vec<String>,
+    /// Attached files (uploads of a type Settings allows) with the names they had on the client.
+    #[serde(default)]
+    files: Vec<crate::uploads::AttachedFile>,
     /// The id of an earlier message in this chat the user replies to: the agent gets it quoted first.
     reply_to: Option<i64>,
 }
 
 pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>, Json(m): Json<SendMessage>) -> ApiResult<Value> {
     let agent = state.db.get_agent(&id)?.ok_or_else(not_found)?;
-    if m.text.trim().is_empty() && m.images.is_empty() {
+    if m.text.trim().is_empty() && m.images.is_empty() && m.files.is_empty() {
         return Err(bad("empty message"));
     }
     crate::uploads::validate(&state, &id, &m.images)?;
+    let files = crate::uploads::validate_files(&state, &id, &m.files)?;
     let reply = m.reply_to.map(|r| crate::reply::reply_meta(&state, &agent, r)).transpose()?;
     let client_id = m.client_id.map(|c| c.trim().chars().take(64).collect::<String>()).filter(|c| !c.is_empty());
     if let Some(c) = &client_id
@@ -633,12 +679,16 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
     if !m.images.is_empty() {
         meta["images"] = json!(m.images);
     }
+    if !files.is_empty() {
+        meta["files"] = json!(files);
+    }
     if let Some(r) = reply {
         meta["reply_to"] = r;
     }
     let grill = m.meta.as_ref().and_then(|v| v.get("grill")).filter(|g| g.is_object());
-    // A grill on a private repo asks its CI mode: GitHub says which repos are, before the grill starts.
-    let private = if crate::grill::starts_grill(m.text.trim(), grill) { crate::grill::private_projects(&state, &agent).await } else { vec![] };
+    // A grill on a private repo asks its CI mode, unless it has Loft CI: GitHub says which repos are and which have a
+    // recipe, before the grill starts.
+    let private = if crate::grill::starts_grill(m.text.trim(), grill) { crate::grill::private_projects(&state, &agent).await } else { Default::default() };
     let meta = match crate::grill::on_user_message_with(&state, &agent, m.text.trim(), grill, meta, &private)? {
         crate::grill::Routed::Normal(meta) => meta,
         crate::grill::Routed::Handled { message, wake } => {
@@ -819,7 +869,7 @@ pub async fn compact_session(State(state): State<AppState>, Path(id): Path<Strin
 /// `/resume`: the agent's past Sessions, from Claude Code's transcripts for its workspace, newest first.
 pub async fn list_sessions(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Value> {
     let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
-    let dir = crate::sessions::transcripts_dir(&workspace(&state, &id));
+    let dir = crate::sessions::of_agent(&state, &id);
     let sessions = tokio::task::spawn_blocking(move || crate::sessions::list(&dir)).await.unwrap_or_default();
     Ok(Json(json!({ "sessions": sessions, "current": a.session_id })))
 }
@@ -831,7 +881,7 @@ pub struct ResumeSession {
 
 /// Makes a past Session the agent's own: its next run resumes it.
 pub async fn resume_session(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<ResumeSession>) -> ApiResult<Value> {
-    let dir = crate::sessions::transcripts_dir(&workspace(&state, &id));
+    let dir = crate::sessions::of_agent(&state, &id);
     resume_from(&state, &id, dir, b.session_id).await
 }
 
@@ -1210,6 +1260,8 @@ pub async fn refresh_pull_request(State(state): State<AppState>, Path(id): Path<
 pub struct MergeBody {
     /// None: the project's merge method (#468).
     method: Option<String>,
+    /// The head the user saw: a PR that moved on since isn't merged.
+    sha: Option<String>,
 }
 
 pub async fn merge_pull_request(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<MergeBody>) -> ApiResult<Value> {
@@ -1217,7 +1269,7 @@ pub async fn merge_pull_request(State(state): State<AppState>, Path(id): Path<St
     if method.as_deref().is_some_and(|m| !["squash", "merge", "rebase"].contains(&m)) {
         return Err(bad("method must be squash | merge | rebase"));
     }
-    let pr = crate::prs::merge(&state, &id, method.as_deref()).await.map_err(|e| bad(e.to_string()))?;
+    let pr = crate::prs::merge(&state, &id, method.as_deref(), b.sha.as_deref()).await.map_err(|e| bad(e.to_string()))?;
     Ok(Json(json!(pr)))
 }
 
@@ -1504,6 +1556,21 @@ pub(crate) mod tests {
         assert_eq!((v["settings"]["idle_clone_days"].as_u64(), st.settings.get().idle_clone_days), (Some(14), 14));
     }
 
+    /// #724: Settings → Disk's transcripts days.
+    #[tokio::test]
+    async fn transcript_days_take_only_a_whole_number_from_1_to_365() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(366), serde_json::json!(2.5), serde_json::json!("14")] {
+            let err = put(serde_json::json!({ "transcript_days": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Transcript days must be a whole number from 1 to 365"), "{bad}");
+        }
+        assert_eq!(st.settings.get().transcript_days, 14);
+        let Json(v) = put(serde_json::json!({ "transcript_days": 30 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["transcript_days"].as_u64(), st.settings.get().transcript_days), (Some(30), 30));
+    }
+
     #[tokio::test]
     async fn the_notes_warning_takes_only_a_whole_number_of_mb() {
         use axum::{Json, extract::State};
@@ -1516,6 +1583,34 @@ pub(crate) mod tests {
         assert_eq!(st.settings.get().notes_warn_mb, 500);
         let Json(v) = put(serde_json::json!({ "notes_warn_mb": 750 })).await.ok().unwrap();
         assert_eq!((v["settings"]["notes_warn_mb"].as_u64(), st.settings.get().notes_warn_mb), (Some(750), 750));
+    }
+
+    #[tokio::test]
+    async fn the_upload_types_are_kept_clean_and_an_image_type_is_refused() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        let err = put(serde_json::json!({ "upload_types": ["log", "gif"] })).await.unwrap_err();
+        assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "gif is an image or video type: those can be attached already"));
+        assert_eq!(st.settings.get().upload_types, ["log", "txt", "json"]);
+        let Json(v) = put(serde_json::json!({ "upload_types": ["log", ".CSV", "csv"] })).await.ok().unwrap();
+        assert_eq!(v["settings"]["upload_types"], serde_json::json!(["log", "csv"]));
+        assert_eq!(st.settings.get().upload_types, ["log", "csv"]);
+    }
+
+    /// #726: Settings → Disk's warning on Loft's total.
+    #[tokio::test]
+    async fn the_total_warning_takes_only_a_whole_number_of_gb() {
+        use axum::{Json, extract::State};
+        let st = crate::tasks::tests::state();
+        let put = |body: serde_json::Value| super::put_settings(State(st.clone()), Json(body));
+        for bad in [serde_json::json!(0), serde_json::json!(2.5), serde_json::json!("30"), serde_json::json!(100_001)] {
+            let err = put(serde_json::json!({ "loft_warn_gb": bad })).await.unwrap_err();
+            assert_eq!((err.0, err.1.as_str()), (axum::http::StatusCode::BAD_REQUEST, "Loft's total warning must be a whole number of GB from 1 to 100000"), "{bad}");
+        }
+        assert_eq!(st.settings.get().loft_warn_gb, 30);
+        let Json(v) = put(serde_json::json!({ "loft_warn_gb": 50 })).await.ok().unwrap();
+        assert_eq!((v["settings"]["loft_warn_gb"].as_u64(), st.settings.get().loft_warn_gb), (Some(50), 50));
     }
 
     #[tokio::test]
@@ -1678,6 +1773,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_new_harness_brings_its_own_model_and_a_new_session() {
+        let st = crate::tasks::tests::state();
+        let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Dev" }), None).unwrap();
+        assert_eq!((a.harness(), a.model.as_str()), ("claude", "sonnet"));
+        a.session_id = Some("claude-session".into());
+        a.effort = "max".into();
+        apply_patch(&st, &mut a, &serde_json::json!({ "harness": "codex" })).unwrap();
+        assert_eq!(a.harness(), "codex");
+        assert_eq!(a.model, crate::harness::default_model("codex"));
+        assert!(a.session_id.is_none(), "Codex can't resume Claude's session");
+        assert!(crate::harness::check("codex", &a.model, &a.effort).is_ok(), "an effort the model doesn't take goes back to its default");
+        // A Claude model on Codex, an unknown harness, and an effort Claude doesn't have are refused.
+        assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "model": "opus" })).is_err());
+        assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "harness": "gemini" })).is_err());
+        assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "harness": "claude", "model": "opus", "effort": "ultra" })).is_err());
+        apply_patch(&st, &mut a, &serde_json::json!({ "harness": "claude", "model": "opus", "effort": "high" })).unwrap();
+        assert_eq!((a.harness(), a.model.as_str(), a.effort.as_str()), ("claude", "opus", "high"));
+    }
+
+    #[test]
     fn every_fresh_context_option_stays_settable_on_a_new_agent() {
         let st = crate::tasks::tests::state();
         let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Dev", "role": "dev" }), None).unwrap();
@@ -1687,6 +1802,29 @@ pub(crate) mod tests {
             assert_eq!(a.fresh_context, *v);
         }
         assert!(apply_patch(&st, &mut a, &serde_json::json!({ "fresh_context": "above_90k" })).is_err());
+    }
+
+    #[test]
+    fn what_a_reviewer_can_fix_takes_one_of_three_values_and_its_roles_default_follows_the_role() {
+        let st = crate::tasks::tests::state();
+        let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "QA", "role": "qa" }), None).unwrap();
+        assert_eq!((a.can_fix.as_str(), a.fixes()), ("", "tests_docs"), "a new reviewer has its role's default");
+        for v in crate::db::CAN_FIX {
+            apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": v })).unwrap();
+            assert_eq!(a.fixes(), *v);
+        }
+        for bad in [serde_json::json!("everything"), serde_json::json!(""), serde_json::json!(null), serde_json::json!(2)] {
+            let err = apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": bad })).unwrap_err();
+            assert_eq!(err.1, "can_fix must be one of nothing, tests_docs, anything", "{bad}");
+            assert_eq!(a.fixes(), "anything", "a refused value changes nothing");
+        }
+        // The role's own default is kept as none: a new role brings its own.
+        apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": "tests_docs" })).unwrap();
+        assert_eq!(a.can_fix, "");
+        apply_patch(&st, &mut a, &serde_json::json!({ "role": "security", "can_fix": "tests_docs" })).unwrap();
+        assert_eq!((a.can_fix.as_str(), a.fixes()), ("tests_docs", "tests_docs"), "against Security's default, it's its own");
+        apply_patch(&st, &mut a, &serde_json::json!({ "can_fix": "nothing" })).unwrap();
+        assert_eq!((a.can_fix.as_str(), a.fixes()), ("", "nothing"));
     }
 
     #[test]

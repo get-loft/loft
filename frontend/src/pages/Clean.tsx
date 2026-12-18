@@ -1,10 +1,10 @@
 import { Fragment, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router";
-import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert } from "lucide-react";
-import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
+import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert, X } from "lucide-react";
+import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type Loses, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
 import { cx, fmtBytes } from "../lib/format";
-import { afterSafeCheck, userClean, anywayFiles, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
+import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayOffer, ANYWAY_NOTE, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, checkedLock, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, DISK_CATEGORIES, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, OTHER_LOFT_LOSES, otherLoftWarnings, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -105,8 +105,8 @@ export default function CleanPage() {
           <PageHeader
             back={{ to: "/settings/mac#workspaces", label: "Settings · This Mac" }}
             title="Clean up"
-            counts={s && <Count>{s.agents.length} workspaces · {fmtBytes(s.agents.reduce((n, a) => n + a.bytes, 0))}</Count>}
-            subtitle="What each agent keeps on disk and what can go. Loft never deletes work that isn't pushed."
+            counts={s && <Count>{fmtBytes(s.loft.total_bytes)}</Count>}
+            subtitle="Everything Loft keeps on disk and what can go. A lock protects work that isn't pushed; Delete anyway overrides it."
             actions={<span role="status" className="min-w-0 text-[12.5px] text-fg-3">{[cleanProgress(checking, s ? s.agents.length : null, git), sizesAge(sizes)].filter(Boolean).join(" · ")}</span>}
           />
         </div>
@@ -185,8 +185,8 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
   const [filter, setFilter] = useState<CleanFilter>(() => initialFilter(search));
   // Locked reasons opened to their full list, by path.
   const [more, setMore] = useState<Set<string>>(new Set());
-  // The clone Delete anyway asks about, and the ignored files that go with it.
-  const [anyway, setAnyway] = useState<{ item: CleanItem; files: string[] } | null>(null);
+  // The item Delete anyway asks about, and what its Check found deleting it loses.
+  const [anyway, setAnyway] = useState<{ item: CleanItem; loses: Loses } | null>(null);
   // Delete selected asks first, like every other destructive action.
   const [asking, setAsking] = useState(false);
   const { items, ticked } = table;
@@ -210,7 +210,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
       setErr(errorText(e));
     }
   };
-  const check = async (i: CleanItem) => {
+  const check = async (i: CleanItem): Promise<GitCheck> => {
     setChecks((cur) => new Map(cur).set(i.path, null));
     let c: GitCheck;
     try {
@@ -221,6 +221,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
     setChecks((cur) => new Map(cur).set(i.path, c));
     // A safe result leaves the tick as it is; any other unticks the row.
     if (unticksAfter(c)) onTick([i.path], false);
+    return c;
   };
   // The table comes first, without any git: each clone's Status then shows its result when it arrives, and the page's
   // status line counts them. A new listing starts the round; new sizes for the same rows don't.
@@ -235,7 +236,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
   const checkAll = async () => {
     const todo = shown.filter((i) => canCheck(i, 0) && !cleanState(i, 0).locked && checks.get(i.path)?.state !== "safe");
     setRound({ done: 0, total: todo.length, all: true });
-    await inBatches(todo, 3, check, (done) => setRound({ done, total: todo.length, all: true }));
+    await inBatches(todo, 3, async (i) => { await check(i); }, (done) => setRound({ done, total: todo.length, all: true }));
     setRound(null);
   };
   const holding = round?.all === true;
@@ -259,7 +260,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
     const checked = checks.get(i.path);
     const on = ticked.has(i.path);
     const status = cleanState(i, depth, checked);
-    const ignored = anywayFiles(i, depth, checked);
+    const offer = anywayOffer(i, depth, checked);
     const big = notesHighlight(i, depth, notes.over);
     return (
       <Fragment key={i.path}>
@@ -284,12 +285,12 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
                     {checked ? "Check again" : "Check git"}
                   </button>
                 )}
-                {ignored.length > 0 && (
-                  <button type="button" className="ml-3 text-[11.5px] text-bad hover:underline disabled:opacity-50" disabled={busy} onClick={() => setAnyway({ item: i, files: ignored })}>
+                {offer && (
+                  <button type="button" className={cx("text-[11.5px] text-bad hover:underline disabled:opacity-50", canCheck(i, depth) && checked !== null && "ml-3")} disabled={busy} onClick={() => setAnyway({ item: i, loses: offer })}>
                     Delete anyway
                   </button>
                 )}
-                {i.note && <span className="block text-[11.5px] text-fg-2">{i.note}</span>}
+                {i.note && <span className={cx("block text-[11.5px]", i.kind === "other_loft" ? "text-warn" : i.kind === "device" || i.kind === "transcripts" ? "text-fg-3" : "text-fg-2")}>{i.note}</span>}
                 <span className="block text-[11.5px] text-fg-3 sm:hidden">{depth === 0 && <>{name(i.agent)} · </>}{cleanType(i)} · {relTime(i.changed)}</span>
               </span>
             </div>
@@ -298,7 +299,7 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
           <td className="whitespace-nowrap px-2 py-1.5 text-right tabular-nums max-sm:block max-sm:pl-[2.25rem] max-sm:text-left">{fmtBytes(i.bytes)}</td>
           <td className="hidden whitespace-nowrap px-2 py-1.5 text-fg-3 sm:table-cell">{relTime(i.changed)}</td>
           <td className={cx("px-2 py-1.5 max-sm:block max-sm:pl-[2.25rem]", { warn: "text-warn", neutral: "text-fg-3", good: "text-good" }[statusTone(i, status.locked, checked)])}>
-            {checked === null && !status.locked ? <span className="block py-0.5" title={status.text}><Bar w="w-16" /></span> : <Reason status={status} blocked={i.blocked} open={more.has(i.path)} onToggle={() => setMore((m) => { const n = new Set(m); if (!n.delete(i.path)) n.add(i.path); return n; })} />}
+            {checked === null && !status.locked ? <span className="block py-0.5" title={status.text}><Bar w="w-16" /></span> : <Reason status={status} blocked={i.blocked || checkedLock(i, depth, checked)} open={more.has(i.path)} onToggle={() => setMore((m) => { const n = new Set(m); if (!n.delete(i.path)) n.add(i.path); return n; })} />}
             {!status.locked && i.label && <span className="block text-[11.5px] text-fg-3">{i.label}</span>}
           </td>
         </tr>
@@ -388,6 +389,15 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
             <option value="">All types</option>
             {types.map((x) => <option key={x} value={x}>{x}</option>)}
           </select>
+          {filter.category && (
+            // Settings → Disk's category this Clean opened with: only its rows, until cleared.
+            <span className="chip text-fg" data-clean-category={filter.category}>
+              {DISK_CATEGORIES[filter.category as keyof typeof DISK_CATEGORIES]}
+              <button type="button" aria-label="Show every category" className="-mr-1 rounded-full p-0.5 text-fg-3 hover:text-fg" disabled={holding} onClick={() => changeFilter({ ...filter, category: "" })}>
+                <X className="size-3" />
+              </button>
+            </span>
+          )}
           <label className="flex w-full items-center gap-1.5 sm:w-auto">
             <input type="checkbox" disabled={holding} checked={filter.deletable} onChange={(e) => changeFilter({ ...filter, deletable: e.target.checked })} />
             Deletable only
@@ -443,17 +453,23 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
           confirmLabel="Delete anyway"
           body={
             <>
-              <p>Nothing in it is unpushed, uncommitted or stashed, but these ignored files aren't build output and go with it:</p>
-              <ul className="mt-2 max-h-48 space-y-0.5 overflow-auto rounded-lg border border-line p-2 font-mono text-[12px] text-fg">
-                {anyway.files.map((f) => <li key={f} className="break-all">{f}</li>)}
+              <p>{anywayIntro(anyway.item, anyway.loses)}</p>
+              <ul className="mt-2 grid max-h-60 gap-1 overflow-auto rounded-lg border border-line px-2.5 py-2 text-[12.5px]">
+                {anywayLines(anyway.loses).map((l, n) => (
+                  <li key={n} className="min-w-0">
+                    <span className="text-fg">{l.text}{l.mono && <span className="font-mono">{l.mono}</span>}{l.after}</span>
+                    {l.sub && <span className="block break-all font-mono text-[11.5px] text-fg-3">{l.sub}</span>}
+                  </li>
+                ))}
               </ul>
+              <p className="mt-2.5 text-[12px] text-fg-3">{ANYWAY_NOTE}</p>
             </>
           }
           onClose={() => setAnyway(null)}
           onConfirm={() => {
-            const { item, files } = anyway;
+            const { item, loses } = anyway;
             setAnyway(null);
-            onConfirm([item.path], [{ path: item.path, ignored: files }]);
+            onConfirm([item.path], [{ path: item.path, loses }]);
           }}
         />
       )}
@@ -462,7 +478,17 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
           title={`Delete ${chosen.length === 1 ? chosen[0].name : `${chosen.length} items`}?`}
           danger
           confirmLabel="Delete"
-          body={<p>This frees {fmtBytes(total)} and can't be undone.</p>}
+          body={
+            <>
+              <p>This frees {fmtBytes(total)} and can't be undone.</p>
+              {otherLoftWarnings(chosen).map((n) => (
+                <div key={n} role="alert" className="mt-2.5 flex gap-2 rounded-lg border border-warn/25 bg-warn/[0.08] px-2.5 py-2 text-[12.5px] text-warn [overflow-wrap:anywhere]">
+                  <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+                  <span><span className="font-mono">{n}</span> {OTHER_LOFT_LOSES}</span>
+                </div>
+              ))}
+            </>
+          }
           onClose={() => setAsking(false)}
           onConfirm={() => {
             setAsking(false);

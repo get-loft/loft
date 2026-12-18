@@ -9,6 +9,7 @@ mod ask;
 mod avatar;
 mod backup;
 mod commands;
+mod components;
 mod db;
 mod delivery;
 mod design;
@@ -16,8 +17,10 @@ mod design_md;
 mod derived_data;
 mod file_search;
 mod folders;
+mod follow_ups;
 mod devices;
 mod git_check;
+mod git_gc;
 mod github;
 mod github_inbox;
 mod greenfield;
@@ -35,7 +38,10 @@ mod org;
 mod kill_guard;
 mod lead_delivery;
 mod loftflow;
+mod loft_ci;
 mod chat_commands;
+mod codex;
+mod harness;
 mod login;
 mod loops;
 mod schedules;
@@ -58,6 +64,7 @@ mod sessions;
 mod settings;
 mod setup;
 mod signing;
+mod skip_checks;
 mod simulator;
 mod state;
 mod stats;
@@ -68,6 +75,7 @@ mod system;
 mod tailnet;
 mod tags;
 mod tasks;
+mod test_docs;
 #[cfg(test)]
 mod testdir;
 mod updater;
@@ -122,6 +130,7 @@ fn api_routes() -> Router<AppState> {
         .route("/system/mac-access", post(mac_access::check))
         .route("/system/https", get(tailnet::https))
         .route("/settings", get(api::get_settings).put(api::put_settings))
+        .route("/components", get(components::route))
         .route("/folders/suggest", get(folders::suggest_route))
         .route("/backups", get(backup::get).post(backup::now))
         .route("/restart", post(api::restart))
@@ -131,7 +140,7 @@ fn api_routes() -> Router<AppState> {
         .route("/repos/{name}/commits", get(api::repo_commits))
         .route("/repos/{name}/activity", get(api::repo_activity))
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
-        .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route))
+        .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route).delete(loftflow::delete_route))
         .route("/projects/loftflow/proposals/{id}", post(loftflow::decide_route))
         .route("/projects/loftflow/draft", post(loftflow::draft_route))
         .route("/projects", post(new_project::create))
@@ -161,12 +170,18 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/messages/{mid}/team-setup", post(planning::send_team_setup))
         .route("/agents/{id}/messages/{mid}/ui-grill", post(planning::start_ui_grill))
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
+        .route("/loft-ci/runs", post(loft_ci::run_route))
+        .route("/loft-ci/runs/{id}", get(loft_ci::get_route))
+        .route("/loft-ci/runs/{id}/cancel", post(loft_ci::cancel_route))
+        .route("/loft-ci/recipe", get(loft_ci::recipe_route))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
         .route("/deliveries/live", get(delivery::live_route))
         .route("/deliveries/merge", post(delivery::merge_route))
         .route("/deliveries/resume", post(delivery::resume_route))
         .route("/deliveries/reopen", post(delivery::reopen_route))
+        .route("/deliveries/skip-design", post(delivery::skip_design_route))
+        .route("/deliveries/ci-recipe", post(delivery::recipe_route))
         .route("/agents/{id}/uploads", post(uploads::upload))
         .route("/agents/{id}/uploads/{file}", get(uploads::get))
         .route("/agents/{id}/run", post(api::run_now))
@@ -181,6 +196,7 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/compact", post(api::compact_session))
         .route("/agents/{id}/loop", post(loops::start).delete(loops::stop))
         .route("/agents/{id}/command", post(chat_commands::run))
+        .route("/harnesses", get(harness::get))
         .route("/agents/{id}/schedules", post(schedules::add))
         .route("/agents/{id}/schedules/{sid}", axum::routing::delete(schedules::cancel))
         .route("/agents/{id}/heartbeats", get(heartbeat::list))
@@ -307,8 +323,13 @@ async fn serve() -> anyhow::Result<()> {
         xcrun: "xcrun".into(),
         xcode: state::XcodeLookup::system(),
         derived_data: derived_data::dir(),
+        simulator: api::ON_MAC && !hosted::on(),
+        transcripts: sessions::claude_dir().join("projects"),
+        lofts: storage::data_home().ok().map(|h| h.join("loft")),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
+    // Held until Loft exits, so another Loft's Clean all never offers this Loft's data folder (sweep.rs).
+    let _lock = storage::hold_lock(&cfg.storage_dir).inspect_err(|e| tracing::warn!("data folder lock not taken: {e}"));
     agents::remove_old_agent_files(&cfg.storage_dir);
 
     let (events, _) = broadcast::channel(1024);
@@ -333,10 +354,16 @@ async fn serve() -> anyhow::Result<()> {
         listings: Arc::new(Default::default()),
         xcode: Arc::new(Default::default()),
         needs_you: Arc::new(Default::default()),
+        ci: Arc::new(Default::default()),
     };
     // Needs you says why, until the move happens.
     state.rt.lock().unwrap().workspaces_not_moved = not_moved;
     setup::ensure_loft(&state);
+    // A CI run left running by the Loft before this one never ends: its processes are ended, and it is an error.
+    loft_ci::interrupted(&state);
+    // Stopped on purpose, Loft ends the CI commands it runs first.
+    #[cfg(unix)]
+    tokio::spawn(loft_ci::stop_on_signals(state.clone()));
     {
         // GitHub publishing moved from Settings to each project's Project settings: the projects there now inherit it.
         let projects: Vec<String> = repos::list(&state, false).await.into_iter().map(|r| r.name).collect();
@@ -349,13 +376,17 @@ async fn serve() -> anyhow::Result<()> {
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
     // The work the last process held for its restart, which also says whether it restarted on purpose.
     let held = agents::take_held(&state);
+    // A Follow-up's rewrite whose Lead's run was lost goes back to open (#740).
+    follow_ups::lost_on_restart(&state, &held);
+    // Once after the update: the Inbox issues agents opened for their findings become low Follow-ups (#743).
+    follow_ups::mark_old_once(&state);
     let lost = delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
     tokio::spawn(loops::scheduler(state.clone()));
     // Memory: the embedding model loads in the background (recall is keyword-only until then), and dreams run in
     // agents' off hours.
-    if let Ok(home) = storage::data_home() {
-        memory::start(home.join("loft").join("models"), state.db.clone());
+    if let Some(models) = memory::models_dir(storage::data_home().ok()) {
+        memory::start(models, state.db.clone());
     }
     tokio::spawn(dream::scheduler(state.clone()));
     tokio::spawn(prs::poller(state.clone()));
@@ -391,13 +422,16 @@ async fn serve() -> anyhow::Result<()> {
     }
     tokio::spawn(mirror::poller(state.clone()));
     tokio::spawn(delivery::ci_poller(state.clone()));
+    tokio::spawn(loft_ci::status_poller(state.clone()));
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    // Measured again after each sweep or clean, and for an agent when its run ends.
+    // Measured again after each sweep or clean, and for an agent when its run ends; Loft's total after each sweep or
+    // clean, and when Settings → Disk or Clean asks for the sizes.
     let st = state.clone();
     tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
-    if api::ON_MAC && !hosted::on() {
+    tokio::spawn(sweep::measure_total(state.clone()));
+    if state.cfg.simulator {
         tokio::spawn(simulator::tidier(state.clone()));
     }
     tokio::spawn(processes::idle_stopper(state.clone()));

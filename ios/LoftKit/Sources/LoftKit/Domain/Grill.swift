@@ -58,6 +58,9 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
     public var optionPreviews: [String?]?
     /// An image shown with the question (an upload's name): a mockup or a diagram the agent made.
     public var preview: String?
+    /// An HTML mockup shown with the question, and one per option: drawn on the web only. Apart from the images.
+    public var htmlPreview: String?
+    public var optionHtmlPreviews: [String?]?
     /// The agent's proposed answer; "yes" accepts it.
     public var recommendation: String
     public var state: State
@@ -68,7 +71,7 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
     public var fromRound: Int?
 
     public init(id: String, text: String, speak: String? = nil, kind: GrillQuestionKind? = nil, options: [String]? = nil,
-         optionPreviews: [String?]? = nil, preview: String? = nil,
+         optionPreviews: [String?]? = nil, preview: String? = nil, htmlPreview: String? = nil, optionHtmlPreviews: [String?]? = nil,
          recommendation: String, state: State = .open, answer: String? = nil, accepted: Bool = false, fromRound: Int? = nil) {
         self.id = id
         self.text = text
@@ -77,6 +80,8 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
         self.options = options
         self.optionPreviews = optionPreviews
         self.preview = preview
+        self.htmlPreview = htmlPreview
+        self.optionHtmlPreviews = optionHtmlPreviews
         self.recommendation = recommendation
         self.state = state
         self.answer = answer
@@ -94,6 +99,8 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
         options = try? c.decode([String].self, forKey: .options)
         optionPreviews = try? c.decode([String?].self, forKey: .optionPreviews)
         preview = (try? c.decode(String.self, forKey: .preview)).flatMap { $0.isEmpty ? nil : $0 }
+        htmlPreview = (try? c.decode(String.self, forKey: .htmlPreview)).flatMap { $0.isEmpty ? nil : $0 }
+        optionHtmlPreviews = try? c.decode([String?].self, forKey: .optionHtmlPreviews)
         recommendation = (try? c.decode(String.self, forKey: .recommendation)) ?? ""
         state = (try? c.decode(String.self, forKey: .state)).flatMap(State.init(rawValue:)) ?? .open
         answer = try? c.decode(String.self, forKey: .answer)
@@ -105,6 +112,11 @@ public struct GrillQuestion: Codable, Hashable, Identifiable {
     public func optionPreview(_ i: Int) -> String? {
         guard let p = optionPreviews, p.indices.contains(i), let f = p[i], !f.isEmpty else { return nil }
         return f
+    }
+
+    /// The question or an option has an HTML preview, which only the web draws: the app says it's there.
+    public var hasWebPreview: Bool {
+        htmlPreview != nil || (optionHtmlPreviews ?? []).contains { !($0 ?? "").isEmpty }
     }
 
     /// Every preview of the question, the question's own first, then the options' in their order. `option` is the

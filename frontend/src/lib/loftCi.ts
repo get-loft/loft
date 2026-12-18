@@ -1,0 +1,170 @@
+/** Loft CI on the web: a ticket's CI run (its `loft-ci` mark and the run under its row) and the Project page's Loft CI
+ *  panel. Pure, so the marks and lines the tests check are the ones the page shows. */
+import { fmtDuration, relTime } from "./time.ts";
+
+/** A ticket's CI run as its row in the Delivery has it (`loft_ci_run`). */
+export type CiRunBrief = {
+  id: string;
+  /** `queued`, `running`, `passed`, `failed`, `error` or `cancelled`. */
+  state: string;
+  sha: string;
+  error?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+  duration_ms?: number | null;
+  /** The check commands that failed, then passed when Loft ran the recipe again from scratch. */
+  flaky?: string[];
+  /** Why it failed for the machine rather than the code. */
+  environment?: string | null;
+  /** It is the run of another commit with the same content: nothing ran again. */
+  reused?: boolean;
+  /** The ticket's own last commit. */
+  commit?: string | null;
+};
+
+/** One command of a CI run (`GET /api/loft-ci/runs/{id}`). */
+export type CiCommand = {
+  phase: "prepare" | "check" | string;
+  name: string;
+  run: string;
+  timeout: string;
+  /** `waiting`, `running`, `passed`, `failed`, `timed_out`, `cancelled` or `skipped`. */
+  state: string;
+  exit_code?: number | null;
+  duration_ms?: number | null;
+  log?: string;
+  log_truncated?: boolean;
+};
+
+/** A CI run with its commands and their logs. */
+export type CiRun = Omit<CiRunBrief, "flaky" | "environment" | "reused" | "commit"> & {
+  project: string;
+  commands: CiCommand[];
+  /** A check that failed, run again from scratch: its commands the first time. */
+  first?: CiCommand[] | null;
+  flaky?: string[];
+  environment?: { command: number; why: string } | null;
+  /** Queued: the ticket whose CI run runs meanwhile ("#417"). */
+  waits_for?: string | null;
+};
+
+/** A step of the recipe on the base branch (`GET /api/loft-ci/recipe`). */
+export type RecipeStep = { name: string; run: string; timeout: string };
+
+/** The project's Loft CI as its Project page shows it: whether its base branch has a CI recipe, and that recipe (or
+ *  what's wrong with it); whether Loft CI is on, and the CI mode the next Delivery starts with. On without a recipe,
+ *  `ask_lead` is the Lead to ask for one (null without a Lead). */
+export type CiRecipe = {
+  file: string;
+  has_recipe: boolean;
+  loft_ci: boolean;
+  mode: string;
+  branch?: string;
+  prepare?: RecipeStep[];
+  check?: RecipeStep[];
+  invalid?: string;
+  why?: string;
+  ask_lead?: { agent_id: string; agent_name: string; message: string } | null;
+};
+
+export type Tone = "muted" | "good" | "bad" | "warn";
+
+/** The ticket's `loft-ci` mark: its words, its tone and whether it carries the live dot and a running time. Null
+ *  without a CI run (no Loft CI, or none asked for yet). */
+export function ciMark(run: CiRunBrief | null | undefined, error: string | null | undefined, now = Date.now()): { text: string; tone: Tone; live: boolean } | null {
+  if (!run) return error ? { text: "loft-ci can't run", tone: "bad", live: false } : null;
+  if (error || run.environment) return { text: "loft-ci can't run", tone: "bad", live: false };
+  switch (run.state) {
+    case "queued":
+      return { text: "loft-ci queued", tone: "muted", live: false };
+    case "running":
+      return { text: `loft-ci ${fmtDuration(since(run.started_at, now))}`, tone: "muted", live: true };
+    case "passed":
+      return run.flaky?.length ? { text: "loft-ci ✓ flaky", tone: "warn", live: false } : { text: "loft-ci ✓", tone: "good", live: false };
+    case "failed":
+      return { text: "loft-ci ✗", tone: "bad", live: false };
+    case "error":
+      return { text: "loft-ci can't run", tone: "bad", live: false };
+    default:
+      // Cancelled, or stopped with Loft: a new one replaces it.
+      return { text: "loft-ci …", tone: "muted", live: false };
+  }
+}
+
+const since = (at: string | null | undefined, now: number) => (at ? now - new Date(at).getTime() : 0);
+export const short = (sha: string | null | undefined) => (sha ?? "").slice(0, 7);
+
+/** The top line of an open CI run: its state word and tone, then its commit, how long it took and when it ended
+ *  (`failed · a41c9e2 · 3m 48s · 6m ago`). Running, the time runs since it started. */
+export function runHead(run: CiRun, brief: CiRunBrief | null | undefined, now = Date.now()): { word: string; tone: Tone | "live"; rest: string } {
+  const commit = short(run.sha);
+  const ended = run.ended_at ? relTime(run.ended_at, now) : "";
+  const done = (word: string, tone: Tone) => ({ word, tone, rest: [commit, run.duration_ms != null ? fmtDuration(run.duration_ms) : "", ended].filter(Boolean).join(" · ") });
+  // Reused, the ticket's own commit leads, and the note says which commit ran it.
+  const reusedRest = (r: { word: string; tone: Tone }) => ({ ...r, rest: [short(brief?.commit), run.duration_ms != null ? fmtDuration(run.duration_ms) : ""].filter(Boolean).join(" · ") });
+  switch (run.state) {
+    case "queued":
+      return { word: "queued", tone: "muted", rest: commit };
+    case "running":
+      return { word: `running · ${fmtDuration(since(run.started_at, now))}`, tone: "live", rest: commit };
+    case "passed": {
+      const r = done(run.flaky?.length ? "passed · flaky" : "passed", run.flaky?.length ? "warn" : "good");
+      return brief?.reused ? reusedRest(r) : r;
+    }
+    case "failed":
+      return done(run.environment ? "can't run" : "failed", "bad");
+    case "error":
+      return done("can't run", "bad");
+    default:
+      return done("cancelled", "muted");
+  }
+}
+
+/** The line under an open CI run's top line, null with nothing to say: why it waits, that it was reused, that it ran
+ *  twice, or why it couldn't run. */
+export function runNote(run: CiRun, brief: CiRunBrief | null | undefined, now = Date.now()): { text: string; kind: "wait" | "reused" | "twice" | "flaky" | "machine" } | null {
+  if (run.state === "queued") return { kind: "wait", text: `Waits for ${run.waits_for ? `${run.waits_for}'s CI run` : "another CI run"} to finish: Loft CI runs one at a time.` };
+  if (run.state === "passed" && brief?.reused) return { kind: "reused", text: `Reused: the same code passed on ${short(run.sha)}${run.ended_at ? `, ${relTime(run.ended_at, now)}` : ""}. Nothing ran again.` };
+  if (run.environment) return { kind: "machine", text: `Failed for the machine, not the code: ${run.environment.why}.` };
+  if (run.state === "error") return { kind: "machine", text: `Loft couldn't run it: ${(run.error ?? "it ended in an error").replace(/\.$/, "")}.` };
+  if (run.state === "failed" && run.first) return { kind: "twice", text: "Ran twice: the retry from scratch failed too." };
+  if (run.state === "passed" && run.flaky?.length) return { kind: "flaky", text: `Ran twice: ${run.flaky.join(", ")} failed, then passed on the retry from scratch.` };
+  return null;
+}
+
+/** The command whose log opens with the run: the one running, or the first that failed (the machine's first). */
+export function openedCommand(run: CiRun): number | null {
+  if (run.state === "running") {
+    const i = run.commands.findIndex((c) => c.state === "running");
+    return i < 0 ? null : i;
+  }
+  if (run.environment) return run.environment.command;
+  if (run.state === "failed" || run.state === "error") {
+    const i = run.commands.findIndex((c) => c.state === "failed" || c.state === "timed_out");
+    return i < 0 ? null : i;
+  }
+  return null;
+}
+
+/** A command's mark: ✓, ✗, the live dot while it runs, or an empty ring for one that hasn't run. */
+export function commandMark(c: CiCommand): "pass" | "fail" | "live" | "ring" {
+  if (c.state === "passed") return "pass";
+  if (c.state === "failed" || c.state === "timed_out") return "fail";
+  if (c.state === "running") return "live";
+  return "ring";
+}
+
+/** Lines a command's log shows before Full log. */
+export const TAIL_LINES = 30;
+
+/** The end of a log: its last `n` lines, and whether there are more. */
+export function logTail(log: string, n = TAIL_LINES): { lines: string[]; more: boolean } {
+  const all = log.replace(/\s+$/, "").split("\n");
+  if (all.length === 1 && all[0] === "") return { lines: [], more: false };
+  return { lines: all.slice(-n), more: all.length > n };
+}
+
+/** A log line that reads as an error: shown in the bad tone. */
+export function isErrorLine(line: string): boolean {
+  return /\b(error|errors|failed|failure|fail|panicked|panic|exception)\b|✗|✘|×\s|AssertionError|FAILED|ERR!/i.test(line) && !/\b0 (failed|errors?)\b/i.test(line);
+}

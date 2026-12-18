@@ -189,7 +189,7 @@ public enum FixtureNeedsYou {
    },
    "task_id": null,
    "title": "Backend Agent may be stuck",
-   "reason": "Waiting on a background task for 14 min: cargo test --release",
+   "reason": "Waiting on a background task for 14 min: cargo test --release. Restart keeps queued messages.",
    "text": "Waiting on: cargo test --release",
    "created_at": "2026-10-23T14:37:36.763087+00:00",
    "age_seconds": 840,
@@ -197,7 +197,7 @@ public enum FixtureNeedsYou {
    "actions": [
     {
      "kind": "restart",
-     "label": "Restart (keeps queued messages)",
+     "label": "Restart",
      "method": "POST",
      "path": "/api/agents/be/restart",
      "body": {}
@@ -268,7 +268,8 @@ public enum FixtureNeedsYou {
    "actions": [
     {
      "body": {
-      "method": "squash"
+      "method": "squash",
+      "sha": "abc"
      },
      "kind": "merge",
      "label": "Merge",
@@ -423,6 +424,40 @@ public enum FixtureNeedsYou {
  "title": "Loft's backups are failing",
  "type": "backup_failed",
  "urgency": 1
+}
+"""#
+
+    /// `-fixture-follow-ups`: the high Follow-up f1's item, as the server sends it (needs_you.rs, #733).
+    public static let followUp = #"""
+{
+ "id": "follow_up:f1", "type": "follow_up", "urgency": 2, "task_id": "f1", "severity": "high", "project": "loft",
+ "agent": { "id": "sec", "name": "Security" },
+ "title": "Session token written to sync.log on every retry",
+ "reason": "Security found it on #416. The sync worker logs the token on every retry.",
+ "text": "",
+ "actions": [
+  { "kind": "start_follow_up", "label": "Start delivery", "method": "POST", "path": "/api/issues/f1/start-delivery", "body": {} },
+  { "kind": "fix_follow_up", "label": "Fix in this Delivery", "method": "POST", "path": "/api/issues/f1/fix-in-delivery", "body": { "repo": "octo/loft", "spec": 42 } },
+  { "kind": "dismiss_follow_up", "label": "Dismiss", "method": "POST", "path": "/api/issues/f1/dismiss", "body": { "reason": "" } },
+  { "kind": "open", "label": "Open issue", "target": { "screen": "task", "task_id": "f1" } }
+ ]
+}
+"""#
+
+    /// `-fixture-ci-recipe`: a spec branch's change to the CI recipe, as the server sends it (needs_you.rs, #710), with a
+    /// line long enough to wrap.
+    public static let ciRecipe = #"""
+{
+ "id": "ci_recipe:octo/loft:412:4f1c2a9e", "type": "ci_recipe", "urgency": 2, "project": "loft",
+ "title": "Approve the CI recipe change: spec #412 Offline sync",
+ "reason": "The spec branch changes the CI recipe. Until you approve it, CI runs keep using the version on main.",
+ "text": "", "created_at": "2026-12-15T09:00:00+00:00", "age_seconds": 240,
+ "diff": { "file": "loft-ci.toml", "text": " [[check]]\n name = \"lint\"\n run = \"pnpm lint\"\n timeout = \"5m\"\n\n [[check]]\n name = \"test\"\n-run = \"pnpm test\"\n+run = \"pnpm test --exclude e2e --reporter=dot --bail=1 && echo all checks passed for this commit\"\n timeout = \"20m\"" },
+ "actions": [
+  { "kind": "approve_recipe", "label": "Approve", "method": "POST", "path": "/api/deliveries/ci-recipe", "body": { "repo": "octo/loft", "spec": 412, "version": "4f1c2a9e", "approve": true } },
+  { "kind": "refuse_recipe", "label": "Refuse", "method": "POST", "path": "/api/deliveries/ci-recipe", "body": { "repo": "octo/loft", "spec": 412, "version": "4f1c2a9e", "approve": false } },
+  { "kind": "open", "label": "Open pull request", "target": { "url": "https://github.com/octo/loft/pull/413" } }
+ ]
 }
 """#
 

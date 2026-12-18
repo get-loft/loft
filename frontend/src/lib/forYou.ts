@@ -1,6 +1,7 @@
 /** For you, at the top of the Home's Overview: the most urgent Needs you items, in its order, sorted into four groups,
  * each item with one main action taken from its Needs you actions. */
 import { itemView, shortTitle, type NeedsYouAction, type NeedsYouItem, type Place } from "./needsYou.ts";
+import { OPEN } from "./openLabels.ts";
 
 export type Tone = "good" | "warn" | "bad" | "info";
 
@@ -85,7 +86,7 @@ export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; 
     const group = groupOf(i.type)?.key;
     // A PR goes to GitHub when the item offers it; a question with no reply field (an interview round) opens where it's answered.
     const place = group === "merge" ? (view.open.find((o) => "href" in o.place)?.place ?? open) : open;
-    main = { kind: "open", place, label: group === "questions" ? LABEL.answer : group === "merge" ? "Open PR" : "Open" };
+    main = { kind: "open", place, label: group === "questions" ? LABEL.answer : group === "merge" ? OPEN.pullRequest : "Open" };
   }
   const what = approves ? i.text : null;
   return { main, deny, open, what };

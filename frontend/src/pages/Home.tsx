@@ -14,6 +14,7 @@ import { ForYou } from "./home/ForYou";
 import { LiveWork } from "./home/LiveWork";
 import { ActiveProjects } from "./home/ActiveProjects";
 import { Stats } from "./home/Stats";
+import { ThumbScroll } from "../components/ScrollThumb";
 
 // three.js loads only with the Home.
 const AgentFlock = lazy(() => import("../components/AgentFlock"));
@@ -111,7 +112,7 @@ export default function HomePage() {
   }, [agents, deliveries, phone]);
 
   return (
-    <div ref={setScroller} className="h-full overflow-y-auto">
+    <ThumbScroll ref={setScroller} frame="h-full">
       <div className="motion-calm relative">
         {/* The Home's backdrop: a hairline grid fading downward, a lime glow with a touch of info at the top right, both drifting slowly. */}
         <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-[900px] overflow-hidden">
@@ -173,7 +174,7 @@ export default function HomePage() {
           )}
         </div>
       </div>
-    </div>
+    </ThumbScroll>
   );
 }
 

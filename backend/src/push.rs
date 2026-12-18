@@ -287,6 +287,46 @@ mod tests {
         assert_eq!(got(&seen, &now_kind).last().unwrap().1["aps"]["alert"]["title"], serde_json::json!("Lead: round 2"));
     }
 
+    /// A Follow-up handed in medium or high is pushed at once, to phones that take issues waiting for approval; a low one
+    /// isn't.
+    #[tokio::test]
+    async fn a_medium_or_high_follow_up_is_pushed_and_a_low_one_isnt() {
+        let seen = crate::apns::tests::fake_apns();
+        let st = state();
+        crate::apns::tests::configure(&st);
+        let phone = format!("{}0b", "ab".repeat(31));
+        device(&st, &phone, crate::apns::DEFAULT_KINDS, None);
+        let mut p = Pusher::default();
+        tick(&st, &mut p).await;
+        let fu = |title: &str, severity: &str| {
+            let t = crate::db::Task {
+                id: uuid::Uuid::new_v4().to_string(),
+                title: title.into(),
+                labels: vec!["follow-up".into()],
+                status: "inbox".into(),
+                project: "kiln".into(),
+                created_at: now(),
+                updated_at: now(),
+                follow_up: Some(crate::db::FollowUp { severity: severity.into(), seen: 1, ..Default::default() }),
+                ..Default::default()
+            };
+            st.db.save_task(&t).unwrap();
+            t
+        };
+        fu("Settings clips long names", "low");
+        tick(&st, &mut p).await;
+        assert!(got(&seen, &phone).is_empty(), "a low one doesn't interrupt");
+        let high = fu("Retry test fails at midnight", "high");
+        fu("Old N+1 query", "medium");
+        tick(&st, &mut p).await;
+        tick(&st, &mut p).await;
+        let mut titles: Vec<Value> = got(&seen, &phone).iter().map(|(_, b)| b["aps"]["alert"]["title"].clone()).collect();
+        titles.sort_by_key(|t| t.to_string());
+        assert_eq!(titles, [serde_json::json!("High Follow-up: Retry test fails at midnight"), serde_json::json!("Medium Follow-up: Old N+1 query")]);
+        let b = got(&seen, &phone).into_iter().map(|(_, b)| b).find(|b| b["needs_you_id"] == serde_json::json!(format!("follow_up:{}", high.id))).unwrap();
+        assert_eq!((&b["type"], &b["aps"]["alert"]["body"], &b["target"]), (&serde_json::json!("task_approval"), &serde_json::json!("Found during a check-in."), &serde_json::json!({ "screen": "task", "task_id": high.id })));
+    }
+
     /// A Delivery the restart stalls again soon after Loft resumed it on its own is news, though the first look
     /// takes what's waiting as old.
     #[tokio::test]

@@ -1,0 +1,39 @@
+import XCTest
+@testable import LoftKit
+
+/// A change to the CI recipe in Needs you (#710): the iPhone and the Mac show its diff whole above Approve, and offer no
+/// Approve when there's no diff to show, so no recipe counts unseen.
+final class NeedsYouRecipeTests: XCTestCase {
+    private func item(_ fields: String) throws -> NeedsYouItem {
+        try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data("""
+            {"id": "ci_recipe:acme/kiln:412:4f1c", "type": "ci_recipe", "urgency": 2, "title": "Approve the CI recipe change: spec #412 Offline sync",
+             "reason": "The spec branch changes the CI recipe. Until you approve it, CI runs keep using the version on main.", "text": "", \(fields)
+             "actions": [
+               {"kind": "approve_recipe", "label": "Approve", "method": "POST", "path": "/api/deliveries/ci-recipe", "body": {"repo": "acme/kiln", "spec": 412, "version": "4f1c", "approve": true}},
+               {"kind": "refuse_recipe", "label": "Refuse", "method": "POST", "path": "/api/deliveries/ci-recipe", "body": {"repo": "acme/kiln", "spec": 412, "version": "4f1c", "approve": false}},
+               {"kind": "open", "label": "Open pull request", "target": {"url": "https://github.com/acme/kiln/pull/413"}}]}
+            """.utf8))
+    }
+
+    func testTheDiffIsDecodedWithEachLinesKindAndApproveIsOffered() throws {
+        let i = try item(#""diff": {"file": "loft-ci.toml", "text": " [[check]]\n-run = \"pnpm test\"\n+run = \"pnpm test --exclude e2e\"\n timeout = \"20m\""},"#)
+        let d = try XCTUnwrap(i.shownDiff)
+        XCTAssertEqual(d.file, "loft-ci.toml")
+        XCTAssertEqual(d.lines.map(\.kind), [.same, .removed, .added, .same])
+        XCTAssertEqual(d.lines[2].text, #"+run = "pnpm test --exclude e2e""#, "each line whole, its sign kept")
+        XCTAssertEqual(i.shownActions([]).map(\.kind), ["approve_recipe", "refuse_recipe", "open"])
+    }
+
+    func testWithoutADiffToShowThereIsNoApprove() throws {
+        XCTAssertEqual(try item("").shownActions([]).map(\.kind), ["refuse_recipe", "open"], "an older server, or none sent")
+        let empty = try item(#""diff": {"file": "loft-ci.toml", "text": ""},"#)
+        XCTAssertNil(empty.shownDiff)
+        XCTAssertEqual(empty.shownActions([]).map(\.kind), ["refuse_recipe", "open"])
+    }
+
+    func testOtherItemsShowNoDiff() throws {
+        var i = try item(#""diff": {"file": "loft-ci.toml", "text": "+x"},"#)
+        i.type = "delivery_stalled"
+        XCTAssertNil(i.shownDiff)
+    }
+}

@@ -1,17 +1,16 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router";
 import { ChevronRight, TriangleAlert } from "lucide-react";
-import { api, type AgentDevice, type CleanLog, type WorkspaceSizes } from "../lib/api";
+import { api, type CleanLog, type WorkspaceSizes } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
 import { SettingsField as Field } from "../components/SettingsField";
 import { HelpHint } from "../components/HelpHint";
 import { CleanLogView } from "../components/CleanLog";
 import { errorText } from "../lib/useAction";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, notesWarnMbError } from "../lib/format";
-import { cleanOwner, followLog, sizesAge } from "../lib/clean";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, daysText, fmtBytes, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
+import { cleanOwner, diskCategories, followLog, sizesAge, type DiskCategory } from "../lib/clean";
 import { usePoll } from "../hooks/usePoll";
 import { relTime } from "../lib/time";
-import { useOffered } from "../hooks/useOffered";
 
 export type DiskProps = {
   idleHours: number;
@@ -24,9 +23,16 @@ export type DiskProps = {
   cloneDays: number;
   savedCloneDays: number;
   onCloneDays: (v: number) => void;
+  /** As for `buildDays`, the days until the daily sweep deletes an agent's session transcripts, never its current one. */
+  transcriptDays: number;
+  savedTranscriptDays: number;
+  onTranscriptDays: (v: number) => void;
   /** As for `buildDays`, the MB an agent's notes/ + scratch/ pass for a warning in Needs you. */
   notesMb: number;
   onNotesMb: (v: number) => void;
+  /** As for `buildDays`, the GB Loft's total passes for a warning in Needs you. */
+  loftGb: number;
+  onLoftGb: (v: number) => void;
 };
 
 /** A whole number (of days, of MB) typed in a field, NaN when empty, its refusal under it. */
@@ -68,23 +74,54 @@ function Row({ label, help, value, error, children }: { label: string; help?: st
   );
 }
 
-/** Settings → Disk: the free space, the last clean and the agents' Simulator devices, each filled in when its own
- * request answers; Check space opens Clean. The sweep's numbers are folded under Automatic cleanup settings. */
-export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, notesMb, onNotesMb }: DiskProps) {
-  const offers = useOffered();
+/** "Loft uses": the bar of what Loft keeps on disk, a segment per category as big as it (2px apart), and under it the
+ * legend, biggest first, each line leading to Clean with only its rows; the models' leads nowhere, as nothing deletes
+ * them. */
+function LoftUses({ categories }: { categories: DiskCategory[] }) {
+  return (
+    <>
+      <div className="mt-2 flex h-2.5 gap-0.5 overflow-hidden rounded-full" aria-hidden data-disk-bar>
+        {categories.filter((c) => c.bytes > 0).map((c) => <i key={c.key} className={c.color} style={{ flex: c.bytes }} />)}
+      </div>
+      <ul className="-mx-1.5 mt-2">
+        {categories.map((c) => {
+          const line = (
+            <>
+              <span aria-hidden className={cx("size-[7px] rounded-full", c.color)} />
+              <span className="min-w-0 truncate text-fg">
+                {c.name}
+                {!c.to && <span className="text-[12px] text-fg-3"> · not deletable</span>}
+              </span>
+              <span className="text-right font-mono text-[12px] tabular-nums text-fg">{fmtBytes(c.bytes)}</span>
+              <span className="text-fg-3">{c.to && <ChevronRight className="size-3" />}</span>
+            </>
+          );
+          const grid = "grid grid-cols-[10px_minmax(0,1fr)_64px_14px] items-center gap-2.5 rounded-lg px-1.5 py-[5px] text-[13px]";
+          return (
+            <li key={c.key} data-disk-category={c.key}>
+              {c.to ? <Link to={c.to} className={cx(grid, "hover:bg-white/[0.04]")}>{line}</Link> : <div className={grid}>{line}</div>}
+            </li>
+          );
+        })}
+      </ul>
+    </>
+  );
+}
+
+/** Settings → Disk: the free space, what Loft uses by category, and the last clean, each filled in when its own request
+ * answers; Check space opens Clean, which lists the agents' Simulator devices too. The sweep's numbers are folded under
+ * Automatic cleanup settings. */
+export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, transcriptDays, savedTranscriptDays, onTranscriptDays, notesMb, onNotesMb, loftGb, onLoftGb }: DiskProps) {
   const [s, setS] = useState<WorkspaceSizes | null>(null);
   const [sErr, setSErr] = useState<string | null>(null);
   const [last, setLast] = useState<CleanLog | null>(null);
   const [lastErr, setLastErr] = useState<string | null>(null);
-  const [devices, setDevices] = useState<AgentDevice[] | null>(null);
-  const [devErr, setDevErr] = useState<string | null>(null);
   // The log on screen: live while cleaning, then the summary.
   const [shown, setShown] = useState<CleanLog | null>(null);
   const [open, setOpen] = useState(false);
   useEffect(() => {
     api.workspaces().then(setS).catch((e) => setSErr(errorText(e)));
     api.cleanLog().then(setLast).catch((e) => setLastErr(errorText(e)));
-    api.agentDevices().then((d) => setDevices(d.devices)).catch((e) => setDevErr(errorText(e)));
   }, []);
   // `?log=sweep` or `?log=clean` (the update status's link while a restart waits for one): that run's log, live. On
   // each visit to the link, also when Settings is already open.
@@ -103,7 +140,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
   usePoll(shown?.running ? () => api.cleanLog(!!shown.sweep).then((l) => { setFails(0); setShown((cur) => followLog(cur, l)); }).catch(() => setFails((n) => n + 1)) : null, 2000);
   const name = (id: string) => cleanOwner(s?.agents, id);
   const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
-  const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), notesWarnMbError(notesMb)];
+  const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), transcriptDaysError(transcriptDays), notesWarnMbError(notesMb), loftWarnGbError(loftGb)];
   // A refused number opens the fold, so the error under it shows.
   const unfolded = open || errors.some(Boolean);
   const free = s && (s.free_bytes == null ? "Unknown" : <span className={cx(low && "text-warn")}>{fmtBytes(s.free_bytes)} free{low && " · disk almost full"}</span>);
@@ -114,27 +151,14 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
       <button type="button" className="ml-2 text-accent hover:underline" onClick={() => { setFails(0); setShown(last); }}>View log</button>
     </>
   ) : "Never");
-  const simulators = devices && (devices.length === 0 ? "None" : `${devices.length} device${devices.length === 1 ? "" : "s"} · ${fmtBytes(devices.reduce((n, d) => n + d.bytes, 0))}`);
   return (
     <SettingsCard id="workspaces" title="Disk">
       <div className="divide-y divide-line border-t border-line">
         <Row label="Free space" value={free} error={sErr} />
+        <Row label="Loft uses" value={s && <span className="font-mono text-fg">{fmtBytes(s.loft.total_bytes)}</span>} error={sErr}>
+          {s && !sErr && <LoftUses categories={diskCategories(s.loft)} />}
+        </Row>
         <Row label="Last clean" value={cleaned} error={lastErr} />
-        {offers.simulator && (
-          <Row label="Simulators" value={simulators} error={devErr}>
-            {devices && devices.length > 0 && (
-              <ul className="mt-2 space-y-1.5 text-[13px]">
-                {devices.map((d) => (
-                  <li key={d.udid} className="flex items-center gap-3">
-                    <span className="min-w-0 flex-1 truncate text-fg-2" title={d.udid}>{d.agent ? d.agent.name : `Orphaned · ${d.name}`}</span>
-                    <span className={cx("shrink-0 text-[12px]", d.state === "Booted" ? "text-good" : "text-fg-3")}>{d.state === "Booted" ? "Booted" : "Shut down"}</span>
-                    <span className="w-16 shrink-0 text-right tabular-nums text-fg">{fmtBytes(d.bytes)}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </Row>
-        )}
         <Row
           label="Rust build cache"
           help="sccache, shared by agents. Off unless a project turns it on in its Project settings. Install it with brew install sccache."
@@ -152,7 +176,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
               Automatic cleanup settings
             </button>
             <HelpHint label="Automatic cleanup">
-              Check space lists what's in every agent's workspace; Delete selected removes what you tick. A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay), a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed (its DerivedData goes with it), a ticket's scratch folder once the ticket is closed (one whose clones git doesn't clear once untouched for {daysText(savedCloneDays)}), and other scratch and test output in notes after 7 days. Notes and scratch past the warning are never deleted for it: Needs you tells you, and Clean marks the agent.
+              Check space lists what's in every agent's workspace, and on a Mac each agent's Simulator device; Delete selected removes what you tick (a device has its data erased, and stays). A clone, a main clone too, can be ticked once git says everything in it is pushed (the agent clones it again); notes and uploads stay unless you tick them. Loft also removes build output untouched for {daysText(savedBuildDays)}, daily and in the workspaces of a ticket's agents when it ends, and the same in Xcode's DerivedData from agents' builds (your projects' entries stay), a clone untouched for {daysText(savedCloneDays)} once git says everything in it is pushed (its DerivedData goes with it), a ticket's scratch folder when its Delivery closes the ticket (once the agent's run ends), or else a day after the ticket closes, whatever its repos hold (scratch is throwaway: no git check), and other scratch and test output in notes after 7 days. Daily, it also cleans up git in agents' clones (git gc), keeping everything a branch, tag, stash or reflog reaches. An agent's Simulator device has its data erased when a Delivery of its team ends (once its run ends), and after {daysText(savedCloneDays)} unused; the device stays, and your own devices are never touched. Agents' session transcripts untouched for {daysText(savedTranscriptDays)} go daily too, never an agent's current session, nor your own sessions in your projects. Notes and scratch past the warning are never deleted for it: Needs you tells you, and Clean marks the agent.
             </HelpHint>
           </div>
           {unfolded && (
@@ -165,11 +189,17 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
               <Field label="Delete build output untouched for (days)" hint="The daily sweep removes it, like target or node_modules." help={`Only folders a build tool makes again, beside the file that proves it, or outside clones holding the file their tool leaves (docs/sweep-rules.md). A working agent's folders and folders git tracks stay. ${BUILD_OUTPUT_DAYS.default} by default.`}>
                 {(id) => <DaysInput id={id} days={buildDays} range={BUILD_OUTPUT_DAYS} error={errors[0]} onDays={onBuildDays} />}
               </Field>
-              <Field label="Delete clones untouched for (days)" hint="Once git says everything in the clone is pushed." help={`The daily sweep deletes a clone or worktree in an agent's workspace. Git is checked again just before: anything uncommitted, unpushed, stashed or tagged only locally keeps the clone, and the log says why. A working agent's clones stay. The agent clones the project again on its next ticket. A closed ticket's scratch folder whose clones git doesn't clear goes after these days too, with no git check: scratch is throwaway. ${IDLE_CLONE_DAYS.default} by default.`}>
+              <Field label="Delete clones untouched for (days)" hint="Once git says everything in the clone is pushed." help={`The daily sweep deletes a clone or worktree in an agent's workspace. Git is checked again just before: anything uncommitted, unpushed, stashed or tagged only locally keeps the clone, and the log says why. A working agent's clones stay. The agent clones the project again on its next ticket. Scratch folders don't wait for these days: a ticket's goes when its Delivery closes it, or a day after it closes otherwise, with no git check. An agent's Simulator device unused this long has its data erased (the device stays). ${IDLE_CLONE_DAYS.default} by default.`}>
                 {(id) => <DaysInput id={id} days={cloneDays} range={IDLE_CLONE_DAYS} error={errors[1]} onDays={onCloneDays} />}
               </Field>
+              <Field label="Delete transcripts untouched for (days)" hint="The daily sweep removes them. An agent's current session always stays." help={`Claude Code's transcripts of the agents' past sessions, kept only to resume one. A working agent's stay, and so do your own sessions in your projects. Clean lists each agent's in one row. ${TRANSCRIPT_DAYS.default} by default.`}>
+                {(id) => <DaysInput id={id} days={transcriptDays} range={TRANSCRIPT_DAYS} error={errors[2]} onDays={onTranscriptDays} />}
+              </Field>
               <Field label="Warn when an agent's notes/ + scratch/ pass (MB)" hint="Needs you says so, and Clean marks the agent." help={`Measured when the agent's run ends and after each sweep or clean. A warning you dismissed shows again the next time they pass. Nothing is deleted for the warning: you pick what goes in Clean. ${NOTES_WARN_MB.default} by default.`}>
-                {(id) => <DaysInput id={id} days={notesMb} range={NOTES_WARN_MB} error={errors[2]} onDays={onNotesMb} />}
+                {(id) => <DaysInput id={id} days={notesMb} range={NOTES_WARN_MB} error={errors[3]} onDays={onNotesMb} />}
+              </Field>
+              <Field label="Warn when Loft's total passes (GB)" hint="Needs you says so. Nothing is deleted for it." help={`Loft uses, above: everything Loft keeps on disk. Measured when Loft starts, after each sweep or clean, and when this page or Clean shows the sizes. A warning you dismissed shows again the next time the total passes. It isn't a cap: you pick what goes in Clean. ${LOFT_WARN_GB.default} by default.`}>
+                {(id) => <DaysInput id={id} days={loftGb} range={LOFT_WARN_GB} error={errors[4]} onDays={onLoftGb} />}
               </Field>
             </>
           )}

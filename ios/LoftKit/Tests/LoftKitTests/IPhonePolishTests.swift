@@ -49,6 +49,21 @@ final class IPhonePolishTests: XCTestCase {
         XCTAssertNil(item("permission").proposedBy, "only a LoftFlow proposal")
     }
 
+    func testAGroupsLoftFlowCardNamesTheGroupAndItsReach() throws {
+        let decode = { (json: String) in try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(json.utf8)) }
+        let base = #""id": "loftflow:7", "type": "loftflow", "urgency": 2, "agent": {"id": "k", "name": "Kiln Lead"}, "title": "Security on every ticket", "reason": "", "text": "", "actions": []"#
+        let group = try decode(#"{\#(base), "project": null, "loftflow": {"id": 7, "project": "", "group": "Kiln", "projects": 6, "now": {"steps": []}}}"#)
+        XCTAssertEqual(group.proposedBy, "Proposed by Kiln Lead for Kiln · 6 projects")
+        var one = group
+        one.loftflow?.projects = 1
+        XCTAssertEqual(one.proposedBy, "Proposed by Kiln Lead for Kiln · 1 project")
+        let project = try decode(#"{\#(base), "project": "loft", "loftflow": {"id": 8, "project": "loft", "follows": "Kiln"}}"#)
+        XCTAssertEqual(project.proposedBy, "Proposed by Kiln Lead for loft", "a project's keeps its line")
+        let old = try decode(#"{\#(base), "project": "loft"}"#)
+        XCTAssertNil(old.loftflow)
+        XCTAssertEqual(old.proposedBy, "Proposed by Kiln Lead for loft")
+    }
+
     private func probe(_ status: String, tool: String = "Probe") -> PermissionRequest {
         PermissionRequest(id: "p", agentId: "a", source: "prompt", toolName: tool, input: ["command": "gh pr checks 619"], reason: nil, rule: "",
                           status: status, createdAt: now)

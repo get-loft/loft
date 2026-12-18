@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router";
-import { CircleUser, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Blocks, CircleUser, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
 import { api, type ActionsAccount, type ActionsAccounts, type AgentsSummary, type BackupStatus, type GithubBudget, type Settings, type SettingsView } from "../lib/api";
 import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
@@ -22,11 +22,12 @@ import { ConfirmDialog } from "../components/Dialog";
 import { Toggle } from "../components/Toggle";
 import { Meter } from "../components/Meter";
 import { ElasticPill } from "../components/ElasticPill";
+import { parseTypes } from "../lib/video";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
 import { OlderBuildNotice, UpdateFrom } from "./UpdateFrom";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, NOTES_WARN_MB, buildOutputDaysError, cx, idleCloneDaysError, notesWarnMbError } from "../lib/format";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
 import { DiskSettings } from "./DiskSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
@@ -36,6 +37,7 @@ import { useInfo, useMachine, useOffered } from "../hooks/useOffered";
 import { useOrg, type RiskLimit } from "../lib/org";
 import { RiskSlider } from "../components/RiskSlider";
 import { PageHeader } from "../components/PageHeader";
+import { ComponentsGallery } from "./ComponentsGallery";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
@@ -46,6 +48,43 @@ export const SETTINGS_SAVED = "loft:settings-saved";
  * Hosted, in an org: how much a teammate's copy of a shared agent may run on this loft without asking. Each hand-off
  * is rated low, medium or high risk by a short Sonnet call on your own Claude login; riskier ones wait in Needs you.
  */
+/** The file types the chat attaches besides images and videos, typed as a list; the server refuses odd ones on save. */
+function UploadTypes({ value, onChange, error }: { value: string[]; onChange: (v: string[]) => void; error?: string | null }) {
+  const [text, setText] = useState(value.join(", "));
+  const card = useRef<HTMLDivElement>(null);
+  // A refused list: the reason shows under the field, and the card scrolls to mid-screen, clear of the save bar.
+  useEffect(() => {
+    if (error) card.current?.scrollIntoView?.({ block: "center" });
+  }, [error]);
+  // After a save the server's cleaned list comes back: show it unless it's what's typed already.
+  useEffect(() => {
+    setText((t) => (parseTypes(t).join() === value.join() ? t : value.join(", ")));
+  }, [value]);
+  return (
+    <div ref={card}>
+    <SettingsCard id="chat" title="Chat" description="What can be attached to a message besides images and videos.">
+      <Field label="File types" hint="Up to 10 MB each. The agent gets the file's path and reads it as untrusted data." help="Extensions separated by commas, like csv, md, yaml. Text types must be UTF-8 text; pdf is checked as a PDF.">
+        {(id) => (
+          <input
+            id={id}
+            className={cx("input font-mono", error && "border-bad/60")}
+            aria-invalid={!!error}
+            aria-describedby={error ? "upload-types-error" : undefined}
+            placeholder="log, txt, json"
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value);
+              onChange(parseTypes(e.target.value));
+            }}
+          />
+        )}
+      </Field>
+      {error && <p id="upload-types-error" className="mt-1.5 text-[12px] text-bad">{error}</p>}
+    </SettingsCard>
+    </div>
+  );
+}
+
 function Handoffs({ value, onChange }: { value: RiskLimit; onChange: (v: RiskLimit) => void }) {
   const org = useOrg();
   if (!org.on) return null;
@@ -425,7 +464,7 @@ function Readings({ inBar, onChange }: { inBar: boolean; onChange: (inBar: boole
   );
 }
 
-const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, devices: Smartphone, shortcuts: Keyboard };
+const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, devices: Smartphone, shortcuts: Keyboard, components: Blocks };
 
 /** Under the list: where the settings Loft keeps per project and per agent live. */
 function Elsewhere() {
@@ -450,7 +489,7 @@ export function OldSettings() {
   return <Navigate to={{ pathname: settingsHref(settingsPageOf(hash.slice(1))), search, hash }} replace />;
 }
 
-/** `/settings/:page`: one of Settings' six pages. The draft and its Save bar span the pages, so a change on one is
+/** `/settings/:page`: one of Settings' seven pages. The draft and its Save bar span the pages, so a change on one is
  *  kept while another is open. A page it doesn't know opens General. */
 export default function SettingsPage() {
   const offers = useOffered();
@@ -493,6 +532,8 @@ export default function SettingsPage() {
   const named = (s: string) => s.replace("Mac", mac);
 
   const body = () => {
+    // A gallery to read: it doesn't wait for the settings.
+    if (page.id === "components") return <ComponentsGallery />;
     if (!view || !draft) return err ? <ErrorLine error={err} /> : <div className="skeleton h-96 rounded-2xl" />;
     const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
     switch (page.id) {
@@ -503,9 +544,14 @@ export default function SettingsPage() {
               <Field label="Projects folder" hint="Where your repos live." help="Type a path or a folder's name to see suggestions." restart>
                 {(id) => <FolderField id={id} value={draft.projects_dir} onChange={(v) => set("projects_dir", v)} />}
               </Field>
-              <Field label="Claude command" hint="What agents run.">
+              <Field label="Claude command" hint="What agents on Claude Code run.">
                 {(id) => <input id={id} className="input font-mono" value={draft.claude_bin} onChange={(e) => set("claude_bin", e.target.value)} />}
               </Field>
+              {draft.codex_bin !== undefined && (
+                <Field label="Codex command" hint="What agents on Codex run.">
+                  {(id) => <input id={id} className="input font-mono" value={draft.codex_bin} onChange={(e) => set("codex_bin", e.target.value)} />}
+                </Field>
+              )}
               <Field label="SSH host" hint={`Leave empty if you only use Loft on this ${mac}.`} help="How other machines reach this one, e.g. loft. /code from them then opens VS Code over Remote-SSH (VS Code only).">
                 {(id) => <input id={id} className="input font-mono" placeholder="none" value={draft.ssh_host} onChange={(e) => set("ssh_host", e.target.value)} />}
               </Field>
@@ -524,6 +570,12 @@ export default function SettingsPage() {
                 <LeadDeliveryOption />
               </div>
             </SettingsCard>
+            <UploadTypes
+              value={draft.upload_types ?? ["log", "txt", "json"]}
+              onChange={(v) => set("upload_types", v)}
+              // The save's error is this field's when the file types are what changed.
+              error={JSON.stringify(draft.upload_types) !== JSON.stringify(view.settings.upload_types) ? save.error : null}
+            />
             <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
             <SettingsCard id="top-bar" title="Top bar">
               <div className="divide-y divide-line border-t border-line">
@@ -604,8 +656,13 @@ export default function SettingsPage() {
               cloneDays={draft.idle_clone_days ?? IDLE_CLONE_DAYS.default}
               savedCloneDays={view.settings.idle_clone_days ?? IDLE_CLONE_DAYS.default}
               onCloneDays={(v) => set("idle_clone_days", v)}
+              transcriptDays={draft.transcript_days ?? TRANSCRIPT_DAYS.default}
+              savedTranscriptDays={view.settings.transcript_days ?? TRANSCRIPT_DAYS.default}
+              onTranscriptDays={(v) => set("transcript_days", v)}
               notesMb={draft.notes_warn_mb ?? NOTES_WARN_MB.default}
               onNotesMb={(v) => set("notes_warn_mb", v)}
+              loftGb={draft.loft_warn_gb ?? LOFT_WARN_GB.default}
+              onLoftGb={(v) => set("loft_warn_gb", v)}
             />
             {offers.voice && <VoiceOnThisMac />}
             {offers.mac_access && <MacAccess />}
@@ -636,7 +693,7 @@ export default function SettingsPage() {
     if (!draft) return;
     setErr(null);
     setFolderErr(null);
-    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default);
+    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default);
     if (daysErr) return setErr(daysErr);
     save.run(async () => {
       // The backups folder goes on its own, after the rest: a folder the server refuses fails only that field.

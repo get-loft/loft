@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { Check, CircleDot, ExternalLink, GitPullRequest, Play, TriangleAlert, UserCheck } from "lucide-react";
 import { api, type Agent, type IssueDelivery, type Task } from "../lib/api";
@@ -6,25 +6,32 @@ import { cx } from "../lib/format";
 import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { specProgress } from "../lib/issueOrder";
-import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
+import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, verdictChip, verdictName, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment, type Who } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
 import { startDeliveryLabel, startGroups, startStep } from "../lib/startDelivery";
 import { uiGrillHold } from "../lib/uiGrill";
 import { useAction } from "../lib/useAction";
 import { DeliveryLine } from "../components/DeliveryLine";
+import { MeasuresLine } from "../components/MeasuresLine";
+import { flakyLine, roundsByWho, roundsText } from "../lib/measures";
+import { asSeverity, leftOn } from "../lib/followUps";
+import { SeverityChip } from "../components/SeverityChip";
 import { ActionButton } from "../components/ActionButton";
 import { Callout, ErrorLine } from "../components/Callout";
 import { DesignWait } from "../components/DesignWait";
 import { StartWarning } from "../components/StartWarning";
 import { GroupChoice } from "../components/GroupChoice";
 import { WorkflowLine } from "../components/WorkflowWarnings";
-import { AgentLink, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
+import { LoftCiMark, LoftCiRunPanel } from "../components/LoftCiRun";
+import { AgentLink, announceIssueDelivery, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
 
 /* Pieces shared by the Issues page's Specs board (./SpecBoard) and a spec's own page, which opens with its Delivery timeline (`SpecPanel`). */
 
 export const STAGE_TONE: Record<Stage, string> = { planned: "text-fg-3", delivery: "text-accent", ready: "text-warn", shipped: "text-merged", dropped: "text-fg-3" };
 export const TONE_TEXT = { good: "text-good", accent: "text-accent", warn: "text-warn", muted: "text-fg-3" } as const;
+/** A verdict chip's text colour by its tone. */
+export const CHIP_TEXT = { good: "text-good", bad: "text-bad", muted: "text-fg-3" } as const;
 export const TONE_BG = { good: "bg-good", accent: "bg-accent", warn: "bg-warn", muted: "bg-fg-3/40" } as const;
 
 export type Ctx = { tasks: Task[]; deliveries: DeliverySummary[]; agentById: Map<string, Agent> };
@@ -52,6 +59,57 @@ export function Bar({ done, total, stage }: { done: number; total: number; stage
   );
 }
 
+/** Under a spec's tickets: its Change rounds by who asked, its tickets' and final review's together, after a rule
+ *  (only with a round), then a line per CI job that passed only on Loft's re-run, linked to its failed run, then after
+ *  another rule the Follow-ups it left (only with one), highest severity first, each linked to its issue. */
+export function RoundsDetail({ m }: { m: IssueDelivery["measures"] }) {
+  const by = roundsByWho(m?.by);
+  const flaky = (m?.flaky ?? []).map(flakyLine);
+  const left = m?.follow_ups ?? [];
+  if (!by.length && !flaky.length && !left.length) return null;
+  return (
+    <div className="grid gap-2.5">
+      {by.length > 0 && (
+        <div className="flex flex-wrap items-baseline gap-x-1.5 border-t border-line pt-2.5 text-[12.5px] text-fg-3" data-rounds-by>
+          Change rounds by who asked
+          {by.map((b) => (
+            <Fragment key={b.who}>
+              <span aria-hidden>·</span>
+              <span>
+                {b.who} <span className="font-mono text-[12px] text-fg-2 tabular-nums">{b.count}</span>
+              </span>
+            </Fragment>
+          ))}
+        </div>
+      )}
+      {flaky.length > 0 && (
+        <ul className="grid gap-1 text-[12px] text-fg-3" aria-label="Flaky CI">
+          {flaky.map((f, i) => (
+            <li key={i} className="[overflow-wrap:anywhere]" data-flaky>
+              <span className="text-warn">✓ flaky</span> <span className="font-mono text-fg-2">{f.job}</span> on <span className="font-mono">{f.head}</span> {f.of}{" "}
+              {f.url && <a href={f.url} target="_blank" rel="noreferrer" className="whitespace-nowrap text-fg-2 hover:text-fg hover:underline">job ↗</a>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {left.length > 0 && (
+        <div className="border-t border-line pt-2.5" data-follow-ups-left>
+          <div className="mb-1.5 text-[12.5px] text-fg-3">Follow-ups it left · {left.length}</div>
+          <ul className="grid gap-1.5" aria-label="Follow-ups it left">
+            {left.map((f) => (
+              <li key={f.id} className="flex min-w-0 items-center gap-2" data-closed={f.state === "closed" || undefined}>
+                <SeverityChip value={asSeverity(f.severity)} />
+                <Link to={`/issues/${encodeURIComponent(f.id)}`} className={cx("min-w-0 flex-1 truncate text-[12.5px] hover:underline", f.state === "closed" ? "text-fg-3 line-through" : "text-accent")} title={f.title}>{f.title}</Link>
+                <span className="shrink-0 font-mono text-[10.5px] text-fg-3">{leftOn(f)}{f.state === "closed" && " · closed"}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /** The "Needs you", "waiting for the Lead" and "waiting for the design" lines of a Delivery, the same on the spec panel and the Delivery card. */
 export function DeliveryWaits({ d, className }: { d: Parameters<typeof deliveryWaits>[0]; className?: string }) {
   return <>{deliveryWaits(d).map((l) => <div key={l.text} className={cx(TONE_TEXT[l.tone], className)}>{l.text}</div>)}</>;
@@ -70,7 +128,7 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
     );
   }
   const running = d?.tickets.filter((t) => t.agent_id) ?? [];
-  // Waiting for CI: no agent is on it, Loft follows its CI on GitHub.
+  // Waiting for CI: no agent is on it, Loft follows its CI on GitHub, or Loft CI runs its CI run.
   const onCi = d?.tickets.filter((t) => t.waiting_for_ci) ?? [];
   if (!d || (!running.length && !onCi.length && !deliveryWaits(d).length)) return null;
   return (
@@ -88,7 +146,7 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
         <div key={t.number} className="flex min-w-0 items-center gap-1.5">
           <span className="min-w-0 truncate"><span className="font-mono text-[10.5px] text-fg-3">#{t.number}</span> {t.title}</span>
           <span className={cx("shrink-0 font-mono text-[10.5px]", TONE_TEXT[ticketState(t).tone])}>{ticketState(t).text}</span>
-          <span className="shrink-0 font-mono text-[10px] text-fg-3" title="ci: pending">ci …</span>
+          {t.waiting_for_loft_ci ? <span className="shrink-0 font-mono text-[10px] text-fg-3" title="loft-ci: pending">loft-ci …</span> : <span className="shrink-0 font-mono text-[10px] text-fg-3" title="ci: pending">ci …</span>}
         </div>
       ))}
       <DeliveryWaits d={d} />
@@ -126,7 +184,7 @@ function useSpecOwner(spec: Task, key: string, on: boolean) {
  *  delivers it and what moves, it makes you the Owner, and Start delivery shows. One with no Owner says it's open to
  *  the team. When agents of more than one group work in its project and nobody planned it, Start delivery first asks
  *  which group delivers it. */
-export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => void }) {
+export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task; openTicket: (id: string) => void; reload: () => unknown }) {
   const d = deliveryOf(spec, c.deliveries), stage = stageOf(spec, d), url = prUrl(spec, d);
   const controls = isDeliverableSpec(spec);
   const children = c.tasks.filter((x) => x.parent_id === spec.id).map((x) => `${x.id}:${x.state}:${x.labels.join(",")}`).join(" ");
@@ -149,6 +207,14 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       })
     : other ? [] : ticketsOf(spec, d, c.tasks); // d.tickets' order when it has them, else the spec's sub-issues
   const a = useDeliveryActions(spec, reload);
+  // Skip design frees every ticket that waits at once: it breathes until the page has read the new state, and a refusal
+  // (a state that moved on) is said under the wait line, beside what the page reads again.
+  const skipDesign = async () => {
+    await api.skipIssueDesign(spec.id).finally(() => {
+      announceIssueDelivery(spec);
+      return reload();
+    });
+  };
   const starting = useAction();
   // What Start asks before it starts: which group delivers it, then whether to start with tickets that wait.
   const [ask, setAsk] = useState<"group" | "warn" | null>(null);
@@ -218,10 +284,18 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
   const line = deliveryStateLine(d);
   // A running Delivery's rows say what each ticket waits on: no reason line.
   const reason = line && line.tone !== "ci" && line.tone !== "running" && stage === "delivery" ? deliveryHeader(line).reason : "";
+  const holds = !!(d?.design_wait?.holds && reason);
   const segments: Segment[] = gh ? gh.segments : other ? [] : d?.tickets.length ? barSegments(d) : p ? Array.from({ length: p.total }, (_, i) => (i < p.done ? "done" : "todo")) : [];
   // Paused or stalled, the tickets in play don't move.
   const still = ["paused", "stalled"].includes(d?.state_line?.tone ?? d?.state ?? "");
   const who = new Map(ticketRows(d).map((r) => [r.ticket.number, r.who]));
+  // The tickets whose CI run is open under their row: each on its own, all closed when the page opens.
+  const [openCi, setOpenCi] = useState<Set<string>>(new Set());
+  const toggleCi = (key: string) => setOpenCi((s) => {
+    const next = new Set(s);
+    if (!next.delete(key)) next.add(key);
+    return next;
+  });
   const rows = own.map((x, i): { x: BoardTicket; who: Who | { kind: "owner"; login: string }; l?: { text: string; tone: keyof typeof TONE_TEXT } } => {
     const g = gh?.rows[i];
     if (g) return { x, who: g.owner ? { kind: "owner", login: g.owner } : null, l: g };
@@ -267,7 +341,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
       {stage === "planned" && !hold && !other && owner?.kind === "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3" data-spec-owner-line>Open to the team: it has no Owner on GitHub. Start delivery makes you its Owner.</div>}
       {stage === "planned" && !hold && !other && !reading && owner?.kind !== "open" && <div className="-mt-1.5 text-[12.5px] text-fg-3">Not started: no ticket has been handed to an agent yet.</div>}
       {/* Another Owner's Loft runs its design, as it delivers it: none of it here until Take over. */}
-      {d?.design_wait && !other && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} className="-mt-1.5" />}
+      {d?.design_wait && !other && !holds && <DesignWait wait={d.design_wait} spec={spec.github?.number} started={d.started} onSkip={controls ? skipDesign : undefined} className="-mt-1.5" />}
       {controls && hold && (
         <Link to={`/agents/${hold.agent_id}`} title={hold.title} className="-mt-1.5 text-[12.5px] text-accent hover:underline" data-ui-grill-hold>
           {hold.label}
@@ -279,6 +353,8 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           {line?.href ? <a href={line.href} target="_blank" rel="noreferrer" className="underline">{reason}</a> : reason}
         </div>
       )}
+      {/* Only the design holds it: the reason line says who waits, and the wait's buttons go under it. */}
+      {d?.design_wait && !other && holds && <DesignWait wait={d.design_wait} spec={spec.github?.number} started onSkip={controls ? skipDesign : undefined} text={false} className="-mt-1.5" />}
       {stage === "ready" && <div className="-mt-1.5 text-[12.5px] text-warn">{d?.can_reopen ? "Done, but tickets published since are open: Reopen delivery builds them." : "Marked ready: waiting for you to merge."}</div>}
       {asked && (
         <Callout tone="accent" icon={<UserCheck />} className="-mt-0.5">
@@ -337,13 +413,18 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
           <span className="shrink-0 font-mono text-[10.5px] text-fg-2">{p?.done ?? 0}/{segments.length}</span>
         </div>
       )}
+      {!other && !reading && <MeasuresLine d={d} />}
       {rows.length > 0 && (
-        <ol className="ml-2 grid border-l border-line pl-4">
+        <ol className="ml-2 grid grid-cols-[minmax(0,1fr)] border-l border-line pl-4">
           {rows.map(({ x, who, l: onGithub }) => {
             const l = onGithub ?? ticketState(x);
-            const verdicts = Object.entries(x.verdicts);
+            // With a CI run, its mark stands for the `loft_ci` verdict, after the reviewers'.
+            const ci = !other && (!!x.loftCi || !!x.loftCiError);
+            const verdicts = Object.entries(x.verdicts).filter(([role]) => !(ci && role === "loft_ci"));
+            const ciOpen = ci && !!x.loftCi && openCi.has(x.key);
             return (
-              <li key={x.key} className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(10rem,1fr)_auto_auto_150px]">
+              <Fragment key={x.key}>
+              <li className="relative -ml-[25px] grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[16px_46px_minmax(10rem,1fr)_auto_auto_150px]">
                 <span className={cx("grid size-4 place-items-center rounded-full", TONE_BG[l.tone], l.tone === "muted" ? "text-fg-3" : "text-ink-950")}>
                   {reading ? null : x.state === "closed" ? <Check className="size-3" /> : x.current ? <CircleDot className="size-3" /> : null}
                 </span>
@@ -353,9 +434,10 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 ) : (
                   <span className={cx("col-[3/-1] truncate @min-[521px]:col-auto", x.state === "closed" ? "text-fg-3" : "text-fg")}>{x.title}</span>
                 )}
-                {verdicts.length > 0 && (
-                  <span className="col-[3/-1] flex flex-wrap gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
-                    {verdicts.map(([role, v]) => <span key={role} className={cx("whitespace-nowrap", v === "pass" ? "text-good" : "text-fg-3")} title={`${role}: ${v}`}>{role} {v === "pass" ? "✓" : "…"}</span>)}
+                {(verdicts.length > 0 || ci) && (
+                  <span className="col-[3/-1] flex flex-wrap items-center gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
+                    {verdicts.map(([role, v]) => { const c = verdictChip(v); return <span key={role} className={cx("whitespace-nowrap", CHIP_TEXT[c.tone])} title={`${verdictName(role)}: ${v}`}>{verdictName(role)} {c.mark}</span>; })}
+                    {ci && <LoftCiMark run={x.loftCi} error={x.loftCiError} open={ciOpen} onToggle={() => toggleCi(x.key)} />}
                   </span>
                 )}
                 <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
@@ -367,17 +449,27 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                     </span>
                   )}
                   {who?.kind === "agent" && <AgentLink id={who.id} name={who.name} agentById={c.agentById} />}
-                  {who?.kind === "ci" && (d?.checks_url ? <a href={d.checks_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] whitespace-nowrap text-fg-3 hover:text-fg hover:underline">GitHub checks <ExternalLink className="size-3" /></a> : <span className="text-[12px] text-fg-3">GitHub checks</span>)}
+                  {who?.kind === "ci" && who.loft && <span className="text-[12px] text-fg-3">Loft CI</span>}
+                  {who?.kind === "ci" && !who.loft && (d?.checks_url ? <a href={d.checks_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] whitespace-nowrap text-fg-3 hover:text-fg hover:underline">GitHub checks <ExternalLink className="size-3" /></a> : <span className="text-[12px] text-fg-3">GitHub checks</span>)}
                   {who?.kind === "you" && <span className="text-[12px] text-warn">You</span>}
                   {who?.kind === "lead" && <span className="text-[12px] text-fg-3">The Lead</span>}
                 </span>
                 {x.waiting && <span className="col-[3/-1] text-[12px] text-fg-3">{x.waiting}</span>}
                 {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3">{elsewhereNote(x.skipped)}</span>}
+                {!other && x.change_rounds?.length ? <span className="col-[3/-1] text-[12px] text-fg-3" data-ticket-rounds>{roundsText(x.change_rounds)}</span> : null}
               </li>
+              {ciOpen && x.loftCi && (
+                <li className="mt-0.5 mb-2.5 -ml-[25px] min-w-0 rounded-xl border border-line bg-ink-900 p-2.5 @min-[521px]:ml-[52px] @min-[521px]:px-3.5 @min-[521px]:py-3" aria-label={`CI run of #${x.number}`}>
+                  <LoftCiRunPanel key={x.loftCi.id} id={x.loftCi.id} brief={x.loftCi} />
+                </li>
+              )}
+              </Fragment>
             );
           })}
         </ol>
       )}
+      {/* The Follow-ups it left from the spec's own read, read again as it moves; the board's once the spec is closed. */}
+      {!other && !reading && d?.started && <RoundsDetail m={d.measures && { ...d.measures, follow_ups: info?.measures?.follow_ups ?? d.measures.follow_ups }} />}
       {d?.workflows && <WorkflowLine check={d.workflows} />}
     </section>
   );

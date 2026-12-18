@@ -1,6 +1,6 @@
 // Settings as six pages (#1027), in jsdom with `api` stubbed: the routes (old links included), every card on exactly
 // one page, General's toggles (Show Simulator only where the server offers it, Hand-offs only in an org), the
-// readings' Bar/Menu setting, and a change kept while another page is open.
+// readings' Bar/Menu setting, a change kept while another page is open, and a refused File types list shown at its field.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -115,13 +115,14 @@ test("every card of the old page is on exactly one of the six pages, in the list
       assert.deepEqual([...div.querySelectorAll("nav[aria-label=Settings] a")].map((a) => [a.textContent, a.getAttribute("href")]), [
         ["General", "/settings/general"], ["Updates & backups", "/settings/updates"], ["Accounts", "/settings/accounts"],
         ["This Mac", "/settings/mac"], ["Other devices", "/settings/devices"], ["Shortcuts", "/settings/shortcuts"],
+        ["Components", "/settings/components"],
         ["Project settingsOn each Project page", "/projects"], ["Agent settingsIn each agent's side panel", "/agents"],
       ]);
     }
     unmount();
   }
   assert.deepEqual(seen, {
-    general: ["general", "agents", "handoffs", "top-bar"],
+    general: ["general", "agents", "chat", "handoffs", "top-bar"],
     updates: ["updates", "backups"],
     accounts: ["claude-login", "github", "spend"],
     mac: ["workspaces", "voice", "mac-access"],
@@ -224,5 +225,26 @@ test("another page opens at its top, unless a #card link names the card to scrol
   await flush();
   assert.equal(div.querySelector("#settings-page")!.textContent, "Other devices");
   assert.equal(scroller.scrollTop, 400, "a #card link leaves the scroll to the card");
+  unmount();
+});
+
+test("a refused File types list says why under the field, and the card scrolls clear of the save bar (#1261)", async () => {
+  const why = "png is an image or video type: those can be attached already";
+  api.saveSettings = async () => { throw new Error(why); };
+  const scrolledTo: string[] = [];
+  (dom.window.HTMLElement.prototype as any).scrollIntoView = function (this: HTMLElement, o: { block: string }) { scrolledTo.push(`${this.querySelector("[id]")?.id}:${o.block}`); };
+  const { div, unmount } = await render("/settings/general");
+  const input = div.querySelector<HTMLInputElement>("#chat input")!;
+  assert.equal(input.value, "log, txt, json");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(input, "log, png");
+    input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await act(async () => [...div.querySelectorAll("button")].find((b) => b.textContent === "Save")!.click());
+  await flush();
+  assert.equal(div.querySelector("#upload-types-error")?.textContent, why);
+  assert.equal(input.getAttribute("aria-invalid"), "true");
+  assert.deepEqual(scrolledTo, ["chat:center"]);
+  delete (dom.window.HTMLElement.prototype as any).scrollIntoView;
   unmount();
 });

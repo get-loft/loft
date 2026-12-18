@@ -10,7 +10,8 @@ export function ContextSize({ session, tokens, running, onCompact, onClear, onRe
   /** Unknown until the Session's first reply. */
   tokens: number | null;
   running: boolean;
-  onCompact: () => void;
+  /** Missing where the harness can't compact on request (Codex): the menu leaves Compact out. */
+  onCompact?: () => void;
   onClear: () => void;
   onResume: () => void;
 }) {
@@ -56,13 +57,13 @@ export function ContextSize({ session, tokens, running, onCompact, onClear, onRe
           {running && <span className="px-2.5 py-1.5 text-[11.5px] text-fg-3">Stop the agent first.</span>}
           {session && (
             <>
-              <button type="button" role="menuitem" className="flex items-start gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-white/5 disabled:opacity-50 disabled:hover:bg-transparent" disabled={running} onClick={() => pick(onCompact)}>
+              {onCompact && <button type="button" role="menuitem" className="flex items-start gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-white/5 disabled:opacity-50 disabled:hover:bg-transparent" disabled={running} onClick={() => pick(onCompact)}>
                 <Minimize2 className="mt-0.5 size-3.5 shrink-0" />
                 <span>
                   <span className="block text-fg">Compact</span>
                   <span className="block text-[11.5px] text-fg-3">Summarize the conversation so later runs carry less.</span>
                 </span>
-              </button>
+              </button>}
               <button type="button" role="menuitem" className="flex items-start gap-2 rounded-md px-2.5 py-1.5 text-left hover:bg-white/5 disabled:opacity-50 disabled:hover:bg-transparent" disabled={running} onClick={() => pick(onClear)}>
                 <RotateCcw className="mt-0.5 size-3.5 shrink-0" />
                 <span>

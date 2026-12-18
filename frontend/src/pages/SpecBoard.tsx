@@ -4,7 +4,9 @@ import { Toggle } from "../components/Toggle";
 import { ChevronRight, CircleCheck, CircleDot, GitPullRequest, SlidersHorizontal } from "lucide-react";
 import type { Agent, Task } from "../lib/api";
 import { cx } from "../lib/format";
-import { relTime } from "../lib/time";
+import { relTime, relTimeShort } from "../lib/time";
+import { foundOn, rememberFollowUps, severityOf, showFollowUps } from "../lib/followUps";
+import { SeverityChip } from "../components/SeverityChip";
 import { NEEDS_YOU_LABEL, taskStatus, toneText } from "../lib/taskStatus";
 import { TaskStatus } from "../components/TaskStatus";
 import { Origin } from "../components/Origin";
@@ -12,14 +14,15 @@ import { parseFilters, withFilters } from "../lib/issueFilters";
 import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { PriorityChip } from "../components/PriorityControl";
-import { STAGES, arrange, deliveryOf, parseBoard, specOfAgent, stageOf, ticketState, ticketsOf, withBoard, DROPPED, specMeta, type BoardOptions, type BoardType, type BoardTicket, type DeliverySummary, type SortKey, type Stage } from "../lib/specViews";
-import { Badge, Bar, STAGE_TONE, TONE_BG, TONE_TEXT, Who, progressOf, type Ctx } from "./SpecViews";
+import { STAGES, arrange, deliveryOf, parseBoard, specOfAgent, stageOf, ticketState, ticketsOf, verdictChip, verdictName, withBoard, DROPPED, specMeta, type BoardOptions, type BoardType, type BoardTicket, type DeliverySummary, type SortKey, type Stage } from "../lib/specViews";
+import { Badge, Bar, CHIP_TEXT, STAGE_TONE, TONE_BG, TONE_TEXT, Who, progressOf, type Ctx } from "./SpecViews";
 
-/* The Issues page: an Issues column (issues that are no spec and no spec's ticket), then spec cards in stage columns, each with its tickets inline (expandable),
+/* The Issues page: an Issues column (issues that are no spec, no spec's ticket and no Follow-up), a Follow-ups column (shown unless the
+ * Follow-ups chip turns it off, remembered in this browser), then spec cards in stage columns, each with its tickets inline (expandable),
  * and the cards of standalone tickets whose Delivery started, with no tickets of their own.
  * The filters and options sit in a bar on top and live in the URL. */
 
-type View = Ctx & { specs: Task[]; issues: Task[]; loaded: boolean; o: BoardOptions; openSpec: (id: string) => void; openTicket: (id: string) => void };
+type View = Ctx & { specs: Task[]; issues: Task[]; followUps: Task[] | null; loaded: boolean; o: BoardOptions; openSpec: (id: string) => void; openTicket: (id: string) => void };
 
 const CAP = 12;
 
@@ -27,8 +30,18 @@ const CAP = 12;
 const sections = (specs: Task[], byProject: boolean) =>
   byProject ? [...new Set(specs.map((s) => s.project || "No project"))].sort().map((label) => ({ label, specs: specs.filter((s) => (s.project || "No project") === label) })) : [{ label: null, specs }];
 
-/** Grid columns by how many columns show (at least the Issues column or a spec stage). */
-const GRID = ["", "grid-cols-1", "grid-cols-2", "grid-cols-3", "grid-cols-4", "grid-cols-5", "grid-cols-6"];
+/** Grid columns by how many columns show (at least the Issues column or a spec stage). Each keeps its 240px: when they
+ *  don't all fit, the board scrolls sideways instead of drawing columns over each other. */
+const GRID = [
+  "",
+  "grid-cols-[repeat(1,minmax(240px,1fr))]",
+  "grid-cols-[repeat(2,minmax(240px,1fr))]",
+  "grid-cols-[repeat(3,minmax(240px,1fr))]",
+  "grid-cols-[repeat(4,minmax(240px,1fr))]",
+  "grid-cols-[repeat(5,minmax(240px,1fr))]",
+  "grid-cols-[repeat(6,minmax(240px,1fr))]",
+  "grid-cols-[repeat(7,minmax(240px,1fr))]",
+];
 
 const Dot = ({ t }: { t: BoardTicket }) => {
   const l = ticketState(t);
@@ -36,7 +49,7 @@ const Dot = ({ t }: { t: BoardTicket }) => {
 };
 
 function Verdicts({ v }: { v: Record<string, string> }) {
-  return <>{Object.entries(v).map(([r, x]) => <span key={r} className={cx("rounded-full border border-line px-1.5 font-mono text-[10px]", x === "pass" ? "text-good" : "text-fg-3")} title={`${r}: ${x}`}>{r} {x === "pass" ? "✓" : "…"}</span>)}</>;
+  return <>{Object.entries(v).map(([r, x]) => { const c = verdictChip(x); return <span key={r} className={cx("rounded-full border border-line px-1.5 font-mono text-[10px]", CHIP_TEXT[c.tone])} title={`${verdictName(r)}: ${x}`}>{verdictName(r)} {c.mark}</span>; })}</>;
 }
 
 /** A ticket as a card: opens its own issue. */
@@ -88,6 +101,29 @@ function IssueCard({ t, dense, agentById, open }: { t: Task; dense: boolean; age
   );
 }
 
+/** A Follow-up as a card (the issue card's variant): its severity and title, then "Follow-up · project · age", and who found it, on
+ *  which ticket and, from 2, how many times it was seen. Opens in the modal. */
+function FollowUpCard({ t, dense, agentById, open }: { t: Task; dense: boolean; agentById: Map<string, Agent>; open: (id: string) => void }) {
+  const f = t.follow_up, a = f?.found_by ? agentById.get(f.found_by) : undefined, closed = t.state === "closed";
+  return (
+    <button onClick={() => open(t.id)} data-follow-up={t.id} className={cx("panel block w-full text-left transition-colors hover:bg-white/[0.04]", dense ? "p-2" : "p-3")}>
+      <div className="flex items-start gap-2">
+        <SeverityChip value={severityOf(t)} className="mt-px" />
+        <span className={cx("min-w-0 flex-1 leading-snug", dense ? "truncate text-[12.5px]" : "text-[13px] [overflow-wrap:anywhere]", closed && "text-fg-3")}>{t.title}</span>
+      </div>
+      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10.5px] text-fg-3">
+        <span>{["Follow-up", t.project, relTimeShort(t.created_at), closed && (t.status === "cancelled" ? "Dismissed" : "Closed")].filter(Boolean).join(" · ")}</span>
+        {f && (
+          <span className="ml-auto inline-flex min-w-0 items-center gap-1 text-fg-2">
+            {a && <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={14} />}
+            {foundOn(f)}
+          </span>
+        )}
+      </div>
+    </button>
+  );
+}
+
 function SpecHead({ s, v, children }: { s: Task; v: View; children?: React.ReactNode }) {
   const d = deliveryOf(s, v.deliveries), stage = stageOf(s, d), p = progressOf(s, d, v.tasks), m = specMeta(s);
   return (
@@ -110,8 +146,10 @@ function Cards(v: View) {
   const toggle = (id: string) => setOpen((o) => { const n = new Set(o); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const cols = v.o.type === "issues" ? [] : [...STAGES, ...(v.o.showDropped ? [DROPPED] : [])].filter((c) => !(v.o.hideShipped && c.key === "shipped"));
   const withIssues = v.o.type !== "specs";
+  // The Follow-ups column sits beside the Issues one, when the Follow-ups chip shows it.
+  const followUps = withIssues ? v.followUps : null;
   return (
-    <div className={cx("grid min-h-0 flex-1 gap-3 overflow-x-auto px-4 pb-4 max-xl:grid-cols-2 max-md:flex max-md:flex-col max-md:overflow-y-auto", GRID[cols.length + Number(withIssues)])}>
+    <div className={cx("grid min-h-0 flex-1 gap-3 overflow-x-auto px-4 pb-4 max-xl:grid-cols-2 max-md:flex max-md:flex-col max-md:overflow-y-auto", GRID[cols.length + Number(withIssues) + Number(!!followUps)])}>
       {withIssues && (
         <section aria-label="Issues" className="flex min-h-0 min-w-[240px] flex-col rounded-2xl border border-line bg-ink-900/60 max-md:shrink-0">
           <div className="flex items-center justify-between px-3 py-2 font-mono text-[10.5px] uppercase tracking-wider"><span className="text-fg-2">Issues</span><span className="text-fg-3">{v.issues.length}</span></div>
@@ -123,6 +161,20 @@ function Cards(v: View) {
               </div>
             ))}
             {v.loaded && !v.issues.length && <Empty text="Nothing here" />}
+          </div>
+        </section>
+      )}
+      {followUps && (
+        <section aria-label="Follow-ups" className="flex min-h-0 min-w-[240px] flex-col rounded-2xl border border-line bg-ink-900/60 max-md:shrink-0">
+          <div className="flex items-center justify-between px-3 py-2 font-mono text-[10.5px] uppercase tracking-wider"><span className="text-fg-2">Follow-ups</span><span className="text-fg-3">{followUps.length}</span></div>
+          <div className="min-h-0 flex-1 overflow-y-auto max-md:overflow-visible px-2 pb-2">
+            {sections(followUps, v.o.byProject).map((sec) => (
+              <div key={sec.label ?? "all"} className="space-y-2">
+                {sec.label && <Label text={sec.label} />}
+                {sec.specs.map((t) => <FollowUpCard key={t.id} t={t} dense={v.o.dense} agentById={v.agentById} open={v.openTicket} />)}
+              </div>
+            ))}
+            {!followUps.length && <Empty text="Nothing here" />}
           </div>
         </section>
       )}
@@ -166,9 +218,9 @@ function Cards(v: View) {
 
 const chip = (on: boolean) => cx("chip text-[12px]", on && "border-accent/40 text-accent");
 
-/** The toolbar: one row of the kind, the stage chips and Needs you, then the page's Filter menu (`filter`) and the board's
- *  own View menu on the right. Everything lives in the URL. */
-function Options({ params, setParams, filter }: { params: URLSearchParams; setParams: (n: URLSearchParams) => void; filter: ReactNode }) {
+/** The toolbar: one row of the kind, the stage chips, the Follow-ups chip (its column shown or not, with their count: `followUps`) and Needs
+ *  you, then the page's Filter menu (`filter`) and the board's own View menu on the right. Everything but the Follow-ups chip lives in the URL. */
+function Options({ params, setParams, filter, followUps }: { params: URLSearchParams; setParams: (n: URLSearchParams) => void; filter: ReactNode; followUps: { count: number; on: boolean; flip: () => void } }) {
   const o = parseBoard(params);
   const set = (c: Partial<BoardOptions>) => setParams(withBoard(params, c));
   const closed = parseFilters(params).closed;
@@ -188,6 +240,12 @@ function Options({ params, setParams, filter }: { params: URLSearchParams; setPa
         })}
       </div>
       <span className="mx-1 h-4 w-px bg-line max-md:hidden" />
+      {/* The Specs view never shows the column: nothing to flip there. */}
+      {o.type !== "specs" && (
+        <button className={chip(followUps.on)} aria-pressed={followUps.on} onClick={followUps.flip} title={followUps.on ? "Hide the Follow-ups column" : "Show the Follow-ups column"}>
+          Follow-ups <span className="font-mono text-[11px]">{followUps.count}</span>
+        </button>
+      )}
       <button className={chip(o.needsMe)} aria-pressed={o.needsMe} onClick={() => set({ needsMe: !o.needsMe })} title="Ready to merge, or something needs a human">{NEEDS_YOU_LABEL}</button>
       <div className="relative ml-auto flex items-center gap-2">
         {filter}
@@ -208,20 +266,24 @@ function Options({ params, setParams, filter }: { params: URLSearchParams; setPa
   );
 }
 
-/** The whole page of the board. `issues` are the Issues column (see `boardIssues`); `kept` are the specs the shared filters and the board's options let through (see `boardSpecs`). */
-export function BoardPage({ filter, kept, issues, loaded, params, setParams, openSpec, openTicket, ...c }: Ctx & {
-  filter: ReactNode; kept: Task[]; issues: Task[]; loaded: boolean; params: URLSearchParams; setParams: (n: URLSearchParams) => void; openSpec: (id: string) => void; openTicket: (id: string) => void;
+/** The whole page of the board. `issues` are the Issues column (see `boardIssues`), `followUps` the Follow-ups column (see `boardFollowUps`);
+ *  `kept` are the specs the shared filters and the board's options let through (see `boardSpecs`). */
+export function BoardPage({ filter, kept, issues, followUps, loaded, params, setParams, openSpec, openTicket, ...c }: Ctx & {
+  filter: ReactNode; kept: Task[]; issues: Task[]; followUps: Task[]; loaded: boolean; params: URLSearchParams; setParams: (n: URLSearchParams) => void; openSpec: (id: string) => void; openTicket: (id: string) => void;
 }) {
   const o = parseBoard(params);
   const [all, setAll] = useState(false);
+  // The Follow-ups column: on until turned off, remembered in this browser.
+  const [showFu, setShowFu] = useState(() => showFollowUps());
+  const flipFu = () => setShowFu((on) => (rememberFollowUps(!on), !on));
   // Shipped specs pile up: the newest few show, the rest on request.
   const shipped = kept.filter((s) => stageOf(s, deliveryOf(s, c.deliveries)) === "shipped");
   const hidden = all ? [] : shipped.slice(CAP);
   const shown = kept.filter((s) => !hidden.includes(s));
-  const v: View = { ...c, specs: shown, issues, loaded, o, openSpec, openTicket };
+  const v: View = { ...c, specs: shown, issues, followUps: showFu ? followUps : null, loaded, o, openSpec, openTicket };
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden">
-      <Options params={params} setParams={setParams} filter={filter} />
+      <Options params={params} setParams={setParams} filter={filter} followUps={{ count: followUps.length, on: showFu, flip: flipFu }} />
       {!loaded && <div className="px-4 pt-3 font-mono text-[11px] text-fg-3">Loading Deliveries…</div>}
       <div className="flex min-h-0 flex-1 flex-col pt-3">
         <Cards {...v} />

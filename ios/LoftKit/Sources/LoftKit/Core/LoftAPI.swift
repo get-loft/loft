@@ -14,6 +14,8 @@ public protocol LoftAPI: Sendable {
     func sendMessage(agentId: String, text: String, clientId: String, meta: JSONValue?, images: [String]) async throws -> SendMessageResponse
     /// `POST /agents/{id}/uploads` with the file's bytes; returns the server's name for it. `progress` gets 0...1 as it goes up.
     func upload(agentId: String, file: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> String
+    /// The same with `?name=`: an attached file (#1260) of a type Settings allows, told apart by its name's extension.
+    func upload(agentId: String, file: URL, name: String?, progress: @escaping @Sendable (Double) -> Void) async throws -> String
     /// Where an upload is served (it answers Range requests, so a video plays from it).
     func uploadURL(agentId: String, file: String) -> URL
     /// The agent's open interview, or nil when there is none (404).
@@ -40,6 +42,12 @@ public protocol LoftAPI: Sendable {
     /// The issue page's Delivery card buttons: Start delivery (once), Pause on a running one, Resume on a stalled
     /// or paused one or one waiting for the user. Each answers with the Delivery as the card shows it now.
     func issueDeliveryAction(taskId: String, _ action: IssueDeliveryAction) async throws -> IssueDeliveryReply
+    /// Skip design on a standalone ticket's or a spec's issue page (every ticket that waits, on a spec): built now,
+    /// without a design. The Delivery as the card shows it after.
+    func skipIssueDesign(taskId: String) async throws -> IssueDeliveryReply
+    /// Skip design on a chat card or a spec's ticket page (`POST /deliveries/skip-design`): ticket #`ticket` of spec
+    /// `repo`#`spec`; nil skips a standalone ticket's own, or on a spec every ticket that waits.
+    func skipDesign(repo: String, spec: Int, ticket: Int?) async throws -> IssueDeliveryReply
     func taskPlan(id: String) async throws -> TaskPlan
     func needsYou() async throws -> NeedsYouList
     func needsYouRequest(method: String, path: String, body: JSONValue?) async throws
@@ -88,6 +96,13 @@ public protocol LoftAPI: Sendable {
     func cancelTask(id: String, stopRun: Bool) async throws -> CancelResponse
     /// Publish a Loft-only issue to its project's GitHub repo (spec #65); it comes back mirrored.
     func publishTask(id: String) async throws -> HBTask
+    /// A Follow-up's page actions (#744), on the web's routes (`FollowUpRequest`), typed by their answer: the severity,
+    /// Dismiss (with the reason, maybe none) and Reopen answer with the issue (`FollowUpEdit`); Start delivery and Fix in
+    /// this Delivery with the issue as the Lead has it (`FollowUpStart`); the specs Fix offers, none when no spec of its
+    /// project has its PR open.
+    func followUp(id: String, _ action: FollowUpEdit) async throws -> HBTask
+    func startFollowUp(id: String, _ action: FollowUpStart) async throws -> FollowUpReply
+    func fixChoices(id: String) async throws -> [FixChoice]
     /// The user opened the issue: a finished one's result leaves Needs you on every client.
     func issueOpened(id: String) async throws
     /// A Loft issue's thread, oldest first.
@@ -300,12 +315,18 @@ public struct LiveLoftAPI: LoftAPI {
         // A reply (spec #572): the quoted message's id goes up as `reply_to`, not inside meta.
         if let r = meta?["reply_to"] { body["reply_to"] = r }
         if !images.isEmpty { body["images"] = .array(images.map(JSONValue.string)) }
+        // Attached files (#1260) go up as `files`, next to `images`.
+        if let f = meta?["files"] { body["files"] = f }
         return try decode(SendMessageResponse.self, try await send("POST", "/agents/\(agentId)/messages", body: .object(body)))
     }
 
     public func upload(agentId: String, file: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+        try await upload(agentId: agentId, file: file, name: nil, progress: progress)
+    }
+
+    public func upload(agentId: String, file: URL, name: String?, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
         let path = "/agents/\(agentId)/uploads"
-        var req = URLRequest(url: Self.url(baseURL, path))
+        var req = URLRequest(url: Self.url(baseURL, path, query: name.map { [URLQueryItem(name: "name", value: $0)] } ?? []))
         req.httpMethod = "POST"
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         // Up to 200 MB over the tailnet: give the server time to answer once it has it all.
@@ -368,6 +389,16 @@ public struct LiveLoftAPI: LoftAPI {
 
     public func issueDeliveryAction(taskId: String, _ action: IssueDeliveryAction) async throws -> IssueDeliveryReply {
         try decode(IssueDeliveryReply.self, try await send("POST", "/issues/\(taskId)/\(action.rawValue)-delivery"))
+    }
+
+    public func skipIssueDesign(taskId: String) async throws -> IssueDeliveryReply {
+        try decode(IssueDeliveryReply.self, try await send("POST", "/issues/\(taskId)/skip-design"))
+    }
+
+    public func skipDesign(repo: String, spec: Int, ticket: Int?) async throws -> IssueDeliveryReply {
+        var body: [String: JSONValue] = ["repo": .string(repo), "spec": .number(Double(spec))]
+        if let ticket { body["ticket"] = .number(Double(ticket)) }
+        return try decode(IssueDeliveryReply.self, try await send("POST", "/deliveries/skip-design", body: .object(body)))
     }
 
     /// The grill endpoints answer with the session either bare or wrapped as `{ "session": … }`
@@ -449,6 +480,21 @@ public struct LiveLoftAPI: LoftAPI {
 
     public func issueOpened(id: String) async throws {
         _ = try await send("POST", "/issues/\(id)/opened", body: [:])
+    }
+
+    public func followUp(id: String, _ action: FollowUpEdit) async throws -> HBTask {
+        let r = action.request.request(id)
+        return try decode(HBTask.self, try await send(r.method, r.path, body: r.body ?? [:]))
+    }
+
+    public func startFollowUp(id: String, _ action: FollowUpStart) async throws -> FollowUpReply {
+        let r = action.request.request(id)
+        return try decode(FollowUpReply.self, try await send(r.method, r.path, body: r.body ?? [:], timeout: 60))
+    }
+
+    public func fixChoices(id: String) async throws -> [FixChoice] {
+        struct Choices: Decodable { var choices: [FixChoice]? }
+        return try await (get(FollowUpRequest.fixChoices.request(id).path) as Choices).choices ?? []
     }
 
     public func taskComments(id: String) async throws -> [TaskComment] { try await get("/tasks/\(id)/comments") }
@@ -627,6 +673,10 @@ extension LoftAPI {
         return try await sendMessage(agentId: agentId, text: text, clientId: clientId, meta: meta)
     }
     public func upload(agentId: String, file: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> String { throw APIError.unsupported("Videos") }
+    public func upload(agentId: String, file: URL, name: String?, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+        guard name == nil else { throw APIError.unsupported("Files") }
+        return try await upload(agentId: agentId, file: file, progress: progress)
+    }
     public func uploadURL(agentId: String, file: String) -> URL {
         baseURL.appendingPathComponent("api/agents/\(agentId)/uploads/\(file)")
     }
@@ -644,8 +694,13 @@ extension LoftAPI {
     public func startUIGrill(agentId: String, topic: String, clientId: String) async throws -> UIGrillStartResponse { throw APIError.unsupported("UI grill") }
     public func issueDelivery(taskId: String) async throws -> IssueDelivery? { nil }
     public func issueDeliveryAction(taskId: String, _ action: IssueDeliveryAction) async throws -> IssueDeliveryReply { throw APIError.unsupported("Delivery") }
+    public func skipIssueDesign(taskId: String) async throws -> IssueDeliveryReply { throw APIError.unsupported("Skip design") }
+    public func skipDesign(repo: String, spec: Int, ticket: Int?) async throws -> IssueDeliveryReply { throw APIError.unsupported("Skip design") }
     public func publishTask(id: String) async throws -> HBTask { throw APIError.unsupported("Publishing to GitHub") }
     public func issueOpened(id: String) async throws {}
+    public func followUp(id: String, _ action: FollowUpEdit) async throws -> HBTask { throw APIError.unsupported("Follow-ups") }
+    public func startFollowUp(id: String, _ action: FollowUpStart) async throws -> FollowUpReply { throw APIError.unsupported("Follow-ups") }
+    public func fixChoices(id: String) async throws -> [FixChoice] { [] }
     public func mergeDelivery(repo: String, spec: Int) async throws -> String { throw APIError.unsupported("Delivery") }
     public func updateAgent(id: String, _ fields: [String: JSONValue]) async throws -> Agent { throw APIError.unsupported("Agent settings") }
     public func workspaceSize(agentId: String) async throws -> Int64 { throw APIError.unsupported("Workspace size") }

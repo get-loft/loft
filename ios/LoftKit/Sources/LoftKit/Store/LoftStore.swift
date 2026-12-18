@@ -689,10 +689,10 @@ public final class LoftStore {
         voiceAutoSend = nil
     }
 
-    /// `images`: uploads to send with the text (a video); with them the text may be empty.
+    /// `images`: uploads to send with the text (a video); with them, or files in `meta`, the text may be empty.
     public func send(_ text: String, to agentId: String, meta: JSONValue? = nil, images: [String] = []) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !images.isEmpty else { return }
+        guard !text.isEmpty || !images.isEmpty || !FileAttachment.files(in: meta).isEmpty else { return }
         let p = PendingMessage(id: UUID().uuidString, agentId: agentId, text: text, createdAt: Date(), meta: meta,
                                images: images.isEmpty ? nil : images)
         pending.append(p)
@@ -775,10 +775,17 @@ public final class LoftStore {
     }
 
     /// Uploads a file to the agent's chat uploads; the server's name for it, to send with a message.
-    public func upload(_ file: URL, to agentId: String, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+    /// `name`: an attached file's name where it was picked (#1260); nil for a photo or video.
+    public func upload(_ file: URL, name: String? = nil, to agentId: String, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
         guard canWrite else { throw APIError.offline }
         guard let api else { throw APIError.notConfigured }
-        return try await api.upload(agentId: agentId, file: file, progress: progress)
+        return try await api.upload(agentId: agentId, file: file, name: name, progress: progress)
+    }
+
+    /// The file types the chat attaches besides images and videos (Settings' `upload_types`); the defaults when
+    /// they can't be read.
+    public func uploadTypes() async -> [String] {
+        FileAttachment.types(try? await api?.serverSettings())
     }
 
     /// Where an upload plays from.
@@ -1270,6 +1277,42 @@ public final class LoftStore {
         }
     }
 
+    /// Skip design on issue `taskId`'s Delivery card (a standalone ticket's own, or every ticket of a spec that waits):
+    /// the card shows the Delivery as it stands after, and the cards reading the Deliveries list follow.
+    public func skipIssueDesign(_ taskId: String) async throws {
+        let api = try requireTasks()
+        do {
+            let r = try await api.skipIssueDesign(taskId: taskId)
+            _ = bumpDeliveryGen(taskId)
+            deliveries[taskId] = r.delivery
+        } catch {
+            // Refused (it's being built, or doesn't wait any more): show where it stands now.
+            try? await loadDelivery(taskId)
+            await reloadDeliveries(api)
+            throw error
+        }
+        await reloadDeliveries(api)
+    }
+
+    /// Skip design on an end-of-planning card (`ticket` nil: a standalone ticket's own, or every ticket of the spec that
+    /// waits) or a spec's ticket page (that ticket only). Answers once the Deliveries list has the new state, refused too.
+    public func skipDesign(repo: String, spec: Int, ticket: Int? = nil) async throws {
+        let api = try requireTasks()
+        do {
+            _ = try await api.skipDesign(repo: repo, spec: spec, ticket: ticket)
+        } catch {
+            // Refused (the card read a state that moved on): show where it stands now beside why.
+            await reloadDeliveries(api)
+            throw error
+        }
+        await reloadDeliveries(api)
+    }
+
+    private func reloadDeliveries(_ api: LoftAPI) async {
+        deliveriesRefresh?.cancel()
+        if let fresh = try? await api.deliverySummaries() { deliverySummaries = SpecViews.index(fresh) }
+    }
+
     @discardableResult
     public func createTask(_ fields: [String: JSONValue]) async throws -> HBTask {
         let t = try await requireTasks().createTask(fields)
@@ -1401,6 +1444,25 @@ public final class LoftStore {
         upsert(&tasks, t)
         return t
     }
+
+    /// A Follow-up's severity, Dismiss and Reopen from its page (#744): the issue comes back as it is now.
+    @discardableResult
+    public func followUp(_ id: String, _ action: FollowUpEdit) async throws -> HBTask {
+        let t = try await requireTasks().followUp(id: id, action)
+        upsert(&tasks, t)
+        return t
+    }
+
+    /// Start delivery or Fix in this Delivery on a Follow-up: the project's Lead has it, and its page says so at once.
+    @discardableResult
+    public func startFollowUp(_ id: String, _ action: FollowUpStart) async throws -> FollowUpReply {
+        let r = try await requireTasks().startFollowUp(id: id, action)
+        upsert(&tasks, r.task)
+        return r
+    }
+
+    /// The specs Fix in this Delivery offers for a Follow-up; none when no spec of its project has its PR open.
+    public func fixChoices(_ id: String) async throws -> [FixChoice] { try await requireTasks().fixChoices(id: id) }
 
     /// The user opened a finished issue: its result to look at leaves Needs you (an older server ignores it).
     public func issueOpened(_ id: String) async {

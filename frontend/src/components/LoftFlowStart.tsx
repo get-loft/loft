@@ -70,15 +70,16 @@ function Mini({ steps, role }: { steps: FlowStep[]; role: (r: string) => FlowRol
 export type Drafting = { lead: NonNullable<LoftFlowView["lead"]>; since: string; before: number | null; failed?: string };
 
 /** "Describe how you want work checked": the words go to the project's Lead, who drafts the flow. A project with no Lead
- *  says so; the templates stay. */
-export function Describe({ lead, start, drafting, onSend }: { lead: LoftFlowView["lead"]; start: boolean; drafting: Drafting | null; onSend: (text: string) => Promise<void> }) {
+ *  says so; the templates stay. `blocked`: the editor has unsaved changes, and the Lead drafts from the saved flow, so
+ *  it's off until they're saved or discarded. */
+export function Describe({ lead, start, drafting, blocked = false, onSend }: { lead: LoftFlowView["lead"]; start: boolean; drafting: Drafting | null; blocked?: boolean; onSend: (text: string) => Promise<void> }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   if (!lead) {
     return <p className="text-[12.5px] text-fg-3">This project has no Lead to draft a flow from your words. {start ? "Pick a template" : "Pick a template or tap the flow"} to change it.</p>;
   }
-  const working = busy || (!!drafting && !drafting.failed);
+  const working = busy || blocked || (!!drafting && !drafting.failed);
   const send = () => {
     if (!text.trim() || working) return;
     setBusy(true);
@@ -89,7 +90,7 @@ export function Describe({ lead, start, drafting, onSend }: { lead: LoftFlowView
       .finally(() => setBusy(false));
   };
   return (
-    <div className="space-y-2.5">
+    <div className={cx("space-y-2.5", blocked && "opacity-55")}>
       {start && <div className="eyebrow flex items-center gap-3 before:flex-1 before:border-t before:border-line after:flex-1 after:border-t after:border-line">or describe it</div>}
       <label className="flex items-start gap-2.5 rounded-xl border border-line-strong bg-ink-850 px-3 py-2 focus-within:border-accent/60 focus-within:ring-2 focus-within:ring-accent/15">
         <Sticker avatar={lead.avatar} lead size={24} />
@@ -100,7 +101,7 @@ export function Describe({ lead, start, drafting, onSend }: { lead: LoftFlowView
           disabled={working}
           onChange={(e) => setText(e.target.value)}
           onKeyDown={(e) => e.key === "Enter" && (e.metaKey || e.ctrlKey) && send()}
-          placeholder={start ? "e.g. Check the design first, and have Security look only at login and payments." : "Describe a change, like “Security only for login tickets”"}
+          placeholder={blocked ? "Save or discard your changes first." : start ? "e.g. Check the design first, and have Security look only at login and payments." : "Describe a change, like “Security only for login tickets”"}
           className="min-w-0 flex-1 resize-none bg-transparent text-[13.5px] leading-normal text-fg outline-none placeholder:text-fg-3 disabled:opacity-60 max-sm:min-h-[3lh]"
         />
       </label>

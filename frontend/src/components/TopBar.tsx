@@ -173,7 +173,7 @@ export function StatusPill({ live, update, readings, inBar }: { live: boolean; u
             <span className={cx("size-1.5 shrink-0 rounded-full", notice.dot)} />
             <span className={cx("min-w-0 truncate", short)} data-pill-label>{notice.label}</span>
             {/* Where the label doesn't fit, a word for it: the aria-label and the title have it all. */}
-            <span className={narrow} aria-hidden="true" data-pill-word>{notice.word}</span>
+            <span className={cx("min-w-0 truncate", narrow)} aria-hidden="true" data-pill-word>{notice.word}</span>
           </>
         )}
       </button>

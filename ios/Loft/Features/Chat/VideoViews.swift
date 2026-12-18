@@ -4,7 +4,7 @@ import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// A video (spec #203) or photo (#309) in the composer: read from Photos or the camera, checked, then uploaded with
+/// A video (spec #203), photo (#309) or text file (#1260) in the composer: read from Photos or the camera, checked, then uploaded with
 /// progress. The message can go once it's up.
 @MainActor @Observable
 final class AttachmentDraft: Identifiable {
@@ -17,6 +17,9 @@ final class AttachmentDraft: Identifiable {
     }
 
     let isVideo: Bool
+    /// An attached file's name where it was picked; nil for a photo or video.
+    let fileName: String?
+    var isFile: Bool { fileName != nil }
     private(set) var state: State = .preparing
     private(set) var length: Double?
     /// A photo's size as it goes up, and a small copy for the draft.
@@ -24,7 +27,8 @@ final class AttachmentDraft: Identifiable {
     private(set) var preview: UIImage?
     private var work: Task<Void, Never>?
 
-    init(video: Bool) { isVideo = video }
+    init(video: Bool) { isVideo = video; fileName = nil }
+    init(file name: String) { isVideo = false; fileName = name }
 
     var uploaded: String? { if case .ready(let f) = state { f } else { nil } }
     /// Still reading or uploading: the message waits for it.
@@ -40,9 +44,15 @@ final class AttachmentDraft: Identifiable {
                upload: @escaping (URL, @escaping @Sendable (Double) -> Void) async throws -> String) {
         work = Task {
             do {
-                guard let file = try await load() else { return state = .failed(isVideo ? "Couldn't read that video." : "Couldn't read that photo.") }
+                guard let file = try await load() else {
+                    return state = .failed(isFile ? "Couldn't read that file." : isVideo ? "Couldn't read that video." : "Couldn't read that photo.")
+                }
+                // Our temporary copy goes once it's up, refused or failed.
+                defer { try? FileManager.default.removeItem(at: file) }
                 bytes = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-                if isVideo {
+                if isFile {
+                    if let why = FileAttachment.refusal(bytes: bytes) { return state = .failed(why) }
+                } else if isVideo {
                     if let why = VideoAttachment.refusal(bytes: bytes) { return state = .failed(why) }
                     length = try? await AVURLAsset(url: file).load(.duration).seconds
                 } else {
@@ -56,7 +66,6 @@ final class AttachmentDraft: Identifiable {
                         self.state = .uploading(p)
                     }
                 }
-                try? FileManager.default.removeItem(at: file)
                 state = .ready(name)
             } catch is CancellationError {
             } catch {
@@ -64,6 +73,9 @@ final class AttachmentDraft: Identifiable {
             }
         }
     }
+
+    /// Refused before it goes up (a type Settings doesn't allow).
+    func refuse(_ why: String) { state = .failed(why) }
 
     func cancel() { work?.cancel() }
 }
@@ -100,12 +112,38 @@ actor PickedPhoto {
     }
 }
 
-/// The composer's paperclip: choose photos or a video from Photos (screen recordings too), or take one.
+/// A file picked in Files (#1260): copied to a temporary file of ours (removed once it's up), or read for a photo.
+/// Its name goes up apart, so the copy needn't keep it.
+enum PickedFile {
+    static func copy(_ file: URL) throws -> URL {
+        try scoped(file) {
+            let to = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(file.pathExtension)
+            try FileManager.default.copyItem(at: file, to: to)
+            return to
+        }
+    }
+
+    static func read(_ file: URL) throws -> Data { try scoped(file) { try Data(contentsOf: file) } }
+
+    private static func scoped<T>(_ file: URL, _ work: () throws -> T) throws -> T {
+        let scoped = file.startAccessingSecurityScopedResource()
+        defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+        return try work()
+    }
+}
+
+/// The composer's paperclip: choose photos or a video from Photos (screen recordings too), or take one, or choose
+/// files (images, videos and the text types Settings allows) in Files.
 struct AttachMenu: View {
     /// How many more photos the message can take.
     let photosLeft: Int
+    /// The text file types Settings allows (`upload_types`).
+    let fileTypes: [String]
     let pickedPhotos: ([() async throws -> URL?]) -> Void
     let pickedVideo: (@escaping () async throws -> URL?) -> Void
+    /// A text file, by its name.
+    let pickedFile: (String, @escaping () async throws -> URL?) -> Void
+    @State private var choosingFiles = false
     @State private var choosingVideo = false
     @State private var choosingPhotos = false
     @State private var camera: Camera.Mode?
@@ -126,15 +164,21 @@ struct AttachMenu: View {
             if UIImagePickerController.isSourceTypeAvailable(.camera) {
                 Button { camera = .video } label: { Label("Record a video", systemImage: "video") }
             }
+            Button { chooseFiles() } label: { Label("Choose files", systemImage: "doc") }
+                .accessibilityIdentifier("chooseFiles")
         } label: {
             Image(systemName: "paperclip").font(.system(size: 17, weight: .semibold)).frame(width: 30, height: 44)
         }
         .foregroundStyle(.secondary)
-        .accessibilityLabel("Attach a photo or video")
+        .accessibilityLabel("Attach a photo, video or file")
         .accessibilityIdentifier("attachVideoButton")
         .photosPicker(isPresented: $choosingVideo, selection: $item, matching: .videos, preferredItemEncoding: .current)
         .photosPicker(isPresented: $choosingPhotos, selection: $photoItems, maxSelectionCount: max(photosLeft, 1),
                       selectionBehavior: .ordered, matching: .images)
+        .fileImporter(isPresented: $choosingFiles, allowedContentTypes: FileAttachment.pickerTypes(fileTypes),
+                      allowsMultipleSelection: true) { result in
+            if case .success(let urls) = result { picked(urls) }
+        }
         .onChange(of: item) { _, i in
             guard let i else { return }
             item = nil
@@ -169,6 +213,31 @@ struct AttachMenu: View {
         }
         #endif
         choosingPhotos = true
+    }
+
+    private func chooseFiles() {
+        #if DEBUG
+        // `-fixture-files <path>,<path>`: as if those files were chosen in Files (UI tests; the picker is another process).
+        if let paths = FixtureAPI.launchText("fixture-files") {
+            return picked(paths.split(separator: ",").map { URL(fileURLWithPath: String($0)) })
+        }
+        #endif
+        choosingFiles = true
+    }
+
+    /// Files from Files: a photo or video goes as one, anything else as an attached file.
+    private func picked(_ urls: [URL]) {
+        var photos: [() async throws -> URL?] = []
+        for url in urls {
+            if FileAttachment.isFile(url, types: fileTypes) {
+                pickedFile(url.lastPathComponent) { try PickedFile.copy(url) }
+            } else if UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true {
+                pickedVideo { try PickedFile.copy(url) }
+            } else {
+                photos.append { await PickedPhoto.save(try PickedFile.read(url)) }
+            }
+        }
+        if !photos.isEmpty { pickedPhotos(photos) }
     }
 
     private func chooseVideo() {
@@ -246,6 +315,65 @@ struct VideoChip: View {
     }
 
     private var title: String { draft.length.map { "Video · \(VideoAttachment.length($0))" } ?? "Video" }
+}
+
+/// A file above the message field (#1260): its name and size, the upload's progress or why it can't go, and a
+/// remove button. Never what's in it.
+struct FileChip: View {
+    let draft: AttachmentDraft
+    let remove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "doc.text").foregroundStyle(Theme.accent).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(draft.fileName ?? "File").font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
+                switch draft.state {
+                case .preparing:
+                    Text("Reading the file…").font(.caption).foregroundStyle(.secondary)
+                case .uploading(let p):
+                    ProgressView(value: p).accessibilityLabel("Uploading").accessibilityValue("\(Int(p * 100)) percent")
+                case .ready:
+                    Text(FileAttachment.size(draft.bytes)).font(.caption).foregroundStyle(.secondary)
+                case .failed(let why):
+                    Text(why).font(.caption).foregroundStyle(Theme.failureInk)
+                }
+            }
+            // Room above and below, so a refusal over a few lines doesn't touch the chip's edges.
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: remove) {
+                Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(.secondary).frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Remove \(draft.fileName ?? "the file")")
+            .accessibilityIdentifier("removeFile")
+        }
+        .padding(.leading, 12)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("fileChip")
+    }
+}
+
+/// A file sent in the chat (#1260): its name and size, no preview.
+struct ChatFile: View {
+    let file: AttachedFile
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "doc.text").foregroundStyle(Theme.accent).accessibilityHidden(true)
+            Text(file.name).font(.subheadline.weight(.medium)).lineLimit(1).truncationMode(.middle)
+            if let size = file.size {
+                Text(FileAttachment.size(size)).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(file.size.map { "File \(file.name), \(FileAttachment.size($0))" } ?? "File \(file.name)")
+        .accessibilityIdentifier("chatFile")
+    }
 }
 
 /// A photo above the message field: a thumbnail with the upload's progress, or why it can't go, and a remove button.

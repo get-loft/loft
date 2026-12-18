@@ -2,7 +2,7 @@ import { useState } from "react";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
 import { useAction } from "../lib/useAction";
-import { runningSteps, stepName, type FlowProposal, type FlowStep } from "../lib/loftflow";
+import { proposalChip, proposalReach, runningSteps, stepName, type FlowProposal, type FlowStep } from "../lib/loftflow";
 import type { NeedsYouItem } from "../lib/needsYou";
 import { ErrorLine } from "./Callout";
 import { RoleChip } from "./LoftFlowCard";
@@ -14,8 +14,9 @@ const OUT_MS = 320;
 const DONE = { approve: "LoftFlow updated", reject: "Proposal rejected" };
 type Decision = keyof typeof DONE;
 
-/** A Lead's proposed LoftFlow in Needs you: the head every item has, its reason, the flow Now and the Proposed one side
- *  by side (stacked on a phone), and Approve or Reject. Approving applies it; nothing changes before. */
+/** A Lead's proposed LoftFlow in Needs you: the head every item has, what approving reaches (a group's projects, or a
+ *  following project's own flow), its reason, the flow Now and the Proposed one side by side (stacked on a phone), and
+ *  Approve or Reject. Approving applies it; nothing changes before. */
 export function LoftFlowProposal({ item, fresh = true, onDone }: { item: NeedsYouItem; fresh?: boolean; onDone: () => void }) {
   const p = item.loftflow!;
   const act = useAction();
@@ -49,7 +50,10 @@ export function LoftFlowProposal({ item, fresh = true, onDone }: { item: NeedsYo
         <div className="panel flex gap-3 p-4">
           <UrgencyDot item={item} />
           <div className="min-w-0 flex-1 space-y-4">
-            <NeedsYouHead item={item} fresh={fresh} />
+            <div className="space-y-1">
+              <NeedsYouHead item={item} fresh={fresh} tag={p.group ? proposalChip(p) : undefined} />
+              {proposalReach(p) && <p className="text-[13px] text-fg-3" data-loftflow-reach>{proposalReach(p)}</p>}
+            </div>
             <blockquote className="border-l-2 border-line-strong pl-3 text-[13.5px] text-fg-2 [overflow-wrap:anywhere]">{item.text || item.reason}</blockquote>
             {p.stale && (
               <p className="text-[13px] text-warn" data-loftflow-stale>
