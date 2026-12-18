@@ -71,4 +71,19 @@ final class FileAttachmentTests: XCTestCase {
     func testTheServersTooBigAnswerIsShown() {
         XCTAssertEqual(APIError.server(status: 413, message: "file is over 10 MB").title, "file is over 10 MB")
     }
+
+    /// The composers ask on each Choose files, paperclip and drop (#1263): a type Settings adds while a chat is open
+    /// attaches, and an allowed `.ts` goes as a file, not as a video.
+    @MainActor func testUploadTypesAreReadAgainAfterSettingsChange() async throws {
+        let api = FixtureAPI()
+        let store = LoftStore(api: api, cache: SnapshotStore(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+        let before = await store.uploadTypes()
+        XCTAssertEqual(before, FileAttachment.defaultTypes)
+        XCTAssertFalse(FileAttachment.isFile(URL(fileURLWithPath: "/tmp/build.ts"), types: before))
+        _ = try await api.putServerSettings(["upload_types": .array(["log", "txt", "json", "ts"])])
+        let after = await store.uploadTypes()
+        XCTAssertEqual(after, ["log", "txt", "json", "ts"])
+        XCTAssertTrue(FileAttachment.isFile(URL(fileURLWithPath: "/tmp/build.ts"), types: after))
+        XCTAssertNil(FileAttachment.refusal(name: "build.ts", types: after))
+    }
 }

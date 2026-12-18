@@ -660,7 +660,8 @@ private struct Composer: View {
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
-                Button { picksFiles = true } label: { Image(systemName: "paperclip") }
+                // The types Settings allows now, not when the chat opened.
+                Button { Task { fileTypes = await store.uploadTypes(); picksFiles = true } } label: { Image(systemName: "paperclip") }
                     .buttonStyle(.borderless)
                     .help("Attach images, videos or files")
                     .accessibilityLabel("Attach images, videos or files")
@@ -717,14 +718,14 @@ private struct Composer: View {
         }
         // Any dropped file is taken: a type Settings doesn't allow shows why on its chip, as from the picker.
         .dropDestination(for: URL.self) { urls, _ in
-            attach(urls)
+            Task { fileTypes = await store.uploadTypes(); attach(urls) }
             return !urls.isEmpty
         }
         .task {
-            fileTypes = await store.uploadTypes()
             #if DEBUG
             // `-fixture-files <path>,<path>`: as if those files were picked (screenshots; the picker is another process).
             if let paths = FixtureAPI.launchText("fixture-files"), attachments.isEmpty {
+                fileTypes = await store.uploadTypes()
                 attach(paths.split(separator: ",").map { URL(fileURLWithPath: String($0)) })
             }
             #endif
