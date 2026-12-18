@@ -274,12 +274,12 @@ struct AgentSettingsView: View {
                 Picker("Autonomy", selection: $draft.intervalMinutes) {
                     ForEach(intervals, id: \.0) { Text($0.1).tag($0.0) }
                 }
-                if !agent.isLead || agent.freshContextApplies != false {
-                    Picker("Fresh context", selection: $draft.freshContext) {
-                        ForEach(AgentDraft.freshContexts, id: \.0) { Text($0.1).tag($0.0) }
-                    }
-                    .help("Before Delivery starts it on a new ticket, Loft clears its context: always, or once it reaches the threshold.")
+                // A Lead that coordinates is never cleared by Delivery: the same setting compacts it before a run instead.
+                let compacts = agent.compactsBeforeRun && draft.role == "lead"
+                Picker(compacts ? "Compact context" : "Fresh context", selection: $draft.freshContext) {
+                    ForEach(AgentDraft.freshContexts, id: \.0) { Text($0.1).tag($0.0) }
                 }
+                .help(compacts ? "Before a run: " + Agent.leadCompactHint : "Before Delivery starts it on a new ticket, Loft clears its context: always, or once it reaches the threshold.")
             }
             Section {
                 HStack {

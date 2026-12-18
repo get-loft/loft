@@ -15,7 +15,9 @@ export function useLiveWork(agents: Pick<Agent, "id" | "running">[] | null) {
     api
       .liveWork()
       .then((w) => {
-        setWork(w);
+        // A reply missing a list (a 200 that isn't JSON reads as `{}`) still gives every reader its arrays.
+        const list = <T,>(v: T[] | undefined) => (Array.isArray(v) ? v : []);
+        setWork({ ...w, deliveries: list(w?.deliveries), outside: list(w?.outside), idle: list(w?.idle) });
         setErr(null);
       })
       .catch((e) => setErr(loadError(e)));

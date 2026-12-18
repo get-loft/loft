@@ -504,7 +504,7 @@ pub(crate) async fn run_process(
     if !mirrors.is_empty() && !killed {
         crate::mentions::mirror(state, &agent, &mirrors, &last_text, run_error.is_some());
     }
-    Ok(RunOutcome::Done { error: run_error })
+    Ok(RunOutcome::Done { error: run_error, killed })
 }
 
 #[cfg(test)]
@@ -529,10 +529,39 @@ mod tests {
 
         // Codex said what went wrong: that's the run's error, and the thread stays.
         fake(r#"echo '{"type":"error","message":"The model gpt-x is not supported"}'"#);
-        assert!(matches!(resume().await, RunOutcome::Done { error: Some(e) } if e.contains("not supported")));
+        assert!(matches!(resume().await, RunOutcome::Done { error: Some(e), killed: false } if e.contains("not supported")));
         // It just failed, saying nothing: the thread is gone, start a new one.
         fake("");
         assert!(matches!(resume().await, RunOutcome::StaleSession));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_ends_a_codex_run_as_stopped() {
+        let (st, mut a) = crate::agents::tests::fake_claude_state();
+        let script = st.cfg.root.join("fake-codex");
+        let started = st.cfg.root.join("codex-started");
+        let mut s = st.settings.get();
+        s.codex_bin = script.to_string_lossy().into();
+        st.settings.save(s).unwrap();
+        (a.harness, a.model) = ("codex".into(), String::new());
+        st.db.save_agent(&a).unwrap();
+        // A turn that never ends until it's stopped.
+        let body = format!("#!/bin/sh\ncat > /dev/null\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}}'\ntouch '{}'\nwhile :; do sleep 0.05; done\n", started.display());
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let kill = Arc::new(Notify::new());
+        let stop = kill.clone();
+        tokio::spawn(async move {
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            stop.notify_one();
+        });
+        let mut delivered = false;
+        let run = run_process(&st, &a.id, "hi", "user", true, false, kill, false, &mut delivered);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(30), run).await.expect("the Stop ended the run").unwrap();
+        assert!(matches!(outcome, RunOutcome::Done { error: None, killed: true }));
     }
 
     #[test]

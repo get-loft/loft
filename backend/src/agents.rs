@@ -676,7 +676,7 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 - The user's projects live in `{projects}`. Never edit them in place. To work on one, clone it into your workspace (`git clone {projects}/<name>` or clone from its remote) and work on the clone.
 - Keep that one clone per project and reuse it for every ticket and review: make a branch per ticket in it, and to check a PR run `git fetch origin pull/<N>/head` and `git checkout --detach <sha>` (the SHA your verdict names). Never clone a project again for a ticket or a review while that clone exists; if it's gone (Loft deletes a clone or worktree once no file in it has changed for {clone_days} and nothing in it is uncommitted, unpushed or stashed), clone the project again first and carry on. Never name a folder after a PR. If you need two branches at once, `git worktree add` from your own clone.
 - Run git only inside your clone (`git -C {ws}/<repo>`), never from the workspace root; if the clone is missing, clone it first, in a command of its own: run git on the new clone in the next command, not in the same one (`git clone x t && git -C t …` asks the user, because the guard can't know yet what the clone brought).
-- Write git commands with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
+- Write git commands, and every `cd` before a change (a git command, a build, an install), with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
 - Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command: the checkout guard asks for those.
 - Before each new branch, `git fetch origin` and create it from the remote: `git switch -c <branch> origin/<base>`, where `<base>` is the branch named in the ticket's `## Branch` section, or otherwise the default branch (`origin/HEAD`, whether it's `main` or `master`). Before each build or review round, `git fetch origin` and `git pull --ff-only` on your branch. Never build a ticket on a local default branch you haven't fetched.
 - Before you submit a ticket, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, re-run the tests, then push. Loft refuses a submission whose branch is behind its base.
@@ -921,17 +921,21 @@ pub(crate) fn fresh_boundary(state: &AppState, agent_id: &str) {
     }
 }
 
-/// At a ticket boundary: clear the agent's context if its setting says so. Off never, Always whenever it
-/// has a session, and Above Nk (Above 80k is the default) when its context is at N thousand tokens or above.
-fn fresh_if_due(state: &AppState, agent_id: &str) {
-    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
-    let due = a.session_id.is_some()
+/// Whether the agent's Fresh context setting says its context goes now. Off never, Always whenever it has a
+/// session, and Above Nk (Above 80k is the default) when its context is at N thousand tokens or above.
+fn fresh_due(a: &Agent) -> bool {
+    a.session_id.is_some()
         && match a.fresh_context.as_str() {
             "off" => false,
             "always" => true,
             setting => a.context_tokens.is_some_and(|n| n >= fresh_threshold(setting)),
-        };
-    if due {
+        }
+}
+
+/// At a ticket boundary: clear the agent's context if its setting says so (`fresh_due`).
+fn fresh_if_due(state: &AppState, agent_id: &str) {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
+    if fresh_due(&a) {
         clear_context(state, agent_id, "Context cleared for a new ticket. Long-term memory carries over.", json!({ "fresh_context": a.fresh_context }));
     }
 }
@@ -1236,11 +1240,14 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             if !throwaway {
                 fresh_boundary(&state, &agent_id);
             }
+            // A Lead that only coordinates is never cleared: before any run of its work, its setting compacts it
+            // instead (#1251); drawing its avatar or a grill round isn't one. A Stop during that compaction stops the run.
+            let stopped = !throwaway && !matches!(trigger, "compact" | "avatar" | "grill") && !is_command(&prompt) && compact_if_due(&state, &agent_id, kill.clone()).await;
             if trigger == "grill" {
                 prompt = crate::grill::with_brief(&state, &agent_id, prompt);
             }
             // A slash command must stay the whole prompt, and the avatar run does nothing else: FYIs wait for a real run.
-            let fyis = if !is_command(&prompt) && trigger != "avatar" { state.db.take_pending_fyis(&agent_id).unwrap_or_default() } else { vec![] };
+            let fyis = if !stopped && !is_command(&prompt) && trigger != "avatar" { state.db.take_pending_fyis(&agent_id).unwrap_or_default() } else { vec![] };
             let full = with_fyis(&fyis, &prompt);
             // Before a /compact summarises the Session, it saves what's worth keeping (research/always-on/07).
             if !throwaway && (trigger == "compact" || prompt.trim_start().starts_with("/compact")) {
@@ -1248,9 +1255,9 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             }
             // Automatic recall: the memories relevant to this message go with it. Not with a heartbeat's: its prompt is
             // Loft's same text every time, which only matches memories about heartbeats (#1206).
-            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact" | "schedule") { with_recall(&state, &agent_id, full).await } else { full };
+            let full = if !stopped && !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact" | "schedule") { with_recall(&state, &agent_id, full).await } else { full };
             let mut delivered = false;
-            let failed = match run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered).await {
+            let failed = match if stopped { Ok(None) } else { run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered, &mut false).await } {
                 Ok(error) => error,
                 Err(e) => {
                     end_run_info(&state, &agent_id);
@@ -1512,19 +1519,40 @@ async fn with_recall(state: &AppState, agent_id: &str, full: String) -> String {
 
 /// The memory flush (research/always-on/07): a quiet turn on the agent's Session that asks it to save what matters
 /// before the context is summarised, once per Session: before a /compact, or when the context nears the size where
-/// Claude Code compacts on its own.
-async fn flush_memory(state: &AppState, agent_id: &str, kill: Arc<Notify>, before_compact: bool) {
-    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
+/// Claude Code compacts on its own. Whether a Stop stopped it.
+async fn flush_memory(state: &AppState, agent_id: &str, kill: Arc<Notify>, before_compact: bool) -> bool {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return false };
     if !crate::dream::flush_due(&a, before_compact) {
-        return;
+        return false;
     }
     let _ = state.db.update_agent(agent_id, |a| a.memory_flushed = true);
-    let mut delivered = false;
-    match run_once(state, agent_id, crate::dream::FLUSH_PROMPT, crate::dream::FLUSH_TRIGGER, false, false, kill, &mut delivered).await {
+    let (mut delivered, mut stopped) = (false, false);
+    match run_once(state, agent_id, crate::dream::FLUSH_PROMPT, crate::dream::FLUSH_TRIGGER, false, false, kill, &mut delivered, &mut stopped).await {
         Ok(None) => tracing::info!("agent {agent_id}: memory flushed before compaction"),
         Ok(Some(e)) => tracing::warn!("agent {agent_id}: memory flush failed: {e}"),
         Err(e) => tracing::warn!("agent {agent_id}: memory flush failed: {e}"),
     }
+    stopped
+}
+
+/// Before a run of a Lead that only coordinates: when its Fresh context setting is due (`fresh_due`), compact the
+/// Session first, its memory flush included, so the run starts from the summary. Everyone else is left alone.
+/// Whether a Stop stopped the flush or the compaction.
+async fn compact_if_due(state: &AppState, agent_id: &str, kill: Arc<Notify>) -> bool {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return false };
+    if a.role != "lead" || crate::delivery::fresh_context_applies(state, &a) || !fresh_due(&a) {
+        return false;
+    }
+    if flush_memory(state, agent_id, kill.clone(), true).await {
+        return true;
+    }
+    let (mut delivered, mut stopped) = (false, false);
+    match run_once(state, agent_id, "/compact", "compact", false, false, kill, &mut delivered, &mut stopped).await {
+        Ok(None) => {}
+        Ok(Some(e)) => tracing::warn!("agent {agent_id}: compaction before the run failed: {e}"),
+        Err(e) => tracing::warn!("agent {agent_id}: compaction before the run failed: {e}"),
+    }
+    stopped
 }
 
 /// Ends the run in Loft's books however its task ends: after a panic (or any way out that skipped the normal
@@ -2164,8 +2192,9 @@ pub(crate) fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result
 /// `delivered` is set once a claude process has the prompt and acts on it (a stale session doesn't).
 /// Whether the run failed: claude reported an error, or exited without a result when nobody stopped it.
 /// `throwaway`: run on a new session that isn't saved, leaving the agent's own Session as it was.
+/// `stopped` is set when a Stop or Restart ended it.
 #[allow(clippy::too_many_arguments)]
-async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str, for_user: bool, throwaway: bool, kill: Arc<Notify>, delivered: &mut bool) -> Result<Option<String>> {
+async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str, for_user: bool, throwaway: bool, kill: Arc<Notify>, delivered: &mut bool, stopped: &mut bool) -> Result<Option<String>> {
     let mut resume = !throwaway;
     let codex = state.db.get_agent(agent_id)?.is_some_and(|a| a.harness() == crate::harness::CODEX);
     if codex && trigger == "compact" {
@@ -2178,7 +2207,10 @@ async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str,
             run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await?
         };
         match outcome {
-            RunOutcome::Done { error } => return Ok(error),
+            RunOutcome::Done { error, killed } => {
+                *stopped = killed;
+                return Ok(error);
+            }
             RunOutcome::StaleSession if trigger == "compact" => anyhow::bail!("Nothing to compact: the session is gone."),
             RunOutcome::StaleSession if resume => {
                 *delivered = false;
@@ -2215,8 +2247,8 @@ pub(crate) async fn terminate(state: &AppState, agent_id: &str, child: &mut toki
 }
 
 pub(crate) enum RunOutcome {
-    /// `error`: what the run ended with when it failed.
-    Done { error: Option<String> },
+    /// `error`: what the run ended with when it failed; `killed`: a Stop or Restart ended it.
+    Done { error: Option<String>, killed: bool },
     StaleSession,
 }
 
@@ -3047,7 +3079,7 @@ async fn run_process(
         let reply = if mirror_after == Some(false) { "" } else { last_text.as_str() };
         crate::mentions::mirror(state, &agent, &mirrors, reply, run_error.is_some());
     }
-    Ok(RunOutcome::Done { error: run_error })
+    Ok(RunOutcome::Done { error: run_error, killed })
 }
 
 // ---- scheduler --------------------------------------------------------
@@ -3375,7 +3407,7 @@ pub(crate) mod tests {
         let a = crate::tasks::tests::agent(&st, "Worker");
         let p = system_prompt(&st, &a);
         assert!(p.contains(&format!("Run git only inside your clone (`git -C {}/<repo>`), never from the workspace root", crate::sys::forward_slashes(&workspace(&st, &a.id)))), "{p}");
-        assert!(p.contains("Write git commands with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them."), "{p}");
+        assert!(p.contains("Write git commands, and every `cd` before a change (a git command, a build, an install), with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them."), "{p}");
         assert!(p.contains("Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command"), "{p}");
     }
 
@@ -3596,6 +3628,7 @@ case "$prompt" in *"redraw your sticker"*) cost=0.25 sid=s-redraw;; esac
 : "${cost:=0}" "${sid:=s1}"
 echo '{"type":"system","subtype":"init","session_id":"'"$sid"'","slash_commands":["clear","review","doctor"],"skills":["review"],"terminal_slash_commands":["doctor"]}'
 case "$prompt" in *"redraw your sticker"*) while [ ! -f go ]; do sleep 0.05; done;; esac
+case "$prompt" in /compact*) while [ -f hold-compact ]; do sleep 0.05; done;; *"[Loft: memory flush]"*) while [ -f hold-flush ]; do sleep 0.05; done;; esac
 case "$prompt" in /compact*)
   echo '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":9000,"post_tokens":900}}';;
 esac
@@ -6854,6 +6887,97 @@ esac
         set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
         assert!(!crate::delivery::fresh_context_applies(&st, &lead), "a Lead that only coordinates");
         assert!(crate::delivery::fresh_context_applies(&st, &st.db.get_agent(&dev.id).unwrap().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_coordinating_lead_is_compacted_before_a_run_past_its_fresh_context_size() {
+        let (st, a) = fake_claude_state();
+        let dev = crate::tasks::tests::agent(&st, "Dev");
+        set(&st, &a.id, |a| (a.role, a.group) = ("lead".into(), "team".into()));
+        set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
+        let prompts = |id: &str| std::fs::read_to_string(workspace(&st, id).join("prompts.log")).unwrap_or_default();
+        // Runs `text` as `trigger` to its end, and gives the prompts Claude got for it.
+        let go = async |id: &str, text: &str, trigger: &'static str| {
+            let before = prompts(id).len();
+            wake(&st, id, text.into(), trigger);
+            until(text, 60, || !is_running(&st, id) && prompts(id).contains(text)).await;
+            prompts(id)[before..].split("\n---\n").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>()
+        };
+        go(&a.id, "first", "agent").await;
+        assert_eq!(count(&st, &a.id, "compact"), 0, "a new session is small");
+
+        // Below Above 80k nothing happens; above it, a heartbeat first flushes memory, then compacts, then runs.
+        set(&st, &a.id, |a| a.context_tokens = Some(CONTEXT_WARN_AT - 1));
+        assert_eq!(go(&a.id, "beat-1", "schedule").await.len(), 1, "below 80k");
+        set(&st, &a.id, |a| a.context_tokens = Some(120_000));
+        let p = go(&a.id, "beat-2", "schedule").await;
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(p[0].starts_with("[Loft: memory flush]"), "{p:?}");
+        assert_eq!(p[1], "/compact");
+        assert!(p[2].contains("beat-2"), "{p:?}");
+        assert_eq!(count(&st, &a.id, "compact"), 1);
+        assert_eq!(count(&st, &a.id, "clear"), 0, "never cleared");
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().context_tokens, Some(900), "the run started from the compacted session");
+        assert_eq!(go(&a.id, "msg-1", "agent").await.len(), 1, "small again");
+
+        // Any kind of run: an agent's message too. Always compacts before every run, Off never.
+        set(&st, &a.id, |a| a.context_tokens = Some(200_000));
+        assert_eq!(go(&a.id, "msg-2", "agent").await[1], "/compact");
+        set(&st, &a.id, |a| a.fresh_context = "always".into());
+        assert_eq!(go(&a.id, "msg-3", "user").await.len(), 2, "always, at 900 tokens");
+        assert_eq!(go(&a.id, "msg-4", "schedule").await.len(), 2, "always");
+        // Drawing its avatar and a grill round aren't runs of its work: neither compacts.
+        assert_eq!(go(&a.id, "draw-1", "avatar").await.len(), 1, "an avatar run");
+        assert_eq!(go(&a.id, "grill-1", "grill").await.len(), 1, "a grill round");
+        set(&st, &a.id, |a| (a.fresh_context, a.context_tokens) = ("off".into(), Some(120_000)));
+        assert_eq!(go(&a.id, "msg-5", "schedule").await.len(), 1, "off");
+        assert_eq!(count(&st, &a.id, "compact"), 4);
+
+        // A Dev, and a Lead that builds (120k: under the size where Loft flushes memory on its own, `dream::FLUSH_AT`) the tickets (no Dev in its team), are left as they are.
+        set(&st, &dev.id, |d| (d.session_id, d.context_tokens, d.fresh_context) = (Some("s1".into()), Some(120_000), "always".into()));
+        assert_eq!(go(&dev.id, "dev-beat", "schedule").await.len(), 1, "a Dev");
+        set(&st, &dev.id, |d| d.group = "other".into());
+        set(&st, &a.id, |a| (a.context_tokens, a.fresh_context) = (Some(120_000), "always".into()));
+        assert_eq!(go(&a.id, "builder-beat", "schedule").await.len(), 1, "a Lead that builds");
+        assert_eq!(count(&st, &a.id, "compact"), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_during_the_compaction_before_a_run_stops_the_run() {
+        let (st, a) = fake_claude_state();
+        let dev = crate::tasks::tests::agent(&st, "Dev");
+        set(&st, &a.id, |a| (a.role, a.group, a.fresh_context) = ("lead".into(), "team".into(), "always".into()));
+        set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
+        let ws = workspace(&st, &a.id);
+        let prompts = || std::fs::read_to_string(ws.join("prompts.log")).unwrap_or_default();
+        wake(&st, &a.id, "first".into(), "agent");
+        until("first", 60, || !is_running(&st, &a.id) && prompts().contains("first")).await;
+
+        // Stopped in the /compact, then in the memory flush before it: the run's own prompt never goes to Claude.
+        for (hold, step) in [("hold-compact", "/compact"), ("hold-flush", "[Loft: memory flush]")] {
+            set(&st, &a.id, |a| (a.context_tokens, a.memory_flushed) = (Some(120_000), false));
+            std::fs::write(ws.join(hold), "").unwrap();
+            let before = prompts().len();
+            let beat = format!("beat-{hold}");
+            wake(&st, &a.id, beat.clone(), "schedule");
+            until(step, 60, || prompts()[before..].contains(step)).await;
+            assert!(stop(&st, &a.id));
+            until("stopped", 60, || !is_running(&st, &a.id)).await;
+            std::fs::remove_file(ws.join(hold)).unwrap();
+            let p = prompts()[before..].to_string();
+            assert!(!p.contains(&beat), "the run went on after Stop: {p:?}");
+            if hold == "hold-flush" {
+                assert!(!p.contains("/compact"), "{p:?}");
+            }
+        }
+
+        // The next run goes as usual.
+        let before = prompts().len();
+        wake(&st, &a.id, "after".into(), "agent");
+        until("after", 60, || !is_running(&st, &a.id) && prompts().contains("after")).await;
+        assert!(prompts()[before..].contains("/compact"));
     }
 
     #[cfg(unix)]
