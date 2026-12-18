@@ -137,14 +137,13 @@ enum PickedFile {
 struct AttachMenu: View {
     /// How many more photos the message can take.
     let photosLeft: Int
-    /// The text file types Settings allows (`upload_types`).
-    let fileTypes: [String]
-    /// Reads `fileTypes` again (Settings can change them while the chat is open) and returns them.
-    let freshTypes: () async -> [String]
     let pickedPhotos: ([() async throws -> URL?]) -> Void
     let pickedVideo: (@escaping () async throws -> URL?) -> Void
-    /// A text file, by its name.
-    let pickedFile: (String, @escaping () async throws -> URL?) -> Void
+    /// A text file, by its name, and why it can't go when Settings doesn't allow its type.
+    let pickedFile: (String, String?, @escaping () async throws -> URL?) -> Void
+    @Environment(LoftStore.self) private var store
+    /// What Files offers: images, videos and the types Settings allows, read when Choose files is tapped.
+    @State private var fileTypes: [UTType] = [.image, .movie]
     @State private var choosingFiles = false
     @State private var choosingVideo = false
     @State private var choosingPhotos = false
@@ -177,9 +176,9 @@ struct AttachMenu: View {
         .photosPicker(isPresented: $choosingVideo, selection: $item, matching: .videos, preferredItemEncoding: .current)
         .photosPicker(isPresented: $choosingPhotos, selection: $photoItems, maxSelectionCount: max(photosLeft, 1),
                       selectionBehavior: .ordered, matching: .images)
-        .fileImporter(isPresented: $choosingFiles, allowedContentTypes: FileAttachment.pickerTypes(fileTypes),
+        .fileImporter(isPresented: $choosingFiles, allowedContentTypes: fileTypes,
                       allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { picked(urls, types: fileTypes) }
+            if case .success(let urls) = result { Task { await picked(urls) } }
         }
         .onChange(of: item) { _, i in
             guard let i else { return }
@@ -220,27 +219,26 @@ struct AttachMenu: View {
     /// Opens Files with the types Settings allows now, not when the chat opened.
     private func chooseFiles() {
         Task {
-            let types = await freshTypes()
             #if DEBUG
             // `-fixture-files <path>,<path>`: as if those files were chosen in Files (UI tests; the picker is another process).
             if let paths = FixtureAPI.launchText("fixture-files") {
-                return picked(paths.split(separator: ",").map { URL(fileURLWithPath: String($0)) }, types: types)
+                return await picked(paths.split(separator: ",").map { URL(fileURLWithPath: String($0)) })
             }
             #endif
+            fileTypes = await store.filePickerTypes()
             choosingFiles = true
         }
     }
 
-    /// Files from Files: a photo or video goes as one, anything else as an attached file.
-    private func picked(_ urls: [URL], types: [String]) {
+    /// Files from Files, sorted by the types Settings allows now: a photo or video goes as one, anything else as an
+    /// attached file.
+    private func picked(_ urls: [URL]) async {
         var photos: [() async throws -> URL?] = []
-        for url in urls {
-            if FileAttachment.isFile(url, types: types) {
-                pickedFile(url.lastPathComponent) { try PickedFile.copy(url) }
-            } else if UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true {
-                pickedVideo { try PickedFile.copy(url) }
-            } else {
-                photos.append { await PickedPhoto.save(try PickedFile.read(url)) }
+        for (url, kind) in await store.sortPicked(urls) {
+            switch kind {
+            case .file(let refusal): pickedFile(url.lastPathComponent, refusal) { try PickedFile.copy(url) }
+            case .video: pickedVideo { try PickedFile.copy(url) }
+            case .photo: photos.append { await PickedPhoto.save(try PickedFile.read(url)) }
             }
         }
         if !photos.isEmpty { pickedPhotos(photos) }

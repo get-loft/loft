@@ -84,8 +84,6 @@ struct ComposerView: View {
     @State private var briefing = false
     /// Why there's no brief ("Already short", "Couldn't make a brief, kept your words"), until the text changes.
     @State private var briefNote: String?
-    /// The text file types the paperclip offers (Settings' `upload_types`).
-    @State private var fileTypes = FileAttachment.defaultTypes
     @AppStorage(Prefs.voiceBrief) private var offerBrief = true
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -184,8 +182,7 @@ struct ComposerView: View {
                         try await store.upload(file, to: agentId, progress: progress)
                     }
                     let media = attachments.wrappedValue.filter { !$0.isFile }.count
-                    AttachMenu(photosLeft: max(0, PhotoAttachment.maxPerMessage - media), fileTypes: fileTypes,
-                              freshTypes: { fileTypes = await store.uploadTypes(); return fileTypes }) { loads in
+                    AttachMenu(photosLeft: max(0, PhotoAttachment.maxPerMessage - media), ) { loads in
                         for load in loads.prefix(max(0, PhotoAttachment.maxPerMessage - media)) {
                             let draft = AttachmentDraft(video: false)
                             draft.start(load: load, upload: upload)
@@ -197,10 +194,10 @@ struct ComposerView: View {
                         let draft = AttachmentDraft(video: true)
                         draft.start(load: load, upload: upload)
                         attachments.wrappedValue.append(draft)
-                    } pickedFile: { name, load in
+                    } pickedFile: { name, refusal, load in
                         guard attachments.wrappedValue.filter(\.isFile).count < FileAttachment.maxPerMessage else { return }
                         let draft = AttachmentDraft(file: name)
-                        if let why = FileAttachment.refusal(name: name, types: fileTypes) {
+                        if let why = refusal {
                             draft.refuse(why)
                         } else {
                             draft.start(load: load) { file, progress in try await store.upload(file, name: name, to: agentId, progress: progress) }
