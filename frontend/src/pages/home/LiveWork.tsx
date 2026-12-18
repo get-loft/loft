@@ -26,7 +26,7 @@ export function LiveWork({ className, style }: { className?: string; style?: CSS
   const { work, err, load } = useLiveWork(agents);
   const agentById = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a])), [agents]);
   const now = useNow(30_000);
-  const count = work?.deliveries.length ?? 0;
+  const count = work?.deliveries?.length ?? 0;
   return (
     <section className={cx("panel animate-rise overflow-hidden", className)} style={style} aria-label="Live work">
       <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
