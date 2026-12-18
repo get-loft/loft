@@ -32,7 +32,7 @@ public enum APIError: Error, Equatable, LocalizedError {
             switch status {
             case 404: message == "not found" ? "Not found" : message
             case 409, 429: message
-            case 400, 422: message
+            case 400, 413, 422: message
             default: "Loft returned an error (\(status))"
             }
         case .decoding: "Unexpected response from Loft"

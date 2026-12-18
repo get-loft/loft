@@ -54,7 +54,7 @@ struct ChatView: View {
         let all = store.conversation(agent.id)
         let sent = SentAgentMessage.all(in: all)
         return (all.filter { m in
-            sent[m.id] != nil || ["text", "error", "notice"].contains(m.kind) && !(m.displayContent.isEmpty && m.photos.isEmpty)
+            sent[m.id] != nil || ["text", "error", "notice"].contains(m.kind) && !(m.displayContent.isEmpty && m.photos.isEmpty && m.files.isEmpty)
         }, sent)
     }
 
@@ -287,6 +287,7 @@ private struct MessageRow: View {
                         if !photos.isEmpty {
                             HStack { ForEach(photos, id: \.self) { Photo(url: $0) } }
                         }
+                        ForEach(message.files, id: \.self) { FileRow(file: $0) }
                         if let q = message.replyQuote {
                             QuoteBlock(quote: q) { jump(q.id) }
                         }
@@ -447,6 +448,7 @@ private struct MessageRow: View {
             parts.append(message.isMentionReply ? "\(from), answering your mention" : "From \(from)\(message.agentMessageSpoken(tasks: store.tasks))")
         }
         if !message.photos.isEmpty { parts.append(message.photos.count == 1 ? "Image" : "\(message.photos.count) images") }
+        for f in message.files { parts.append("File \(f.name)" + (f.size.map { ", \(FileAttachment.size($0))" } ?? "")) }
         if let q = message.replyQuote { parts.append("Replying to \(q.authorLabel): \(q.excerpt)") }
         parts.append(message.displayContent)
         if mark == .queued { parts.append(QueueMark.queuedText) } else if mark == .held { parts.append(QueueMark.heldText) } else if mark == .cancelled { parts.append(QueueMark.cancelledText) }
@@ -490,6 +492,9 @@ private struct PendingRow: View {
                 if let n = message.images?.count, n > 0 {
                     Label(n == 1 ? "Image" : "\(n) images", systemImage: "photo").font(.caption).foregroundStyle(.secondary)
                 }
+                ForEach(message.files, id: \.self) { f in
+                    Label(f.name, systemImage: "doc.text").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
                 if !message.text.isEmpty {
                     Text(message.text)
                         .padding(.horizontal, 14)
@@ -529,12 +534,33 @@ private struct Photo: View {
     }
 }
 
-/// An image picked or dropped: uploaded to the agent at once, sent with the next message.
+/// An image, video or text file (#1260) picked or dropped: uploaded to the agent at once, sent with the next message.
 private struct Attachment: Identifiable {
     let id = UUID()
     let file: URL
     var uploaded: String?
     var failure: String?
+    /// Goes up as an attached file, with its name, not as an image or video.
+    var isFile: Bool { FileAttachment.isFile(file) }
+}
+
+/// A file sent in the chat (#1260): its name and size, no preview.
+private struct FileRow: View {
+    let file: AttachedFile
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "doc.text").foregroundStyle(Theme.accent)
+            Text(file.name).lineLimit(1).truncationMode(.middle)
+            if let size = file.size { Text(FileAttachment.size(size)).foregroundStyle(WebTheme.fg2) }
+        }
+        .font(.system(size: 12, design: .monospaced))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(WebTheme.line))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("chatFile")
+    }
 }
 
 /// The message field, with @ to tag an agent and # to tag a spec, issue or pull request, as on the web.
@@ -554,6 +580,8 @@ private struct Composer: View {
     var sent: (String) -> Void = { _ in }
     @State private var attachments: [Attachment] = []
     @State private var picksFiles = false
+    /// The text file types the paperclip and drops take (Settings' `upload_types`).
+    @State private var fileTypes = FileAttachment.defaultTypes
     @State private var dictation = SpeechTranscriber()
     @State private var dictationBase = ""
     @State private var holdTimer: Task<Void, Never>?
@@ -620,8 +648,8 @@ private struct Composer: View {
             HStack(alignment: .bottom, spacing: 8) {
                 Button { picksFiles = true } label: { Image(systemName: "paperclip") }
                     .buttonStyle(.borderless)
-                    .help("Attach images")
-                    .accessibilityLabel("Attach images")
+                    .help("Attach images, videos or files")
+                    .accessibilityLabel("Attach images, videos or files")
                     .accessibilityIdentifier("attachButton")
                 TextField("Message \(agent.name)", text: $text, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -670,14 +698,16 @@ private struct Composer: View {
             text = VoiceText.join([dictationBase, t])
             dictated = true
         }
-        .fileImporter(isPresented: $picksFiles, allowedContentTypes: [.image], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $picksFiles, allowedContentTypes: FileAttachment.pickerTypes(fileTypes), allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { attach(urls) }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            let images = urls.filter { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image) == true }
-            attach(images)
-            return !images.isEmpty
+            let types = FileAttachment.pickerTypes(fileTypes)
+            let taken = urls.filter { u in UTType(filenameExtension: u.pathExtension).map { t in types.contains { t.conforms(to: $0) } } == true }
+            attach(taken)
+            return !taken.isEmpty
         }
+        .task { fileTypes = await store.uploadTypes() }
     }
 
     /// Tap for Talk, hold to dictate into the field (let go to stop).
@@ -761,8 +791,9 @@ private struct Composer: View {
 
     private func send() {
         guard canSend else { return }
-        let message = text, images = attachments.compactMap(\.uploaded)
-        let meta = MessageQuote.meta(nil, replyingTo: replyingTo)
+        let message = text, images = attachments.filter { !$0.isFile }.compactMap(\.uploaded)
+        let files = attachments.filter(\.isFile).compactMap { a in a.uploaded.map { AttachedFile(file: $0, name: a.file.lastPathComponent) } }
+        let meta = FileAttachment.meta(MessageQuote.meta(nil, replyingTo: replyingTo), files: files)
         text = ""
         attachments = []
         replyingTo = nil
@@ -785,7 +816,10 @@ private struct Composer: View {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
-                    let name = try await store.upload(url, to: agent.id) { _ in }
+                    if a.isFile, let why = FileAttachment.refusal(bytes: (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) {
+                        throw APIError.server(status: 413, message: why)
+                    }
+                    let name = try await store.upload(url, name: a.isFile ? url.lastPathComponent : nil, to: agent.id) { _ in }
                     if let i = attachments.firstIndex(where: { $0.id == a.id }) { attachments[i].uploaded = name }
                 } catch {
                     if let i = attachments.firstIndex(where: { $0.id == a.id }) { attachments[i].failure = APIError.from(error).title }
@@ -836,9 +870,13 @@ private struct AttachmentChip: View {
             } else if attachment.uploaded == nil {
                 ProgressView().controlSize(.small)
             } else {
-                Image(systemName: "photo")
+                Image(systemName: attachment.isFile ? "doc.text" : "photo")
             }
-            Text(attachment.file.lastPathComponent).lineLimit(1).frame(maxWidth: 140)
+            Text(attachment.file.lastPathComponent).lineLimit(1).truncationMode(.middle).frame(maxWidth: 140)
+            // Why it can't go, as the server said it (a type Settings doesn't allow, not text, over 10 MB).
+            if let failure = attachment.failure {
+                Text(failure).foregroundStyle(Theme.failureInk).lineLimit(2).frame(maxWidth: 260, alignment: .leading)
+            }
             Button(action: remove) { Image(systemName: "xmark.circle.fill") }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Remove \(attachment.file.lastPathComponent)")

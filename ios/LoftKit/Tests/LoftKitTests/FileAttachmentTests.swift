@@ -1,0 +1,54 @@
+import UniformTypeIdentifiers
+import XCTest
+@testable import LoftKit
+
+/// Attached files in the chat (#1260): what the pickers accept, `meta.files` and what goes up with the send.
+final class FileAttachmentTests: XCTestCase {
+    func testDecodesTheFilesFromTheServer() throws {
+        let json = #"{"id":9,"agent_id":"dev","run_id":null,"role":"user","kind":"text","content":"","meta":{"client_id":"c","files":[{"file":"0b1c.log","name":"build.log","size":48213},{"file":"9f2e.json","name":"config.json","size":812}]},"created_at":"2026-12-18T12:01:00+00:00"}"#
+        let m = try JSONCoding.decoder.decode(ChatMessage.self, from: Data(json.utf8))
+        XCTAssertEqual(m.files, [AttachedFile(file: "0b1c.log", name: "build.log", size: 48213),
+                                 AttachedFile(file: "9f2e.json", name: "config.json", size: 812)])
+        XCTAssertEqual(m.files.map { FileAttachment.size($0.size ?? 0) }, ["48.2 KB", "812 bytes"])
+    }
+
+    func testAMessageWithoutFilesHasNone() {
+        let m = ChatMessage(id: 1, agentId: "dev", runId: nil, role: "user", kind: "text", content: "hi",
+                            meta: ["images": .array(["a.jpg"])], createdAt: .now)
+        XCTAssertEqual(m.files, [])
+        XCTAssertEqual(FileAttachment.files(in: ["files": .array([["name": "no upload"]])]), [], "a file without its upload is skipped")
+    }
+
+    func testTheFilesGoInTheMetaNextToTheRest() {
+        let meta = FileAttachment.meta(["task_id": "t1"], files: [AttachedFile(file: "0b1c.log", name: "build.log")])
+        XCTAssertEqual(meta?["task_id"], "t1")
+        XCTAssertEqual(meta?["files"], .array([["file": "0b1c.log", "name": "build.log"]]))
+        XCTAssertNil(FileAttachment.meta(nil, files: []), "no files, no meta")
+    }
+
+    func testThePickerTakesImagesVideosAndTheAllowedTypes() {
+        let types = FileAttachment.pickerTypes(FileAttachment.types(["upload_types": .array(["log", "csv"])]))
+        XCTAssertEqual(types.prefix(2), [.image, .movie])
+        XCTAssertEqual(types.dropFirst(2).map(\.preferredFilenameExtension), ["log", "csv"])
+        XCTAssertEqual(FileAttachment.types(["comment_approval_default": "ask"]), ["log", "txt", "json"], "an older server: the defaults")
+        XCTAssertEqual(FileAttachment.types(nil), ["log", "txt", "json"])
+        XCTAssertEqual(FileAttachment.types(["upload_types": .array([])]), [], "Settings allows none")
+    }
+
+    func testOnlyTextFilesGoUpAsFiles() {
+        XCTAssertTrue(FileAttachment.isFile(URL(fileURLWithPath: "/t/build.log")))
+        XCTAssertTrue(FileAttachment.isFile(URL(fileURLWithPath: "/t/config.json")))
+        XCTAssertFalse(FileAttachment.isFile(URL(fileURLWithPath: "/t/shot.PNG")))
+        XCTAssertFalse(FileAttachment.isFile(URL(fileURLWithPath: "/t/clip.mov")))
+    }
+
+    func testAFileOver10MBIsRefused() {
+        XCTAssertNil(FileAttachment.refusal(bytes: 10_000_000))
+        XCTAssertEqual(FileAttachment.refusal(bytes: 10_000_001), "This file is over 10 MB.")
+        XCTAssertEqual(FileAttachment.size(1_300_000), "1.3 MB")
+    }
+
+    func testTheServersTooBigAnswerIsShown() {
+        XCTAssertEqual(APIError.server(status: 413, message: "file is over 10 MB").title, "file is over 10 MB")
+    }
+}
