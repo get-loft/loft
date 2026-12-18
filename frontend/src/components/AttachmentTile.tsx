@@ -1,12 +1,46 @@
-import { useState } from "react";
-import { AlertCircle, Film, Loader2, X } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import { AlertCircle, FileText, Film, Loader2, X } from "lucide-react";
 import type { Attachment } from "../lib/useDraft";
-import { cx } from "../lib/format";
+import { cx, fmtBytes } from "../lib/format";
+
+/** An attached file as the chat shows it: its name and size, no preview. */
+export function FileChip({ name, size, href, className, children, keepName }: { name: string; size?: number; href?: string; className?: string; children?: ReactNode; keepName?: boolean }) {
+  const body = (
+    <>
+      <FileText className="size-4 shrink-0 text-fg-2" aria-hidden />
+      <span className={cx("min-w-0 truncate text-[13px] text-fg", keepName && "max-w-[60%] shrink-0")}>{name}</span>
+      {size !== undefined && <span className="shrink-0 font-mono text-[11px] text-fg-3">{fmtBytes(size)}</span>}
+    </>
+  );
+  const cls = cx("flex h-10 max-w-[320px] items-center gap-2 rounded-xl border border-line bg-ink-950 px-3", className);
+  return href ? (
+    <a href={href} download={name} className={cx(cls, "hover:border-fg-3")} title={`Download ${name}`}>{body}</a>
+  ) : (
+    <div className={cls}>{body}{children}</div>
+  );
+}
 
 /** `onMissing` fires when an uploaded image's file can't be loaded, e.g. a Draft's after the chat history was cleared. */
 export function AttachmentTile({ a, onRemove, onMissing }: { a: Attachment; onRemove: () => void; onMissing: () => void }) {
   const [loaded, setLoaded] = useState(false);
   const busy = !a.file && !a.error;
+  if (a.name !== undefined) {
+    return (
+      // A refused file says why on the chip itself: the type, the size or that it isn't text.
+      <FileChip name={a.name} size={a.error ? undefined : a.size} keepName={!!a.error} className={cx(a.error && "border-bad/50", busy && "opacity-60")}>
+        {busy && <Loader2 className="size-3.5 shrink-0 animate-spin text-fg-2" role="status" aria-label="Uploading file" />}
+        {a.error && (
+          <span className="flex min-w-0 items-center gap-1 text-[11px] text-bad" title={a.error}>
+            <AlertCircle className="size-3.5 shrink-0" aria-hidden />
+            <span className="truncate">{a.error}</span>
+          </span>
+        )}
+        <button onClick={onRemove} aria-label={`Remove ${a.name}`} className="-mr-1 grid size-5 shrink-0 place-items-center rounded-full text-fg-2 hover:text-fg">
+          <X className="size-3" />
+        </button>
+      </FileChip>
+    );
+  }
   return (
     <div
       className={cx("group relative size-24 overflow-hidden rounded-xl border bg-ink-950", a.error ? "border-bad/50" : "border-line")}

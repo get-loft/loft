@@ -22,6 +22,7 @@ import { ConfirmDialog } from "../components/Dialog";
 import { Toggle } from "../components/Toggle";
 import { Meter } from "../components/Meter";
 import { ElasticPill } from "../components/ElasticPill";
+import { parseTypes } from "../lib/video";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
@@ -47,6 +48,33 @@ export const SETTINGS_SAVED = "loft:settings-saved";
  * Hosted, in an org: how much a teammate's copy of a shared agent may run on this loft without asking. Each hand-off
  * is rated low, medium or high risk by a short Sonnet call on your own Claude login; riskier ones wait in Needs you.
  */
+/** The file types the chat attaches besides images and videos, typed as a list; the server refuses odd ones on save. */
+function UploadTypes({ value, onChange }: { value: string[]; onChange: (v: string[]) => void }) {
+  const [text, setText] = useState(value.join(", "));
+  // After a save the server's cleaned list comes back: show it unless it's what's typed already.
+  useEffect(() => {
+    setText((t) => (parseTypes(t).join() === value.join() ? t : value.join(", ")));
+  }, [value]);
+  return (
+    <SettingsCard id="chat" title="Chat" description="What can be attached to a message besides images and videos.">
+      <Field label="File types" hint="Up to 10 MB each. The agent gets the file's path and reads it as untrusted data." help="Extensions separated by commas, like csv, md, yaml. Text types must be UTF-8 text; pdf is checked as a PDF.">
+        {(id) => (
+          <input
+            id={id}
+            className="input font-mono"
+            placeholder="log, txt, json"
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value);
+              onChange(parseTypes(e.target.value));
+            }}
+          />
+        )}
+      </Field>
+    </SettingsCard>
+  );
+}
+
 function Handoffs({ value, onChange }: { value: RiskLimit; onChange: (v: RiskLimit) => void }) {
   const org = useOrg();
   if (!org.on) return null;
@@ -527,6 +555,7 @@ export default function SettingsPage() {
                 <LeadDeliveryOption />
               </div>
             </SettingsCard>
+            <UploadTypes value={draft.upload_types ?? ["log", "txt", "json"]} onChange={(v) => set("upload_types", v)} />
             <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
             <SettingsCard id="top-bar" title="Top bar">
               <div className="divide-y divide-line border-t border-line">

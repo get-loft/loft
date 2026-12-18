@@ -122,7 +122,7 @@ test("every card of the old page is on exactly one of the six pages, in the list
     unmount();
   }
   assert.deepEqual(seen, {
-    general: ["general", "agents", "handoffs", "top-bar"],
+    general: ["general", "agents", "chat", "handoffs", "top-bar"],
     updates: ["updates", "backups"],
     accounts: ["claude-login", "github", "spend"],
     mac: ["workspaces", "voice", "mac-access"],
