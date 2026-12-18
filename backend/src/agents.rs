@@ -6430,6 +6430,33 @@ esac
         assert_eq!(prompts, vec![format!("see [loft-image:x.png]{}", m("a.png")), format!("look{}", m("b.png"))]);
     }
 
+    /// A chat message with an image, held for an update's restart, still brings its image after it: the next process
+    /// has another marker token (simulated by rewriting the saved one), and `take_held` swaps it in (#1264 review).
+    #[tokio::test]
+    async fn a_held_message_brings_its_image_after_the_restart() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let img = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.png";
+        std::fs::create_dir_all(crate::uploads::dir(&st, &a.id)).unwrap();
+        std::fs::write(crate::uploads::dir(&st, &a.id).join(img), b"\x89PNG\r\n\x1a\n").unwrap();
+        hold_runs(&st, true);
+        enqueue_chat(&st, &a.id, "look".into(), json!({ "images": [img] })).unwrap();
+        drop(save_held(&st));
+        // The last process's token, not this one's.
+        let saved = std::fs::read_to_string(held_path(&st)).unwrap();
+        assert!(saved.contains(crate::uploads::mark()), "{saved}");
+        std::fs::write(held_path(&st), saved.replace(crate::uploads::mark(), "[loft-image-0ld70ken:")).unwrap();
+        st.rt.lock().unwrap().held.clear();
+        // Still holding, so it is held again, where the test can see it.
+        let taken = take_held(&st);
+        start_held_after_restart(&st, taken);
+        let prompt = st.rt.lock().unwrap().held[0].prompt.clone();
+        let line: Value = serde_json::from_str(&crate::uploads::stdin_line(&st, &a.id, &prompt).await.expect("an image block")).unwrap();
+        let content = &line["message"]["content"];
+        assert_eq!(content[0]["text"], json!(format!("look\n[Image attached: uploads/{img}]")), "{content}");
+        assert_eq!(content[1]["type"], json!("image"), "{content}");
+    }
+
     /// A held Delivery wake on a new ticket isn't saved (the Delivery resumes it as the same ticket): its agent's
     /// Fresh context clear happens when Loft saves the held work, not never (#1131 review).
     #[test]
