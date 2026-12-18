@@ -13,6 +13,12 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertTrue(request("Bash", ["command": "gh pr checks 619"], rule: "Bash(gh *)").canAlwaysAllow)
     }
 
+    /// The backend refuses Always allow for a CI recipe a Lead tries (#712): each new recipe is shown to the user.
+    func testATriedCiRecipeIsOnlyEverAllowedOnce() {
+        XCTAssertFalse(request("LoftCiTry", ["command": "[[check]]\nname = \"t\"\nrun = \"true\"\ntimeout = \"1m\""]).canAlwaysAllow)
+        XCTAssertFalse(request("LoftCiTry", ["command": "x"], rule: "LoftCiTry(*)").canAlwaysAllow)
+    }
+
     /// An allowed probe or watch command is remembered for the agent (#1003), so its button says Allow, not Allow once.
     func testOnlyAProbeTheAgentAskedForRemembersItsAllow() {
         XCTAssertTrue(request("Probe", ["command": "gh pr checks 1003"]).remembersAllow)

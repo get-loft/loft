@@ -24,6 +24,9 @@ export type Agent = {
   project_problems?: { project: string; problem: string; hint?: boolean }[];
   personality: string;
   prompt: string;
+  /** The CLI its runs go through. Missing or empty from servers before harnesses: Claude Code. */
+  harness?: HarnessId | "";
+  /** One of its harness's models. */
   model: string;
   effort: string;
   interval_minutes: number;
@@ -197,9 +200,11 @@ export type IssueDelivery = {
   current?: { number: number; title: string } | null;
   /** What the spec's tickets wait on outside it: starting it before those close leaves them waiting. */
   waits_on?: WaitsOn[];
-  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339).
+  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339);
+   *  `waiting_for_loft_ci`: that CI is only its CI run (Loft CI), `loft_ci` the run's id, `loft_ci_run` where it stands
+   *  and `loft_ci_error` why Loft couldn't run it.
    *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
-  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
+  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; loft_ci?: string | null; loft_ci_run?: import("./loftCi").CiRunBrief | null; loft_ci_error?: string | null; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
@@ -246,7 +251,13 @@ export type DeliveryMeasures = {
   by: Record<string, number>;
   final?: ChangeRound[];
   flaky?: FlakyJob[];
+  /** The Follow-ups it left, highest severity first: only on a spec's or standalone ticket's own page. */
+  follow_ups?: LeftFollowUp[];
 };
+
+/** A Follow-up a Delivery left: who found it (`role`) and on which ticket (0 in the final review; a plan kept in Loft
+ *  names it by `ticket_title`). */
+export type LeftFollowUp = { id: string; title: string; severity: string; role: string; ticket: number; ticket_title?: string; state?: string };
 
 /** A spec's ticket as GitHub has it, on someone else's spec. `repo`: set when it isn't in the spec's repo (Take over
  *  leaves its Owner as it is). */
@@ -261,6 +272,13 @@ export type WorkflowCheck = {
   measured: boolean;
   text: string;
   checked_at: string;
+  /** When no ticket waits for its CI on GitHub (Loft CI, or At the end): the Delivery's commits carry `skip-checks: true`, so
+   *  the draft spends no Actions minutes, and `text` says so. Absent otherwise, and from an older server. */
+  marks?: boolean;
+  /** When the Delivery's commits aren't marked (each ticket waits for GitHub's CI) and its workflows run heavy jobs on the
+   *  draft: the team's Lead and the message that asks it for the PR making them skip the draft (null with no Lead).
+   *  Loft never edits the workflows itself. Absent otherwise, and from an older server. */
+  ask_lead?: { agent_id: string; agent_name: string; message: string } | null;
 };
 
 export type Task = {
@@ -294,7 +312,37 @@ export type Task = {
   updated_at: string;
   started_at: string | null;
   completed_at: string | null;
+  /** A Follow-up's record (an issue labelled `follow-up`): its severity, who found it and where. Absent on other issues. */
+  follow_up?: FollowUp;
 };
+
+/** A Follow-up found again: by which agent (its name then and its role), on which ticket (0: none numbered), and when. */
+export type Sighting = { by: string; by_name: string; role: string; ticket: number; ticket_title: string; at: string };
+
+/** What a Follow-up keeps: its severity (low | medium | high), the agent that found it (its id, its name then, its role
+ *  on the Delivery), the ticket it was found on (0: the final review, or a plan kept in Loft), the spec's Loft issue id
+ *  (empty for a standalone ticket), how many times it was seen and each time after the first, and how it was closed:
+ *  `by` "user" when the user dismissed it (with `reason`), an agent's id when it saw it no longer happen (at `commit`), or
+ *  the Lead's, with its `reason`, when the Lead found it no longer happens after Start delivery. */
+export type FollowUp = {
+  severity: string;
+  found_by: string;
+  found_by_name: string;
+  role: string;
+  ticket: number;
+  ticket_title: string;
+  spec_id: string;
+  seen: number;
+  seen_again: Sighting[];
+  closed?: { by: string; by_name: string; role: string; commit: string; reason: string; at: string } | null;
+  /** Start delivery (#740): the Lead the user handed it to, to rewrite it as a ticket, and when. After Fix in this Delivery
+   *  (#741), the spec it joins as one more ticket (`spec` 0 with Start delivery). */
+  rewrite?: { lead: string; lead_name: string; at: string; repo?: string; spec?: number; spec_title?: string } | null;
+};
+
+/** A spec Fix in this Delivery offers for a Follow-up (#741): its repo, number, title and spec PR, where its Delivery is
+ *  ("#412 · In Delivery · 3 of 5 tickets"), whether it's the Delivery that found it, and whether Loft reopens it. */
+export type FixChoice = { repo: string; spec: number; title: string; pr: number; line: string; found_it: boolean; reopens: boolean };
 
 /** One entry in a task's thread. */
 export type TaskComment = {
@@ -773,6 +821,8 @@ export type UpdateStatus = {
 export type Settings = {
   projects_dir: string;
   claude_bin: string;
+  /** Missing from servers before the Codex harness. */
+  codex_bin?: string;
   ssh_host: string;
   /** Always "" from the server; see SettingsView.github_token_set. */
   github_token: string;
@@ -833,7 +883,7 @@ export type WorkspaceSizes = {
 /** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
  * measured again (asked again once done, they show the new ones). */
 /** Settings → Disk's categories: the agents' Simulator devices and DerivedData only on the Mac. */
-export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "notes";
+export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "loft_ci" | "notes";
 export type LoftDisk = { total_bytes: number; categories: { key: DiskCategoryKey; bytes: number }[] };
 
 export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
@@ -852,8 +902,10 @@ export type CleanItem = {
   /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
    * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
    * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
-   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked. */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft";
+   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked.
+   * "loft_ci": Loft CI's checkout of a project, in Clean all only, owned by no agent: unticked while a Delivery of its
+   * project is under way, locked while a CI run uses it. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci";
   bytes: number;
   changed: string;
   command: string;
@@ -1079,12 +1131,24 @@ export type RegistryComponent = {
   example: unknown;
   fields: { name: string; type: string; optional: boolean; description: string | null }[];
 };
-export type ProjectSettingsView = { project: string; settings: ProjectSetting[] };
+/** A project's settings, and how its Deliveries are checked (`ci`: the CI mode row's state). */
+export type ProjectSettingsView = { project: string; settings: ProjectSetting[]; ci?: import("./ciMode").CiModeView };
 /** The team defaults new agents of a project start on, shown together with "Apply to the team now". */
 export const TEAM_SETTINGS = ["team_model", "team_effort", "team_subagent_model"];
 export type ProjectBranches = { repo: string; default_branch: string; branches: string[] };
 /** The merge methods a project's repo allows on GitHub, and the one its PRs' Merge uses. */
 export type ProjectMergeMethods = { repo: string; allowed: string[]; method: string };
+
+export type HarnessId = "claude" | "codex";
+
+/** A model a harness offers, and the efforts it takes (lightest first; none: it takes none). */
+export type HarnessModel = { id: string; label: string; description: string; efforts: string[] };
+
+/** A CLI an agent's runs can go through, whether it's on this machine, and its models. */
+export type Harness = { id: HarnessId; label: string; installed: boolean; models: HarnessModel[] };
+
+/** The agent's harness: Claude Code unless it says Codex (older servers say nothing). */
+export const harnessOf = (a: Pick<Agent, "harness">): HarnessId => (a.harness === "codex" ? "codex" : "claude");
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(`/api${path}`, {
@@ -1247,6 +1311,7 @@ export const api = {
   weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
   createAgent: (a: Partial<Agent>) => req<Agent & { notice?: string }>("POST", "/agents", a),
   reorderAgents: (ids: string[]) => req<{ ok: boolean }>("PUT", "/agents/order", { ids }),
+  harnesses: () => req<Harness[]>("GET", "/harnesses"),
   updateAgent: (id: string, a: Partial<Agent>) => req<Agent & { notice?: string }>("PATCH", `/agents/${id}`, a),
   /** What deleting the agent with its workspace would free. */
   workspaceSize: (id: string) => req<{ bytes: number }>("GET", `/agents/${id}/workspace-size`),
@@ -1327,6 +1392,17 @@ export const api = {
   createTask: (t: Partial<Task> & { title: string }) => req<Task>("POST", "/issues", { ...t, id: newId() }),
   updateTask: (id: string, p: Partial<Omit<Task, "owner">> & { owner?: string | null }) => req<Task>("PATCH", `/issues/${id}`, p),
   runTask: (id: string, agentId?: string, note = "") => req<{ task: Task; queued: boolean }>("POST", `/issues/${id}/execute`, { agent_id: agentId, note }),
+  /** A Follow-up's severity, from its page. */
+  setSeverity: (id: string, severity: string) => req<Task>("PATCH", `/issues/${id}`, { severity }),
+  /** Dismiss a Follow-up: it closes as not planned, with the reason given (maybe none). */
+  dismissFollowUp: (id: string, reason: string) => req<Task>("POST", `/issues/${id}/dismiss`, { reason }),
+  /** Start delivery on a Follow-up (#740): the project's Lead checks it and rewrites it as a ticket. Pressed again while the
+   *  Lead has it, `duplicate` and nobody else is woken. */
+  startFollowUp: (id: string) => req<{ ok: boolean; duplicate: boolean; rewriting: boolean; agent_id: string; agent_name: string; task: Task }>("POST", `/issues/${id}/start-delivery`),
+  /** The specs Fix in this Delivery offers for a Follow-up (#741): none when no spec of its project has its PR open. */
+  fixChoices: (id: string) => req<{ choices?: FixChoice[] }>("GET", `/issues/${id}/fix-choices`),
+  /** Fix in this Delivery (#741): the project's Lead checks it and adds it as one more ticket of spec #`spec`. */
+  fixFollowUp: (id: string, repo: string, spec: number) => req<{ ok: boolean; duplicate: boolean; rewriting: boolean; agent_id: string; agent_name: string; task: Task }>("POST", `/issues/${id}/fix-in-delivery`, { repo, spec }),
   cancelTask: (id: string, stopRun: boolean) => req<{ task: Task; stopped: boolean }>("POST", `/issues/${id}/cancel`, { stop_run: stopRun }),
   deleteTask: (id: string) => req<{ ok: boolean }>("DELETE", `/issues/${id}`),
   /** Publish to GitHub: creates the GitHub issue for a Loft-only issue and links them. */
@@ -1341,6 +1417,12 @@ export const api = {
   /** The Home's Live work: the Deliveries under way in every project, the agents running outside one, the idle ones. */
   liveWork: () => req<import("./liveWork").LiveWork>("GET", "/deliveries/live"),
   issueDelivery: (id: string) => req<IssueDelivery | null>("GET", `/issues/${id}/delivery`),
+  /** A CI run of Loft CI, with each command's result and duration, and the logs of the commands `logs` lists by index
+   *  (every one's when null). */
+  loftCiRun: (id: string, logs: number[] | null = null) =>
+    req<{ run: import("./loftCi").CiRun }>("GET", `/loft-ci/runs/${encodeURIComponent(id)}${logs ? `?logs=${logs.join(",")}` : ""}`),
+  /** Whether a project has Loft CI, and the CI recipe on its base branch. */
+  loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. `group`: the
    *  group picked to deliver it, when the Delivery's read lists `groups`. */
   startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),

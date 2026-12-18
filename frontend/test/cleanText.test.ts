@@ -80,6 +80,21 @@ test("status says Working, why a row is locked, or Deletable", async () => {
   assert.deepEqual(cleanStatus({ ...item({ blocked: "spec #40 in progress" }), kind: "mockups" as const, agent: "" }, 0), { text: "Locked: spec #40 in progress", locked: true });
 });
 
+test("Loft CI's checkout is its own type, Loft's row: deletable but unticked during a Delivery, locked while a CI run uses it (#708)", async () => {
+  const { cleanStatus, cleanType, cleanOwner, filterClean, initialTicks, DISK_CATEGORIES } = await import("../src/lib/clean.ts");
+  const checkout = { ...item({ ticked: true }), kind: "loft_ci" as const, agent: "", name: "Loft CI checkout of kiln", rel: "loft-ci/checkouts/kiln-1a2b3c4d", path: "/d/loft-ci/checkouts/kiln-1a2b3c4d", category: "loft_ci" };
+  const during = { ...checkout, path: "/d/loft-ci/checkouts/app-5e6f7a8b", ticked: false, label: "Delivery of app under way" };
+  const used = { ...checkout, path: "/d/loft-ci/checkouts/web-9c0d1e2f", ticked: false, blocked: "a CI run is using it" };
+  assert.equal(cleanType(checkout), "Loft CI checkout");
+  assert.equal(cleanOwner([], checkout.agent), "Loft");
+  assert.deepEqual(cleanStatus(checkout, 0), { text: "Deletable", locked: false });
+  assert.deepEqual(cleanStatus(during, 0), { text: "Deletable", locked: false }, "Disposable: the user may delete it during a Delivery");
+  assert.deepEqual(cleanStatus(used, 0), { text: "Locked: a CI run is using it", locked: true });
+  assert.deepEqual([...initialTicks([checkout, during, used])], [checkout.path], "ticked only with no Delivery under way");
+  assert.deepEqual(filterClean([checkout, { ...item(), category: "clones" }], { agent: "", type: "", category: "loft_ci", deletable: false }).map((i) => i.name), ["Loft CI checkout of kiln"]);
+  assert.equal(DISK_CATEGORIES.loft_ci, "Loft CI");
+});
+
 test("an agent's Simulator device is its own type, a filter value of its own, unticked and locked while the agent works", async () => {
   const { cleanStatus, cleanType, filterClean, initialTicks, cleanLineText } = await import("../src/lib/clean.ts");
   const device = { ...item({ note: "Erases its data; the device stays." }), kind: "device" as const, agent: "qa", name: "Kiln QA (Loft)", rel: "Kiln QA (Loft)", path: "/sim/A1", command: "xcrun simctl erase A1" };

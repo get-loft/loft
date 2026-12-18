@@ -24,25 +24,28 @@ const repo = {
   sites: [{ name: "harbor-preview", url: "http://box:20261", description: null, group: null, private: false }], error: null,
 };
 
-async function render(path: string, stub: (api: any) => void) {
+async function render(path: string, stub: (api: any) => void, go?: (to: (path: string) => Promise<void>) => void) {
   const { createRoot } = await import("react-dom/client");
   const { api } = await vite.ssrLoadModule("/src/lib/api.ts");
   for (const k of Object.keys(api)) api[k] = () => Promise.resolve(null);
-  api.repos = () => Promise.resolve([repo]);
+  // Another project too, for a page that moves to it: the list is shared by every page, so every test has it.
+  api.repos = () => Promise.resolve([repo, { ...repo, name: "kiln", path: "~/projects/kiln", github: "octo/kiln", remote: "git@github.com:octo/kiln.git" }]);
   api.tasks = () => Promise.resolve([]);
   api.deliverySummaries = () => Promise.resolve([]);
   api.github = () => Promise.resolve({ harbor: { slug: "octo/harbor", stars: 1, forks: 0, watchers: 0, default_branch: "main", description: "A small chat app with voice notes.", error: null,
     pulls: [{ number: 212, title: "Voice notes in chat", author: "dev-agent", url: "https://github.com/octo/harbor/pull/212", draft: false, labels: [], comments: 0, created_at: "", updated_at: new Date().toISOString() }], issues: [] } });
   api.projectActions = () => Promise.resolve({ project: "harbor", repo: null, why: "Not on GitHub." });
+  api.loftCiRecipe = () => Promise.resolve({ on: false, file: "loft-ci.toml", why: "harbor has no Loft CI: there's no loft-ci.toml on `main`.", ask_lead: null });
   stub(api);
-  const { MemoryRouter, Routes, Route } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const { createMemoryRouter, RouterProvider } = await vite.ssrLoadModule("/test/withRouter.ts");
   const { default: ProjectPage } = await vite.ssrLoadModule("/src/pages/ProjectPage.tsx");
   const div = document.body.appendChild(document.createElement("div"));
-  await act(async () =>
-    createRoot(div).render(
-      h(MemoryRouter, { initialEntries: [path] }, h(Routes, null, h(Route, { path: "/projects/:name", element: h(ProjectPage) }))),
-    ),
-  );
+  const router = createMemoryRouter([{ path: "/projects/:name", element: h(ProjectPage) }], { initialEntries: [path] });
+  go?.(async (to) => {
+    await act(async () => router.navigate(to));
+    await act(async () => new Promise((r) => setTimeout(r, 20)));
+  });
+  await act(async () => createRoot(div).render(h(RouterProvider, { router })));
   await act(async () => new Promise((r) => setTimeout(r, 20)));
   return div;
 }
@@ -92,4 +95,111 @@ test("the header shows Settings, then Open repository, and no Overview / Setting
   assert.deepEqual(actions, [["Settings", "/projects/harbor/settings/delivery"], ["Open repository", "https://github.com/octo/harbor"]]);
   assert.equal(div.querySelector('nav[aria-label="Project page"]'), null, "no Overview / Settings switch");
   assert.doesNotMatch(div.textContent ?? "", /Overview/);
+});
+
+/** The Loft CI panel: the section whose eyebrow says so. */
+const loftCiPanel = (div: HTMLElement) => [...div.querySelectorAll("section")].find((s) => s.querySelector(".eyebrow")?.textContent === "Loft CI")!;
+
+test("the Loft CI panel shows it on, the recipe that counts with each command's timeout, and the project's CI mode", async () => {
+  const recipe = { has_recipe: true, loft_ci: true, mode: "loft_ci", file: "loft-ci.toml", branch: "main", prepare: [{ name: "install", run: "pnpm install --frozen-lockfile", timeout: "10m" }], check: [{ name: "lint", run: "pnpm lint", timeout: "5m" }, { name: "test", run: "pnpm test", timeout: "20m" }] };
+  let answer = recipe as Record<string, unknown>;
+  const div = await render("/projects/harbor", (api) => {
+    api.loftCiRecipe = () => Promise.resolve(answer);
+  });
+  const panel = loftCiPanel(div);
+  assert.equal(panel.querySelector("[data-loft-ci]")?.textContent, "on");
+  const text = panel.textContent ?? "";
+  assert.match(text, /CI recipe on main · loft-ci\.toml/);
+  assert.match(text, /Prepare/i);
+  assert.deepEqual([...panel.querySelectorAll("[data-loft-ci-step]")].map((r) => [...r.children].map((c) => c.textContent)), [["install", "pnpm install --frozen-lockfile", "10m"], ["lint", "pnpm lint", "5m"], ["test", "pnpm test", "20m"]]);
+  assert.equal(panel.querySelector("[data-ci-mode-line]")?.textContent, "CI mode: Loft CI. GitHub runs once, on the ready PR. Change");
+  const change = [...panel.querySelectorAll("a")].find((a) => a.textContent === "Change")!;
+  assert.equal(change.getAttribute("href"), "/projects/harbor/settings/delivery", "Change opens Project settings › Delivery");
+  assert.equal(panel.querySelectorAll("input, [role=switch]").length, 0, "no toggle on the panel");
+
+  // Waiting for GitHub's CI on every ticket too; and a recipe that isn't valid says what's wrong in place of its commands.
+  answer = { ...recipe, mode: "loft_ci_and_github" };
+  const again = await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve(answer)));
+  assert.match(loftCiPanel(again).textContent ?? "", /CI mode: Loft CI and GitHub\. Each ticket also waits for GitHub's CI\./);
+  answer = { has_recipe: true, loft_ci: true, mode: "loft_ci", file: "loft-ci.toml", invalid: "loft-ci.toml on `main` isn't a valid CI recipe: missing field `timeout`" };
+  const bad = loftCiPanel(await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve(answer))));
+  assert.match(bad.querySelector("[data-loft-ci-invalid]")?.textContent ?? "", /isn't a valid CI recipe: missing field timeout/);
+  assert.equal(bad.querySelectorAll("[data-loft-ci-step]").length, 0);
+  // TOML's error is several lines, a caret under the column: they stay lines, and the branch stays on the top line.
+  const why = "loft-ci.toml on `main` isn't a valid CI recipe: TOML parse error at line 1, column 1\n  |\n1 | [[check]]\n  | ^^^^^^^^^\nmissing field `run`";
+  answer = { has_recipe: true, loft_ci: true, mode: "loft_ci", file: "loft-ci.toml", branch: "main", invalid: why };
+  const toml = loftCiPanel(await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve(answer))));
+  assert.match(toml.textContent ?? "", /CI recipe on main · loft-ci\.toml/);
+  const shown = toml.querySelector("[data-loft-ci-invalid]")!;
+  assert.match(shown.querySelector("p")?.textContent ?? "", /^loft-ci\.toml on main isn't a valid CI recipe: TOML parse error at line 1, column 1$/);
+  assert.equal(shown.querySelector("pre")?.textContent, "  |\n1 | [[check]]\n  | ^^^^^^^^^\nmissing field `run`");
+});
+
+test("on without a recipe the Loft CI panel waits for one and asks the Lead now; off it says where to turn it on", async () => {
+  const sent: [string, string][] = [];
+  let send!: () => void;
+  const waiting = { has_recipe: false, loft_ci: true, mode: "loft_ci", file: "loft-ci.toml", why: "no recipe", ask_lead: { agent_id: "lead-1", agent_name: "Harbor Lead", message: "Set up Loft CI for harbor" } };
+  const div = await render("/projects/harbor", (api) => {
+    api.loftCiRecipe = () => Promise.resolve(waiting);
+    api.send = (id: string, text: string) => {
+      sent.push([id, text]);
+      return new Promise<void>((r) => (send = r));
+    };
+  });
+  const panel = loftCiPanel(div);
+  assert.equal(panel.querySelector("[data-loft-ci]")?.textContent, "waiting for a recipe");
+  assert.match(panel.textContent ?? "", /harbor has no CI recipe yet\. Until it applies, tickets wait for GitHub's CI\./);
+  assert.match(panel.textContent ?? "", /If no one asks first, the next Delivery starts with Harbor Lead proposing it\./);
+  assert.equal(panel.querySelector("[data-ci-mode-line]")?.textContent, "CI mode: Loft CI. GitHub runs once, on the ready PR. Change");
+  const ask = panel.querySelector<HTMLButtonElement>("[data-ask-lead-recipe]")!;
+  assert.equal(ask.textContent, "Ask Harbor Lead now");
+  await act(async () => ask.click());
+  assert.deepEqual(sent, [["lead-1", "Set up Loft CI for harbor"]]);
+  assert.match(panel.querySelector("[data-ask-lead-recipe]")?.className ?? "", /animate-breathe/, "it breathes while it sends");
+  await act(async () => send());
+  await act(async () => new Promise((r) => setTimeout(r, 20)));
+  assert.match(panel.textContent ?? "", /Sent to Harbor Lead · open its chat/);
+  assert.equal([...panel.querySelectorAll("a")].find((a) => a.textContent === "Sent to Harbor Lead · open its chat")?.getAttribute("href"), "/agents/lead-1");
+
+  // No Lead: how to add a recipe, in the button's place.
+  const alone = loftCiPanel(await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve({ ...waiting, ask_lead: null }))));
+  assert.match(alone.textContent ?? "", /Add loft-ci\.toml to the base branch: docs\/loft-ci\.md has its format\./);
+  assert.equal(alone.querySelector("[data-ask-lead-recipe]"), null);
+
+  // Off without a recipe in At the end: it doesn't say every ticket waits for GitHub's CI, and asks no one.
+  const off = loftCiPanel(await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve({ has_recipe: false, loft_ci: false, mode: "at_the_end", file: "loft-ci.toml", why: "no recipe" }))));
+  assert.equal(off.querySelector("[data-loft-ci]")?.textContent, "off");
+  assert.match(off.textContent ?? "", /Off: Loft runs no CI recipe for harbor\. Turn it on in the CI mode\./);
+  assert.equal(off.querySelector("[data-ci-mode-line]")?.textContent, "CI mode: At the end. No CI per ticket; GitHub runs once, on the ready PR. Change");
+  assert.doesNotMatch(off.textContent ?? "", /every ticket|Loft ignores/);
+  assert.equal(off.querySelector("[data-ask-lead-recipe]"), null, "turning it on is in Project settings");
+
+  // Off with a recipe in the repo: Loft ignores it, and shows none of it.
+  const ignored = loftCiPanel(await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve({ has_recipe: true, loft_ci: false, mode: "per_ticket", file: "loft-ci.toml", branch: "main", prepare: [], check: [{ name: "test", run: "pnpm test", timeout: "20m" }] }))));
+  assert.match(ignored.textContent ?? "", /Loft ignores loft-ci\.toml while off\./);
+  assert.equal(ignored.querySelectorAll("[data-loft-ci-step]").length, 0);
+  assert.equal(ignored.querySelector("[data-ci-mode-line]")?.textContent, "CI mode: GitHub per ticket. Each ticket waits for GitHub's CI. Change");
+});
+
+test("what was sent to one project's Lead never shows on another project's page (#703)", async () => {
+  const asks: Record<string, object> = {
+    harbor: { agent_id: "lead-1", agent_name: "Harbor Lead", message: "Set up Loft CI for harbor" },
+    kiln: { agent_id: "lead-2", agent_name: "Kiln Lead", message: "Set up Loft CI for kiln" },
+  };
+  let to!: (path: string) => Promise<void>;
+  const div = await render(
+    "/projects/harbor",
+    (api) => {
+      api.loftCiRecipe = (project: string) => Promise.resolve({ has_recipe: false, loft_ci: true, mode: "loft_ci", file: "loft-ci.toml", why: "no recipe", ask_lead: asks[project] });
+      api.send = () => Promise.resolve();
+    },
+    (go) => (to = go),
+  );
+  await act(async () => loftCiPanel(div).querySelector<HTMLButtonElement>("[data-ask-lead-recipe]")!.click());
+  await act(async () => new Promise((r) => setTimeout(r, 20)));
+  assert.match(loftCiPanel(div).textContent ?? "", /Sent to Harbor Lead/);
+  await to("/projects/kiln");
+  const panel = loftCiPanel(div);
+  assert.doesNotMatch(panel.textContent ?? "", /Sent to/);
+  assert.equal(panel.querySelector("[data-ask-lead-recipe]")?.textContent, "Ask Kiln Lead now");
 });

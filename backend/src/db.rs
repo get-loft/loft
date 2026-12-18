@@ -121,6 +121,10 @@ pub struct Delivery {
     /// done once. A close that failed leaves it false, so the next tick tries again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merge_closed: bool,
+    /// "merged" or "closed" once Loft read on GitHub that its spec PR ended, which its PR card may not know (a Delivery
+    /// with no agent to own the card has none): Fix in this Delivery no longer offers the spec (#741). Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pr_ended: String,
     /// Its tickets, blockers first.
     #[serde(default)]
     pub tickets: Vec<DeliveryTicket>,
@@ -141,8 +145,9 @@ pub struct Delivery {
     /// Since when Loft follows the ready PR's CI (RFC 3339): a commit with no check waits for one from then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_ci_since: String,
-    /// The last commit of the fix the Dev submitted for a red CI on the ready PR: Loft follows the CI once the
-    /// PR's head includes it. Empty before any fix.
+    /// The last commit of the fix the Dev submitted for a red CI on the ready PR, or the commit without the mark Loft
+    /// pushed as it marked the PR ready (crate::skip_checks): Loft follows the CI once the PR's head includes it. Empty
+    /// otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_ci_fix: String,
     /// The short SHA of the ready PR's commit that passed with no CI run although the repo has workflows: a line on
@@ -153,8 +158,9 @@ pub struct Delivery {
     /// the minutes each took: what the Delivery spent on Actions so far. See `crate::actions`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub actions_runs: std::collections::BTreeMap<String, crate::actions::RunMinutes>,
-    /// After Reopen delivery: the spec branch's newest commit when it reopened. Its commits passed a final
-    /// review already, so the next one reviews only what came after. Empty before any reopen.
+    /// After Reopen delivery: the spec branch's newest commit when it reopened (or when its final review passed with a
+    /// ticket added meanwhile, #741). Its commits passed a final review already, so the next one reviews only what came
+    /// after. Empty before any reopen.
     #[serde(default)]
     pub reviewed_to: String,
     /// A ticket started while its spec PR was ready for review: whether Loft put the PR back to draft, and the
@@ -181,6 +187,27 @@ pub struct Delivery {
     /// API list them, so an intermittent bug isn't hidden. Kept across reopens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flaky: Vec<Flaky>,
+    /// The changes its branch made to the CI recipe (spec #703), one per version of the branch's recipe, oldest first:
+    /// its CI runs keep the base branch's recipe until the user approves one in Needs you (`crate::loft_ci`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipe_changes: Vec<RecipeChange>,
+    /// The step of proposing the first CI recipe (#783), for a Delivery started in a project on GitHub with workflows
+    /// and no recipe on its base branch: `asked` (Loft woke the Lead for it, once), `proposed` (the Lead's recipe on the
+    /// branch is in `recipe_changes`, with an empty `base`) or `none` (the Lead couldn't make one that passes, saying
+    /// why in `recipe_step_why`). Empty when the Delivery never got the step.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recipe_step: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub recipe_step_why: String,
+    /// How its tickets are checked, recorded as it starts (#801): changing the project's CI mode or `loft_ci` meanwhile
+    /// changes the next Delivery, never this one. None for one started before Loft recorded it, or whose Start couldn't
+    /// tell whether the project has a CI recipe: it reads its project's settings as they are now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ci_mode: Option<CiMode>,
+    /// The CI run Loft CI runs on the spec PR's last commit for the final Code Review (its id), the latest round's:
+    /// pause and end cancel it with the tickets' runs, and a newer round's run cancels the one before. Empty until then.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_loft_ci: String,
     /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -209,7 +236,8 @@ pub struct Delivery {
     pub local: bool,
     #[serde(default)]
     pub spec_id: String,
-    /// For a plan kept in Loft: the branch the spec branch started from and merges into.
+    /// For a plan kept in Loft: the branch the spec branch started from and merges into. On GitHub: the base Loft
+    /// opened the PR to, whose CI recipe the Delivery keeps (#1241).
     #[serde(default)]
     pub base: String,
     /// For a plan kept in Loft whose tickets name repos inside the project folder: each repo's base, by the
@@ -333,10 +361,10 @@ pub struct DraftAgain {
 }
 
 /// Whether a Delivery stalled for `reason` stalled on its CI for something only the user can fix (a Billing block, an
-/// infrastructure failure twice, or a job queued too long without starting): Resume re-runs the failed jobs, or gives
-/// the queued ones more time.
+/// infrastructure failure twice, a job queued too long without starting, or a CI run Loft CI couldn't run): Resume
+/// re-runs the failed jobs, gives the queued ones more time, or asks for the CI run again.
 pub fn ci_stall(reason: &str) -> bool {
-    matches!(reason, "billing" | "infra" | "ci_queued")
+    matches!(reason, "billing" | "infra" | "ci_queued" | "loft_ci")
 }
 
 /// See [`Delivery::infra`].
@@ -390,6 +418,45 @@ pub struct Flaky {
     pub tickets: Vec<i64>,
 }
 
+/// See [`Delivery::ci_mode`]: its project's CI settings as the Delivery started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CiMode {
+    /// Loft CI turned on: its project's `loft_ci` as saved, else whether its base branch had a CI recipe. On without a
+    /// recipe, its tickets wait as without Loft CI until its first recipe applies.
+    pub loft_ci: bool,
+    /// `github_ci_with_loft_ci` on: with Loft CI, each ticket waits for its CI on GitHub too.
+    pub github_too: bool,
+    /// `ci_mode` `at_the_end`: without Loft CI, its tickets close on their reviewers.
+    pub at_the_end: bool,
+}
+
+/// See [`Delivery::recipe_changes`]: the CI recipe a commit of the Delivery's branch has, when it differs from the base
+/// branch's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeChange {
+    /// What tells one version from another: a hash of `text` (`crate::loft_ci::recipe_version`).
+    pub version: String,
+    /// The branch's recipe; empty when the branch removed it.
+    pub text: String,
+    /// The base branch's recipe when Loft last saw this version, and the base branch's name.
+    pub base: String,
+    pub branch: String,
+    /// The commit it was first seen on, and the ticket that commit delivered.
+    pub sha: String,
+    pub ticket: i64,
+    /// `asked` (in Needs you), `approved` (its CI runs use it from then on) or `refused`: by the user, or by Loft
+    /// for one it couldn't ask about (`why`). The base branch's recipe stays unless approved.
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub why: String,
+    pub at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub decided_at: String,
+    /// Refused, and the Dev heard it in a Change round.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub told: bool,
+}
+
 /// See [`Delivery::billing`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BillingBlock {
@@ -439,6 +506,20 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
+/// The "Loft CI" commit status of one commit on GitHub (the `ci_statuses` table, loft_ci.rs).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CiStatus {
+    pub repo: String,
+    pub sha: String,
+    pub run_id: String,
+    /// What GitHub was last told: "<state> <description>", empty before the first post GitHub took.
+    pub posted: String,
+    /// Why the last try failed, empty once GitHub took one.
+    pub error: String,
+    pub tries: i64,
+    pub settled: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeliveryTicket {
     pub number: i64,
@@ -463,11 +544,12 @@ pub struct DeliveryTicket {
     /// The commits last submitted, oldest first.
     #[serde(default)]
     pub commits: Vec<String>,
-    /// This round's verdict per reviewing role ("qa", "security", "designer"), and "ci" for the CI Loft follows on GitHub:
-    /// "pending", "pass" or "changes". They stay through the Change round they end, until the next submit.
+    /// This round's verdict per reviewing role ("qa", "security", "designer"), "ci" for the CI Loft follows on GitHub and
+    /// "loft_ci" for its CI run in a project with Loft CI: "pending", "pass" or "changes". They stay through the Change
+    /// round they end, until the next submit.
     #[serde(default)]
     pub verdicts: std::collections::BTreeMap<String, String>,
-    /// The notes of this round's changes verdicts by role, and "ci" for a failed CI: gathered until every reviewer of
+    /// The notes of this round's changes verdicts by role, and "ci" or "loft_ci" for a failed CI: gathered until every reviewer of
     /// the check step gave its verdict, then sent to the Dev as the Change round's one list.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub asks: std::collections::BTreeMap<String, String>,
@@ -490,6 +572,13 @@ pub struct DeliveryTicket {
     /// submitted to a team with no reviewers. Empty otherwise: cleared when the CI passes or a changes round starts.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ci_since: String,
+    /// With Loft CI: the CI run (`loft_ci.rs`) of its last submit, or of the reviewer commits since. Empty without one,
+    /// or while Loft couldn't ask for it (`loft_ci_error` says why).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loft_ci: String,
+    /// Why Loft CI couldn't run its CI run: the Delivery stalled on it until the user's Resume asks for it again.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loft_ci_error: String,
     /// The commit its CI passed on with no CI at all although the repo has active workflows: no check showed up
     /// within the CI grace (a workflow's `paths` filter can skip a commit). Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -618,6 +707,11 @@ pub struct Agent {
     pub projects: Vec<String>,
     pub personality: String,
     pub prompt: String,
+    /// The CLI its runs go through: `claude` or `codex` (see `harness.rs`). Empty, from before there was a choice,
+    /// is `claude`.
+    #[serde(default)]
+    pub harness: String,
+    /// The model, one of its harness's (`harness::models`).
     pub model: String,
     pub effort: String,
     /// Minutes between autonomous runs. 0 disables the heartbeat.
@@ -755,6 +849,11 @@ pub fn role_fixes(role: &str) -> &'static str {
 }
 
 impl Agent {
+    /// The harness its runs go through: `codex`, or `claude` (also for an agent from before there was a choice).
+    pub fn harness(&self) -> &str {
+        if self.harness == crate::harness::CODEX { crate::harness::CODEX } else { crate::harness::CLAUDE }
+    }
+
     /// What it can fix in a Delivery review, one of [`CAN_FIX`]: its own setting, or its role's default ([`role_fixes`]).
     pub fn fixes(&self) -> &str {
         match self.can_fix.as_str() {
@@ -1079,6 +1178,91 @@ pub struct Task {
     pub completed_at: Option<String>,
     /// It was linked to a GitHub issue once: it may hold text edited there, even after the link is gone.
     pub was_on_github: bool,
+    /// A Follow-up's record (an issue labelled `follow-up`, spec #733): its severity and where it was found.
+    pub follow_up: Option<FollowUp>,
+}
+
+/// What a Follow-up keeps besides its issue: how much it hurts, and who found it on which ticket of which Delivery.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUp {
+    /// low | medium | high
+    pub severity: String,
+    /// The agent that found it, its name then and its role on the Delivery (qa, security, code_reviewer, designer, dev).
+    pub found_by: String,
+    pub found_by_name: String,
+    pub role: String,
+    /// The ticket it was found on: its number (0 in the final review of the spec PR, or a plan kept in Loft), its Loft
+    /// issue id, its title and its repo.
+    pub ticket: i64,
+    pub ticket_id: String,
+    pub ticket_title: String,
+    pub ticket_repo: String,
+    /// The Delivery it was found in: its repo and spec (as Deliveries are keyed), and the spec's Loft issue id.
+    pub delivery_repo: String,
+    pub delivery_spec: i64,
+    pub spec_id: String,
+    /// How many times agents found it, the first included (0 on a record kept before it was counted: once).
+    pub seen: u32,
+    /// Each time an agent found it again after it was handed in, oldest first.
+    pub seen_again: Vec<Sighting>,
+    /// How it was closed: the user dismissed it, or an agent saw it no longer happens. None while it's open, and
+    /// again once it's reopened.
+    pub closed: Option<FollowUpClosed>,
+    /// Start delivery (#740): the Lead the user handed it to, to check it still happens and rewrite it as a ticket.
+    /// None until the user presses it, and again once the Lead closes it or the user reopens it.
+    pub rewrite: Option<FollowUpRewrite>,
+}
+
+/// The Lead rewriting a Follow-up as a ticket: its id, its name then, and when the user pressed Start delivery. After
+/// Fix in this Delivery (#741), the spec it joins as one more ticket: its repo, number and title then; with Start
+/// delivery, `spec` is 0 and it becomes a Standalone ticket.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUpRewrite {
+    pub lead: String,
+    pub lead_name: String,
+    pub at: String,
+    pub repo: String,
+    pub spec: i64,
+    pub spec_title: String,
+}
+
+/// How a Follow-up was closed: by the user (`by` "user", with the reason they gave, maybe none) or by an agent saying
+/// it no longer happens (its id, name then and role, and the commit it checked at).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct FollowUpClosed {
+    pub by: String,
+    pub by_name: String,
+    pub role: String,
+    pub commit: String,
+    pub reason: String,
+    pub at: String,
+}
+
+impl FollowUp {
+    /// How many times agents found it, the first included.
+    pub fn times_seen(&self) -> u32 {
+        self.seen.max(1)
+    }
+}
+
+/// A Follow-up found again: by which agent (its name then and its role), on which ticket, and when.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct Sighting {
+    pub by: String,
+    pub by_name: String,
+    pub role: String,
+    /// The ticket's number (0 in the final review of the spec PR, or a plan kept in Loft), Loft issue id, title and repo.
+    pub ticket: i64,
+    pub ticket_id: String,
+    pub ticket_title: String,
+    pub ticket_repo: String,
+    pub delivery_repo: String,
+    pub delivery_spec: i64,
+    pub at: String,
 }
 
 fn read_agent(c: &Connection, id: &str) -> Result<Option<Agent>> {
@@ -1152,6 +1336,14 @@ pub struct GithubLink {
     /// The login of who opened the issue on GitHub (Loft's token's user for one Loft published).
     /// Empty on a link saved before it was kept, until the issue is read again.
     pub author: String,
+    /// Why GitHub closed it (`completed`, `not_planned`), as GitHub last said; empty while it's open, and on a link
+    /// saved before it was kept.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub state_reason: String,
+    /// The user reopened it in Loft and the write to GitHub failed: the poll doesn't close it again for GitHub's old
+    /// close, until GitHub agrees (open) or changes the issue (GitHub wins).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reopening: bool,
 }
 
 impl Task {
@@ -1164,7 +1356,7 @@ impl Task {
 impl Serialize for Task {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut m = s.serialize_struct("Task", 27)?;
+        let mut m = s.serialize_struct("Task", 28)?;
         m.serialize_field("id", &self.id)?;
         m.serialize_field("title", &self.title)?;
         m.serialize_field("description", &self.description)?;
@@ -1189,6 +1381,9 @@ impl Serialize for Task {
         m.serialize_field("started_at", &self.started_at)?;
         m.serialize_field("completed_at", &self.completed_at)?;
         m.serialize_field("was_on_github", &self.was_on_github)?;
+        if self.follow_up.is_some() {
+            m.serialize_field("follow_up", &self.follow_up)?;
+        }
         m.end()
     }
 }
@@ -1299,6 +1494,11 @@ CREATE TABLE IF NOT EXISTS published_issues (
     number INTEGER NOT NULL,
     created_at TEXT NOT NULL,
     PRIMARY KEY(slug, kind, key)
+);
+-- One-time fixes of stored data that need more than SQL (the mirror's, mirror.rs): each runs once, then is marked here.
+CREATE TABLE IF NOT EXISTS done_once (
+    name TEXT PRIMARY KEY,
+    done_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS deliveries (
     repo TEXT NOT NULL,
@@ -1432,6 +1632,33 @@ CREATE TABLE IF NOT EXISTS heartbeats (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS heartbeats_agent ON heartbeats (agent_id, id);
+-- Loft CI's runs (loft_ci.rs), as JSON: each recorded for a hash of the code's and the recipe's content, so the same
+-- content with a green run isn't run again. `state` is the run's, for finding them.
+CREATE TABLE IF NOT EXISTS ci_runs (
+    id TEXT PRIMARY KEY,
+    project TEXT NOT NULL,
+    content TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ci_runs_content ON ci_runs (project, content, state);
+-- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
+-- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
+-- refused is tried again from `next_at`. `settled` once the run's end was posted. Loft never reads the status back.
+CREATE TABLE IF NOT EXISTS ci_statuses (
+    repo TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    posted TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    tries INTEGER NOT NULL DEFAULT 0,
+    next_at TEXT NOT NULL DEFAULT '',
+    settled INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (repo, sha)
+);
+CREATE INDEX IF NOT EXISTS ci_statuses_run ON ci_statuses (run_id);
 "#;
 
 /// Run ends saved before #164 hold Claude Code's running total for the session, not the run's own cost.
@@ -2160,6 +2387,26 @@ impl Db {
         Ok(())
     }
 
+    /// Whether the one-time fix `name` already ran.
+    pub fn done_once(&self, name: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM done_once WHERE name = ?1)", [name], |r| r.get(0))?)
+    }
+
+    /// Marks the one-time fix `name` as done.
+    pub fn mark_done_once(&self, name: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR IGNORE INTO done_once (name, done_at) VALUES (?1, ?2)", params![name, now()])?;
+        Ok(())
+    }
+
+    /// Moves every comment of Loft issue `from` to `to`'s thread (merging a duplicate into it).
+    pub fn move_task_comments(&self, from: &str, to: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("UPDATE task_comments SET task_id = ?2 WHERE task_id = ?1", params![from, to])?;
+        Ok(())
+    }
+
     /// The issue Loft already published on `slug` for this kind (`spec`, …) and key, if any.
     pub fn published_issue(&self, slug: &str, kind: &str, key: &str) -> Result<Option<i64>> {
         let c = self.0.lock().unwrap();
@@ -2631,6 +2878,7 @@ impl Db {
                 unchecked: vec![],
                 ready_retry: has(&retry),
                 merge_closed: false,
+                pr_ended: String::new(),
                 tickets,
                 current: None,
                 dev: String::new(),
@@ -2646,6 +2894,11 @@ impl Db {
                 infra: None,
                 ci_rerun: None,
                 flaky: vec![],
+                recipe_changes: vec![],
+                recipe_step: String::new(),
+                recipe_step_why: String::new(),
+                ci_mode: None,
+                final_loft_ci: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),
@@ -2817,6 +3070,92 @@ impl Db {
         let mut st = c.prepare("SELECT repo, sha, data FROM workflow_pushes ORDER BY at, repo, sha")?;
         let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn save_ci_run(&self, id: &str, project: &str, content: &str, state: &str, created_at: &str, data: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute("INSERT OR REPLACE INTO ci_runs (id, project, content, state, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, project, content, state, created_at, data])?;
+        Ok(())
+    }
+
+    /// CI run `id`, as JSON.
+    pub fn ci_run(&self, id: &str) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT data FROM ci_runs WHERE id = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
+    /// The newest CI run of `project` for `content` in one of `states`, as JSON.
+    pub fn ci_run_for(&self, project: &str, content: &str, states: &[&str]) -> Result<Option<String>> {
+        let c = self.0.lock().unwrap();
+        let states = serde_json::to_string(states)?;
+        let sql = "SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 AND state IN (SELECT value FROM json_each(?3)) ORDER BY created_at DESC, rowid DESC LIMIT 1";
+        Ok(c.query_row(sql, params![project, content, states], |r| r.get(0)).optional()?)
+    }
+
+    /// Every CI run of `project` for `content`, as JSON.
+    pub fn ci_runs_for(&self, project: &str, content: &str) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 ORDER BY created_at, rowid")?;
+        let rows = st.query_map(params![project, content], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Every CI run in one of `states`, as JSON.
+    pub fn ci_runs_in(&self, states: &[&str]) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let states = serde_json::to_string(states)?;
+        let mut st = c.prepare("SELECT data FROM ci_runs WHERE state IN (SELECT value FROM json_each(?1)) ORDER BY created_at, rowid")?;
+        let rows = st.query_map([states], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Commit `sha` of `repo` shows CI run `run_id` on GitHub: a commit that showed another run starts over.
+    pub fn show_ci_status(&self, repo: &str, sha: &str, run_id: &str, now: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO ci_statuses (repo, sha, run_id, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (repo, sha) DO UPDATE SET run_id = ?3, posted = CASE WHEN run_id = ?3 THEN posted ELSE '' END,
+               error = '', tries = 0, next_at = '', settled = CASE WHEN run_id = ?3 THEN settled ELSE 0 END,
+               created_at = CASE WHEN run_id = ?3 THEN created_at ELSE ?4 END",
+            params![repo, sha, run_id, now],
+        )?;
+        Ok(())
+    }
+
+    /// The commit statuses that show CI run `run_id`, or with None, every one not settled whose next try is due at
+    /// `now` and that was asked for after `since`.
+    pub fn ci_statuses(&self, run_id: Option<&str>, now: &str, since: &str) -> Result<Vec<CiStatus>> {
+        let c = self.0.lock().unwrap();
+        let cols = "repo, sha, run_id, posted, error, tries, settled";
+        let row = |r: &rusqlite::Row| Ok(CiStatus { repo: r.get(0)?, sha: r.get(1)?, run_id: r.get(2)?, posted: r.get(3)?, error: r.get(4)?, tries: r.get(5)?, settled: r.get(6)? });
+        let rows = match run_id {
+            Some(id) => c.prepare(&format!("SELECT {cols} FROM ci_statuses WHERE run_id = ?1 ORDER BY created_at, rowid"))?.query_map([id], row)?.collect::<rusqlite::Result<Vec<_>>>()?,
+            None => c
+                .prepare(&format!("SELECT {cols} FROM ci_statuses WHERE settled = 0 AND next_at <= ?1 AND created_at > ?2 ORDER BY created_at, rowid"))?
+                .query_map(params![now, since], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        };
+        Ok(rows)
+    }
+
+    /// GitHub took `posted` for commit `sha` of `repo`, while it still shows CI run `run_id`.
+    pub fn ci_status_posted(&self, repo: &str, sha: &str, run_id: &str, posted: &str, settled: bool) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "UPDATE ci_statuses SET posted = ?4, settled = ?5, error = '', tries = 0, next_at = '' WHERE repo = ?1 AND sha = ?2 AND run_id = ?3",
+            params![repo, sha, run_id, posted, settled],
+        )?;
+        Ok(())
+    }
+
+    /// GitHub refused the status of commit `sha` of `repo` (`error`): tried again from `next_at`.
+    pub fn ci_status_failed(&self, repo: &str, sha: &str, run_id: &str, error: &str, next_at: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "UPDATE ci_statuses SET error = ?4, tries = tries + 1, next_at = ?5 WHERE repo = ?1 AND sha = ?2 AND run_id = ?3",
+            params![repo, sha, run_id, error, next_at],
+        )?;
+        Ok(())
     }
 
     pub fn save_workflow_push(&self, repo: &str, sha: &str, at: &str, data: &str) -> Result<()> {

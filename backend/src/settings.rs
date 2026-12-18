@@ -14,6 +14,8 @@ pub struct Settings {
     pub projects_dir: PathBuf,
     /// Claude Code binary the agents run.
     pub claude_bin: String,
+    /// Codex CLI binary the agents on the Codex harness run.
+    pub codex_bin: String,
     /// SSH host other machines use for this one; `/code` through a proxy then opens VS Code Remote-SSH. Empty = off.
     pub ssh_host: String,
     /// Explicit GitHub token; empty falls back to `gh auth token`. Read from `settings.json` but never
@@ -105,6 +107,7 @@ impl Default for Settings {
         Self {
             projects_dir: dirs::home_dir().unwrap_or_default().join("projects"),
             claude_bin: "claude".into(),
+            codex_bin: "codex".into(),
             ssh_host: String::new(),
             github_token: String::new(),
             auto_update: false,
@@ -225,14 +228,17 @@ impl Store {
     pub fn save(&self, s: Settings) -> Result<()> {
         // A share would be reached over the network just to check it.
         let remote = |p: &str| crate::sys::remote_or_device(p.trim());
-        if remote(&s.projects_dir.to_string_lossy()) || remote(&s.backup_dir) || remote(&s.claude_bin) {
-            bail!("Folders and the Claude command must be on this computer, not a network share");
+        if remote(&s.projects_dir.to_string_lossy()) || remote(&s.backup_dir) || remote(&s.claude_bin) || remote(&s.codex_bin) {
+            bail!("Folders and the Claude and Codex commands must be on this computer, not a network share");
         }
         if !s.projects_dir.is_dir() {
             bail!("Projects folder {} doesn't exist", s.projects_dir.display());
         }
         if s.claude_bin.trim().is_empty() {
             bail!("Claude command can't be empty");
+        }
+        if s.codex_bin.trim().is_empty() {
+            bail!("Codex command can't be empty");
         }
         let backups = Path::new(s.backup_dir.trim());
         if !s.backup_dir.trim().is_empty() && (!backups.is_absolute() || backups.components().any(|c| c == std::path::Component::ParentDir)) {

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, takeOverConfirm, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, verdictChip, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
+import { arrange, badgeText, elsewhereNote, githubProgress, ownerFact, panelBadge, specOwner, takeOverConfirm, boardIssues, deliveryOf, needsMe, parseBoard, standaloneOnStages, specMeta, specOfAgent, specRef, stageOf, ticketState, deliveryWaits, ticketsOf, verdictChip, verdictName, withBoard, withOpen, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { GithubTicket, Task } from "../src/lib/api.ts";
 import { specProgress } from "../src/lib/issueOrder.ts";
 
@@ -333,4 +333,20 @@ test("a reviewer who asked for changes shows as changes, not as still reviewing"
   assert.deepEqual(verdictChip("pass"), { mark: "✓", tone: "good" });
   assert.deepEqual(verdictChip("changes"), { mark: "✗", tone: "bad" });
   assert.deepEqual(verdictChip("pending"), { mark: "…", tone: "muted" });
+});
+
+test("a verdict chip names the CI run loft-ci, as the ticket rows do (#706)", () => {
+  assert.equal(verdictName("loft_ci"), "loft-ci");
+  assert.equal(verdictName("code_reviewer"), "code-reviewer");
+  assert.equal(verdictName("qa"), "qa");
+});
+
+test("a ticket in review waiting only for its CI run reads waiting for Loft CI (#706)", () => {
+  assert.deepEqual(ticketState({ state: "review", waiting_for_ci: true, waiting_for_loft_ci: true }), { text: "waiting for Loft CI", tone: "accent" });
+  assert.deepEqual(ticketState({ state: "review", waiting_for_ci: true, waiting_for_loft_ci: true, step: "QA" }), { text: "QA · waiting for Loft CI", tone: "accent" });
+  assert.equal(badgeText("delivery", del({ state_line: { tone: "ci", text: "Waiting for Loft CI on #41" } })), "Waiting for Loft CI");
+  assert.equal(badgeText("delivery", del({ state_line: { tone: "ci", text: "Waiting for CI on #41" } })), "Waiting for CI");
+  const s = task({ id: "s", github: { repo: "o/r", number: 9 } });
+  const [row] = ticketsOf(s, del({ tickets: [{ number: 41, title: "Store", state: "review", skipped: "", waiting_for_ci: true, waiting_for_loft_ci: true }] }), [s]);
+  assert.equal(ticketState(row).text, "waiting for Loft CI", "the spec page's row says so too");
 });

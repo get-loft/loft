@@ -79,6 +79,11 @@
 //! its spec is closed, locked with the reason ("spec #40 in progress") while it is open, and checked again just
 //! before it goes.
 //!
+//! Loft CI's checkouts ([`crate::loft_ci`]) live outside the workspaces too, in Loft's data folder. They are Disposable:
+//! Clean all lists each as Loft's row with its size, ticked unless a Delivery of its project is under way, and locked
+//! while a CI run uses it. A sweep of all agents removes one with no Delivery of its project under way and no CI run
+//! using it, never one during a Delivery, and the CI runs' logs that ended over 7 days ago.
+//!
 //! Neither follows a symlink or removes anything outside the agent's own workspace in `agent-local-storage/`,
 //! so Loft's own checkout stays; on Windows a junction counts as a symlink, and a file in use is left, with the rest
 //! of its folder removed, for the next run. Each run writes a log of what it removed, skipped and why, and the last one
@@ -227,7 +232,8 @@ pub struct Item {
     /// whose `agent` is empty), "derived" (an entry of Xcode's DerivedData an agent's build made, outside its workspace)
     /// "device" (the agent's Simulator device, on the Mac: deleting it erases its data, and `path` is its folder),
     /// "transcripts" (the agent's sessions but its current one: `path` is its transcripts folder, which stays) or
-    /// "other_loft" (another Loft's data folder on this machine, whose `agent` is empty: Clean all only, never ticked).
+    /// "other_loft" (another Loft's data folder on this machine, whose `agent` is empty: Clean all only, never ticked)
+    /// or "loft_ci" (Loft CI's checkout of a project, whose `agent` is empty: Clean all only, [`loft_ci_item`]).
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -484,6 +490,10 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
         let found = lofts(&state);
         let (others, s) = tokio::task::spawn_blocking(move || shown(|| found.map(|(l, mine)| other_lofts(&l, &mine).into_iter().map(other_loft_item).collect::<Vec<_>>()).unwrap_or_default())).await.unwrap_or_default();
         items.extend(others);
+        seen.add(s);
+        let st = state.clone();
+        let (checkouts, s) = tokio::task::spawn_blocking(move || shown(|| crate::loft_ci::clean_items(&st).into_iter().map(loft_ci_item).collect::<Vec<_>>())).await.unwrap_or_default();
+        items.extend(checkouts);
         seen.add(s);
     }
     for i in &mut items {
@@ -871,6 +881,34 @@ fn clean_other_loft(lofts: &Path, mine: &Path, path: PathBuf, log: &mut Log) {
     log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new(), anyway: None });
 }
 
+/// What Clean all shows for Loft CI's checkout of a project: owned by no agent, Disposable (ADR 0013), so ticked
+/// unless a Delivery of its project is under way (the next CI run would only make it again); locked while a CI run
+/// uses it. Blocking.
+fn loft_ci_item(l: crate::loft_ci::Listed) -> Item {
+    let rel = format!("loft-ci/checkouts/{}", l.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let mut i = item("", rel, l.path);
+    let of = l.project.as_deref().map_or_else(|| "a project this Loft no longer has".to_string(), |p| p.to_string());
+    (i.kind, i.warning) = ("loft_ci", String::new());
+    i.name = format!("Loft CI checkout of {of}");
+    i.note = "Loft CI's own clone, where it runs the CI recipe. The next CI run makes it again.".into();
+    match (l.blocked, l.under_way) {
+        (Some(why), _) => (i.blocked, i.ticked) = (why, false),
+        (None, true) => (i.label, i.ticked) = (format!("Delivery of {of} under way"), false),
+        (None, false) => i.ticked = true,
+    }
+    i
+}
+
+/// Removes into `log` Loft CI's checkout the user ticked in Clean all, unless a CI run uses it now. Blocking.
+fn clean_loft_ci(st: &AppState, rt: &tokio::runtime::Handle, path: PathBuf, log: &mut Log) {
+    let rel = format!("loft-ci/checkouts/{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let (bytes, command) = (size(&path), rm_command(&path));
+    match rt.block_on(crate::loft_ci::remove_listed(st, &path, false)) {
+        Ok(()) => log.push(Line { agent: String::new(), path, rel, bytes, error: None, command, done: String::new(), anyway: None }),
+        Err(why) => log.skipped.push(skip("", &rel, &format!("kept: {why}"))),
+    }
+}
+
 /// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each top-level
 /// folder that holds git repos: a safe one can be ticked, any other is locked with what the check found. With `defer`,
 /// a clone or worktree isn't checked here, as there may be dozens and a check takes seconds: it comes back locked
@@ -1020,6 +1058,15 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                 }
                 let e = entries.get_or_insert_with(|| crate::derived_data::entries(dir, storage));
                 clean_derived(dir, path, e, b.agent.as_deref(), &busy, &mut log);
+                show(&st, &log);
+                continue;
+            }
+            if crate::loft_ci::is_checkout(&st, &path) {
+                if b.agent.is_some() {
+                    log.skipped.push(skip("", &format!("loft-ci/checkouts/{}", path.file_name().unwrap_or_default().to_string_lossy()), "not in this agent's workspace"));
+                } else {
+                    clean_loft_ci(&st, &rt, path, &mut log);
+                }
                 show(&st, &log);
                 continue;
             }
@@ -1245,6 +1292,15 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         // After the clones: a removed clone's entries go with it.
         sweep_derived(derived_root(&st).as_deref(), storage, only.as_deref(), &busy, SystemTime::now(), idle, &mut log, &show);
         sweep_mockups(&st, &leftovers, || rt.block_on(crate::design::leftovers(&st)), &mut log, &show);
+        // Loft CI's checkouts no Delivery uses (never one during a Delivery), and its CI runs' logs over a week old.
+        if only.is_none() {
+            let (lines, skipped) = rt.block_on(crate::loft_ci::sweep(&st, chrono::Utc::now()));
+            log.skipped.extend(skipped);
+            for l in lines {
+                log.push(l);
+                show(&log);
+            }
+        }
         log.running = false;
         log.ended_at = Some(Local::now());
         log.title = what.into();
@@ -1305,8 +1361,8 @@ pub fn loft_warn(s: &crate::settings::Settings) -> u64 {
 
 /// Settings → Disk's categories of what Loft keeps on disk, in the order a tie keeps: the agents' Simulator devices
 /// (the Mac only), clones and worktrees, `scratch/`, transcripts, the embedding models, other Lofts' data, Xcode's
-/// DerivedData of agents' builds (the Mac only), build output, and `notes/` with `uploads/`.
-pub const CATEGORIES: [&str; 9] = ["devices", "clones", "scratch", "transcripts", "models", "other_lofts", "derived", "build", "notes"];
+/// DerivedData of agents' builds (the Mac only), build output, Loft CI's checkouts, and `notes/` with `uploads/`.
+pub const CATEGORIES: [&str; 10] = ["devices", "clones", "scratch", "transcripts", "models", "other_lofts", "derived", "build", "loft_ci", "notes"];
 
 /// What Loft keeps on disk: each category's bytes, biggest first, which add up to `total_bytes`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -1332,6 +1388,7 @@ pub fn category_name(key: &str) -> &'static str {
         "other_lofts" => "Other Lofts' data",
         "derived" => "DerivedData",
         "build" => "Build output",
+        "loft_ci" => "Loft CI",
         "notes" => "notes/ and uploads",
         _ => "",
     }
@@ -1346,6 +1403,7 @@ pub(crate) fn category(i: &Item) -> &'static str {
         "transcripts" => "transcripts",
         "derived" => "derived",
         "other_loft" => "other_lofts",
+        "loft_ci" => "loft_ci",
         "mockups" => "",
         _ if i.rel.starts_with("scratch/") => "scratch",
         "clone" | "worktree" => "clones",
@@ -1416,6 +1474,7 @@ async fn loft_disk(state: &AppState) -> (LoftDisk, Shown) {
             if let Some((l, mine)) = lofts(&st) {
                 items.extend(other_lofts(&l, &mine).into_iter().map(other_loft_item));
             }
+            items.extend(crate::loft_ci::clean_items(&st).into_iter().map(loft_ci_item));
             let models = st.cfg.lofts.as_ref().map_or(0, |l| size(&l.join("models")));
             totals(&items, models, st.cfg.simulator, st.cfg.derived_data.is_some())
         })
@@ -2525,7 +2584,7 @@ fn trim_deps(root: &Path, id: &str, shared: &Path, mut total: u64, now: SystemTi
 
 /// `rm -rf <path>`, quoted for the shell when it needs to be, and on one line: control characters are written
 /// as escapes inside `$'…'`.
-fn rm_command(path: &Path) -> String {
+pub(crate) fn rm_command(path: &Path) -> String {
     format!("rm -rf {}", quoted(path))
 }
 
@@ -8027,8 +8086,8 @@ mod tests {
 
     /// #726: Settings → Disk's total is the sum of its categories: the agents' Simulator devices, clones (a worktree
     /// and a folder of repos too), scratch/, transcripts (but the current session), the models, other Lofts' data,
-    /// DerivedData of agents' builds, build output (below a folder too, taken out of that folder's), and notes/ with
-    /// uploads/; spec mockups and a stray `.cargo` are in none. Each Clean row says its category, which Clean filters
+    /// DerivedData of agents' builds, build output (below a folder too, taken out of that folder's), Loft CI's checkouts
+    /// (#708), and notes/ with uploads/; spec mockups and a stray `.cargo` are in none. Each Clean row says its category, which Clean filters
     /// by. `GET /api/workspaces` answers with it and the 30 GB warning, and the sizes keep saying when they were taken.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
@@ -8044,6 +8103,9 @@ mod tests {
         st.db.set_agent_device(&a.id, &udid).unwrap();
         let derived = st.cfg.derived_data.clone().unwrap();
         let entry = crate::derived_data::tests::entry(&derived, "Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", &ws.join("loft/Loft.xcodeproj"));
+        let checkout = crate::loft_ci::root(&st).join("checkouts/kiln-0a1b2c3d");
+        fs::create_dir_all(checkout.join(".git")).unwrap();
+        fs::write(checkout.join("node_modules.bin"), vec![b'x'; 6000]).unwrap();
 
         let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
         let d: Vec<(String, u64)> = v["loft"]["categories"].as_array().unwrap().iter().map(|c| (c["key"].as_str().unwrap().to_string(), c["bytes"].as_u64().unwrap())).collect();
@@ -8059,10 +8121,11 @@ mod tests {
         assert_eq!(of("models"), size(&lofts.join("models")));
         assert_eq!(of("other_lofts"), others);
         assert_eq!(of("derived"), size(&entry));
+        assert_eq!(of("loft_ci"), size(&checkout));
         assert!(d.iter().all(|(_, b)| *b > 0), "{d:?}");
         let sum: u64 = d.iter().map(|(_, b)| b).sum();
         assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(sum), "the categories add up to the total");
-        assert_eq!(d.len(), 9, "{d:?}");
+        assert_eq!(d.len(), 10, "{d:?}");
         assert!(d.windows(2).all(|w| w[0].1 >= w[1].1), "biggest first: {d:?}");
         assert_eq!(v["loft_warn_bytes"].as_u64(), Some(30_000_000_000));
         assert!(v["measured_at"].is_string(), "{v}");
@@ -8077,6 +8140,7 @@ mod tests {
             ("DerivedData/Loft-aaaaaaaaaaaaaaaaaaaaaaaaaaaa", "derived"),
             ("Kiln Dev (Loft)", "devices"),
             ("loft", "clones"),
+            ("loft-ci/checkouts/kiln-0a1b2c3d", "loft_ci"),
             ("notes", "notes"),
             ("notes/run.log", "notes"),
             ("repos", "clones"),
@@ -8105,7 +8169,7 @@ mod tests {
         let keys: Vec<&str> = v["loft"]["categories"].as_array().unwrap().iter().map(|c| c["key"].as_str().unwrap()).collect();
         let mut sorted = keys.clone();
         sorted.sort();
-        assert_eq!(sorted, ["build", "clones", "models", "notes", "other_lofts", "scratch", "transcripts"]);
+        assert_eq!(sorted, ["build", "clones", "loft_ci", "models", "notes", "other_lofts", "scratch", "transcripts"]);
         let sum: u64 = v["loft"]["categories"].as_array().unwrap().iter().map(|c| c["bytes"].as_u64().unwrap()).sum();
         assert_eq!(v["loft"]["total_bytes"].as_u64(), Some(sum));
     }

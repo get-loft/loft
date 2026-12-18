@@ -26,7 +26,8 @@ use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessComm
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
@@ -207,6 +208,72 @@ fn resume(process: &Handle) -> std::io::Result<()> {
     }
     if resumed == 0 {
         return Err(std::io::Error::other("the process has no thread"));
+    }
+    Ok(())
+}
+
+/// A job of its own for a process tree that is no agent's (a Loft CI command, loft_ci.rs), held only by this value:
+/// [`Tree::terminate`] ends every process in it, and so does dropping it: Windows ends a job's processes once its last
+/// handle closes, so they end with Loft, however it stops (a restart, an update, a crash). Loft CI holds it until the
+/// CI run ends, so what the command left running (a server a prepare command started) serves the commands after it.
+pub struct Tree(Handle);
+
+impl Tree {
+    /// Puts the suspended `child` (started with [`CREATION_FLAGS`]) in a new job, then lets it run, on a blocking
+    /// thread. On an error the child has been ended (the caller still waits on it).
+    pub async fn join(child: &tokio::process::Child) -> std::io::Result<Tree> {
+        let process = child.raw_handle().and_then(|h| duplicate(h.cast())).ok_or_else(|| std::io::Error::other("the command exited before it started"))?;
+        tokio::task::spawn_blocking(move || {
+            let joined = (|| {
+                // SAFETY: no security attributes and no name, both of which may be null.
+                let job = Handle::new(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) }).ok_or_else(std::io::Error::last_os_error)?;
+                limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+                // SAFETY: both handles are Loft's own and open.
+                if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                resume(&process)?;
+                Ok(Tree(job))
+            })();
+            if joined.is_err() {
+                // SAFETY: Loft's own open handle on the child, with the access tokio's has (all of it).
+                unsafe { TerminateProcess(process.0, STOPPED) };
+            }
+            joined
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// Ends every process in the job.
+    pub fn terminate(&self) {
+        // SAFETY: the job's open handle.
+        unsafe { TerminateJobObject(self.0.0, STOPPED) };
+    }
+
+    /// [`Tree::terminate`], then waits (up to 5 s) until no process is left in the job, as [`Own::end`] does: Windows
+    /// ends them after the call returns, and until then they hold their files (a server's `node_modules`), which a
+    /// checkout's clean or removal can't delete.
+    pub async fn end(self) {
+        let _ = tokio::task::spawn_blocking(move || {
+            self.terminate();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while !process_ids(&self.0).is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+        .await;
+    }
+}
+
+/// Sets the limits of `job` to just `flags`.
+fn limit(job: &Handle, flags: JOB_OBJECT_LIMIT) -> std::io::Result<()> {
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = flags;
+    let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    // SAFETY: an open job handle and the information its class asks for, of `size` bytes.
+    if unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) } == 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }

@@ -4,7 +4,7 @@ import { api, type OlderBuild, type UpdateStatus } from "../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { Callout } from "../components/Callout";
-import { UpdateToButton } from "../components/UpdateStatus";
+import { settleUpdate, UpdateToButton } from "../components/UpdateStatus";
 import { RunTimer } from "../components/RunTimer";
 import { SettingsField } from "../components/SettingsField";
 import { SWITCH_WARNING, UPDATE_BRANCHES, runningOn, staysOn, switches, updateStep, updateView } from "../lib/updateFrom";
@@ -31,6 +31,9 @@ export function UpdateFromView({ value, saved, status, live, onChange }: { value
   const view = status && updateView(status);
   const step = status && updateStep(status);
   const stays = staysOn(value, status);
+  useEffect(() => {
+    if (status) settleUpdate(status);
+  }, [status]);
   return (
     <div className="space-y-2">
       <SettingsField label="Update from" hint="The branch of origin Loft follows. Pick one or type its name." help="Switching fetches the branch, checks it out, rebuilds Loft and restarts once no agent runs. Refused while Loft's checkout has changes or commits that aren't on origin.">
