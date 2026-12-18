@@ -14,6 +14,8 @@ public protocol LoftAPI: Sendable {
     func sendMessage(agentId: String, text: String, clientId: String, meta: JSONValue?, images: [String]) async throws -> SendMessageResponse
     /// `POST /agents/{id}/uploads` with the file's bytes; returns the server's name for it. `progress` gets 0...1 as it goes up.
     func upload(agentId: String, file: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> String
+    /// The same with `?name=`: an attached file (#1260) of a type Settings allows, told apart by its name's extension.
+    func upload(agentId: String, file: URL, name: String?, progress: @escaping @Sendable (Double) -> Void) async throws -> String
     /// Where an upload is served (it answers Range requests, so a video plays from it).
     func uploadURL(agentId: String, file: String) -> URL
     /// The agent's open interview, or nil when there is none (404).
@@ -306,12 +308,18 @@ public struct LiveLoftAPI: LoftAPI {
         // A reply (spec #572): the quoted message's id goes up as `reply_to`, not inside meta.
         if let r = meta?["reply_to"] { body["reply_to"] = r }
         if !images.isEmpty { body["images"] = .array(images.map(JSONValue.string)) }
+        // Attached files (#1260) go up as `files`, next to `images`.
+        if let f = meta?["files"] { body["files"] = f }
         return try decode(SendMessageResponse.self, try await send("POST", "/agents/\(agentId)/messages", body: .object(body)))
     }
 
     public func upload(agentId: String, file: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+        try await upload(agentId: agentId, file: file, name: nil, progress: progress)
+    }
+
+    public func upload(agentId: String, file: URL, name: String?, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
         let path = "/agents/\(agentId)/uploads"
-        var req = URLRequest(url: Self.url(baseURL, path))
+        var req = URLRequest(url: Self.url(baseURL, path, query: name.map { [URLQueryItem(name: "name", value: $0)] } ?? []))
         req.httpMethod = "POST"
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         // Up to 200 MB over the tailnet: give the server time to answer once it has it all.
@@ -643,6 +651,10 @@ extension LoftAPI {
         return try await sendMessage(agentId: agentId, text: text, clientId: clientId, meta: meta)
     }
     public func upload(agentId: String, file: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> String { throw APIError.unsupported("Videos") }
+    public func upload(agentId: String, file: URL, name: String?, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+        guard name == nil else { throw APIError.unsupported("Files") }
+        return try await upload(agentId: agentId, file: file, progress: progress)
+    }
     public func uploadURL(agentId: String, file: String) -> URL {
         baseURL.appendingPathComponent("api/agents/\(agentId)/uploads/\(file)")
     }

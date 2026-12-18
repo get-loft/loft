@@ -84,6 +84,8 @@ struct ComposerView: View {
     @State private var briefing = false
     /// Why there's no brief ("Already short", "Couldn't make a brief, kept your words"), until the text changes.
     @State private var briefNote: String?
+    /// The text file types the paperclip offers (Settings' `upload_types`).
+    @State private var fileTypes = FileAttachment.defaultTypes
     @AppStorage(Prefs.voiceBrief) private var offerBrief = true
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -92,7 +94,7 @@ struct ComposerView: View {
     private var attachmentsHold: Bool { attachments.wrappedValue.contains { $0.uploaded == nil } || photosRefusal != nil }
     private var photosRefusal: String? {
         let a = attachments.wrappedValue
-        return PhotoAttachment.refusal(bytes: a.filter { !$0.isVideo }.map(\.bytes), video: a.contains(where: \.isVideo))
+        return PhotoAttachment.refusal(bytes: a.filter { !$0.isVideo && !$0.isFile }.map(\.bytes), video: a.contains(where: \.isVideo))
     }
     private var canSend: Bool { (!trimmed.isEmpty || !attachments.wrappedValue.isEmpty) && !attachmentsHold && store.canWrite }
     /// "Sending to … · Undo" after yes, with the cleaned text: held by the store, so it still goes if you leave.
@@ -127,7 +129,7 @@ struct ComposerView: View {
                     .foregroundStyle(Theme.attentionInk)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            let photos = attachments.wrappedValue.filter { !$0.isVideo }
+            let photos = attachments.wrappedValue.filter { !$0.isVideo && !$0.isFile }
             if !photos.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) { ForEach(photos) { p in PhotoChip(draft: p) { remove(p) } } }
@@ -140,6 +142,7 @@ struct ComposerView: View {
             if let v = attachments.wrappedValue.first(where: \.isVideo) {
                 VideoChip(draft: v) { remove(v) }
             }
+            ForEach(attachments.wrappedValue.filter(\.isFile)) { f in FileChip(draft: f) { remove(f) } }
             if let q = CommandQuery.query(in: text), !commands.isEmpty {
                 CommandPicker(commands: CommandQuery.matches(commands, q)) { c in text = CommandQuery.insert(c) }
             }
@@ -175,8 +178,9 @@ struct ComposerView: View {
                     let upload = { (file: URL, progress: @escaping @Sendable (Double) -> Void) in
                         try await store.upload(file, to: agentId, progress: progress)
                     }
-                    AttachMenu(photosLeft: max(0, PhotoAttachment.maxPerMessage - attachments.wrappedValue.count)) { loads in
-                        for load in loads.prefix(PhotoAttachment.maxPerMessage - attachments.wrappedValue.count) {
+                    let media = attachments.wrappedValue.filter { !$0.isFile }.count
+                    AttachMenu(photosLeft: max(0, PhotoAttachment.maxPerMessage - media), fileTypes: fileTypes) { loads in
+                        for load in loads.prefix(max(0, PhotoAttachment.maxPerMessage - media)) {
                             let draft = AttachmentDraft(video: false)
                             draft.start(load: load, upload: upload)
                             attachments.wrappedValue.append(draft)
@@ -187,7 +191,13 @@ struct ComposerView: View {
                         let draft = AttachmentDraft(video: true)
                         draft.start(load: load, upload: upload)
                         attachments.wrappedValue.append(draft)
+                    } pickedFile: { name, load in
+                        guard attachments.wrappedValue.filter(\.isFile).count < FileAttachment.maxPerMessage else { return }
+                        let draft = AttachmentDraft(file: name)
+                        draft.start(load: load) { file, progress in try await store.upload(file, name: name, to: agentId, progress: progress) }
+                        attachments.wrappedValue.append(draft)
                     }
+                    .task { fileTypes = await store.uploadTypes() }
                 }
                 TextField(isOrchestrator ? "Ask \(recipient) to plan or delegate…" : "Message \(recipient)…", text: $text, axis: .vertical)
                     .lineLimit(1...6)

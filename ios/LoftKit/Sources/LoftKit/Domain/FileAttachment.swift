@@ -1,0 +1,86 @@
+import Foundation
+import UniformTypeIdentifiers
+
+/// A file attached in the chat (#1260): a text file of a type Settings allows (`upload_types`), uploaded with its
+/// name and sent in the message's `files`. The chat shows its name and size only, never what's in it.
+public struct AttachedFile: Hashable, Sendable {
+    /// The server's name for the upload.
+    public let file: String
+    /// The name it had where it was picked.
+    public let name: String
+    /// Bytes, once the server has it (`meta.files`); nil while it's on its way.
+    public let size: Int?
+
+    public init(file: String, name: String, size: Int? = nil) {
+        self.file = file
+        self.name = name
+        self.size = size
+    }
+}
+
+public enum FileAttachment {
+    /// The server's limit per file (`uploads::MAX_FILE_BYTES`).
+    public static let maxBytes = 10_000_000
+    /// The server's limit of files per message.
+    public static let maxPerMessage = 10
+    /// What the server allows when Settings doesn't say (`uploads::DEFAULT_FILE_TYPES`).
+    public static let defaultTypes = ["log", "txt", "json"]
+
+    /// The extensions Settings allows, from `GET /api/settings`'s `settings`; the defaults on an older server.
+    public static func types(_ settings: JSONValue?) -> [String] {
+        guard case .array(let a)? = settings?["upload_types"] else { return defaultTypes }
+        return a.compactMap(\.stringValue)
+    }
+
+    /// What the file pickers accept: images, videos and files of those extensions.
+    public static func pickerTypes(_ extensions: [String]) -> [UTType] {
+        [.image, .movie] + extensions.compactMap { UTType(filenameExtension: $0) }
+    }
+
+    /// A picked file that goes up as an attached file, not as a photo or video.
+    public static func isFile(_ url: URL) -> Bool {
+        guard let t = UTType(filenameExtension: url.pathExtension) else { return true }
+        return !t.conforms(to: .image) && !t.conforms(to: .movie)
+    }
+
+    /// Why a file of `bytes` can't be sent, or nil when it can.
+    public static func refusal(bytes: Int) -> String? {
+        bytes > maxBytes ? "This file is over 10 MB." : nil
+    }
+
+    /// `812 bytes`, `4.2 KB`, `1.3 MB`, as the server tells the agent.
+    public static func size(_ bytes: Int) -> String {
+        switch bytes {
+        case ..<1_000: "\(bytes) bytes"
+        case ..<1_000_000: String(format: "%.1f KB", Double(bytes) / 1e3)
+        default: String(format: "%.1f MB", Double(bytes) / 1e6)
+        }
+    }
+
+    /// The meta to send a message with these files: `files`, which the API client sends as the request's `files`.
+    public static func meta(_ meta: JSONValue?, files: [AttachedFile]) -> JSONValue? {
+        guard !files.isEmpty else { return meta }
+        var o: [String: JSONValue] = if case .object(let o)? = meta { o } else { [:] }
+        o["files"] = .array(files.map { .object(["file": .string($0.file), "name": .string($0.name)]) })
+        return .object(o)
+    }
+
+    /// The files in a message's meta.
+    public static func files(in meta: JSONValue?) -> [AttachedFile] {
+        guard case .array(let a)? = meta?["files"] else { return [] }
+        return a.compactMap { f in
+            guard let file = f["file"]?.stringValue else { return nil }
+            return AttachedFile(file: file, name: f["name"]?.stringValue ?? file, size: f["size"]?.numberValue.map { Int($0) })
+        }
+    }
+}
+
+extension ChatMessage {
+    /// The files sent with the message (`meta.files`).
+    public var files: [AttachedFile] { FileAttachment.files(in: meta) }
+}
+
+extension PendingMessage {
+    /// The files going with it.
+    public var files: [AttachedFile] { FileAttachment.files(in: meta) }
+}
