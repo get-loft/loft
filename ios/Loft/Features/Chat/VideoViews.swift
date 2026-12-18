@@ -74,6 +74,9 @@ final class AttachmentDraft: Identifiable {
         }
     }
 
+    /// Refused before it goes up (a type Settings doesn't allow).
+    func refuse(_ why: String) { state = .failed(why) }
+
     func cancel() { work?.cancel() }
 }
 

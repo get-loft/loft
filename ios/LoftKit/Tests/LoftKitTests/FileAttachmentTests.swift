@@ -51,6 +51,17 @@ final class FileAttachmentTests: XCTestCase {
         XCTAssertFalse(FileAttachment.isFile(clip, types: ["log"]), "not allowed: a video, as before")
     }
 
+    /// The pickers offer `.csv` and `.md` as plain text when only `txt` is allowed: they're refused before upload.
+    func testAFileOfATypeSettingsDoesntAllowIsRefusedBeforeUpload() {
+        XCTAssertNil(FileAttachment.refusal(name: "notes.TXT", types: ["txt"]))
+        XCTAssertEqual(FileAttachment.refusal(name: "report.csv", types: ["txt"]),
+                       ".csv files can't be attached. Allowed: images, videos and .txt; Settings → General → Chat adds more types")
+        XCTAssertEqual(FileAttachment.refusal(name: "README.md", types: ["log", "txt"]),
+                       ".md files can't be attached. Allowed: images, videos and .log, .txt; Settings → General → Chat adds more types")
+        XCTAssertEqual(FileAttachment.refusal(name: "Makefile", types: []),
+                       "Files without a type can't be attached. Allowed: images and videos; Settings → General → Chat adds more types")
+    }
+
     func testAFileOver10MBIsRefused() {
         XCTAssertNil(FileAttachment.refusal(bytes: 10_000_000))
         XCTAssertEqual(FileAttachment.refusal(bytes: 10_000_001), "This file is over 10 MB.")
