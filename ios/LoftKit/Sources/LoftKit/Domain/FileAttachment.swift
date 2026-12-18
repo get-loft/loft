@@ -37,11 +37,25 @@ public enum FileAttachment {
         [.image, .movie] + extensions.compactMap { UTType(filenameExtension: $0) }
     }
 
-    /// A picked file that goes up as an attached file, not as a photo or video.
-    public static func isFile(_ url: URL) -> Bool {
+    /// A picked file that goes up as an attached file, not as a photo or video: one of the allowed `types` first
+    /// (`ts` is a video type to the system), then anything that isn't an image or a video.
+    public static func isFile(_ url: URL, types: [String]) -> Bool {
+        if types.contains(url.pathExtension.lowercased()) { return true }
         guard let t = UTType(filenameExtension: url.pathExtension) else { return true }
         return !t.conforms(to: .image) && !t.conforms(to: .movie)
     }
+
+    /// Why an attached file named `name` can't go, as the server says it, or nil when its type is allowed. The pickers
+    /// also offer types the system counts as text (`.csv`, `.md` for `txt`), so each is checked before it goes up.
+    public static func refusal(name: String, types: [String]) -> String? {
+        let ext = (name as NSString).pathExtension.lowercased()
+        guard !types.contains(ext) else { return nil }
+        let allowed = types.isEmpty ? "images and videos" : "images, videos and " + types.map { ".\($0)" }.joined(separator: ", ")
+        return "\(ext.isEmpty ? "Files without a type" : ".\(ext) files") can't be attached. Allowed: \(allowed); Settings → General → Chat adds more types"
+    }
+
+    /// What the composer says while a refused or failed attachment holds the message back, as on the web.
+    public static let removeFailed = "Remove the attachment that failed to upload"
 
     /// Why a file of `bytes` can't be sent, or nil when it can.
     public static func refusal(bytes: Int) -> String? {

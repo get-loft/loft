@@ -540,8 +540,8 @@ private struct Attachment: Identifiable {
     let file: URL
     var uploaded: String?
     var failure: String?
-    /// Goes up as an attached file, with its name, not as an image or video.
-    var isFile: Bool { FileAttachment.isFile(file) }
+    /// Goes up as an attached file, with its name, not as an image or video (by the allowed types when picked).
+    let isFile: Bool
 }
 
 /// A file sent in the chat (#1260): its name and size, no preview.
@@ -643,6 +643,10 @@ private struct Composer: View {
                     ForEach(attachments) { a in
                         AttachmentChip(attachment: a) { attachments.removeAll { $0.id == a.id } }
                     }
+                }
+                if attachments.contains(where: { $0.failure != nil }) {
+                    Text(FileAttachment.removeFailed).font(.system(size: 11)).foregroundStyle(WebTheme.fg2)
+                        .accessibilityIdentifier("removeFailedHint")
                 }
             }
             HStack(alignment: .bottom, spacing: 8) {
@@ -818,7 +822,13 @@ private struct Composer: View {
 
     private func attach(_ urls: [URL]) {
         for url in urls {
-            let a = Attachment(file: url)
+            var a = Attachment(file: url, isFile: FileAttachment.isFile(url, types: fileTypes))
+            // A type Settings doesn't allow never goes up: the picker offers anything the system counts as text.
+            if a.isFile, let why = FileAttachment.refusal(name: url.lastPathComponent, types: fileTypes) {
+                a.failure = why
+                attachments.append(a)
+                continue
+            }
             attachments.append(a)
             Task {
                 let scoped = url.startAccessingSecurityScopedResource()

@@ -36,10 +36,30 @@ final class FileAttachmentTests: XCTestCase {
     }
 
     func testOnlyTextFilesGoUpAsFiles() {
-        XCTAssertTrue(FileAttachment.isFile(URL(fileURLWithPath: "/t/build.log")))
-        XCTAssertTrue(FileAttachment.isFile(URL(fileURLWithPath: "/t/config.json")))
-        XCTAssertFalse(FileAttachment.isFile(URL(fileURLWithPath: "/t/shot.PNG")))
-        XCTAssertFalse(FileAttachment.isFile(URL(fileURLWithPath: "/t/clip.mov")))
+        let types = FileAttachment.defaultTypes
+        XCTAssertTrue(FileAttachment.isFile(URL(fileURLWithPath: "/t/build.log"), types: types))
+        XCTAssertTrue(FileAttachment.isFile(URL(fileURLWithPath: "/t/config.json"), types: types))
+        XCTAssertFalse(FileAttachment.isFile(URL(fileURLWithPath: "/t/shot.PNG"), types: types))
+        XCTAssertFalse(FileAttachment.isFile(URL(fileURLWithPath: "/t/clip.mov"), types: types))
+    }
+
+    /// `ts` is a video type to the system (MPEG-2 transport stream): allowed in Settings, it still goes up as a file.
+    func testAnAllowedTypeGoesUpAsAFileEvenWhenTheSystemCallsItAVideo() {
+        let clip = URL(fileURLWithPath: "/t/index.TS")
+        XCTAssertTrue(UTType(filenameExtension: "ts")?.conforms(to: .movie) == true, "the system's view")
+        XCTAssertTrue(FileAttachment.isFile(clip, types: ["log", "ts"]))
+        XCTAssertFalse(FileAttachment.isFile(clip, types: ["log"]), "not allowed: a video, as before")
+    }
+
+    /// The pickers offer `.csv` and `.md` as plain text when only `txt` is allowed: they're refused before upload.
+    func testAFileOfATypeSettingsDoesntAllowIsRefusedBeforeUpload() {
+        XCTAssertNil(FileAttachment.refusal(name: "notes.TXT", types: ["txt"]))
+        XCTAssertEqual(FileAttachment.refusal(name: "report.csv", types: ["txt"]),
+                       ".csv files can't be attached. Allowed: images, videos and .txt; Settings → General → Chat adds more types")
+        XCTAssertEqual(FileAttachment.refusal(name: "README.md", types: ["log", "txt"]),
+                       ".md files can't be attached. Allowed: images, videos and .log, .txt; Settings → General → Chat adds more types")
+        XCTAssertEqual(FileAttachment.refusal(name: "Makefile", types: []),
+                       "Files without a type can't be attached. Allowed: images and videos; Settings → General → Chat adds more types")
     }
 
     func testAFileOver10MBIsRefused() {

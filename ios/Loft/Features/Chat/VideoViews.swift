@@ -47,6 +47,8 @@ final class AttachmentDraft: Identifiable {
                 guard let file = try await load() else {
                     return state = .failed(isFile ? "Couldn't read that file." : isVideo ? "Couldn't read that video." : "Couldn't read that photo.")
                 }
+                // Our temporary copy goes once it's up, refused or failed.
+                defer { try? FileManager.default.removeItem(at: file) }
                 bytes = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
                 if isFile {
                     if let why = FileAttachment.refusal(bytes: bytes) { return state = .failed(why) }
@@ -64,7 +66,6 @@ final class AttachmentDraft: Identifiable {
                         self.state = .uploading(p)
                     }
                 }
-                try? FileManager.default.removeItem(at: file)
                 state = .ready(name)
             } catch is CancellationError {
             } catch {
@@ -72,6 +73,9 @@ final class AttachmentDraft: Identifiable {
             }
         }
     }
+
+    /// Refused before it goes up (a type Settings doesn't allow).
+    func refuse(_ why: String) { state = .failed(why) }
 
     func cancel() { work?.cancel() }
 }
@@ -108,16 +112,23 @@ actor PickedPhoto {
     }
 }
 
-/// A file picked in Files, copied to a temporary folder of ours under its own name (#1260).
+/// A file picked in Files (#1260): copied to a temporary file of ours (removed once it's up), or read for a photo.
+/// Its name goes up apart, so the copy needn't keep it.
 enum PickedFile {
     static func copy(_ file: URL) throws -> URL {
+        try scoped(file) {
+            let to = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(file.pathExtension)
+            try FileManager.default.copyItem(at: file, to: to)
+            return to
+        }
+    }
+
+    static func read(_ file: URL) throws -> Data { try scoped(file) { try Data(contentsOf: file) } }
+
+    private static func scoped<T>(_ file: URL, _ work: () throws -> T) throws -> T {
         let scoped = file.startAccessingSecurityScopedResource()
         defer { if scoped { file.stopAccessingSecurityScopedResource() } }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let to = dir.appendingPathComponent(file.lastPathComponent)
-        try FileManager.default.copyItem(at: file, to: to)
-        return to
+        return try work()
     }
 }
 
@@ -218,12 +229,12 @@ struct AttachMenu: View {
     private func picked(_ urls: [URL]) {
         var photos: [() async throws -> URL?] = []
         for url in urls {
-            if FileAttachment.isFile(url) {
+            if FileAttachment.isFile(url, types: fileTypes) {
                 pickedFile(url.lastPathComponent) { try PickedFile.copy(url) }
             } else if UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true {
                 pickedVideo { try PickedFile.copy(url) }
             } else {
-                photos.append { await PickedPhoto.save(try Data(contentsOf: try PickedFile.copy(url))) }
+                photos.append { await PickedPhoto.save(try PickedFile.read(url)) }
             }
         }
         if !photos.isEmpty { pickedPhotos(photos) }

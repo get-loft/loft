@@ -143,6 +143,11 @@ struct ComposerView: View {
                 VideoChip(draft: v) { remove(v) }
             }
             ForEach(attachments.wrappedValue.filter(\.isFile)) { f in FileChip(draft: f) { remove(f) } }
+            if attachments.wrappedValue.contains(where: { if case .failed = $0.state { true } else { false } }) {
+                Text(FileAttachment.removeFailed).font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("removeFailedHint")
+            }
             if let q = CommandQuery.query(in: text), !commands.isEmpty {
                 CommandPicker(commands: CommandQuery.matches(commands, q)) { c in text = CommandQuery.insert(c) }
             }
@@ -194,7 +199,11 @@ struct ComposerView: View {
                     } pickedFile: { name, load in
                         guard attachments.wrappedValue.filter(\.isFile).count < FileAttachment.maxPerMessage else { return }
                         let draft = AttachmentDraft(file: name)
-                        draft.start(load: load) { file, progress in try await store.upload(file, name: name, to: agentId, progress: progress) }
+                        if let why = FileAttachment.refusal(name: name, types: fileTypes) {
+                            draft.refuse(why)
+                        } else {
+                            draft.start(load: load) { file, progress in try await store.upload(file, name: name, to: agentId, progress: progress) }
+                        }
                         attachments.wrappedValue.append(draft)
                     }
                     .task { fileTypes = await store.uploadTypes() }
