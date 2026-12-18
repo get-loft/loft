@@ -23,4 +23,10 @@ final class CompactBeforeRunTests: XCTestCase {
         XCTAssertFalse(agent("code_reviewer", applies: true).compactsBeforeRun)
         XCTAssertFalse(agent("dev", applies: false).compactsBeforeRun, "only a Lead compacts")
     }
+
+    /// The Mac's 300pt inspector cuts off a longer value next to "Compact context" (QA on #1257), so the choices stay as short as the iPhone's.
+    func testTheChoicesFitTheMacInspector() {
+        XCTAssertEqual(AgentDraft.freshContexts.first?.1, "Above 80k")
+        XCTAssertTrue(AgentDraft.freshContexts.allSatisfy { $0.1.count <= 10 }, "\(AgentDraft.freshContexts.map(\.1))")
+    }
 }
