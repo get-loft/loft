@@ -127,6 +127,9 @@ export const roleHint = (team: string) =>
     ? `What it does in ${team.trim()}'s team. One Lead per group, with the captain hat: making it Lead takes the role from any other.`
     : "What it does in its group's team. Only an agent with a group can be Lead: set one first.";
 
+export const LEAD_COMPACT_HINT =
+  "This Lead coordinates, so Loft compacts its context instead of clearing it. Always does it before every run; Above 80k or a higher threshold only once its context reaches that size. Claude Code summarises the session, so the Lead keeps the thread, and long-term memory is saved first.";
+
 export const FRESH_CONTEXT_HINT =
   "Before Delivery starts it on a new ticket, Loft clears its context like Clear context does: always, or with Above 80k (the smart zone) or a higher threshold only once its context reaches it. Long-term memory carries over, /resume brings the old session back, and review rounds of the same ticket keep their context.";
 
@@ -168,6 +171,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const discard = () => (setDraft(initial), setTyped(""));
   const team = draft.group.trim();
+  const coordinates = draft.role === "lead" && agent.role === "lead" && agent.fresh_context_applies === false;
 
   const save = () => {
     setRedrawErr(null);
@@ -276,9 +280,13 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
         </select>
       </Field>
 
-      {/* A Lead only follows it while it builds the tickets itself; one that coordinates is never cleared by Delivery. */}
-      {(draft.role !== "lead" || (agent.role === "lead" && agent.fresh_context_applies !== false)) && (
-        <Field label="Fresh context for each Delivery ticket" hint={FRESH_CONTEXT_HINT}>
+      {/* A Lead that coordinates (its team has a Dev) is never cleared: the setting compacts it before a run instead.
+          Whether one being made Lead will coordinate is only known once it's saved, so the field waits until then. */}
+      {(draft.role !== "lead" || agent.role === "lead") && (
+        <Field
+          label={coordinates ? "Compact context before a run" : "Fresh context for each Delivery ticket"}
+          hint={coordinates ? LEAD_COMPACT_HINT : FRESH_CONTEXT_HINT}
+        >
           <select className="input" value={draft.fresh_context} onChange={(e) => set("fresh_context", e.target.value)}>
             {FRESH_CONTEXT.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
           </select>
