@@ -986,7 +986,7 @@ export function Chat({
                 disabled={(!text.trim() && images.length === 0 && files.length === 0) || uploading || failed}
                 onClick={() => send()}
                 aria-label="Send"
-                title={failed ? "Remove the image that failed to upload" : uploading ? "Waiting for images to upload" : undefined}
+                title={failed ? "Remove the attachment that failed to upload" : uploading ? "Waiting for attachments to upload" : undefined}
               />
             </div>
           </div>

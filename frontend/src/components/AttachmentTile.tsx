@@ -4,11 +4,11 @@ import type { Attachment } from "../lib/useDraft";
 import { cx, fmtBytes } from "../lib/format";
 
 /** An attached file as the chat shows it: its name and size, no preview. */
-export function FileChip({ name, size, href, className, children, keepName }: { name: string; size?: number; href?: string; className?: string; children?: ReactNode; keepName?: boolean }) {
+export function FileChip({ name, size, href, className, children }: { name: string; size?: number; href?: string; className?: string; children?: ReactNode }) {
   const body = (
     <>
       <FileText className="size-4 shrink-0 text-fg-2" aria-hidden />
-      <span className={cx("min-w-0 truncate text-[13px] text-fg", keepName && "max-w-[60%] shrink-0")}>{name}</span>
+      <span className="min-w-0 truncate text-[13px] text-fg">{name}</span>
       {size !== undefined && <span className="shrink-0 font-mono text-[11px] text-fg-3">{fmtBytes(size)}</span>}
     </>
   );
@@ -25,19 +25,31 @@ export function AttachmentTile({ a, onRemove, onMissing }: { a: Attachment; onRe
   const [loaded, setLoaded] = useState(false);
   const busy = !a.file && !a.error;
   if (a.name !== undefined) {
+    const remove = (
+      <button onClick={onRemove} aria-label={`Remove ${a.name}`} className="-mr-1 grid size-5 shrink-0 place-items-center rounded-full text-fg-2 hover:text-fg">
+        <X className="size-3" />
+      </button>
+    );
+    // A refused file says why under its name, in full: the type, the size or that it isn't text.
+    if (a.error) {
+      return (
+        <div className="flex max-w-[320px] items-start gap-2 rounded-xl border border-bad/50 bg-ink-950 px-3 py-2">
+          <FileText className="mt-0.5 size-4 shrink-0 text-fg-2" aria-hidden />
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-[13px] text-fg">{a.name}</div>
+            <div className="mt-0.5 flex gap-1 text-[11px] leading-snug text-bad">
+              <AlertCircle className="mt-px size-3.5 shrink-0" aria-hidden />
+              <span className="[overflow-wrap:anywhere]">{a.error}</span>
+            </div>
+          </div>
+          {remove}
+        </div>
+      );
+    }
     return (
-      // A refused file says why on the chip itself: the type, the size or that it isn't text.
-      <FileChip name={a.name} size={a.error ? undefined : a.size} keepName={!!a.error} className={cx(a.error && "border-bad/50", busy && "opacity-60")}>
+      <FileChip name={a.name} size={a.size} className={cx(busy && "opacity-60")}>
         {busy && <Loader2 className="size-3.5 shrink-0 animate-spin text-fg-2" role="status" aria-label="Uploading file" />}
-        {a.error && (
-          <span className="flex min-w-0 items-center gap-1 text-[11px] text-bad" title={a.error}>
-            <AlertCircle className="size-3.5 shrink-0" aria-hidden />
-            <span className="truncate">{a.error}</span>
-          </span>
-        )}
-        <button onClick={onRemove} aria-label={`Remove ${a.name}`} className="-mr-1 grid size-5 shrink-0 place-items-center rounded-full text-fg-2 hover:text-fg">
-          <X className="size-3" />
-        </button>
+        {remove}
       </FileChip>
     );
   }
