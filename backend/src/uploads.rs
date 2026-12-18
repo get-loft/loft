@@ -174,7 +174,7 @@ pub async fn upload(State(state): State<AppState>, Path(id): Path<String>, Query
         let allowed = state.settings.get().upload_types;
         if !file_type_ok(ext) || !allowed.contains(ext) {
             let list = allowed.iter().map(|t| format!(".{t}")).collect::<Vec<_>>().join(", ");
-            return Err(bad(format!(".{ext} files can't be attached. Allowed: images, videos and {list}; Settings → Chat adds more types")));
+            return Err(bad(format!(".{ext} files can't be attached. Allowed: images, videos and {list}; Settings → General → Chat adds more types")));
         }
     }
     let mut stream = body.into_data_stream();
