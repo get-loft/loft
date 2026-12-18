@@ -114,3 +114,10 @@ test("a Draft keeps its attached files, with their names and sizes", () => {
   saveDraft("dev", { ...EMPTY_DRAFT, files: [] }, s);
   assert.deepEqual(loadDraft("dev", s), EMPTY_DRAFT);
 });
+
+test("a grill's start clears the composer's files too: a grill takes none, and they'd go with the next message unseen", () => {
+  const log = { file: "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.log", name: "a.log", size: 10 };
+  const late = { file: "7a1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a22.log", name: "b.log", size: 10 };
+  const d = { ...EMPTY_DRAFT, text: "/grill", images: ["a.png"], files: [log, late] };
+  assert.deepEqual(afterGrillStart(d, ["a.png", log.file]), { ...EMPTY_DRAFT, files: [late] }, "b.log was added while it started");
+});

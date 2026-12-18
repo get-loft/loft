@@ -408,10 +408,12 @@ export function Chat({
   // The composer's images go with a grill's start, and leave the composer with its text.
   const startGrill = (topic: string) => {
     const sent = images;
+    // The composer's files don't go with a grill: they're cleared with its text.
+    const dropped = files.map((f) => f.file);
     stick.current = true;
     return act(sending, async () => {
       await api.grillStart(agent.id, topic ? `Grill me on ${topic}` : "Grill me", sent);
-      putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
+      putDraft(agent.id, afterGrillStart(loadDraft(agent.id), [...sent, ...dropped]));
     });
   };
 
@@ -426,10 +428,12 @@ export function Chat({
       return;
     }
     const sent = images;
+    // The composer's files don't go with a grill: they're cleared with its text.
+    const dropped = files.map((f) => f.file);
     stick.current = true;
     return act(sending, async () => {
       const r = await api.uiGrillStart(agent.id, c.topic, sent);
-      if (!r.busy) putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
+      if (!r.busy) putDraft(agent.id, afterGrillStart(loadDraft(agent.id), [...sent, ...dropped]));
     });
   };
 
