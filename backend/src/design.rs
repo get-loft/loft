@@ -640,13 +640,15 @@ async fn attach(state: &AppState, me: &Agent, args: &Value) -> Result<String, St
     // for it now (its Delivery makes it only when it starts, and builds on this one then).
     let committed = match &design_md {
         Some(text) => {
+            // In a Delivery whose commits skip GitHub's workflows (crate::skip_checks), Loft's own do too.
+            let mark = crate::skip_checks::marks(state, &d).await;
             let made = if d.standalone {
-                crate::planning::make_branch(state, &d.repo, d.spec, &d.branch, "ticket", None).await.map(|_| ()).map_err(|e| format!("Couldn't make the ticket branch `{}` for the DESIGN.md: {e}. Nothing was written.", d.branch))
+                crate::planning::make_branch(state, &d.repo, d.spec, &d.branch, "ticket", None, mark).await.map(|_| ()).map_err(|e| format!("Couldn't make the ticket branch `{}` for the DESIGN.md: {e}. Nothing was written.", d.branch))
             } else {
                 Ok(())
             };
             let done = match made {
-                Ok(()) => crate::design_md::commit(state, &d.repo, &d.branch, &crate::delivery::subject(&d), text).await.map_err(|e| format!("Couldn't commit DESIGN.md to `{}`: {e}. Nothing was written.", d.branch)),
+                Ok(()) => crate::design_md::commit(state, &d.repo, &d.branch, &crate::delivery::subject(&d), text, mark).await.map_err(|e| format!("Couldn't commit DESIGN.md to `{}`: {e}. Nothing was written.", d.branch)),
                 Err(e) => Err(e),
             };
             match done {

@@ -170,7 +170,10 @@ up() {
 
   # A project's GitHub remote is a bare repo in the folder, `remotes/git@github.com/<owner>/<name>.git`: git reads it
   # as a local path, Loft as the GitHub repo <owner>/<name> (repos.rs github_slug), so a fetch or a push stays here.
-  local remotes=$dir/remotes/git@github.com/$owner
+  # Loft CI, which fetches a GitHub repo from github.com, fetches it here too (LOFT_GITHUB_GIT_URL below), and the
+  # fake GitHub reads the repos' files here (--remotes).
+  local github_git=$dir/remotes/git@github.com
+  local remotes=$github_git/$owner
   mkdir -p "$dir"/{root/.loft,data,home/.claude,tmp,projects,github,claude,logs,bin,pids} "$remotes"
   # Its own git config: commits get a test name.
   cat > "$dir/home/.gitconfig" <<EOF
@@ -213,7 +216,7 @@ EOF
 
   rm -f "$dir/github/port"
   nohup python3 "$kit/test-loft/fake_github.py" --dir "$dir/github" --seed "$seed" --port-file "$dir/github/port" \
-    > "$dir/logs/github.log" 2>&1 &
+    --remotes "$github_git" > "$dir/logs/github.log" 2>&1 &
   record $! "$dir/pids/github"
   for _ in $(seq 1 100); do [ -s "$dir/github/port" ] && break; sleep 0.1; done
   [ -s "$dir/github/port" ] || { cat "$dir/logs/github.log" >&2; down "$dir" >/dev/null || true; die "the fake GitHub didn't start"; }
@@ -237,6 +240,7 @@ EOF
     HOME="$dir/home" XDG_DATA_HOME="$dir/data" XDG_CONFIG_HOME="$dir/home/.config" XDG_CACHE_HOME="$dir/home/.cache"
     CLAUDE_CONFIG_DIR="$dir/home/.claude" TMPDIR="$dir/tmp" PATH="$dir/bin:$PATH"
     LOFT_ROOT="$dir/root" LOFT_PORT="$port" LOFT_WEB_PORT="${web:-$port}" LOFT_GITHUB_API_URL="$github"
+    LOFT_GITHUB_GIT_URL="$github_git"
     LOFT_RELAY_URL=http://127.0.0.1:9 LOFT_APNS_URL=http://127.0.0.1:9 LOFT_APNS_DIR="$dir/data/apns"
     "${embeddings[@]}"
   )

@@ -75,6 +75,16 @@ test("the total by who asked lists only who asked, roles in step order and the C
   assert.deepEqual(roundsByWho({ linter: 1 }), [{ who: "linter", count: 1 }]);
 });
 
+test("Loft CI asks by its name, never its key, and goes with GitHub's CI after the roles (#779)", () => {
+  assert.equal(roundsText([{ at: START, by: ["qa", "loft_ci"] }]), "1 Change round: QA and Loft CI");
+  assert.equal(roundsText([{ at: START, by: ["loft_ci"] }, { at: START, by: ["code_reviewer", "ci", "loft_ci"] }]), "2 Change rounds: Loft CI, then Code reviewer, CI and Loft CI");
+  assert.deepEqual(roundsByWho({ loft_ci: 2, qa: 2 }), [{ who: "QA", count: 2 }, { who: "Loft CI", count: 2 }]);
+  assert.deepEqual(roundsByWho({ loft_ci: 1, ci: 1, linter: 1, security: 3 }), [{ who: "Security", count: 3 }, { who: "linter", count: 1 }, { who: "CI", count: 1 }, { who: "Loft CI", count: 1 }]);
+  // GitHub's CI still reads CI.
+  assert.equal(roundsText([{ at: START, by: ["ci"] }]), "1 Change round: CI");
+  assert.deepEqual(roundsByWho({ ci: 2 }), [{ who: "CI", count: 2 }]);
+});
+
 test("a flaky job names its commit and the tickets that waited on it, or the ready spec PR", () => {
   assert.deepEqual(flakyLine({ at: START, head: "c1c1c1c1c1c1c1", job: "e2e / webkit", url: "https://github.com/o/r/actions/runs/1/job/2", tickets: [41] }), { job: "e2e / webkit", head: "c1c1c1c", of: "for #41", url: "https://github.com/o/r/actions/runs/1/job/2" });
   assert.equal(flakyLine({ at: START, head: "9f3e2a1ff", job: "test (windows)", url: "u", tickets: [41, 42] }).of, "for #41 and #42");

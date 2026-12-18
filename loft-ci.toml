@@ -1,0 +1,38 @@
+# Loft CI: the checks of .github/workflows/ci.yml's test job (Backend tests, Voice tests, Web build and tests), run on
+# the machine Loft runs on. The setup job (scripts/test-setup.sh, release builds) is left out: GitHub's CI still runs it
+# on the ready spec PR when the scripts change.
+
+[[prepare]]
+name = "web install"
+run = """
+. scripts/frontend-pm.sh
+cd frontend
+fe_install
+"""
+timeout = "10m"
+
+[[check]]
+name = "backend tests"
+run = """
+cd backend
+cargo test --locked
+"""
+timeout = "45m"
+
+[[check]]
+name = "voice tests"
+run = """
+cd backend
+cargo test --locked --features whisper whisper
+"""
+timeout = "30m"
+
+[[check]]
+name = "web build and tests"
+run = """
+. scripts/frontend-pm.sh
+cd frontend
+fe run build
+fe test
+"""
+timeout = "15m"

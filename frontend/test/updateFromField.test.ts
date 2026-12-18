@@ -108,12 +108,14 @@ test("'Update to <sha>' sends the full sha and shows it as its tooltip (#1052)",
   const sent: string[] = [];
   api.installUpdate = async (sha: string) => (sent.push(sha), { ok: true });
   const full = "def5678a9b0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e";
-  mount({ value: "develop", saved: "develop", status: { ...status("develop"), phase: "available", latest: "def5678", latest_sha: full, subject: "x" } });
+  const render = mount({ value: "develop", saved: "develop", status: { ...status("develop"), phase: "available", latest: "def5678", latest_sha: full, subject: "x" } });
   const button = document.querySelector("[data-update-to] button") as HTMLButtonElement;
   assert.equal(button.textContent, "Update to def5678");
   assert.equal(button.title, `${full}\nx`, "the full sha and the subject");
   await act(async () => void button.click());
   assert.deepEqual(sent, [full]);
+  // The click holds every Update to button until the status moves on (#731): it does, so the next test starts clean.
+  render({ value: "develop", saved: "develop", status: { ...status("develop"), phase: "waiting", latest: "def5678" } });
 });
 
 test("in Settings 'Update to <sha>' is a 44-point secondary button, and a refusal shows under it (#1052)", async () => {

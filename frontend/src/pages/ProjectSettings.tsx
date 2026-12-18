@@ -16,7 +16,9 @@ import { cx } from "../lib/format";
 import { Meter } from "../components/Meter";
 import { fmtDateTime, relTime } from "../lib/time";
 import { monthName, percentText, planLabel, usageLine, usagePercent, usageTone } from "../lib/includedUsage";
-import { PROJECT_SETTINGS_PAGES, projectHref, projectSettingsHref, type ProjectSettingsPageId } from "../lib/projectPage";
+import { PROJECT_SETTINGS_PAGES, projectHref, projectSettingsHref, codeParts, type ProjectSettingsPageId } from "../lib/projectPage";
+import { APPLIES_NEXT, CI_MODE_HELP, CI_MODE_KEYS, CI_MODE_LINE, ciModeChanged, ciModeOptions, recipeIgnored, recipeUnknown, saveFailed, waitingBlock, type CiModeOption, type CiModeView } from "../lib/ciMode";
+import { AskLead } from "../components/AskLead";
 
 const ICONS: Record<ProjectSettingsPageId, LucideIcon> = { delivery: Package, team: Users, github: GitPullRequest, build: Wrench };
 type Page = (typeof PROJECT_SETTINGS_PAGES)[number];
@@ -79,7 +81,9 @@ export function ProjectSettings({ project, page }: { project: string; page: Page
 
   const keys: readonly string[] = page.keys;
   const shown = (view?.settings ?? []).filter((s) => keys.includes(s.key)).sort((a, b) => keys.indexOf(a.key) - keys.indexOf(b.key));
-  const plain = shown.filter((s): s is Plain => s.kind !== "reviewers" && !TEAM_SETTINGS.includes(s.key));
+  // The CI mode is one row for the settings it's made of, in CI mode's place.
+  const ci = view?.ci;
+  const plain = shown.filter((s): s is Plain => s.kind !== "reviewers" && !TEAM_SETTINGS.includes(s.key) && !(ci && s.key !== "ci_mode" && CI_MODE_KEYS.includes(s.key)));
   const team = shown.filter((s) => TEAM_SETTINGS.includes(s.key));
   return (
     // The column is 858 wide; at xl the LoftFlow's card may grow to 1240, for its graph beside its panel.
@@ -88,7 +92,13 @@ export function ProjectSettings({ project, page }: { project: string; page: Page
       {!view && !err && <div className="skeleton h-60 rounded-2xl" />}
       {plain.length > 0 && (
         <Rows>
-          {plain.map((s) => <SettingRow key={s.key} project={project} setting={s} onSaved={setView} />)}
+          {plain.map((s) =>
+            ci && s.key === "ci_mode" ? (
+              <CiModeRow key={s.key} project={project} setting={{ ...s, changed: ciModeChanged(view!.settings) }} ci={ci} onSaved={setView} />
+            ) : (
+              <SettingRow key={s.key} project={project} setting={s} onSaved={setView} />
+            ),
+          )}
         </Rows>
       )}
       {shown.some((s) => s.kind === "reviewers") && <LoftFlowCard project={project} />}
@@ -173,6 +183,111 @@ function SettingRow({ project, setting: s, onSaved }: { project: string; setting
       <Select label={s.label} options={s.choices} value={s.value} busy={save.busy} onChoose={choose} />
     );
   return <Row setting={s} line={chosenHelp(s, s.value)} error={save.error} control={control} />;
+}
+
+/** The CI mode: one row for `ci_mode`, `loft_ci` and `github_ci_with_loft_ci`, its four modes a list of radios under
+ *  its name, each with what it does and what it costs. Picking one saves it at once: the list breathes until the server
+ *  answers, and only then moves. A Loft CI mode without a recipe stays choosable, with what it needs; chosen, it waits
+ *  for its recipe, with the Lead to ask for one now. Below 768px it stacks. */
+function CiModeRow({ project, setting: s, ci, onSaved }: { project: string; setting: Plain; ci: CiModeView; onSaved: Saved }) {
+  const save = useAction();
+  const options = ciModeOptions(ci);
+  const choose = (value: string) => {
+    if (save.busy || value === ci.mode) return;
+    save.run(async () => onSaved(await api.setProjectSetting(project, "ci_mode", value)));
+  };
+  const ignored = recipeIgnored(ci);
+  const unknown = recipeUnknown(ci);
+  return (
+    <div className="grid grid-cols-1 gap-x-6 gap-y-2.5 px-5 py-4 max-md:px-4 max-md:py-3.5 md:grid-cols-[minmax(0,1fr)_auto]" data-ci-mode-row>
+      <div className="min-w-0">
+        <div className="flex items-center gap-2">
+          <span className="text-[13.5px] text-fg">{s.label}</span>
+          <HelpHint label={s.label}>{CI_MODE_HELP}</HelpHint>
+        </div>
+        <p className="mt-px text-[12.5px] text-fg-3">{CI_MODE_LINE}</p>
+      </div>
+      <div className="grid min-w-0 grid-cols-1 justify-items-end self-start max-md:justify-items-start">
+        <SetBy setting={s} />
+      </div>
+      <div className="min-w-0 md:col-span-2">
+        <div
+          role="radiogroup"
+          aria-label={s.label}
+          aria-busy={save.busy}
+          aria-disabled={save.busy}
+          className={cx("divide-y divide-line overflow-hidden rounded-xl border border-line", save.busy && "animate-breathe")}
+          onKeyDown={(e) => {
+            // Roving tabindex: the arrows pick the next mode, and focus goes with it.
+            const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key];
+            if (!step) return;
+            e.preventDefault();
+            if (save.busy) return;
+            const at = options.findIndex((o) => o.chosen);
+            const next = (at + step + options.length) % options.length;
+            e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')[next]?.focus();
+            choose(options[next].value);
+          }}
+        >
+          {options.map((o) => <CiModeChoice key={o.value} option={o} ci={ci} busy={save.busy} onChoose={() => choose(o.value)} />)}
+        </div>
+        {ignored && (
+          <p className="mt-2.5 text-[12.5px] text-fg-3" data-recipe-ignored>
+            {codeParts(ignored).map((t, n) => (n % 2 ? <span key={n} className="font-mono text-fg-2">{t}</span> : t))}
+          </p>
+        )}
+        {unknown && <p className="mt-2.5 text-[12.5px] text-fg-3 [overflow-wrap:anywhere]" data-recipe-unknown>{unknown}</p>}
+        <p className="mt-2.5 text-[12.5px] text-fg-3">{APPLIES_NEXT}</p>
+        {save.error && <p role="alert" className="mt-1.5 text-[12.5px] text-bad [overflow-wrap:anywhere]">{saveFailed(save.error)}</p>}
+      </div>
+    </div>
+  );
+}
+
+/** One mode of the CI mode list: its radio, its name (with "needs a CI recipe" while there's none), its cost on the
+ *  right (under what it does on a phone) and what it does. Chosen and waiting for its recipe, the warn block opens
+ *  under it, aligned with its text. */
+function CiModeChoice({ option: o, ci, busy, onChoose }: { option: CiModeOption; ci: CiModeView; busy: boolean; onChoose: () => void }) {
+  const wait = o.waiting ? waitingBlock(ci.ask_lead?.agent_name) : null;
+  return (
+    <div className={cx(o.chosen && "bg-white/[0.035]")} data-ci-mode={o.value}>
+      <button
+        type="button"
+        role="radio"
+        aria-checked={o.chosen}
+        aria-disabled={busy}
+        tabIndex={o.chosen ? 0 : -1}
+        onClick={onChoose}
+        className={cx("grid min-h-11 w-full grid-cols-[14px_minmax(0,1fr)] items-start gap-x-3 gap-y-0.5 px-3.5 py-[11px] text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent md:grid-cols-[14px_minmax(0,1fr)_auto]", !o.chosen && !busy && "hover:bg-white/[0.02]", busy && "cursor-default")}
+      >
+        <span className={cx("mt-[3px] grid size-3.5 place-items-center rounded-full border-[1.5px]", o.chosen ? "border-accent" : "border-fg-3")} aria-hidden>
+          {o.chosen && <span className="size-1.5 rounded-full bg-accent" />}
+        </span>
+        <span className="flex min-w-0 flex-wrap items-center gap-2 text-[13.5px] text-fg">
+          {o.label}
+          {o.needsRecipe && <span className="chip">needs a CI recipe</span>}
+        </span>
+        <span className="col-start-2 mt-[3px] whitespace-nowrap font-mono text-[11px] text-fg-3 max-md:order-last md:col-start-3 md:row-start-1 md:text-right">
+          Actions: <span className="text-fg-2">{o.cost[0]}</span>{o.cost[1]}
+        </span>
+        <span className="col-start-2 text-[12.5px] text-fg-2">{o.help}</span>
+      </button>
+      {wait && (
+        <div className="mb-3 mr-3.5 ml-3.5 md:ml-10 rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5 text-[12.5px] text-fg-2" data-waiting-for-recipe>
+          <p className="flex items-center gap-2 text-fg">
+            <span className="size-2 shrink-0 rounded-full border-[1.5px] border-warn" aria-hidden />
+            {wait.title}
+          </p>
+          <p className="mt-0.5">{wait.text}</p>
+          {ci.ask_lead ? (
+            <AskLead ask={ci.ask_lead} className="mt-2" buttonClassName="max-md:min-h-11 max-md:w-full max-md:justify-center" label={<>Ask {ci.ask_lead.agent_name} now</>} data="ask-lead-recipe" />
+          ) : (
+            <p className="mt-2 text-fg-3">{wait.noLead}</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 const chosenHelp = (s: ProjectSetting, value: string) => s.choices.find((c) => c.value === value)?.help ?? firstSentence(s.help);

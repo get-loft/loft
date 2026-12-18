@@ -233,6 +233,16 @@ components:
     typography: "{typography.code}"
     rounded: "{rounded.xl}"
     padding: 12px
+  severity-chip:
+    borderColor: "{colors.line-strong}"
+    textColor: "{colors.fg-2}"
+    typography: "{typography.meta}"
+    rounded: "{rounded.full}"
+    padding: 0 7px
+  severity-chip-high:
+    textColor: "{colors.bad}"
+  severity-chip-medium:
+    textColor: "{colors.warn}"
 ---
 
 # Loft
@@ -262,6 +272,8 @@ here first.
   `{colors.good}` done or clean, `{colors.warn}` waiting on someone, `{colors.bad}` stalled,
   failed or blocked, `{colors.info}` informational, `{colors.merged}` merged.
 - Status green (`{colors.good}`) is a cool mint so it never reads as the lime accent.
+- A Follow-up's severity borrows two of them: high is `{colors.bad}`, medium `{colors.warn}`, and
+  low stays neutral, always with its word (see `severity-chip`).
 - In light mode (iPhone and Mac), text in `{colors.good}`, `{colors.warn}` or `{colors.bad}` uses
   its darker ink, so it reads on white; standalone dots, icons and fills stay bright.
 - Project cards' 26-week sparklines use `{colors.seq-2}`, with the current week in
@@ -406,6 +418,11 @@ skeletons and small boxes.
   cards: `{colors.ink-900}` at 80%, a `{colors.line-strong}` hairline, `{rounded.2xl}`. An
   optional head line (an icon in `{colors.fg-3}`, a 13px medium title, a mono count) sits above a
   `{colors.line}` rule. Long content is cut, with a "Show all" line at its foot that opens it in place.
+- `severity-chip`: a Follow-up's severity, a mono pill with a 6px dot and the word: "High"
+  (`severity-chip-high`, `{colors.bad}` word, dot and a 45% border), "Medium" (`severity-chip-medium`,
+  `{colors.warn}`), "Low" (`{colors.fg-2}` word, `{colors.fg-3}` dot, `{colors.line-strong}` border).
+  Always the word, never the colour alone. It leads a Follow-up's title on cards, Needs you items and
+  the Delivery's done summary. On iOS and Mac it is the `StatusBadge` with the same tints.
 - `code-block`: code in a reply, Saved, an issue and its comments or a grill question, from a fenced
   Markdown block or the code Component: a head line with the file name and the language in mono and
   a Copy `msg-act` ("Copied" for a moment), then the code in the `syntax` colours. It scrolls sideways and never wraps.

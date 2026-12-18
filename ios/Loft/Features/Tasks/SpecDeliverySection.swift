@@ -125,7 +125,7 @@ private struct TicketRow: View {
                         let chip = SpecViews.VerdictChip(v)
                         HStack(spacing: 3) {
                             Image(systemName: chip.symbol)
-                            Text("\(role) \(chip.word)")
+                            Text("\(SpecViews.verdictName(role)) \(chip.word)")
                         }
                         .font(.caption2).foregroundStyle(chip == .passed ? Theme.workingInk : chip == .changes ? Theme.failureInk : .secondary)
                     }

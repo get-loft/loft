@@ -2,7 +2,7 @@
 """The test Loft's GitHub (scripts/test-loft.sh, docs/test-loft.md): the REST and GraphQL calls Loft makes, answered
 from a state file seeded from a JSON file (github.json), so nothing goes to github.com.
 
-    fake_github.py --dir <test loft>/github --seed github.json --port-file <file>
+    fake_github.py --dir <test loft>/github --seed github.json --port-file <file> [--remotes <dir>]
 
 It listens on a free port of 127.0.0.1 and writes it to --port-file. In --dir it keeps:
   state.json     the repos, issues, pull requests, refs and comments, saved after every change, so a restart
@@ -11,6 +11,9 @@ It listens on a free port of 127.0.0.1 and writes it to --port-file. In --dir it
   faults.json    optional: [{"method": "PATCH", "path": "/repos/octo/demo/issues/*", "status": 403,
                  "body": {...}, "times": 1}] answers the first matching request with that status instead
                  ("method" may be "*", "path" is a glob without the query string, "times" omitted means always).
+
+With --remotes, a repo's files are read from the bare repo <remotes>/<owner>/<name>.git first (the test Loft's
+`origin`), so a file pushed there is what GitHub's contents API answers; the state's "files" come after.
 
 Standard library only. To answer a call it doesn't know yet, add a route to Handler.route (see the doc).
 """
@@ -22,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -158,6 +162,7 @@ class Handler(BaseHTTPRequestHandler):
     store = None
     api = None
     dir = None
+    remotes = None
 
     def log_message(self, *a):
         pass
@@ -283,6 +288,10 @@ class Handler(BaseHTTPRequestHandler):
                 return False, (404, {"message": "Branch not found"})
             if rest.startswith("/contents/"):
                 path = rest[len("/contents/"):]
+                pushed = self.pushed(slug, one("ref") or r["default_branch"], path)
+                if pushed is not None:
+                    return False, (200, {"type": "file", "name": path.rsplit("/", 1)[-1], "path": path, "sha": sha_of(slug, path, pushed.decode("utf-8", "replace")),
+                                         "encoding": "base64", "content": base64.b64encode(pushed).decode(), "size": len(pushed)})
                 if path in r["files"]:
                     text = r["files"][path].encode()
                     return False, (200, {"type": "file", "name": path.rsplit("/", 1)[-1], "path": path, "sha": sha_of(slug, path, r["files"][path]),
@@ -420,7 +429,20 @@ class Handler(BaseHTTPRequestHandler):
             return True, (201, {"name": b.get("name"), "color": b.get("color", "ededed")})
         if method == "POST" and rest.startswith("/actions/"):
             return False, (201, {})
+        if method == "POST" and rest.startswith("/statuses/"):
+            return False, (201, {"state": b.get("state"), "context": b.get("context", "default"), "description": b.get("description"),
+                                 "target_url": b.get("target_url"), "created_at": now(), "updated_at": now()})
         return False, (404, {"message": "Not Found"})
+
+    def pushed(self, slug, ref, path):
+        """The bytes of `path` at `ref` in the repo's bare remote under --remotes, or None."""
+        if not self.remotes or ref.startswith("-") or not path or path.startswith("-"):
+            return None
+        bare = os.path.join(self.remotes, slug + ".git")
+        if not os.path.isdir(bare):
+            return None
+        out = subprocess.run(["git", "--git-dir", bare, "cat-file", "blob", "%s:%s" % (ref, path)], capture_output=True)
+        return out.stdout if out.returncode == 0 else None
 
     def graphql(self, s, query, variables):
         """The queries Loft sends: pull requests by alias (`p0: repository(owner:, name:) { pullRequest(number:) }`),
@@ -455,11 +477,12 @@ def main():
     ap.add_argument("--dir", required=True)
     ap.add_argument("--seed", required=True)
     ap.add_argument("--port-file", required=True)
+    ap.add_argument("--remotes")
     a = ap.parse_args()
     os.makedirs(a.dir, exist_ok=True)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
-    Handler.store, Handler.api, Handler.dir = Store(a.dir, a.seed), Api("http://127.0.0.1:%d" % port), a.dir
+    Handler.store, Handler.api, Handler.dir, Handler.remotes = Store(a.dir, a.seed), Api("http://127.0.0.1:%d" % port), a.dir, a.remotes
     with open(a.port_file + ".tmp", "w") as f:
         f.write(str(port))
     os.replace(a.port_file + ".tmp", a.port_file)

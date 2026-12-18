@@ -90,6 +90,10 @@ struct NeedsYouRow: View {
     @State private var answering: String?
     @State private var busy = false
     @State private var error: String?
+    // A Follow-up's Fix in this Delivery and Dismiss ask first, as on its page.
+    @State private var choices: [FixChoice] = []
+    @State private var picksFix = false
+    @State private var asksDismiss = false
 
     private var color: Color {
         switch item.urgency {
@@ -104,6 +108,8 @@ struct NeedsYouRow: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Circle().fill(color).frame(width: 8, height: 8).accessibilityHidden(true)
+                // A Follow-up's severity leads its title (DESIGN.md `severity-chip`).
+                if let s = item.followUpSeverity { SeverityChip(severity: s).accessibilityIdentifier("needsYouSeverity") }
                 Text(item.title).font(.system(size: 13.5, weight: .medium)).lineLimit(2)
                 Spacer(minLength: 0)
                 if let age = item.createdAt { Text(age.shortAgo).font(.system(size: 10.5, design: .monospaced)).foregroundStyle(WebTheme.fg3) }
@@ -124,6 +130,8 @@ struct NeedsYouRow: View {
                 .lineLimit(showsText ? nil : 4)
                 .font(showsText ? .body.monospaced() : nil)
                 .textSelection(.enabled)
+            // A change to the CI recipe: its diff whole, above Approve, which makes exactly this count.
+            if let d = item.shownDiff { RecipeDiffView(d, font: .body.monospaced()) }
             if item.changesWorkflows {
                 Label(item.workflowWarning, systemImage: "exclamationmark.triangle.fill")
                     .font(.system(size: 12.5, weight: .medium))
@@ -143,7 +151,8 @@ struct NeedsYouRow: View {
                 .accessibilityIdentifier("needsYouSuggestions")
             }
             HStack(spacing: 6) {
-                ForEach(Array(item.actions.filter { $0.kind != "dismiss" }.enumerated()), id: \.offset) { _, a in action(a) }
+                // As on the iPhone: no Allow for a command, nor Approve for a recipe change, that can't be shown.
+                ForEach(Array(item.shownActions(store.permissions).filter { $0.kind != "dismiss" }.enumerated()), id: \.offset) { _, a in action(a) }
                 Spacer(minLength: 0)
                 if let d = item.actions.first(where: { $0.kind == "dismiss" }) {
                     Button(d.label) { run(d) }.buttonStyle(.borderless).foregroundStyle(.secondary).disabled(busy)
@@ -163,6 +172,18 @@ struct NeedsYouRow: View {
         .sheet(item: Binding(get: { answering.map(AnswerDraft.init) }, set: { answering = $0?.text })) { draft in
             NeedsYouAnswerSheet(item: item, text: draft.text, sendLabel: item.type == "comment_approval" ? "Approve" : "Send") { text, agentId in
                 if let a = item.answerAction { reply(a, text: text, agentId: agentId) }
+            }
+        }
+        .sheet(isPresented: $picksFix) {
+            FixSheet(choices: choices) { c in
+                picksFix = false
+                followUp { try await store.startFollowUp($0, .fix(repo: c.repo, spec: c.spec)) }
+            }
+        }
+        .sheet(isPresented: $asksDismiss) {
+            DismissSheet { why in
+                asksDismiss = false
+                followUp { try await store.followUp($0, .dismiss(reason: why)) }
             }
         }
     }
@@ -193,8 +214,16 @@ struct NeedsYouRow: View {
                 .accessibilityIdentifier("needsYouAnswer")
         case "deny":
             Button(a.label, role: .destructive) { run(a) }.disabled(busy)
+        case _ where a.followUpAsk == .dismiss:
+            Button("\(a.label)…", role: .destructive) { asksDismiss = true }
+                .disabled(busy || !store.canWrite)
+                .accessibilityIdentifier("needsYouFollowUpDismiss")
+        case _ where a.followUpAsk == .fix:
+            Button("\(a.label)…") { pickFix() }
+                .disabled(busy || !store.canWrite)
+                .accessibilityIdentifier("needsYouFollowUpFix")
         default:
-            if a.kind == "approve" || a.kind == "merge" {
+            if ["approve", "approve_recipe", "merge"].contains(a.kind) {
                 Button(a.label) { run(a) }.buttonStyle(.accent).disabled(busy || !store.canWrite)
             } else {
                 Button(a.label) { run(a) }.disabled(busy || !store.canWrite)
@@ -229,6 +258,34 @@ struct NeedsYouRow: View {
                 error = nil
                 if try await !store.perform(a, text: text) { store.needsYouNotice = "Already done" }
                 else if a.kind == "answer" { store.needsYouNotice = "Sent" }
+            } catch { self.error = APIError.from(error).title }
+        }
+    }
+
+    /// Fix in this Delivery asks which spec, read now (the item only names the server's first guess). None left: it says so.
+    private func pickFix() {
+        guard let id = item.taskId else { return }
+        Task {
+            busy = true
+            defer { busy = false }
+            do {
+                error = nil
+                choices = try await store.fixChoices(id)
+                if choices.isEmpty { store.needsYouNotice = FollowUps.noFixLeft } else { picksFix = true }
+            } catch { self.error = APIError.from(error).title }
+        }
+    }
+
+    /// Runs a Follow-up's answered action on its issue, then reads the list again (the item leaves).
+    private func followUp(_ f: @escaping (String) async throws -> Void) {
+        guard let id = item.taskId else { return }
+        Task {
+            busy = true
+            defer { busy = false }
+            do {
+                error = nil
+                try await f(id)
+                await store.refreshNeedsYou()
             } catch { self.error = APIError.from(error).title }
         }
     }

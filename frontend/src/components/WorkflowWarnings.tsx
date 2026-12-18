@@ -1,8 +1,9 @@
 import { useId, useState } from "react";
-import { ChevronDown, TriangleAlert } from "lucide-react";
-import type { WorkflowCheck } from "../lib/api";
+import { ChevronDown, CircleCheck, GitPullRequest, TriangleAlert } from "lucide-react";
+import { type WorkflowCheck } from "../lib/api";
 import { codeParts } from "../lib/deliveryState";
 import { cx } from "../lib/format";
+import { AskLead } from "./AskLead";
 import { Callout } from "./Callout";
 
 /** Text with `code` spans, as the server words a warning. */
@@ -10,9 +11,34 @@ function Ticks({ text }: { text: string }) {
   return <>{text.split("`").map((part, i) => (i % 2 ? <code key={i} className="font-mono text-[11.5px] text-fg">{part}</code> : part))}</>;
 }
 
+/** Where each ticket waits for GitHub's CI (GitHub per ticket, or Loft CI and GitHub), the offer to ask the Lead for the
+ *  PR that has the heavy jobs skip the draft PR. The user merges that PR: Loft itself changes no workflow. */
+function AskForPr({ ask }: { ask: NonNullable<WorkflowCheck["ask_lead"]> }) {
+  return (
+    <AskLead
+      ask={ask}
+      className="mt-2"
+      icon={<GitPullRequest className="size-3.5" />}
+      label={<>Ask {ask.agent_name} for the PR</>}
+      note="The heavy jobs can skip the draft and run once, on the ready PR; each ticket still waits for the rest. You merge the PR."
+      data="ask-lead-workflows"
+    />
+  );
+}
+
 /** The workflow check of a private repo, on the end-of-planning card: what its workflows spend on the draft spec PR
- *  for nothing, and the Actions minutes each ticket will spend. A warning only: it blocks nothing. */
+ *  for nothing, and the Actions minutes each ticket will spend. A warning only: it blocks nothing. With the Delivery's
+ *  commits marked (Loft CI, or At the end), a note instead: the draft spends nothing, and the workflows run once on the ready PR. */
 export function WorkflowWarnings({ check, className }: { check: WorkflowCheck; className?: string }) {
+  if (check.marks) {
+    return (
+      <Callout tone="accent" icon={<CircleCheck />} className={className}>
+        <div data-workflow-warnings data-workflows-marked>
+          <Ticks text={check.text} />
+        </div>
+      </Callout>
+    );
+  }
   return (
     <Callout tone="warn" icon={<TriangleAlert />} className={className}>
       <div data-workflow-warnings>
@@ -24,7 +50,8 @@ export function WorkflowWarnings({ check, className }: { check: WorkflowCheck; c
             </li>
           ))}
         </ul>
-        <div className="mt-1.5 text-fg-3">{check.text} Loft changes no workflow, and the Delivery runs either way.</div>
+        <div className="mt-1.5 text-fg-3">{check.text} Each ticket waits for GitHub's CI, so every push runs them. Loft changes no workflow, and the Delivery runs either way.</div>
+        {check.ask_lead && <AskForPr ask={check.ask_lead} />}
       </div>
     </Callout>
   );
@@ -41,10 +68,26 @@ export function Disclosure({ open, onToggle, controls, children }: { open: boole
 }
 
 /** The same check on the Delivery card: one line at the bottom, with each workflow's finding behind Details. A fix
- *  that is YAML is a code block that scrolls sideways instead of wrapping. */
+ *  that is YAML is a code block that scrolls sideways instead of wrapping. With heavy jobs on the draft, Details also
+ *  offers to ask the Lead for the PR that has them skip it, unless the commits are marked (Loft CI, or At the end):
+ *  then the line says the draft spends no minutes, with why behind Details. */
 export function WorkflowLine({ check }: { check: WorkflowCheck }) {
   const [open, setOpen] = useState(false);
   const id = useId();
+  if (check.marks) {
+    return (
+      <div className="grid gap-2 border-t border-line pt-2.5" data-workflow-warnings data-workflows-marked>
+        <div className="flex items-center gap-2 text-[12.5px] text-fg-2">
+          <CircleCheck className="size-3.5 shrink-0 text-good" />
+          <span className="min-w-0 flex-1">No Actions minutes on the draft: GitHub runs once, on the ready PR.</span>
+          <Disclosure open={open} onToggle={() => setOpen(!open)} controls={id}>Details</Disclosure>
+        </div>
+        <p id={id} hidden={!open} className="text-[12.5px] text-fg-2 @min-[440px]:pl-[22px]">
+          <Ticks text={check.text} />
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="grid gap-2 border-t border-line pt-2.5" data-workflow-warnings>
       <div className="flex items-center gap-2 text-[12.5px] text-fg-2">
@@ -70,6 +113,7 @@ export function WorkflowLine({ check }: { check: WorkflowCheck }) {
           </div>
         ))}
         <p className="text-fg-3">{check.text} Loft changes no workflow; the Delivery runs either way.</p>
+        {check.ask_lead && <AskForPr ask={check.ask_lead} />}
       </div>
     </div>
   );

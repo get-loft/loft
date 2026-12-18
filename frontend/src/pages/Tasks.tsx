@@ -3,7 +3,7 @@ import { Link, useLocation, useNavigate, type To, useParams, useSearchParams } f
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { MD_CODE } from "./agents/Components";
-import { ArrowLeft, ChevronRight, CircleCheck, CircleDot, ExternalLink, ListFilter, MessageSquare, NotebookPen, Plus, RefreshCw, Search, X } from "lucide-react";
+import { ArrowLeft, ChevronRight, CircleCheck, CircleDot, ExternalLink, House, ListFilter, MessageSquare, NotebookPen, Plus, RefreshCw, Search, X } from "lucide-react";
 import { api, type MirrorSync, type Agent, type Task, type TaskComment } from "../lib/api";
 import { parseFilters, resolveFrom, withFilters, type IssueFilters, type Source } from "../lib/issueFilters";
 import { useServerEvents, type ServerEvent } from "../lib/events";
@@ -15,6 +15,8 @@ import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { createdByMe, filterIssues, SOURCES } from "../lib/issueFilter";
 import { isStandaloneTicket } from "../lib/standaloneTicket";
+import { FOLLOW_UP_LABEL, isFollowUp, rewriteOf } from "../lib/followUps";
+import { FollowUpPanel } from "./FollowUpPanel";
 import { ClosedOnGithubCard, CommentBox, DeliveryCard, HandOffCard, NewTaskDialog, PublishCard, SpecTicketWait, StuckCard, TaskActions } from "./TaskActions";
 import { isSpec } from "../lib/issueOrder";
 import { SpecPanel } from "./SpecViews";
@@ -28,7 +30,7 @@ import { ErrorLine } from "../components/Callout";
 import { errorText, useAction } from "../lib/useAction";
 import { TaskStatus } from "../components/TaskStatus";
 import { taskStatus, toneText } from "../lib/taskStatus";
-import { boardIssues, NEEDS_YOU, parseBoard, standaloneOnStages, withOpen, type DeliverySummary } from "../lib/specViews";
+import { boardFollowUps, boardIssues, NEEDS_YOU, parseBoard, standaloneOnStages, withOpen, type DeliverySummary } from "../lib/specViews";
 import { PriorityControl } from "../components/PriorityControl";
 import { hasPriority } from "../lib/priority";
 import { agentInGroup, groupAgents, groupProjects, inGroup, projectsOf, teamOf } from "../lib/team";
@@ -142,6 +144,7 @@ export default function TasksPage() {
   const specs = useMemo(() => anyAgent.filter((t) => isSpec(t) || standaloneOnStages(t, deliveries)), [anyAgent, deliveries]);
   const kept = useMemo(() => boardSpecs(specs, deliveries, tasks ?? [], parseBoard(params), agentId), [specs, deliveries, tasks, params, agentId]);
   const issues = useMemo(() => boardIssues(filtered, deliveries, deliveriesLoaded, parseBoard(params), showClosed), [filtered, deliveries, deliveriesLoaded, params, showClosed]);
+  const followUps = useMemo(() => boardFollowUps(filtered, parseBoard(params), showClosed), [filtered, params, showClosed]);
   const count = `${issues.length} issues · ${kept.length === specs.length ? specs.length : `${kept.length} of ${specs.length}`} ${specs.some((t) => !isSpec(t)) ? "specs and tickets" : "specs"}`;
 
   // The filters the Issues and the specs share, in the toolbar's Filter menu (the board's own options are in its View menu).
@@ -212,7 +215,7 @@ export default function TasksPage() {
       {header}
       <div className="min-h-0 flex-1 overflow-hidden">
         {tasks === null ? <BoardWaiting failed={tasksFailed} /> : (
-          <BoardPage filter={filterMenu} kept={kept} issues={issues} tasks={tasks} deliveries={deliveries} loaded={deliveriesLoaded} agentById={agentById} params={params} setParams={(n) => setParams(n)} openSpec={(id) => openOnBoard(id)} openTicket={(id) => openOnBoard(id)} />
+          <BoardPage filter={filterMenu} kept={kept} issues={issues} followUps={followUps} tasks={tasks} deliveries={deliveries} loaded={deliveriesLoaded} agentById={agentById} params={params} setParams={(n) => setParams(n)} openSpec={(id) => openOnBoard(id)} openTicket={(id) => openOnBoard(id)} />
         )}
       </div>
       {openId && <Dialog title="Issue" size="page" thumb onClose={() => openOnBoard(null)}>{detail}</Dialog>}
@@ -286,6 +289,9 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
   const parentClick = useIssueClick(parent?.id ?? "");
   // A spec or a ticket has a Priority (the Delivery builds by it); other issues keep theirs in the facts.
   const prioritised = hasPriority(t.labels);
+  // A Follow-up has its own panel, its chip in place of the status and priority ones, and only Edit, Copy link and Delete.
+  const followUp = isFollowUp(t);
+  const labels = followUp ? t.labels.filter((l) => l.toLowerCase() !== FOLLOW_UP_LABEL) : t.labels;
 
   return (
     <div className="mx-auto max-w-[820px] space-y-6 px-6 py-6">
@@ -318,14 +324,16 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
             {t.state === "open" ? <CircleDot className="size-3" /> : <CircleCheck className="size-3" />}
             {t.state === "open" ? "Open" : t.status === "cancelled" ? "Closed · not planned" : "Closed"}
           </span>
-          <TaskStatus status={t.status} variant="chip" />
-          {!prioritised && t.priority !== "normal" && <span className={cx("chip", (t.priority === "high" || t.priority === "urgent") && "text-warn")}>{t.priority}</span>}
+          {followUp && <span className="chip">Follow-up</span>}
+          {!followUp && <TaskStatus status={t.status} variant="chip" />}
+          {!prioritised && !followUp && t.priority !== "normal" && <span className={cx("chip", (t.priority === "high" || t.priority === "urgent") && "text-warn")}>{t.priority}</span>}
           {t.project && <span className="chip">{t.project}</span>}
           {t.github && (
             <a href={t.github.url} target="_blank" rel="noreferrer" className="chip gap-1 hover:text-fg" title={`Mirrors ${t.github.repo}#${t.github.number} on GitHub (${t.github.state} there)`}>
               {t.github.repo}#{t.github.number} <ExternalLink className="size-3" />
             </a>
           )}
+          {followUp && !t.github && <span className="chip gap-1"><House className="size-3" aria-hidden />Only in Loft</span>}
           {!inIssues && (
             <Link to={`/issues/${t.id}`} className="chip gap-1 hover:text-fg" title="Open this issue on the Issues page">
               Open in Issues <ChevronRight className="size-3" />
@@ -334,12 +342,12 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
           <span className="text-fg-3">created by {creator} · {relTime(t.created_at)}</span>
           {t.due_at && <span className="text-fg-3">· due {fmtDate(t.due_at)}</span>}
         </div>
-        {!t.github && (t.labels.length > 0 || t.owner) && (
+        {!t.github && (labels.length > 0 || t.owner) && (
           <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-1">
-            {t.labels.length > 0 && (
+            {labels.length > 0 && (
               <div className="flex flex-wrap items-center gap-1">
                 <span className="eyebrow mr-1">Labels</span>
-                {t.labels.map((l) => <LabelChip key={l} name={l} />)}
+                {labels.map((l) => <LabelChip key={l} name={l} />)}
               </div>
             )}
             {t.owner && (
@@ -356,16 +364,18 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
           </div>
         )}
         <div className="pt-2">
-          <TaskActions task={t} agents={agents} edit={editAsked} projects={[...new Set([...Object.keys(repos), ...agents.flatMap(projectsOf)])].sort()} />
+          <TaskActions task={t} agents={agents} edit={editAsked} followUp={followUp} projects={[...new Set([...Object.keys(repos), ...agents.flatMap(projectsOf)])].sort()} />
         </div>
       </header>
 
+      {followUp && <FollowUpPanel key={t.id} task={t} tasks={tasks} agentById={agentById} />}
       {t.state === "open" && t.github?.state === "closed" && ["in_progress", "blocked", "waiting_approval"].includes(t.status) && <ClosedOnGithubCard task={t} />}
-      {(t.status === "blocked" || t.status === "failed") && <StuckCard task={t} agents={agents} />}
+      {/* The Lead's question on a Follow-up it rewrites is in the Follow-up panel (#740). */}
+      {(t.status === "blocked" || t.status === "failed") && !(followUp && rewriteOf(t)) && <StuckCard task={t} agents={agents} />}
       {isSpec(t) && <SpecPanel key={t.id} spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} reload={reloadDeliveries} />}
       {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
-      {t.state === "open" && !isSpec(t) && !isStandaloneTicket(t) && <SpecTicketWait key={`wait-${t.id}`} task={t} deliveries={deliveries} reload={reloadDeliveries} />}
-      {t.state === "open" && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
+      {t.state === "open" && !followUp && !isSpec(t) && !isStandaloneTicket(t) && <SpecTicketWait key={`wait-${t.id}`} task={t} deliveries={deliveries} reload={reloadDeliveries} />}
+      {t.state === "open" && !followUp && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
       {t.state === "open" && !t.github && <PublishCard task={t} repo={repos[t.project]} onEdit={() => setEditAsked((n) => n + 1)} />}
       {t.github && <OwnedBy task={t} agent={agent} deps={deps} prioritised={prioritised} />}
 
