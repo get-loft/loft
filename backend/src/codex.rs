@@ -22,17 +22,18 @@ use crate::agents::{
 use crate::db::{Agent, now};
 use crate::state::AppState;
 
-/// The sandbox Codex runs the agent's commands in, from its permission mode: Plan only reads, Bypass has no sandbox,
-/// and the rest write in the workspace. Codex asks for no approvals in `exec`: anything the sandbox refuses fails.
+/// The sandbox Codex runs the agent's commands in, from its permission mode: Plan only reads, and the rest write in
+/// the workspace. Bypass too: Loft's kill and checkout guards don't run on Codex, so its sandbox is all that keeps an
+/// agent's `killall node` or `git reset --hard` out of the user's processes and checkouts. Codex asks for no
+/// approvals in `exec`: anything the sandbox refuses fails.
 fn sandbox(permission_mode: &str) -> &'static str {
     match permission_mode {
         "plan" => "read-only",
-        "bypassPermissions" => "danger-full-access",
         _ => "workspace-write",
     }
 }
 
-/// `v` as a TOML value for a `-c key=value` override: strings, numbers, booleans, arrays and inline tables.
+/// `v` as a TOML value for a `key = value` line: strings, numbers, booleans, arrays and inline tables.
 fn toml(v: &Value) -> String {
     match v {
         Value::Object(m) => format!("{{{}}}", m.iter().map(|(k, v)| format!("{} = {}", Value::String(k.clone()), toml(v))).collect::<Vec<_>>().join(", ")),
@@ -43,12 +44,12 @@ fn toml(v: &Value) -> String {
     }
 }
 
-/// The MCP servers as Codex config overrides: Loft's own, by its URL, and the user's (a command with its arguments and
+/// The MCP servers as Codex config lines: Loft's own, by its URL, and the user's (a command with its arguments and
 /// environment, or a URL with its headers), as Claude Code's MCP config gives them.
 fn mcp_overrides(state: &AppState, a: &Agent) -> Vec<String> {
     let mut out = vec![];
     let mut add = |name: &str, server: &Value| {
-        // Codex's `-c` key path takes bare names only: a quoted one keeps its quotes in the server's name.
+        // Codex's key path takes bare names only: a quoted one keeps its quotes in the server's name.
         if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
             tracing::warn!("agent {}: MCP server {name:?} left out of its Codex run: Codex takes letters, digits, _ and - in a name", a.id);
             return;
@@ -59,6 +60,10 @@ fn mcp_overrides(state: &AppState, a: &Agent) -> Vec<String> {
             t.insert("url".into(), json!(url));
             if let Some(h) = server["headers"].as_object().filter(|h| !h.is_empty()) {
                 t.insert("http_headers".into(), Value::Object(h.clone()));
+            }
+            // Header names and the environment variables Codex reads their values from (Loft's own instance token).
+            if let Some(h) = server["env_http_headers"].as_object() {
+                t.insert("env_http_headers".into(), Value::Object(h.clone()));
             }
         } else if let Some(cmd) = server["command"].as_str() {
             t.insert("command".into(), json!(cmd));
@@ -85,12 +90,47 @@ fn mcp_overrides(state: &AppState, a: &Agent) -> Vec<String> {
             add(k, v);
         }
     }
-    let mut loft = json!({ "url": format!("http://127.0.0.1:{}/mcp/{}", state.cfg.port, a.id) });
-    if let Some(t) = crate::org::instance_token() {
-        loft["headers"] = json!({ crate::org::INSTANCE_HEADER: t });
-    }
+    // The instance token comes from the run's environment, which it inherits from Loft, so it is never written down.
+    // Codex leaves the header out when the variable isn't set (a Loft outside an org).
+    let loft = json!({
+        "url": format!("http://127.0.0.1:{}/mcp/{}", state.cfg.port, a.id),
+        "env_http_headers": { crate::org::INSTANCE_HEADER: crate::org::INSTANCE_VAR },
+    });
     add("loft", &loft);
     out
+}
+
+/// Codex's home, where `--profile <name>` reads `<name>.config.toml` from. Tests use their own.
+fn codex_home(state: &AppState) -> std::path::PathBuf {
+    if cfg!(test) { state.cfg.storage_dir.join(".codex") } else { crate::harness::codex_home() }
+}
+
+/// The agent's Codex profile: `<name>.config.toml` in Codex's home, read with `--profile <name>` (Codex 0.134.0 on;
+/// older Codex reads `--profile` as a `[profiles.<name>]` table and fails the run).
+fn profile_path(state: &AppState, agent_id: &str) -> std::path::PathBuf {
+    codex_home(state).join(format!("loft-{agent_id}.config.toml"))
+}
+
+/// Removes the agent's Codex profile, with the MCP secrets it holds, when the agent is deleted.
+pub(crate) fn remove_profile(state: &AppState, agent_id: &str) {
+    let _ = std::fs::remove_file(profile_path(state, agent_id));
+}
+
+/// Writes the agent's Codex profile, owner-only: its system prompt and MCP servers (with the user's MCP secrets).
+/// Passed by name with `--profile`, so none of it is on Codex's command line, where any user of the machine reads it
+/// and an agent's `pkill -f vite` would match the brief.
+fn write_profile(state: &AppState, a: &Agent) -> Result<String> {
+    let name = format!("loft-{}", a.id);
+    let mut lines = vec![format!("developer_instructions = {}", Value::String(system_prompt(state, a)))];
+    lines.extend(mcp_overrides(state, a));
+    let path = profile_path(state, &a.id);
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    // Created anew, so an older file's looser mode doesn't carry over.
+    let _ = std::fs::remove_file(&path);
+    let mut f = crate::owner_only::options().write(true).create_new(true).open(&path)?;
+    // JSON leaves DEL raw in a string; TOML refuses it, and Codex won't start on a profile it can't parse.
+    std::io::Write::write_all(&mut f, lines.join("\n").replace('\u{7f}', "\\u007f").as_bytes())?;
+    Ok(name)
 }
 
 fn build_command(state: &AppState, a: &Agent, resume: Option<&str>, throwaway: bool) -> Result<Command> {
@@ -98,7 +138,8 @@ fn build_command(state: &AppState, a: &Agent, resume: Option<&str>, throwaway: b
     crate::org::link_files(state, a);
     let ports = crate::ports::range(state, &a.id)?;
     let mut cmd = crate::sys::async_command(crate::sys::program(&state.settings.get().codex_bin));
-    cmd.current_dir(workspace(state, &a.id)).arg("exec");
+    // `--profile` is an option of `exec` only: after `resume`, Codex refuses it.
+    cmd.current_dir(workspace(state, &a.id)).args(["exec", "--profile", &write_profile(state, a)?]);
     if let Some(thread) = resume {
         cmd.args(["resume", thread]);
     }
@@ -111,12 +152,10 @@ fn build_command(state: &AppState, a: &Agent, resume: Option<&str>, throwaway: b
         format!("sandbox_mode=\"{}\"", sandbox(&a.permission_mode)),
         // Agents push, pull and call GitHub from their workspace.
         "sandbox_workspace_write.network_access=true".to_string(),
-        format!("developer_instructions={}", Value::String(system_prompt(state, a))),
     ];
     if !a.effort.is_empty() {
         config.push(format!("model_reasoning_effort=\"{}\"", a.effort));
     }
-    config.extend(mcp_overrides(state, a));
     for c in config {
         cmd.arg("-c").arg(c);
     }
@@ -516,7 +555,75 @@ mod tests {
     #[test]
     fn the_sandbox_follows_the_permission_mode() {
         assert_eq!(sandbox("plan"), "read-only");
-        assert_eq!(sandbox("bypassPermissions"), "danger-full-access");
+        // Loft's kill and checkout guards don't run on Codex: Bypass keeps the sandbox.
+        assert_eq!(sandbox("bypassPermissions"), "workspace-write");
         assert_eq!(sandbox("auto"), "workspace-write");
+    }
+
+    #[test]
+    fn secrets_and_the_system_prompt_stay_off_codex_s_command_line() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let a = st.db.update_agent(&a.id, |a| {
+            a.prompt = "Standing instructions: be careful\u{7f}".into();
+            a.permission_mode = "bypassPermissions".into();
+            a.mcp_servers = json!({
+                "fs": { "command": "npx", "args": ["fs"], "env": { "API_KEY": "env-secret-123" } },
+                "gh": { "url": "http://gh", "headers": { "Authorization": "Bearer header-secret-456" } },
+            });
+        }).unwrap().unwrap();
+        let cmd = build_command(&st, &a, None, false).unwrap();
+        let argv: Vec<String> = cmd.as_std().get_args().map(|s| s.to_string_lossy().into_owned()).collect();
+        let line = argv.join(" ");
+        // Any user of the machine reads argv with `ps`, and an agent's `pkill -f vite` would match the brief.
+        let storage = st.cfg.storage_dir.to_string_lossy().to_string();
+        for text in ["env-secret-123", "header-secret-456", "Standing instructions", "vite --host", "# Identity", "developer_instructions", "mcp_servers", "x-loft-instance", storage.as_str()] {
+            assert!(!line.contains(text), "{text:?} is on codex's command line:\n{line}");
+        }
+        assert!(line.contains(r#"sandbox_mode="workspace-write""#), "Bypass keeps the sandbox: {line}");
+        assert!(!line.contains("danger-full-access"), "{line}");
+        let name = format!("loft-{}", a.id);
+        assert_eq!(argv[..3], ["exec".to_string(), "--profile".into(), name.clone()], "{line}");
+
+        // Codex gets all of it from the owner-only profile it reads by that name.
+        let path = profile_path(&st, &a.id);
+        let profile = std::fs::read_to_string(&path).unwrap();
+        for text in ["env-secret-123", "header-secret-456", "Standing instructions", "vite --host", "# Identity"] {
+            assert!(profile.contains(text), "{text:?} isn't in the profile:\n{profile}");
+        }
+        // The instance token is never written down: Codex reads it from the run's environment.
+        assert!(profile.contains(r#""env_http_headers" = {"x-loft-instance" = "LOFT_INSTANCE_TOKEN"}"#), "{profile}");
+        // TOML takes no raw DEL: it is escaped, so the profile parses.
+        assert!(!profile.contains('\u{7f}') && profile.contains("be careful\\u007f"), "{profile}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        // A resumed run reads the same profile, given to `exec` before `resume` (Codex refuses it after).
+        let resumed: Vec<String> = build_command(&st, &a, Some("t1"), false).unwrap().as_std().get_args().map(|s| s.to_string_lossy().into_owned()).collect();
+        assert_eq!(resumed[..5], ["exec".to_string(), "--profile".into(), name.clone(), "resume".into(), "t1".into()], "{resumed:?}");
+        assert_eq!(resumed.iter().filter(|x| *x == "--profile").count(), 1, "{resumed:?}");
+    }
+
+    #[tokio::test]
+    async fn deleting_the_agent_removes_its_codex_profile() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        build_command(&st, &a, None, false).unwrap();
+        assert!(profile_path(&st, &a.id).exists());
+        let uri: axum::http::Uri = "/?purge_files=false".parse().unwrap();
+        let opts = axum::extract::Query::try_from_uri(&uri).unwrap();
+        let _ = crate::api::delete_agent(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone()), opts).await.ok().unwrap();
+        assert!(!profile_path(&st, &a.id).exists(), "its MCP secrets are left behind");
+
+        // So does a shared copy that is no longer shared (org sync).
+        let b = crate::tasks::tests::agent(&st, "Copy");
+        let b = st.db.update_agent(&b.id, |x| x.shared_by = Some("alice".into())).unwrap().unwrap();
+        build_command(&st, &b, None, false).unwrap();
+        crate::org::remove_copy(&st, &b.id);
+        assert!(st.db.get_agent(&b.id).unwrap().is_none());
+        assert!(!profile_path(&st, &b.id).exists(), "the copy's MCP secrets are left behind");
     }
 }

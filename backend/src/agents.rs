@@ -1976,11 +1976,12 @@ pub fn remove_old_agent_files(storage_dir: &Path) {
     let _ = std::fs::remove_dir_all(storage_dir.join(OLD_AGENT_FILES));
 }
 
-/// Removes the files claude was started with, when the agent is deleted.
+/// Removes the files claude or codex was started with, when the agent is deleted.
 pub fn remove_agent_files(state: &AppState, agent_id: &str) {
     for kind in AGENT_FILE_KINDS {
         let _ = std::fs::remove_file(agent_file(state, agent_id, kind));
     }
+    crate::codex::remove_profile(state, agent_id);
 }
 
 /// This binary, which claude runs as the Bash hook and as the agent's `kill`, `pkill` and `killall`. Tests run as
