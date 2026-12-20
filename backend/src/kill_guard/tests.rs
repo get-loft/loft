@@ -2646,6 +2646,7 @@ fn a_function_call_is_read_as_written_too() {
         format!("( f() {{ cd {u}; }}; f; git reset --hard )"),
         format!("f() {{ git -C {u} reset --hard; }}; PATH=/opt/x/bin:$PATH f"),
         format!("f() {{ git reset --hard; }}; cd {u}; PATH=/opt/x/bin:$PATH f"),
+        format!("f() {{ git reset --hard; }}; cd {u}; SUDO=/usr/bin/sudo f"),
         format!("f() {{ g() {{ git reset --hard; }}; }}; f; cd {u}; g"),
     ] {
         assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
@@ -2654,4 +2655,19 @@ fn a_function_call_is_read_as_written_too() {
     for cmd in [format!("f() {{ git reset --hard; }}; cd {u}; command f"), format!("f() {{ git reset --hard; }}; cd {u}; sudo f")] {
         assert!(asks_all(&cmd, c).is_empty(), "should run: {cmd}");
     }
+}
+
+/// A call's body counts toward `MAX_WORK`: a function that calls the next one nine times, seven levels deep, asks "too
+/// complex" at once instead of running millions of bodies.
+#[cfg(unix)]
+#[test]
+fn a_fan_out_of_calls_asks_as_too_complex() {
+    let mut cmd = String::new();
+    for i in 0..7 {
+        cmd += &format!("f{i}() {{ {} }}; ", format!("f{}; ", i + 1).repeat(9));
+    }
+    cmd += "f7() { echo; }; f0";
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    let changes = outside_changes(&input, &[storage()]);
+    assert!(changes.iter().any(|c| c.command.starts_with(TOO_COMPLEX)), "should ask: {changes:?}");
 }
