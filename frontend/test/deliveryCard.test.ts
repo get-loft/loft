@@ -320,7 +320,11 @@ test("an issue is handed while the hand-over is its newest send, and not once th
   const running = { ...task, agent_id: "dev1", status: "in_progress" };
   const handOver = { kind: "status", meta: { handed_by: "lead", to_agent: "dev1", status: "in_progress" } };
   assert.deepEqual(handedBy(running, [handOver], agentById), { by: "Nova Lead" });
-  assert.deepEqual(handedBy(running, [handOver], new Map()), { by: "an agent" }, "an agent since removed");
+  // A Lead since removed: the name its line was written with, else "an agent".
+  assert.deepEqual(handedBy(running, [{ ...handOver, meta: { ...handOver.meta, author_name: "Nova Lead" } }], new Map()), { by: "Nova Lead" });
+  assert.deepEqual(handedBy(running, [handOver], new Map()), { by: "an agent" });
+  // The Dev's own progress notes are status lines too, and don't end the hand-over.
+  assert.deepEqual(handedBy(running, [handOver, { kind: "status", meta: { status: "in_progress", author_name: "Pixel Dev" } }], agentById), { by: "Nova Lead" });
   // A comment the user delivered to the agent isn't a send.
   assert.deepEqual(handedBy(running, [handOver, { kind: "comment", meta: { to_agent: "dev1" } }], agentById), { by: "Nova Lead" });
   // Sent again (or sent) from Loft, even to the same agent: an ordinary running issue.
