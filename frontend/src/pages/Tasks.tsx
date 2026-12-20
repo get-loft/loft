@@ -281,9 +281,10 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
   );
 
   const agent = t.agent_id ? agentById.get(t.agent_id) : undefined;
-  // Its agent got it by message (a Lead's hand-over), not from Loft: who handed it.
-  const hand = thread ? [...thread].reverse().find((c) => c.meta.handed_by) : undefined;
-  const handed = hand && t.status === "in_progress" && hand.meta.to_agent === t.agent_id ? { by: agentById.get(hand.meta.handed_by!)?.name ?? hand.meta.author_name ?? "an agent" } : undefined;
+  // Its agent got it by message (a Lead's hand-over), not from Loft: who handed it. The newest status line that gave
+  // it to an agent decides, as on the server: once sent from Loft, it's an ordinary running issue.
+  const hand = thread ? [...thread].reverse().find((c) => c.kind === "status" && c.meta.to_agent) : undefined;
+  const handed = hand?.meta.handed_by && t.status === "in_progress" && hand.meta.to_agent === t.agent_id ? { by: agentById.get(hand.meta.handed_by!)?.name ?? hand.meta.author_name ?? "an agent" } : undefined;
   const creator = t.created_by === "user" ? "you" : t.created_by === "github" ? (t.github?.author ? `@${t.github.author} on GitHub` : "GitHub") : agentById.get(t.created_by)?.name ?? "an agent";
   const parent = t.parent_id ? tasks.find((x) => x.id === t.parent_id) : undefined;
   const subtasks = tasks.filter((x) => x.parent_id === t.id);

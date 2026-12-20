@@ -1283,12 +1283,17 @@ mod tests {
         let (st, to) = fake_claude_state();
         let from = crate::tasks::tests::agent(&st, "Lead");
         let other = crate::tasks::tests::agent(&st, "Other Dev");
-        let issue = |n: i64| {
-            let (mut t, _) = crate::tasks::create(&st, &json!({ "title": format!("Ticket {n}"), "status": "ready", "labels": ["ready-for-agent"] }), "user").unwrap();
+        // The Lead and both Devs work in `app`; only the Lead also works in `billing`.
+        for (a, ps) in [(&from, vec!["app", "billing"]), (&to, vec!["app"]), (&other, vec!["app"])] {
+            st.db.save_agent(&Agent { projects: ps.into_iter().map(String::from).collect(), ..st.db.get_agent(&a.id).unwrap().unwrap() }).unwrap();
+        }
+        let issue_in = |n: i64, project: &str| {
+            let (mut t, _) = crate::tasks::create(&st, &json!({ "title": format!("Ticket {n}"), "status": "ready", "labels": ["ready-for-agent"], "project": project }), "user").unwrap();
             t.github = Some(crate::db::GithubLink { repo: "octo/app".into(), number: n, state: "open".into(), ..Default::default() });
             st.db.save_task(&t).unwrap();
             t.id
         };
+        let issue = |n: i64| issue_in(n, "app");
         let get = async |id: &str| crate::tasks::get(axum::extract::State(st.clone()), axum::extract::Path(id.to_string())).await.unwrap().0;
         let (fyi, handed, held, delivered) = (issue(11), issue(12), issue(13), issue(14));
         st.db.save_task(&crate::db::Task { agent_id: Some(other.id.clone()), ..st.db.get_task(&held).unwrap().unwrap() }).unwrap();
@@ -1322,12 +1327,32 @@ mod tests {
             assert_ne!(v["agent_id"], json!(to.id), "#{n}");
         }
 
+        // Never a Follow-up (only the user starts one), an issue of a project the recipient doesn't work in, or a
+        // spec's ticket (its Delivery builds it).
+        let (follow_up, billing, of_spec) = (issue(15), issue_in(16, "billing"), issue(17));
+        let mut f = st.db.get_task(&follow_up).unwrap().unwrap();
+        (f.labels, f.status, f.follow_up) = (vec![crate::follow_ups::LABEL.into()], "inbox".into(), Some(crate::db::FollowUp { severity: "high".into(), ..Default::default() }));
+        st.db.save_task(&f).unwrap();
+        crate::delivery::record_spec(&st, "octo/app", 20, "app", "", "spec/20");
+        crate::delivery::record_ticket(&st, "octo/app", 20, 17, "Ticket 17", vec![]);
+        crate::delivery::update(&st, "octo/app", 20, |d| d.state = "running".into());
+        for (id, ticket) in [(&follow_up, follow_up.clone()), (&billing, "octo/app#16".to_string()), (&of_spec, "octo/app#17".to_string())] {
+            until("the run", 60, || !is_running(&st, &to.id)).await;
+            message(&st, &from, json!({ "agent": to.id, "text": "Fix this", "kind": "needs_action", "ticket": ticket })).await;
+            assert_eq!(get(id).await["agent_id"], Value::Null, "{ticket}");
+        }
+
         // Run with another agent… works on it, though it's in progress; an agent can't take it that way.
         assert!(crate::tasks::execute(&st, &handed, Some(&other.id), "", crate::tasks::By::Agent(&from)).is_err());
         let (t, _) = crate::tasks::execute(&st, &handed, Some(&other.id), "", crate::tasks::By::User).unwrap();
         assert_eq!((t.status.as_str(), t.agent_id.as_deref()), ("in_progress", Some(other.id.as_str())));
-        // Once sent from Loft it's an ordinary running issue again.
+        // Once sent from Loft it's an ordinary running issue again, even when sent to the agent that had it.
         assert!(crate::tasks::execute(&st, &handed, Some(&to.id), "", crate::tasks::By::User).is_err());
+        let again = issue(18);
+        until("the run", 60, || !is_running(&st, &to.id)).await;
+        message(&st, &from, json!({ "agent": to.id, "text": "Build #18", "kind": "needs_action", "ticket": "octo/app#18" })).await;
+        crate::tasks::execute(&st, &again, Some(&to.id), "", crate::tasks::By::User).unwrap();
+        assert!(crate::tasks::execute(&st, &again, Some(&to.id), "", crate::tasks::By::User).is_err());
     }
 
     #[cfg(unix)]
