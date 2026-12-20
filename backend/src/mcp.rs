@@ -480,6 +480,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             let report = ticket.as_deref().is_some_and(|t| {
                 state.db.list_messages(&from.id, 1000, None).unwrap_or_default().iter().any(|m| m.meta["from_agent"]["id"] == to.id.as_str() && m.meta["ticket"] == t && m.meta["report_back"] == true && m.meta["cancelled"] != true)
             });
+            // A hand-over of a ticket nobody has yet gives its Loft issue to the recipient, so nobody starts it twice.
+            if let Some(t) = ticket.as_deref().filter(|_| !report) {
+                crate::tasks::hand_by_message(state, &from, &to, t);
+            }
             text(match agents::message_on_ticket(state, &from, &to, body.trim(), json!({}), ticket.as_deref(), !report) {
                 Some(id) => format!("Queued: {} is busy and will read it when its current run ends (message {id}).", to.name),
                 None => format!("Delivered. {} is reading it now.", to.name),
@@ -1271,6 +1275,59 @@ mod tests {
         message(&st, &from, json!({ "agent": to.id, "text": "Which branch?", "kind": "needs_action" })).await;
         until("the run", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() == 3).await;
         assert!(!prompts(&st, &to)[2].contains("report back"), "{}", prompts(&st, &to)[2]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handed_over_ticket_gives_its_ready_issue_to_the_recipient() {
+        let (st, to) = fake_claude_state();
+        let from = crate::tasks::tests::agent(&st, "Lead");
+        let other = crate::tasks::tests::agent(&st, "Other Dev");
+        let issue = |n: i64| {
+            let (mut t, _) = crate::tasks::create(&st, &json!({ "title": format!("Ticket {n}"), "status": "ready", "labels": ["ready-for-agent"] }), "user").unwrap();
+            t.github = Some(crate::db::GithubLink { repo: "octo/app".into(), number: n, state: "open".into(), ..Default::default() });
+            st.db.save_task(&t).unwrap();
+            t.id
+        };
+        let get = async |id: &str| crate::tasks::get(axum::extract::State(st.clone()), axum::extract::Path(id.to_string())).await.unwrap().0;
+        let (fyi, handed, held, delivered) = (issue(11), issue(12), issue(13), issue(14));
+        st.db.save_task(&crate::db::Task { agent_id: Some(other.id.clone()), ..st.db.get_task(&held).unwrap().unwrap() }).unwrap();
+        crate::delivery::record_standalone(&st, "octo/app", 14, "Ticket 14", "", "");
+        crate::delivery::update(&st, "octo/app", 14, |d| d.state = "running".into());
+
+        // An FYI hands nothing over.
+        message(&st, &from, json!({ "agent": to.id, "text": "FYI #11 is next", "kind": "fyi", "ticket": "octo/app#11" })).await;
+        let v = get(&fyi).await;
+        assert_eq!((&v["status"], &v["agent_id"]), (&json!("ready"), &Value::Null));
+
+        // A needs-action message gives the ready issue to the recipient, as Run with an agent would, and says who handed it.
+        message(&st, &from, json!({ "agent": to.id, "text": "Build #12", "kind": "needs_action", "ticket": "octo/app#12" })).await;
+        let v = get(&handed).await;
+        assert_eq!((&v["status"], &v["agent_id"]), (&json!("in_progress"), &json!(to.id)));
+        let c = st.db.list_task_comments(&handed, 50, None).unwrap().pop().unwrap();
+        assert_eq!((c.kind.as_str(), c.text.as_str(), &c.meta["handed_by"], &c.meta["to_agent"]), ("status", format!("Handed to {} by Lead", to.name).as_str(), &json!(from.id), &json!(to.id)));
+
+        // A later message on it (a review round, from someone else) changes nothing.
+        until("the run", 60, || !is_running(&st, &to.id)).await;
+        message(&st, &other, json!({ "agent": from.id, "text": "Please look at #12 too", "kind": "needs_action", "ticket": "octo/app#12" })).await;
+        assert_eq!(get(&handed).await["agent_id"], json!(to.id));
+        assert_eq!(st.db.list_task_comments(&handed, 50, None).unwrap().iter().filter(|c| c.meta["handed_by"].is_string()).count(), 1);
+
+        // An issue with an agent, or with a started Delivery, stays as it was.
+        for (id, n) in [(&held, 13), (&delivered, 14)] {
+            until("the run", 60, || !is_running(&st, &to.id)).await;
+            message(&st, &from, json!({ "agent": to.id, "text": format!("Build #{n}"), "kind": "needs_action", "ticket": format!("octo/app#{n}") })).await;
+            let v = get(id).await;
+            assert_eq!(v["status"], json!("ready"), "#{n}");
+            assert_ne!(v["agent_id"], json!(to.id), "#{n}");
+        }
+
+        // Run with another agent… works on it, though it's in progress; an agent can't take it that way.
+        assert!(crate::tasks::execute(&st, &handed, Some(&other.id), "", crate::tasks::By::Agent(&from)).is_err());
+        let (t, _) = crate::tasks::execute(&st, &handed, Some(&other.id), "", crate::tasks::By::User).unwrap();
+        assert_eq!((t.status.as_str(), t.agent_id.as_deref()), ("in_progress", Some(other.id.as_str())));
+        // Once sent from Loft it's an ordinary running issue again.
+        assert!(crate::tasks::execute(&st, &handed, Some(&to.id), "", crate::tasks::By::User).is_err());
     }
 
     #[cfg(unix)]

@@ -354,6 +354,8 @@ export type TaskComment = {
   text: string;
   meta: {
     author_name?: string; status?: string; summary?: string; error?: string; private?: boolean; to_agent?: string; client_id?: string;
+    /** A status line saying an agent handed the issue to `to_agent` by message: the sender's id. */
+    handed_by?: string;
     /** On a mirrored issue: pending (waits for your approval), posted, kept (in Loft only), or from_github. */
     github?: { state: "pending" | "posted" | "kept" | "from_github"; comment_id?: number; auto?: boolean };
   };

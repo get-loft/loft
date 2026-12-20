@@ -281,6 +281,9 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
   );
 
   const agent = t.agent_id ? agentById.get(t.agent_id) : undefined;
+  // Its agent got it by message (a Lead's hand-over), not from Loft: who handed it.
+  const hand = thread ? [...thread].reverse().find((c) => c.meta.handed_by) : undefined;
+  const handed = hand && t.status === "in_progress" && hand.meta.to_agent === t.agent_id ? { by: agentById.get(hand.meta.handed_by!)?.name ?? hand.meta.author_name ?? "an agent" } : undefined;
   const creator = t.created_by === "user" ? "you" : t.created_by === "github" ? (t.github?.author ? `@${t.github.author} on GitHub` : "GitHub") : agentById.get(t.created_by)?.name ?? "an agent";
   const parent = t.parent_id ? tasks.find((x) => x.id === t.parent_id) : undefined;
   const subtasks = tasks.filter((x) => x.parent_id === t.id);
@@ -364,7 +367,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
           </div>
         )}
         <div className="pt-2">
-          <TaskActions task={t} agents={agents} edit={editAsked} followUp={followUp} projects={[...new Set([...Object.keys(repos), ...agents.flatMap(projectsOf)])].sort()} />
+          <TaskActions task={t} agents={agents} handed={!!handed} edit={editAsked} followUp={followUp} projects={[...new Set([...Object.keys(repos), ...agents.flatMap(projectsOf)])].sort()} />
         </div>
       </header>
 
@@ -373,7 +376,7 @@ function TaskDetail({ task: t, tasks, agents, agentById, repos, deliveries, relo
       {/* The Lead's question on a Follow-up it rewrites is in the Follow-up panel (#740). */}
       {(t.status === "blocked" || t.status === "failed") && !(followUp && rewriteOf(t)) && <StuckCard task={t} agents={agents} />}
       {isSpec(t) && <SpecPanel key={t.id} spec={t} tasks={tasks} deliveries={deliveries} agentById={agentById} openTicket={openTicket} reload={reloadDeliveries} />}
-      {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} />}
+      {isStandaloneTicket(t) && <DeliveryCard key={t.id} task={t} agentById={agentById} handed={handed} />}
       {t.state === "open" && !followUp && !isSpec(t) && !isStandaloneTicket(t) && <SpecTicketWait key={`wait-${t.id}`} task={t} deliveries={deliveries} reload={reloadDeliveries} />}
       {t.state === "open" && !followUp && !t.agent_id && !isSpec(t) && !isStandaloneTicket(t) && agents.length > 0 && <HandOffCard key={t.id} task={t} agents={agents} />}
       {t.state === "open" && !t.github && <PublishCard task={t} repo={repos[t.project]} onEdit={() => setEditAsked((n) => n + 1)} />}

@@ -393,7 +393,9 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
     if again && !matches!(by, By::User) {
         return Err(ApiError(StatusCode::CONFLICT, format!("This issue is {}: only the user can send it again.", t.status)));
     }
-    if is_active(&t) && !again {
+    // An issue an agent got by message (`hand_by_message`) wasn't started from Loft: the user can still send it on.
+    let handed = matches!(by, By::User) && t.status == "in_progress" && got_by_message(state, &t);
+    if is_active(&t) && !again && !handed {
         return Err(ApiError(StatusCode::CONFLICT, "This task is already running. Cancel it first to restart it.".into()));
     }
     if is_closed(&t) {
@@ -453,6 +455,40 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         }
     }
     Ok((t, queued))
+}
+
+/// A needs-action message naming `ticket` (owner/repo#N or a Loft issue id) hands its Loft issue to `to` when
+/// nobody has it yet: no agent and no started Delivery. The issue takes `to` as its agent and moves to in progress,
+/// as Run with an agent does, and its history says who handed it (`handed_by`, which the issue page reads). Later
+/// messages on the ticket find it has an agent and change nothing.
+pub fn hand_by_message(state: &AppState, from: &Agent, to: &Agent, ticket: &str) {
+    let t = match ticket.rsplit_once('#') {
+        Some((repo, n)) if repo.contains('/') => n.parse().ok().and_then(|n| state.db.task_of_issue(repo, n).ok().flatten()),
+        _ => state.db.get_task(ticket).ok().flatten(),
+    };
+    let Some(mut t) = t.filter(|t| t.agent_id.is_none() && matches!(t.status.as_str(), "inbox" | "ready") && refuse_spec(t).is_ok()) else {
+        return;
+    };
+    if crate::delivery::delivery_of_task(state, &t).is_some_and(|d| d.state != "planned") {
+        return;
+    }
+    let ts = now();
+    t.agent_id = Some(to.id.clone());
+    t.kind = "work".into();
+    t.status = "in_progress".into();
+    t.started_at = Some(ts.clone());
+    t.updated_at = ts;
+    if state.db.save_task(&t).is_err() {
+        return;
+    }
+    emit(state, &t);
+    log(state, &t, &from.id, "status", &format!("Handed to {} by {}", to.name, from.name), json!({ "status": t.status, "handed_by": from.id, "to_agent": to.id }));
+}
+
+/// Whether `t`'s agent got it by message: the newest hand-over in its history went to that agent.
+fn got_by_message(state: &AppState, t: &Task) -> bool {
+    let comments = state.db.list_task_comments(&t.id, 200, None).unwrap_or_default();
+    comments.iter().rev().find(|c| c.meta["handed_by"].is_string()).is_some_and(|c| t.agent_id.as_deref().is_some_and(|a| c.meta["to_agent"] == a))
 }
 
 /// Report a subtask's outcome to the agent that delegated it.

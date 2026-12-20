@@ -386,10 +386,12 @@ export function DeliveryButtons({ d, a, secondary = false, pause = true, classNa
 
 /** On a standalone ticket: Start delivery, which makes its branch (and on GitHub its draft PR) and hands it to the
  *  team's Dev, after asking which group delivers it when agents of more than one group work in its project and nobody
- *  planned it. Once started, the card says where it stands, who has it, its PR and the Actions minutes. */
-export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: Map<string, Agent> }) {
+ *  planned it. Once started, the card says where it stands, who has it, its PR and the Actions minutes. `handed`: an
+ *  agent already has it by message (`by` handed it), so the card says so and Start asks first. */
+export function DeliveryCard({ task: t, agentById, handed }: { task: Task; agentById?: Map<string, Agent>; handed?: { by: string } }) {
   const start = useAction();
   const [asking, setAsking] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [picked, setPicked] = useState<string | null>(null);
   const startRef = useRef<HTMLButtonElement>(null);
   const [refocus, setRefocus] = useState(0);
@@ -439,8 +441,15 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
       setAsking(false);
     });
   };
+  const holder = handed && t.agent_id ? agentById?.get(t.agent_id)?.name ?? "An agent" : null;
+  const begin = () => (groups ? setAsking(true) : run());
   return (
     <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4">
+      {holder && t.agent_id && (
+        <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[12.5px] text-fg-3" data-handed>
+          With <AgentLink id={t.agent_id} name={holder} agentById={agentById} /> · handed by {handed!.by}
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-3">
         {/* On a phone the text gets its own row and the button goes under it, not a squeezed column. */}
         <div className="min-w-0 flex-1 max-sm:basis-full">
@@ -452,7 +461,7 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
           </div>
         </div>
         {!d?.cannot_start && !asking && (
-          <ActionButton ref={startRef} icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => (groups ? setAsking(true) : run())}>
+          <ActionButton ref={startRef} icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => (holder ? setConfirming(true) : begin())}>
             {startDeliveryLabel(false)}
           </ActionButton>
         )}
@@ -480,6 +489,22 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
         </Link>
       )}
       <ErrorLine error={start.error} className="mt-2" />
+      {confirming && holder && (
+        <ConfirmDialog
+          title="Start a Delivery anyway?"
+          body={`${holder} already has this ticket (handed by ${handed!.by}). Start a Delivery anyway? The Delivery picks its own Dev.`}
+          confirmLabel={startDeliveryLabel(false)}
+          cancelLabel="Leave it"
+          onConfirm={() => {
+            setConfirming(false);
+            begin();
+          }}
+          onClose={() => {
+            setConfirming(false);
+            setRefocus((n) => n + 1);
+          }}
+        />
+      )}
     </section>
   );
 }
@@ -524,7 +549,7 @@ export function PublishCard({ task: t, repo, onEdit }: { task: Task; repo?: stri
 
 /** Buttons on a task's page: run, reassign, done, reopen, cancel, edit, copy link, delete. A Follow-up's (`followUp`) are only
  *  edit, copy link and delete: its panel has the rest. */
-export function TaskActions({ task: t, agents, projects = [], edit = 0, followUp = false }: { task: Task; agents: Agent[]; projects?: string[]; edit?: number; followUp?: boolean }) {
+export function TaskActions({ task: t, agents, projects = [], edit = 0, followUp = false, handed = false }: { task: Task; agents: Agent[]; projects?: string[]; edit?: number; followUp?: boolean; handed?: boolean }) {
   const navigate = useNavigate();
   const [dialog, setDialog] = useState<"run" | "cancel" | "delete" | "edit" | null>(null);
   // The Publish card's "Pick a project" opens Edit here.
@@ -579,7 +604,8 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0, followUp
           </ActionButton>
         )}
         {/* Blocked or failed: the card with the reason has Send to…. */}
-        {tasky && !spec && !active && !stuck && (
+        {/* An issue an agent got by message can still go to another one. */}
+        {tasky && !spec && (!active || handed) && !stuck && (
           <button className="btn" disabled={busy} onClick={() => setDialog("run")}>
             <UserRoundPlus className="size-3.5" /> {agent ? (finished ? "Run again with…" : "Run with another agent…") : "Run with an agent…"}
           </button>
