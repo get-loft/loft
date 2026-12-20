@@ -1283,9 +1283,11 @@ mod tests {
         let (st, to) = fake_claude_state();
         let from = crate::tasks::tests::agent(&st, "Lead");
         let other = crate::tasks::tests::agent(&st, "Other Dev");
-        // The Lead and both Devs work in `app`; only the Lead also works in `billing`, and only the recipient in `web`.
-        for (a, ps) in [(&from, vec!["app", "billing"]), (&to, vec!["app", "web"]), (&other, vec!["app"])] {
-            st.db.save_agent(&Agent { projects: ps.into_iter().map(String::from).collect(), ..st.db.get_agent(&a.id).unwrap().unwrap() }).unwrap();
+        let designer = crate::tasks::tests::agent(&st, "Designer");
+        // The Lead, both Devs and the Designer work in `app`; only the Lead also works in `billing`, and only the
+        // recipient in `web`.
+        for (a, role, ps) in [(&from, "lead", vec!["app", "billing"]), (&to, "dev", vec!["app", "web"]), (&other, "dev", vec!["app"]), (&designer, "designer", vec!["app"])] {
+            st.db.save_agent(&Agent { role: role.into(), projects: ps.into_iter().map(String::from).collect(), ..st.db.get_agent(&a.id).unwrap().unwrap() }).unwrap();
         }
         let issue_in = |n: i64, project: &str| {
             let (mut t, _) = crate::tasks::create(&st, &json!({ "title": format!("Ticket {n}"), "status": "ready", "labels": ["ready-for-agent"], "project": project }), "user").unwrap();
@@ -1359,22 +1361,29 @@ mod tests {
             assert_eq!((&v["status"], &v["agent_id"]), (&status, &Value::Null), "#{n}");
         }
 
+        // Only a Dev takes it: asking the Designer about a ticket before it starts changes nothing.
+        let asked = issue(31);
+        message(&st, &from, json!({ "agent": designer.id, "text": "Please look at #31's design", "kind": "needs_action", "ticket": "octo/app#31" })).await;
+        let v = get(&asked).await;
+        assert_eq!((&v["status"], &v["agent_id"]), (&json!("ready"), &Value::Null));
+        until("the Designer's run", 60, || !is_running(&st, &designer.id)).await;
+
         // A Loft issue id names the ticket as well as `owner/repo#N` does.
         let by_id = issue(27);
         until("the run", 60, || !is_running(&st, &to.id)).await;
         message(&st, &from, json!({ "agent": to.id, "text": "Build it", "kind": "needs_action", "ticket": by_id })).await;
         assert_eq!(get(&by_id).await["agent_id"], json!(to.id));
 
-        // A report back hands nothing, even when the issue has no agent by then.
+        // A report back hands nothing, even to a Dev and when the issue has no agent by then.
         let reported = issue(28);
         until("the run", 60, || !is_running(&st, &to.id)).await;
-        message(&st, &from, json!({ "agent": to.id, "text": "Build #28", "kind": "needs_action", "ticket": "octo/app#28" })).await;
+        message(&st, &other, json!({ "agent": to.id, "text": "Build #28", "kind": "needs_action", "ticket": "octo/app#28" })).await;
         st.db.save_task(&crate::db::Task { agent_id: None, status: "ready".into(), ..st.db.get_task(&reported).unwrap().unwrap() }).unwrap();
         until("the run", 60, || !is_running(&st, &to.id)).await;
-        message(&st, &to, json!({ "agent": from.id, "text": "#28 done: PR #29 ready", "kind": "needs_action", "ticket": "octo/app#28" })).await;
+        message(&st, &to, json!({ "agent": other.id, "text": "#28 done: PR #29 ready", "kind": "needs_action", "ticket": "octo/app#28" })).await;
         let v = get(&reported).await;
         assert_eq!((&v["status"], &v["agent_id"]), (&json!("ready"), &Value::Null));
-        until("the Lead's run", 60, || !is_running(&st, &from.id)).await;
+        until("the other Dev's run", 60, || !is_running(&st, &other.id)).await;
 
         // Run with another agent… works on it, though it's in progress; an agent can't take it that way.
         assert!(crate::tasks::execute(&st, &handed, Some(&other.id), "", crate::tasks::By::Agent(&from)).is_err());
