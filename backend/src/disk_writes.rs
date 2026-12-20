@@ -285,7 +285,7 @@ mod counters {
                 };
                 let mut ri: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
                 let ok = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V2, (&raw mut ri).cast()) } == 0;
-                ok.then(|| Proc { pid, start: ri.ri_proc_start_abstime, written: ri.ri_diskio_byteswritten, owner })
+                ok.then_some(Proc { pid, start: ri.ri_proc_start_abstime, written: ri.ri_diskio_byteswritten, owner })
             })
             .collect()
     }
