@@ -393,7 +393,9 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
     if again && !matches!(by, By::User) {
         return Err(ApiError(StatusCode::CONFLICT, format!("This issue is {}: only the user can send it again.", t.status)));
     }
-    if is_active(&t) && !again {
+    // An issue an agent got by message (`hand_by_message`) wasn't started from Loft: the user can still send it on.
+    let handed = matches!(by, By::User) && t.status == "in_progress" && got_by_message(state, &t);
+    if is_active(&t) && !again && !handed {
         return Err(ApiError(StatusCode::CONFLICT, "This task is already running. Cancel it first to restart it.".into()));
     }
     if is_closed(&t) {
@@ -420,7 +422,7 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
     let previous = before.agent_id.as_deref().and_then(|id| state.db.get_agent(id).ok().flatten());
     let mut context = String::new();
     if again {
-        log_status(state, &t, by_id, &format!("Sent again to {} by you: it was {}", agent.name, before.status));
+        log(state, &t, by_id, "status", &format!("Sent again to {} by you: it was {}", agent.name, before.status), json!({ "status": t.status, "to_agent": agent.id }));
         let by_whom = previous.as_ref().map_or(String::new(), |p| if p.id == agent.id { " by you".to_string() } else { format!(" by {}", p.name) });
         let why = before.error.trim();
         context = format!("The user sends you this issue again: it was {}{by_whom}{}", before.status, if why.is_empty() { ".".to_string() } else { format!(", because: {why}") });
@@ -429,7 +431,7 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
             agents::enqueue_with(state, &p.id, Some(format!("[Task {}] {} was sent to {} by the user. Stop working on it.", t.id, t.title, agent.name)), json!({ "from_loft": true }), "user");
         }
     } else {
-        log_status(state, &t, by_id, &format!("Sent to {} by {}", agent.name, who(state, by_id)));
+        log(state, &t, by_id, "status", &format!("Sent to {} by {}", agent.name, who(state, by_id)), json!({ "status": t.status, "to_agent": agent.id }));
     }
     if !note.trim().is_empty() {
         log(state, &t, by_id, "comment", note.trim(), json!({ "to_agent": agent.id, "handoff": true }));
@@ -453,6 +455,52 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
         }
     }
     Ok((t, queued))
+}
+
+/// A needs-action message naming `ticket` (owner/repo#N or a Loft issue id) hands its Loft issue to `to` when
+/// nobody has it yet: no agent and no started Delivery. Only a standalone ticket in a project both agents work in:
+/// never a spec, a spec's ticket (its Delivery builds it) or a Follow-up (only the user starts one). The issue takes `to` as its agent and moves to in progress,
+/// as Run with an agent does, and its history says who handed it (`handed_by`, which the issue page reads). Later
+/// messages on the ticket find it has an agent and change nothing.
+pub fn hand_by_message(state: &AppState, from: &Agent, to: &Agent, ticket: &str) {
+    let t = match ticket.rsplit_once('#') {
+        Some((repo, n)) if repo.contains('/') => n.parse().ok().and_then(|n| state.db.task_of_issue(repo, n).ok().flatten()),
+        _ => state.db.get_task(ticket).ok().flatten(),
+    };
+    let Some(mut t) = t.filter(|t| {
+        t.agent_id.is_none()
+            && matches!(t.status.as_str(), "inbox" | "ready")
+            && refuse_spec(t).is_ok()
+            && !crate::follow_ups::is_follow_up(t)
+            && t.parent_id.is_none()
+            && from.has_project(&t.project)
+            && to.has_project(&t.project)
+    }) else {
+        return;
+    };
+    let of_spec = t.github.as_ref().and_then(|g| crate::delivery::of_ticket(state, &g.repo, g.number)).is_some_and(|d| !d.standalone);
+    if of_spec || crate::delivery::delivery_of_task(state, &t).is_some_and(|d| d.state != "planned") {
+        return;
+    }
+    let ts = now();
+    t.agent_id = Some(to.id.clone());
+    t.kind = "work".into();
+    t.status = "in_progress".into();
+    t.started_at = Some(ts.clone());
+    t.updated_at = ts;
+    if state.db.save_task(&t).is_err() {
+        return;
+    }
+    emit(state, &t);
+    log(state, &t, &from.id, "status", &format!("Handed to {} by {}", to.name, from.name), json!({ "status": t.status, "handed_by": from.id, "to_agent": to.id }));
+}
+
+/// Whether `t`'s agent got it by message: the newest status line that gave it to an agent (a hand-over, or a send
+/// from Loft) is a hand-over to that agent. Once sent from Loft, it's an ordinary running issue.
+fn got_by_message(state: &AppState, t: &Task) -> bool {
+    let comments = state.db.list_task_comments(&t.id, 200, None).unwrap_or_default();
+    let last = comments.iter().rev().find(|c| c.kind == "status" && c.meta["to_agent"].is_string());
+    last.is_some_and(|c| c.meta["handed_by"].is_string() && t.agent_id.as_deref().is_some_and(|a| c.meta["to_agent"] == a))
 }
 
 /// Report a subtask's outcome to the agent that delegated it.

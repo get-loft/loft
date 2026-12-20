@@ -46,10 +46,10 @@ after(() => vite.close());
 
 const task = { id: "t41", title: "Empty state", project: "app", labels: ["ui"], github: { repo: "octo/app", number: 41 } };
 const settle = () => act(() => new Promise((r) => setTimeout(r, 100)));
-async function render() {
+async function render(props: object = { task }) {
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
-  act(() => root.render(h(MemoryRouter as any, {}, h(DeliveryCard as any, { task }))));
+  act(() => root.render(h(MemoryRouter as any, {}, h(DeliveryCard as any, props))));
   await settle();
   return { div, unmount: () => act(() => root.unmount()) };
 }
@@ -268,4 +268,46 @@ test("with a Designer, once started and held only by the design, the buttons sta
 test("the line says the team has no Designer when it has none", () => {
   assert.equal(designWaitText(["#971"], true, false, true), "#971 waits for your design approval, and the team has no Designer.");
   assert.equal(designWaitText(["#971"], false, false, true), "1 ticket waits for your design approval, and the team has no Designer.");
+});
+
+// #1272: a Lead handed the ticket to a Dev by message: the card says who has it, and Start asks before a second agent takes it.
+test("a ticket a Dev got by message says who has it, and Start delivery asks first", async () => {
+  delivery = { state: "planned", started: false, standalone: true };
+  posted.length = 0;
+  const agentById = new Map([["dev1", { id: "dev1", name: "Pixel Dev", avatar: { svg: "" } }]]);
+  const { div, unmount } = await render({ task: { ...task, agent_id: "dev1", status: "in_progress" }, agentById, handed: { by: "Nova Lead" } });
+  assert.equal(div.querySelector("[data-handed]")!.textContent, "With Pixel Dev · handed by Nova Lead");
+  assert.equal(div.querySelector("[data-handed] a")!.getAttribute("href"), "/agents/dev1");
+  const dialog = () => document.querySelector("[role=dialog]");
+  const press = (label: RegExp) => act(() => [...dialog()!.querySelectorAll("button")].find((b) => label.test(b.textContent ?? ""))!.click());
+
+  // An agent has it, so Start isn't the page's main action: a plain button, not the accent.
+  assert.equal(startButton(div).classList.contains("btn"), true);
+  // Leave it: nothing starts.
+  act(() => startButton(div).click());
+  assert.equal(dialog()!.textContent!.includes("Pixel Dev already has this ticket (handed by Nova Lead). The Delivery picks its own Dev."), true);
+  press(/^Leave it$/);
+  await settle();
+  assert.equal(dialog(), null);
+  assert.equal(posted.length, 0);
+
+  // Start it anyway: the Delivery starts.
+  act(() => startButton(div).click());
+  press(/^Start delivery$/);
+  await settle();
+  assert.deepEqual(posted.map((p) => p.url), ["/api/issues/t41/start-delivery"]);
+  unmount();
+});
+
+test("a ticket nobody was handed starts at once, with no line", async () => {
+  delivery = { state: "planned", started: false, standalone: true };
+  posted.length = 0;
+  const { div, unmount } = await render();
+  assert.equal(div.querySelector("[data-handed]"), null);
+  assert.equal(startButton(div).classList.contains("btn-primary"), true);
+  act(() => startButton(div).click());
+  await settle();
+  assert.equal(document.querySelector("[role=dialog]"), null);
+  assert.equal(posted.length, 1);
+  unmount();
 });

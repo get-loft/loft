@@ -7442,7 +7442,7 @@ fn delivery_of_issue(state: &AppState, id: &str) -> Result<Delivery, crate::api:
 
 /// The Delivery of issue `t`: on GitHub by its number, or kept in Loft by its Loft issue id.
 /// One kept in Loft stays its Delivery after the issue is published to GitHub.
-fn delivery_of_task(state: &AppState, t: &crate::db::Task) -> Option<Delivery> {
+pub(crate) fn delivery_of_task(state: &AppState, t: &crate::db::Task) -> Option<Delivery> {
     let github = t.github.as_ref().and_then(|g| state.db.get_delivery(&g.repo, g.number).ok().flatten().filter(|d| !d.local));
     github.or_else(|| local_of_issue(state, &t.id))
 }
