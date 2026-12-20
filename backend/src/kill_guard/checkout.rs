@@ -71,8 +71,9 @@ pub(super) struct Dirs {
     pub(super) redefined: Option<Blind>,
     /// The text of each `trap` set so far: it may run at any later point (`DEBUG`, `ERR`, a signal, `EXIT`).
     pub(super) traps: Vec<String>,
-    /// The functions defined so far with a `{ … }` body, by name: a call runs the body where the shell is then.
-    pub(super) functions: Vec<(String, std::rc::Rc<[Cmd]>)>,
+    /// The functions defined so far with a `{ … }` body, by name, with the body's work: a call runs the body where the
+    /// shell is then.
+    pub(super) functions: Vec<(String, std::rc::Rc<[Cmd]>, usize)>,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -388,10 +389,17 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         if let Some(body) = &cmd.body {
             let mut at = cmds[i + body.start..i + body.end].to_vec();
             // In `function f { git reset --hard; }` the body's first command is this one: there it's only a command.
-            at[0].body = None;
+            if body.start == 0 {
+                at[0].body = None;
+            }
+            // The subshells it's defined in (`( f() { cd x; }; f )`) end there, not in each call: its moves stay.
+            for c in &mut at {
+                c.scope.drain(..cmd.scope.len().min(c.scope.len()));
+            }
+            let work = at.iter().flat_map(|c| &c.words).map(|w| w.len() + 1).sum::<usize>() + TEXT_WORK;
             let at: std::rc::Rc<[Cmd]> = at.into();
             let names = cmd.words.iter().skip_while(|w| KEYWORDS.contains(&w.as_str()) || *w == "function").take_while(|w| !KEYWORDS.contains(&w.as_str()));
-            dirs.functions.extend(names.map(|n| (n.clone(), at.clone())));
+            dirs.functions.extend(names.map(|n| (n.clone(), at.clone(), work)));
             body_end = i + body.end;
             continue;
         }
@@ -420,8 +428,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         for t in substitutions(&cmd.expands, &dirs.work) {
             changes(&t, &mut dirs.clone(), depth + 1, out);
         }
-        let mut bypass = false;
-        let words = match unwrap(all, &mut bypass) {
+        let words = match unwrap(all, &mut false) {
             Run::Words(words) => words,
             Run::Text(text, used) => {
                 let used = used.min(all.len());
@@ -472,21 +479,24 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             continue;
         };
         // A function defined earlier (`f() { git reset --hard; }; cd x; f`): its body runs here, where the shell is now,
-        // and may move it. Its variables aren't followed (`later`), as in any function's body.
-        if let Some((_, body)) = dirs.functions.iter().rev().find(|(n, _)| n == name).filter(|_| !bypass) {
+        // and may move it. Its variables aren't followed (`later`), as in any function's body. `command f`, `sudo f`
+        // don't run it; `PATH=… f` does.
+        let skips = all[..all.len() - words.len()].iter().any(|w| assignment(w).is_none() && matches!(program(w).as_str(), "command" | "builtin" | "sudo" | "doas"));
+        if let Some((_, body, work)) = dirs.functions.iter().rev().find(|(n, ..)| n == name).filter(|_| !skips) {
             let body = body.clone();
-            let work = dirs.work.get() + body.iter().flat_map(|c| &c.words).map(|w| w.len() + 1).sum::<usize>() + TEXT_WORK;
+            let work = dirs.work.get() + work;
             dirs.work.set(work);
             if depth >= MAX_DEPTH || work > MAX_WORK {
                 let folder = dirs.start.as_deref().map(outermost_checkout).unwrap_or_default();
                 out.push(Change { folder, command: TOO_COMPLEX.into() });
-                continue;
+            } else {
+                let unsure = dirs.unsure || cmd.maybe || piped(cmds, cmd);
+                let was = (std::mem::replace(&mut dirs.unsure, unsure), std::mem::replace(&mut dirs.later, true));
+                run(&body, dirs, depth + 1, out);
+                (dirs.unsure, dirs.later) = was;
             }
-            let unsure = dirs.unsure || cmd.maybe || piped(cmds, cmd);
-            let was = (std::mem::replace(&mut dirs.unsure, unsure), std::mem::replace(&mut dirs.later, true));
-            run(&body, dirs, depth + 1, out);
-            (dirs.unsure, dirs.later) = was;
-            continue;
+            // Its own words are read too: a function may not be defined (`x && git() { … }`), or hand them on
+            // (`git() { command git "$@"; }; git -C u reset --hard`).
         }
         let unknown = |dirs: &Dirs| unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") });
         // `source <(…)` and `. =(…)` run text the command makes.
@@ -681,6 +691,11 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             out.push(Change { folder: outermost_checkout(&from), command: format!("{TOO_COMPLEX}: {}", shown(&git)) });
         }
         out.extend(folders.into_iter().map(|folder| Change { folder, command: words.join(" ") }));
+    }
+    // Subshells still open at the end (`f() { echo $(cd x) }`) end here too.
+    while let Some((_, was)) = saved.pop() {
+        traps(dirs, out);
+        *dirs = was;
     }
     traps(dirs, out);
     blind(since, out);

@@ -2624,3 +2624,34 @@ fn a_functions_body_is_read_where_it_is_called() {
     // A function that calls itself asks rather than run on.
     assert!(!asks_all("f() { f; }; f", c).is_empty());
 }
+
+/// A call of a function is still read as written: the function may not be defined, or hands its words on; a subshell a
+/// body leaves open ends with it; `PATH=… f` calls it (#1246 security review).
+#[cfg(unix)]
+#[test]
+fn a_function_call_is_read_as_written_too() {
+    let (u, c, user) = (USER, CLONE, vec![PathBuf::from(USER)]);
+    for cmd in [
+        format!("[ -n \"$DRY_RUN\" ] && git() {{ echo \"+ git $*\"; }}; cd {u} && git pull"),
+        format!("if [ -n \"$DRY_RUN\" ]; then git() {{ echo; }}; fi; git -C {u} reset --hard"),
+        format!("command -v pnpm >/dev/null || pnpm() {{ npx pnpm \"$@\"; }}; cd {u}; pnpm install"),
+        format!("yarn() {{ corepack yarn \"$@\"; }}; cd {u}; yarn install"),
+        format!("git() {{ command git \"$@\"; }}; git -C {u} reset --hard"),
+        format!("npm() {{ command npm --silent \"$@\"; }}; npm --prefix {u} install"),
+        format!("cargo() {{ command cargo --quiet \"$@\"; }}; cargo build --manifest-path {u}/Cargo.toml"),
+        format!("cd {u}; function f {{ echo $(cd {c} && pwd) }}; f; git reset --hard"),
+        format!("cd {u}; f() {{ echo $(cd {c} && pwd) }}; f; f; git reset --hard"),
+        format!("cd {u}; f() {{ echo `cd {c} && pwd` }}; f; git reset --hard"),
+        format!("cd {u}; eval '(cd {c})'; git reset --hard"),
+        format!("( f() {{ cd {u}; }}; f; git reset --hard )"),
+        format!("f() {{ git -C {u} reset --hard; }}; PATH=/opt/x/bin:$PATH f"),
+        format!("f() {{ git reset --hard; }}; cd {u}; PATH=/opt/x/bin:$PATH f"),
+        format!("f() {{ g() {{ git reset --hard; }}; }}; f; cd {u}; g"),
+    ] {
+        assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
+    }
+    // `command f` and `sudo f` don't run the function.
+    for cmd in [format!("f() {{ git reset --hard; }}; cd {u}; command f"), format!("f() {{ git reset --hard; }}; cd {u}; sudo f")] {
+        assert!(asks_all(&cmd, c).is_empty(), "should run: {cmd}");
+    }
+}
