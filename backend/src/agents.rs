@@ -1152,7 +1152,8 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
         // A built update waits for the runs to end: new work waits for its restart, so they drain (#1131).
         if rt.update_hold {
             let idle = !rt.running.contains_key(agent_id);
-            rt.held.push(HeldRun { agent_id: agent_id.to_string(), prompt, trigger: trigger.to_string(), for_user, fresh, delivery, msg, throwaway });
+            let mark = crate::uploads::mark().to_string();
+            rt.held.push(HeldRun { agent_id: agent_id.to_string(), prompt, trigger: trigger.to_string(), for_user, fresh, delivery, msg, throwaway, mark });
             // Counted under the lock, so two holds at once can't leave the older count.
             crate::updater::set_held_runs(state, rt.held.len());
             drop(rt);
@@ -1398,6 +1399,11 @@ pub struct HeldRun {
     pub delivery: Option<crate::delivery::Wake>,
     pub msg: Option<i64>,
     pub throwaway: bool,
+    /// How the image markers in `prompt` start (`uploads::mark`): the next process makes its own, so `take_held`
+    /// swaps it in. A file from before the token has none, and nothing is swapped: its images, held across that one
+    /// update, reach the agent as text (Lead's call on #1264), so outside text can never pick up the live token.
+    #[serde(default)]
+    pub mark: String,
 }
 
 /// Starts a held run: past the hold (`now`) when the hold ends, else as any new work.
@@ -1487,10 +1493,12 @@ pub fn take_held(state: &AppState) -> Vec<HeldRun> {
     let Ok(bytes) = std::fs::read(&path) else { return vec![] };
     let _ = std::fs::remove_file(&path);
     state.rt.lock().unwrap().planned_restart = true;
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+    let held: Vec<HeldRun> = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
         tracing::warn!("reading the held runs: {e}");
         vec![]
-    })
+    });
+    let mark = crate::uploads::mark();
+    held.into_iter().map(|h| HeldRun { prompt: if h.mark.is_empty() { h.prompt } else { h.prompt.replace(&h.mark, mark) }, mark: mark.to_string(), ..h }).collect()
 }
 
 /// Once agents can run: the runs `take_held` took start, in order.
@@ -1535,12 +1543,13 @@ async fn flush_memory(state: &AppState, agent_id: &str, kill: Arc<Notify>, befor
     stopped
 }
 
-/// Before a run of a Lead that only coordinates: when its Fresh context setting is due (`fresh_due`), compact the
+/// Before a run of a Claude Lead that only coordinates: when its Fresh context setting is due (`fresh_due`), compact the
 /// Session first, its memory flush included, so the run starts from the summary. Everyone else is left alone.
 /// Whether a Stop stopped the flush or the compaction.
 async fn compact_if_due(state: &AppState, agent_id: &str, kill: Arc<Notify>) -> bool {
     let Ok(Some(a)) = state.db.get_agent(agent_id) else { return false };
-    if a.role != "lead" || crate::delivery::fresh_context_applies(state, &a) || !fresh_due(&a) {
+    // Codex compacts its context on its own (run_once refuses the `compact` trigger for it), so it needs no flush either.
+    if a.role != "lead" || a.harness() == crate::harness::CODEX || crate::delivery::fresh_context_applies(state, &a) || !fresh_due(&a) {
         return false;
     }
     if flush_memory(state, agent_id, kill.clone(), true).await {
@@ -6398,6 +6407,56 @@ esac
         assert_eq!(held.iter().map(|h| h.trigger.as_str()).collect::<Vec<_>>(), vec!["user"]);
     }
 
+    /// A held run's images survive the restart: the next process makes its own marker token, so the saved one is
+    /// swapped for it, and other text stays. A file from before the token (no `mark`) is left as it is: its plain
+    /// `[loft-image:` markers stay text, so no text in it can take the live token (#1264).
+    #[tokio::test]
+    async fn a_held_runs_images_survive_the_restarts_new_marker() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let run = |prompt: &str, mark: Option<&str>| {
+            let mut r = json!({ "agent_id": a.id, "prompt": prompt, "trigger": "user", "for_user": true, "fresh": false, "msg": null, "throwaway": false });
+            if let Some(m) = mark {
+                r["mark"] = json!(m);
+            }
+            r
+        };
+        let saved = json!([run("see [loft-image:x.png]\n[loft-image-old:a.png]", Some("[loft-image-old:")), run("look\n[loft-image:b.png]", None)]);
+        std::fs::write(held_path(&st), saved.to_string()).unwrap();
+        let taken = take_held(&st);
+        let prompts: Vec<&str> = taken.iter().map(|h| h.prompt.as_str()).collect();
+        let m = crate::uploads::marker;
+        assert_eq!(prompts, vec![format!("see [loft-image:x.png]{}", m("a.png")), "look\n[loft-image:b.png]".to_string()]);
+        assert_eq!(crate::uploads::stdin_line(&st, &a.id, prompts[1]).await, None, "the old file's marker stays text");
+    }
+
+    /// A chat message with an image, held for an update's restart, still brings its image after it: the next process
+    /// has another marker token (simulated by rewriting the saved one), and `take_held` swaps it in (#1264 review).
+    #[tokio::test]
+    async fn a_held_message_brings_its_image_after_the_restart() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let img = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.png";
+        std::fs::create_dir_all(crate::uploads::dir(&st, &a.id)).unwrap();
+        std::fs::write(crate::uploads::dir(&st, &a.id).join(img), b"\x89PNG\r\n\x1a\n").unwrap();
+        hold_runs(&st, true);
+        enqueue_chat(&st, &a.id, "look".into(), json!({ "images": [img] })).unwrap();
+        drop(save_held(&st));
+        // The last process's token, not this one's.
+        let saved = std::fs::read_to_string(held_path(&st)).unwrap();
+        assert!(saved.contains(crate::uploads::mark()), "{saved}");
+        std::fs::write(held_path(&st), saved.replace(crate::uploads::mark(), "[loft-image-0ld70ken:")).unwrap();
+        st.rt.lock().unwrap().held.clear();
+        // Still holding, so it is held again, where the test can see it.
+        let taken = take_held(&st);
+        start_held_after_restart(&st, taken);
+        let prompt = st.rt.lock().unwrap().held[0].prompt.clone();
+        let line: Value = serde_json::from_str(&crate::uploads::stdin_line(&st, &a.id, &prompt).await.expect("an image block")).unwrap();
+        let content = &line["message"]["content"];
+        assert_eq!(content[0]["text"], json!(format!("look\n[Image attached: uploads/{img}]")), "{content}");
+        assert_eq!(content[1]["type"], json!("image"), "{content}");
+    }
+
     /// A held Delivery wake on a new ticket isn't saved (the Delivery resumes it as the same ticket): its agent's
     /// Fresh context clear happens when Loft saves the held work, not never (#1131 review).
     #[test]
@@ -6941,6 +7000,35 @@ esac
         set(&st, &a.id, |a| (a.context_tokens, a.fresh_context) = (Some(120_000), "always".into()));
         assert_eq!(go(&a.id, "builder-beat", "schedule").await.len(), 1, "a Lead that builds");
         assert_eq!(count(&st, &a.id, "compact"), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_codex_coordinating_lead_is_not_compacted_before_a_run() {
+        let (st, a) = fake_claude_state();
+        let dev = crate::tasks::tests::agent(&st, "Dev");
+        let script = st.cfg.root.join("fake-codex");
+        let log = st.cfg.root.join("codex-prompts.log");
+        let mut s = st.settings.get();
+        s.codex_bin = script.to_string_lossy().into();
+        st.settings.save(s).unwrap();
+        let body = format!("#!/bin/sh\ncat >> '{}'\necho '---' >> '{}'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{}}}}'\n", log.display(), log.display());
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        set(&st, &a.id, |a| (a.role, a.group, a.harness, a.model) = ("lead".into(), "team".into(), "codex".into(), String::new()));
+        set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
+
+        // Past its Fresh context size, and Always: the run's own prompt is the only one Codex gets.
+        for (fresh, beat) in [("above_80k", "beat-1"), ("always", "beat-2")] {
+            set(&st, &a.id, |a| (a.session_id, a.context_tokens, a.fresh_context, a.memory_flushed) = (Some("t-1".into()), Some(120_000), fresh.into(), false));
+            wake(&st, &a.id, beat.into(), "schedule");
+            until(beat, 60, || !is_running(&st, &a.id) && std::fs::read_to_string(&log).unwrap_or_default().contains(beat)).await;
+        }
+        let p = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(p.matches("---").count(), 2, "{p:?}");
+        assert!(!p.contains("[Loft: memory flush]") && !p.contains("/compact"), "{p:?}");
+        assert_eq!(count(&st, &a.id, "compact"), 0);
+        assert_eq!(count(&st, &a.id, "error"), 0);
     }
 
     #[cfg(unix)]

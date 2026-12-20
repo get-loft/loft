@@ -55,6 +55,8 @@ pub const DEFAULT_FILE_TYPES: [&str; 3] = ["log", "txt", "json"];
 /// Allowed file types that aren't text, each with the signature its bytes start with. Every other allowed type must be
 /// UTF-8 text with no NUL byte.
 const BINARY_TYPES: [(&str, &[u8]); 1] = [("pdf", b"%PDF-")];
+/// Types Settings never allows: jpeg is an image's (stored as jpg), the others are pages or drawings, like an HTML preview.
+const NEVER_FILES: [&str; 4] = ["jpeg", "html", "htm", "svg"];
 
 /// An HTML grill preview's or spec mockup's limit, in characters; also the html Component's `maxLength`.
 pub const MAX_HTML_CHARS: usize = 200_000;
@@ -71,9 +73,9 @@ fn is_html(file: &str) -> bool {
 }
 
 /// Whether `ext` names a file type Settings can allow: 1 to 10 lowercase letters or digits, and not an image's,
-/// video's or HTML preview's (those are stored under their own rules).
+/// video's or page's (those are stored under their own rules, or never).
 fn file_type_ok(ext: &str) -> bool {
-    (1..=10).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) && ext != "html" && !TYPES.iter().any(|(e, _)| *e == ext)
+    (1..=10).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) && !NEVER_FILES.contains(&ext) && !TYPES.iter().any(|(e, _)| *e == ext)
 }
 
 /// The type of a stored attached file's name (`<uuid>.<ext>`); `None` for anything else, an image's or a video's too.
@@ -92,11 +94,14 @@ pub fn clean_file_types(types: &[String]) -> Result<Vec<String>, String> {
         if t.is_empty() || out.contains(&t) {
             continue;
         }
-        if TYPES.iter().any(|(e, _)| *e == t) {
+        if t == "jpeg" || TYPES.iter().any(|(e, _)| *e == t) {
             return Err(format!("{t} is an image or video type: those can be attached already"));
         }
+        if NEVER_FILES.contains(&t.as_str()) {
+            return Err(format!("{t} can't be allowed: html, htm and svg files are pages or drawings"));
+        }
         if !file_type_ok(&t) {
-            return Err(format!("\"{t}\" isn't a file type: give extensions like csv or md, of letters and digits only (html isn't allowed)"));
+            return Err(format!("\"{t}\" isn't a file type: give extensions like csv or md, of letters and digits only"));
         }
         out.push(t);
     }
@@ -360,8 +365,11 @@ pub async fn get(State(state): State<AppState>, Path((id, file)): Path<(String, 
     let text = html || attached.is_some() && !download;
     let ty = media_type(&file).or(text.then_some("text/plain; charset=utf-8")).or(download.then_some("application/octet-stream"));
     let Some(ty) = ty else { return not_found().into_response() };
-    let path = dir(&state, &id).join(&file);
-    if !path.is_file() {
+    // Only a regular file in a real uploads folder: never through a link, which could point anywhere.
+    let d = dir(&state, &id);
+    let path = d.join(&file);
+    let real_dir = std::fs::symlink_metadata(&d).is_ok_and(|m| m.is_dir());
+    if !real_dir || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
         return not_found().into_response();
     }
     // ServeFile answers Range requests, which Safari needs to play a video.
@@ -418,11 +426,11 @@ fn hidden(c: char) -> bool {
 }
 
 /// The name a file is shown and given to the agent with: the client's, cut to its last part, without hidden
-/// characters, with no image marker (`stdin_line` would read one), at most 120 characters. One that doesn't end in
-/// the stored type (`Install.command` for a `.txt`) is replaced by the stored name, so a download never takes it.
+/// characters, at most 120 characters. One that doesn't end in the stored type (`Install.command` for a `.txt`) is
+/// replaced by the stored name, so a download never takes it.
 fn shown_name(name: &str, file: &str, ext: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let clean: String = base.chars().filter(|c| !hidden(*c)).collect::<String>().replace(MARK, "[loft-image :");
+    let clean: String = base.chars().filter(|c| !hidden(*c)).collect();
     let chars: Vec<char> = clean.trim().chars().collect();
     // The `.ext` stays whole: only the part before it is cut.
     let n = ext.len() + 1;
@@ -462,7 +470,36 @@ fn size_text(size: u64) -> String {
     }
 }
 
-const MARK: &str = "[loft-image:";
+/// How Loft's own image markers start. The token is made fresh at each start, so no text from outside Loft (a
+/// message, a quote, a file's name) can pass for one: `stdin_line` reads only these, and any other text stays whole.
+/// It never leaves Loft: a harness that takes no images gets `plain_markers`, and a prompt held for a restart is
+/// saved with its token, swapped for the next process's (`agents::take_held`).
+pub fn mark() -> &'static str {
+    static MARK: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| format!("[loft-image-{}:", uuid::Uuid::new_v4().simple()));
+    &MARK
+}
+
+/// The marker for the image or video `file`, on a line of its own, as `stdin_line` reads it.
+pub fn marker(file: &str) -> String {
+    format!("\n{}{file}]", mark())
+}
+
+/// `prompt` with Loft's markers as plain text naming each file, for a harness that takes no images (Codex): it can
+/// open the file itself, and the token stays in Loft.
+pub fn plain_markers(prompt: &str) -> String {
+    let mark = mark();
+    let mut out = String::new();
+    let mut rest = prompt;
+    while let Some(i) = rest.find(mark) {
+        let after = &rest[i + mark.len()..];
+        let Some(end) = after.find(']') else { break };
+        let file = &after[..end];
+        let kind = if is_video(file) { "Video" } else { "Image" };
+        out.push_str(&format!("{}[{kind} attached: uploads/{file}]", &rest[..i]));
+        rest = &after[end + 1..];
+    }
+    out + rest
+}
 
 /// The prompt for a user message: its text, then a marker per image in `meta.images`, then a line per file in
 /// `meta.files` with its path, name and size, marked as untrusted. Markers survive queueing (prompts are joined as
@@ -470,7 +507,7 @@ const MARK: &str = "[loft-image:";
 pub fn prompt(text: &str, meta: &Value) -> String {
     let mut p = text.to_string();
     for f in meta["images"].as_array().into_iter().flatten().filter_map(|f| f.as_str()) {
-        p.push_str(&format!("\n{MARK}{f}]"));
+        p.push_str(&marker(f));
     }
     for f in meta["files"].as_array().into_iter().flatten() {
         let (Some(file), Some(name)) = (f["file"].as_str(), f["name"].as_str()) else { continue };
@@ -495,7 +532,7 @@ pub fn markers(state: &AppState, agent_id: &str, files: &[String]) -> String {
             break;
         }
         total += size;
-        out.push_str(&format!("\n{MARK}{f}]"));
+        out.push_str(&marker(f));
     }
     out
 }
@@ -509,14 +546,15 @@ pub fn meta_markers(state: &AppState, agent_id: &str, meta: &Value) -> String {
 /// A stream-json user message for `prompt` if it carries image markers; `None` means send it as plain text.
 /// A video's marker becomes its path and length, then its frames, each after its timestamp.
 pub async fn stdin_line(state: &AppState, agent_id: &str, prompt: &str) -> Option<String> {
-    if !prompt.contains(MARK) {
+    let mark = mark();
+    if !prompt.contains(mark) {
         return None;
     }
     let mut content: Vec<Value> = Vec::new();
     let mut text = String::new();
     let mut rest = prompt;
-    while let Some(i) = rest.find(MARK) {
-        let after = &rest[i + MARK.len()..];
+    while let Some(i) = rest.find(mark) {
+        let after = &rest[i + mark.len()..];
         // A marker with no `]` is text, left as it is with what follows.
         let Some(end) = after.find(']') else { break };
         text.push_str(&rest[..i]);
@@ -724,6 +762,12 @@ mod tests {
         for t in ["html", "tar.gz", "../x", "a b", "verylongext1"] {
             assert!(clean(&[t]).is_err(), "{t}");
         }
+        // jpeg is refused like jpg, htm and svg like html: none of them is ever an attached file.
+        assert_eq!(clean(&["jpeg"]).unwrap_err(), "jpeg is an image or video type: those can be attached already");
+        for t in ["htm", "svg", "html"] {
+            assert_eq!(clean(&[t]).unwrap_err(), format!("{t} can't be allowed: html, htm and svg files are pages or drawings"));
+            assert!(!file_type_ok(t), "{t}");
+        }
         assert_eq!(Settings::default().upload_types, ["log", "txt", "json"]);
         // The 10 MB cap the ticket sets, and the clients show.
         assert_eq!(MAX_FILE_BYTES, 10_000_000);
@@ -775,8 +819,7 @@ mod tests {
         let f = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.log";
         let name = |n: &str| shown_name(n, f, "log");
         assert_eq!(name("a\u{200B}\u{202E}\u{2028}\u{2066}\u{FEFF}\u{E0041}\u{E0049}b.log"), "ab.log");
-        assert_eq!(name(&format!("a[loft-image:{f}]b.log")), format!("a[loft-image :{f}]b.log"));
-        assert!(!prompt("", &json!({ "files": [{ "file": f, "name": name(&format!("x{MARK}{f}].log")), "size": 1 }] })).contains(MARK));
+        assert_eq!(name(&format!("a[loft-image:{f}]b.log")), format!("a[loft-image:{f}]b.log"));
         for n in ["Install.command", "notes.txt", "", ".log", "\u{200B}"] {
             assert_eq!(name(n), f, "{n:?}");
         }
@@ -795,6 +838,35 @@ mod tests {
         }
         let log = upload_named(&st, &a.id, Some("x.log"), b"hi".to_vec()).await.unwrap();
         assert_eq!(validate_files(&st, &a.id, &(0..11).map(|_| f(&log)).collect::<Vec<_>>()).err().map(|e| e.0), Some(StatusCode::BAD_REQUEST));
+    }
+
+    /// #1262: marker text in a message from the user or another agent, or in a quote, isn't Loft's: it reaches the
+    /// agent whole, even when it names one of the agent's own images. The images the message carries still come as images.
+    #[tokio::test]
+    async fn marker_text_in_a_message_reaches_the_agent_whole() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let lead = crate::tasks::tests::agent(&st, "Lead");
+        crate::tasks::tests::busy(&st, &a);
+        let img = upload_bytes(&st, &a.id, b"\x89PNG\r\n\x1a\n".to_vec()).await.unwrap();
+        let text = format!("see [loft-image:{img}] and [loft-image:gone.png] here");
+        let blocks = |line: Option<String>| line.map(|l| serde_json::from_str::<Value>(&l).unwrap()["message"]["content"].clone());
+
+        crate::agents::message_on_ticket(&st, &lead, &a, &text, json!({}), None, false);
+        let body = json!({ "text": "and this?", "images": [img], "reply_to": st.db.list_messages(&a.id, 1, None).unwrap()[0].id });
+        crate::api::send_message(State(st.clone()), Path(a.id.clone()), Json(serde_json::from_value(body).unwrap())).await.map_err(|e| e.1).unwrap();
+        let queued = st.rt.lock().unwrap().queued.get(&a.id).cloned().unwrap_or_default();
+        assert_eq!(queued.len(), 2, "{queued:?}");
+
+        // The agent's message: plain text, whole.
+        assert!(queued[0].contains(&text), "{}", queued[0]);
+        assert_eq!(stdin_line(&st, &a.id, &queued[0]).await, None);
+        // The user's reply quotes it whole, and its own image comes as an image.
+        let content = blocks(stdin_line(&st, &a.id, &queued[1]).await).unwrap();
+        assert!(content[0]["text"].as_str().unwrap().contains(&format!("> {text}")), "{content}");
+        assert!(content[0]["text"].as_str().unwrap().ends_with(&format!("and this?\n[Image attached: uploads/{img}]")), "{content}");
+        assert_eq!((content[1]["type"].clone(), content[1]["source"]["media_type"].clone()), (json!("image"), json!("image/png")));
+        assert_eq!(content.as_array().unwrap().len(), 2, "{content}");
     }
 
     async fn send(st: &AppState, id: &str, files: &[String]) -> Result<(), StatusCode> {
@@ -898,6 +970,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_type_saved_before_it_was_refused_still_cant_be_attached() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        // A settings file from before: the save never cleaned these out.
+        allow(&st, &["svg", "htm", "jpeg"]);
+        for name in ["a.svg", "a.htm", "a.jpeg"] {
+            assert!(upload_named(&st, &a.id, Some(name), b"<svg onload=alert(1)>".to_vec()).await.is_err(), "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_upload_behind_a_link_is_never_served() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        allow(&st, &["log"]);
+        let file = upload_named(&st, &a.id, Some("a.log"), b"mine".to_vec()).await.unwrap();
+        let status = |f: &str| {
+            let (st, id, f) = (st.clone(), a.id.clone(), f.to_string());
+            async move { get(State(st), Path((id, f)), Request::new(Body::empty())).await.status() }
+        };
+        assert_eq!(status(&file).await, StatusCode::OK);
+        // A file that's a link, to a secret outside the uploads folder.
+        let d = dir(&st, &a.id);
+        let secret = d.parent().unwrap().join("secret.log");
+        std::fs::write(&secret, "token").unwrap();
+        let link = format!("{}.log", uuid::Uuid::new_v4());
+        std::os::unix::fs::symlink(&secret, d.join(&link)).unwrap();
+        assert_eq!(status(&link).await, StatusCode::NOT_FOUND);
+        // The uploads folder itself a link: even a regular file behind it isn't served.
+        let real = d.with_file_name("real-uploads");
+        std::fs::rename(&d, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &d).unwrap();
+        assert!(real.join(&file).is_file());
+        assert_eq!(status(&file).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn get_answers_a_range_request_with_206() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
@@ -935,9 +1045,9 @@ mod tests {
     #[tokio::test]
     async fn a_marker_that_never_closes_is_text() {
         let (st, a) = crate::agents::tests::fake_claude_state();
-        let line = stdin_line(&st, &a.id, "a [loft-image:x.png] b [loft-image:abc").await.unwrap();
+        let line = stdin_line(&st, &a.id, &format!("a {} b {}abc", marker("x.png").trim(), mark())).await.unwrap();
         let msg: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(msg["message"]["content"], json!([{ "type": "text", "text": "a [An image was attached but has since been deleted.] b [loft-image:abc" }]));
+        assert_eq!(msg["message"]["content"], json!([{ "type": "text", "text": format!("a [An image was attached but has since been deleted.] b {}abc", mark()) }]));
     }
 
     /// `attach_design` and grill previews read files by a path the agent gives: only from its workspace, never
@@ -985,7 +1095,7 @@ mod tests {
     #[test]
     fn prompt_lists_images_after_text() {
         let p = prompt("look", &json!({ "images": ["a.png", "b.jpg"] }));
-        assert_eq!(p, "look\n[loft-image:a.png]\n[loft-image:b.jpg]");
+        assert_eq!(p, format!("look{}{}", marker("a.png"), marker("b.jpg")));
         assert_eq!(prompt("plain", &json!({})), "plain");
     }
 }
