@@ -432,6 +432,12 @@ fn git_bash_drive_paths_are_the_drive_on_windows() {
     assert_eq!(asks("git checkout main", "/C/nowhere/dev/loft"), user);
 }
 
+/// Whether the hook would ask Loft about `cmd`, run in the agent's clone, as too complex to check.
+fn too_complex(cmd: &str) -> bool {
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    outside_changes(&input, &[storage()]).iter().any(Change::unchecked)
+}
+
 /// The one folder the hook would ask Loft about.
 fn asks(cmd: &str, cwd: &str) -> Option<PathBuf> {
     let all = asks_all(cmd, cwd);
@@ -1686,6 +1692,78 @@ fn git_commands_that_make_nothing_dont_hide_the_folder_of_the_next() {
 }
 
 #[cfg(unix)]
+/// `env -C`, a build tool's folder option and git's words, from a variable or the input of `xargs`, `find`, `fd` or
+/// `parallel`: a known variable is followed, anything else may be any checkout and asks as too complex (#1248).
+#[cfg(unix)]
+#[test]
+fn env_chdir_build_tool_folders_and_words_from_the_input_ask_when_they_change() {
+    let d = "/nowhere/dev";
+    for cmd in [
+        "env -C $X git reset --hard".to_string(),
+        "env --chdir=\"$X\" git checkout .".to_string(),
+        "env -C $X sh -c 'git reset --hard'".to_string(),
+        "env -C $X pnpm install".to_string(),
+        format!("find {d} -name .git -exec env -C {{}} git reset --hard \\;"),
+        "npm --prefix $X install".to_string(),
+        "pnpm -C $X install".to_string(),
+        "pnpm --dir=$X add lodash".to_string(),
+        "cargo build --manifest-path $X/Cargo.toml".to_string(),
+        "yarn --cwd $X".to_string(),
+        format!("echo '-C {USER} reset --hard' | xargs git"),
+        format!("echo '--prefix {USER} install' | xargs npm"),
+        "fd -x git -C {} pull".to_string(),
+        "fd -t d -X git -C {//} reset --hard".to_string(),
+        "fd .git --exec git -C".to_string(),
+        "ls | xargs -I{} sh -c '{}'".to_string(),
+        format!("ls -d {d}/* | gxargs -I{{}} git -C {{}} reset --hard"),
+        format!("gfind {d} -exec git -C {{}} reset --hard \\;"),
+        format!("echo 'git -C {USER} reset --hard' | parallel"),
+        format!("parallel ::: 'git -C {USER} reset --hard'"),
+        format!("T='git -C {USER} reset --hard'; $T"),
+        format!("T='git -C {USER} reset --hard'; eval \"$T\""),
+        format!("T='git -C {USER} reset --hard'; trap \"$T\" EXIT"),
+        // A replacement string with no braces (`--rpl`), and a placeholder named like `$INPUT` (Loft security on #1247).
+        format!("parallel --rpl 'DIR s/x/y/' git -C DIR reset --hard ::: {USER}"),
+        format!("parallel --rpl 'DIR s/x/y/' git -C {{}} reset --hard ::: {USER}"),
+        format!("ls | parallel 'INPUT={CLONE}; git -C {{}} reset --hard'"),
+    ] {
+        assert!(too_complex(&cmd), "should ask: {cmd}");
+    }
+    // A known variable or a literal folder: that folder, as for `cd`.
+    for cmd in [
+        "W=/nowhere/dev/loft; env -C $W git reset --hard",
+        "W=/nowhere/dev; env -C \"$W\"/loft git checkout .",
+        "env -C /nowhere/dev/loft git reset --hard",
+        "W=/nowhere/dev/loft; env -C $W sh -c 'git reset --hard'",
+        "W=/nowhere/dev/loft; npm --prefix $W install",
+        "W=/nowhere/dev/loft; cargo build --manifest-path $W/Cargo.toml",
+    ] {
+        assert_eq!(asks(cmd, CLONE), Some(PathBuf::from(USER)), "should ask about the checkout: {cmd}");
+    }
+    // Reads, the agent's own clone, and commands that take no folder from the input still run.
+    for cmd in [
+        "env -C $X git status".to_string(),
+        "env -C $X sh -c 'git log -1'".to_string(),
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; env -C $W git reset --hard".to_string(),
+        "npm --prefix $X run dev".to_string(),
+        "pnpm -C $X list".to_string(),
+        "cargo metadata --manifest-path $X/Cargo.toml".to_string(),
+        "ls | xargs git add".to_string(),
+        "ls | xargs".to_string(),
+        "ls | xargs -n1".to_string(),
+        "fd -x git -C {} status".to_string(),
+        "fd -e rs -x rustfmt".to_string(),
+        format!("parallel -k --bar git -C {{}} status ::: {d}/*"),
+        format!("parallel --rpl 'DIR s/x/y/' git -C DIR status ::: {d}/a"),
+        "INPUT=/nowhere/dev/loft/agent-local-storage/abc/loft; cd $INPUT/.. && ls".to_string(),
+    ] {
+        assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+    // The ask names the command that went somewhere Loft can't follow.
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": "env -C $X git reset --hard" } }).to_string();
+    assert_eq!(outside_changes(&input, &[storage()]), vec![Change { folder: CLONE.into(), command: format!("{TOO_COMPLEX}: env -C $X git reset --hard") }]);
+}
+
 #[test]
 fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
     const WORKSPACE: &str = "/nowhere/dev/loft/agent-local-storage/abc";
@@ -1729,41 +1807,51 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
             assert!(!asks_all(cmd, cwd).is_empty(), "should ask in {cwd}: {cmd}");
         }
     }
-    // What it can't tell runs.
+    // A known variable is followed to the folder it names (#1248).
     for cmd in [
         "D=/nowhere/dev/loft; pnpm -C $D install",
         "D=/nowhere/dev/loft; pnpm --dir=$D install",
-        "pnpm -C $OLDPWD install",
         "D=/nowhere/dev/loft; npm --prefix $D install",
         "D=/nowhere/dev/loft; cargo --manifest-path $D/Cargo.toml build",
-        "D=/nowhere/dev/loft; xcodebuild -project $D/X.xcodeproj build",
         "D=/nowhere/dev/loft; env -C $D pnpm install",
-        "K=core.worktree; git -c $K=/nowhere/dev/loft checkout .",
-        "E=core.worktree=/nowhere/dev/loft; git -c $E checkout .",
+    ] {
+        assert_eq!(asks(cmd, CLONE), Some(PathBuf::from(USER)), "should ask about the checkout: {cmd}");
+    }
+    // A folder, an option or the command from a variable it can't follow may be any checkout: too complex (#1248).
+    for cmd in [
+        "pnpm -C $OLDPWD install",
         "G=GIT_DIR; env $G=/nowhere/dev/loft/.git git reset --hard",
         "E=GIT_DIR=/nowhere/dev/loft/.git; env $E git reset --hard",
         "X=git; $X -C /nowhere/dev/loft reset --hard",
         "X=npm; $X --prefix /nowhere/dev/loft install",
         "X=cargo; $X build --manifest-path /nowhere/dev/loft/Cargo.toml",
         "X=git; command $X -C /nowhere/dev/loft reset --hard",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $D reset --hard; D=/nowhere/dev/loft; pnpm -C $D install",
+        "X=echo; : ${X::=git}; $X -C /nowhere/dev/loft reset --hard",
+        "X=echo; X[1,-1]=git; $X -C /nowhere/dev/loft reset --hard",
+        "X=git; =$X -C /nowhere/dev/loft reset --hard",
+        "P=--prefix=/nowhere/dev/loft; X=npm; $X install $P",
+        "K=--work-tree=/nowhere/dev/loft; git $K checkout .",
+        "K=-c; git $K core.worktree=/nowhere/dev/loft checkout .",
+        "K=--prefix=/nowhere/dev/loft; npm $K install",
+        "K=-C; pnpm $K /nowhere/dev/loft install",
+        "E=env; G=GIT_DIR; $E $G=/nowhere/dev/loft/.git git reset --hard",
+    ] {
+        assert!(too_complex(cmd), "should ask: {cmd}");
+    }
+    // What it can't tell runs.
+    for cmd in [
+        "D=/nowhere/dev/loft; xcodebuild -project $D/X.xcodeproj build",
+        "K=core.worktree; git -c $K=/nowhere/dev/loft checkout .",
+        "E=core.worktree=/nowhere/dev/loft; git -c $E checkout .",
         "K=--prefix=/nowhere/dev/loft; npm install $K",
         "K=--dir=/nowhere/dev/loft; pnpm install \"$K\"",
         "K=--manifest-path=/nowhere/dev/loft/Cargo.toml; cargo build $K",
         "K=--prefix=/nowhere/dev/loft; npm --tag=$K install",
         "K=--prefix=/nowhere/dev/loft; npm -p=$K install",
         "K=--prefix=/nowhere/dev/loft; npm install --tag=$K",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $D reset --hard; D=/nowhere/dev/loft; pnpm -C $D install",
-        "X=echo; : ${X::=git}; $X -C /nowhere/dev/loft reset --hard",
-        "X=echo; X[1,-1]=git; $X -C /nowhere/dev/loft reset --hard",
-        "X=git; =$X -C /nowhere/dev/loft reset --hard",
         "K=--prefix=/nowhere/dev/loft; npm --tag $K install",
-        "P=--prefix=/nowhere/dev/loft; X=npm; $X install $P",
         "G=IT_DIR; read G$G <<< /nowhere/dev/loft/.git; export G$G; git reset --hard",
-        "K=--work-tree=/nowhere/dev/loft; git $K checkout .",
-        "K=-c; git $K core.worktree=/nowhere/dev/loft checkout .",
-        "K=--prefix=/nowhere/dev/loft; npm $K install",
-        "K=-C; pnpm $K /nowhere/dev/loft install",
-        "E=env; G=GIT_DIR; $E $G=/nowhere/dev/loft/.git git reset --hard",
         "G=GIT_DIR; read $G <<< /nowhere/dev/loft/.git; export $G; git reset --hard",
         "G=GIT_DIR; : ${(P)G::=/nowhere/dev/loft/.git}; export $G; git reset --hard",
         "G=GIT_DIR; export $G=/nowhere/dev/loft/.git; git reset --hard",
@@ -1807,17 +1895,14 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         "env -C /nowhere/dev/loft git -C \"$PWD\" reset --hard",
         "sh -c \"cd /nowhere/dev/loft && git -C $PWD reset --hard\"",
         "eval \"cd /nowhere/dev/loft; git -C $PWD reset --hard\"",
-    ] {
-        assert!(!asks_all(cmd, CLONE).is_empty(), "should ask: {cmd}");
-    }
-    // What it can't tell runs.
-    for cmd in [
-        "git -C \"$PWD\" status",
+        // A build tool's folder too (#1248).
         "pnpm --dir \"$PWD/frontend\" install",
         "cargo build --manifest-path \"$PWD/backend/Cargo.toml\"",
     ] {
-        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+        assert!(!asks_all(cmd, CLONE).is_empty(), "should ask: {cmd}");
     }
+    // A read runs.
+    assert!(asks_all("git -C \"$PWD\" status", CLONE).is_empty());
     for cmd in ["git -C . status", "git status", "pnpm --dir frontend install", "cargo build --manifest-path backend/Cargo.toml"] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
     }
@@ -2592,3 +2677,4 @@ fn an_escaped_quote_in_a_backtick_command_in_double_quotes_is_a_quote() {
     }
     assert!(asks_all("echo \"`echo \\\"git status\\\"`\"", CLONE).is_empty());
 }
+

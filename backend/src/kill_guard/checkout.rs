@@ -110,11 +110,19 @@ impl Dirs {
         self.cd(None);
     }
 
-    /// `env -C <folder>` for each of `chdir`: a relative one goes from the one before.
-    pub(super) fn enter(&mut self, chdir: &[&str]) {
+    /// `env -C <folder>` for each of `chdir`: a relative one goes from the one before. A known variable is followed where
+    /// the command runs in the text's order (`follow`), as for `cd $W`; any other expansion is as after `cd $X`, named
+    /// by `env`, the words that do it.
+    pub(super) fn enter(&mut self, chdir: &[&str], follow: bool, env: &str) {
         for d in chdir {
-            // A variable or a substitution: where env goes is known only to the shell.
-            self.cwd = if folder_expands(d) { None } else { self.at(d) };
+            let known = self.known(d).filter(|_| follow);
+            let d = known.as_deref().unwrap_or(d);
+            if folder_expands(d) {
+                self.unplace(d, env);
+                self.cwd = None;
+            } else {
+                self.cwd = self.at(d);
+            }
         }
     }
 
@@ -134,14 +142,19 @@ impl Dirs {
     /// literal start (`~/dev/lo*/` is in `~/dev`), or anywhere when it has none (`$X`, `lo*`): then `cd` is the command
     /// that went there.
     pub(super) fn lose_to(&mut self, path: &str, cd: &str) {
+        self.unplace(path, cd);
+        self.lose();
+    }
+
+    /// The shell, or the command `cmd` runs, goes to `path`, a folder the guard can't place: see `lose_to`.
+    pub(super) fn unplace(&mut self, path: &str, cmd: &str) {
         let from = self.cwd.clone().or(self.start.clone()).unwrap_or_default();
         if placeless(path) {
-            self.blind = self.blind.take().or(Some((from, cd.to_string())));
+            self.blind = self.blind.take().or(Some((from, cmd.to_string())));
         } else {
             let l = literal_start(path);
             self.maybe.extend(self.at(if l.is_empty() { "/" } else { &l }));
         }
-        self.lose();
     }
 
     /// Follows the variables `cmd` sets, before it runs. One it surely sets (`sure`) to a literal folder (`W=/x/clone`,
@@ -168,7 +181,8 @@ impl Dirs {
             for (w, &quoted) in cmd.words.iter().zip(&cmd.quoted).skip(export as usize) {
                 let Some((name, value)) = w.split_once('=') else { continue };
                 let once = used.iter().filter(|n| *n == name).count() == 1 && !self.named.borrow().contains(name);
-                if once && !shell_sets(name) && literal_value(value, quoted) {
+                // Never `INPUT`: `$INPUT` is read as the input of `xargs` or `parallel`.
+                if once && !shell_sets(name) && name != &INPUT[1..] && literal_value(value, quoted) {
                     self.vars.push((name.to_string(), value.to_string()));
                 }
             }
@@ -408,8 +422,9 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 let used = used.min(all.len());
                 // Text `env -C <folder> -S '...'` runs is run from that folder.
                 // Another shell: it has none of this one's variables the guard knows.
-                let mut inner = Dirs { vars: vec![], ..dirs.clone() };
-                inner.enter(&env_chdir(&all[..used]));
+                let mut inner = dirs.clone();
+                inner.enter(&env_chdir(&all[..used]), follow, &shown(&all[..used]));
+                inner.vars.clear();
                 // `parallel` puts its input in place of `{}` (`{.}`, `{1}`, `-I`'s string), or after the command.
                 let Some(at) = all[..used].iter().position(|w| program(w) == "parallel") else {
                     changes(&text, &mut inner, depth + 1, out);
@@ -421,8 +436,8 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 for (from, place) in input_starts(w, at + 1) {
                     let mut text = parallel_input(&w[from..].join(" "), place.as_deref());
                     // With none, it adds the input after the words (`-m` several at once, from `:::` or stdin): read it
-                    // there when the last word waits for a value (`git -C`).
-                    if !text.contains(INPUT) && text.rsplit(' ').next().is_some_and(|l| l.starts_with('-')) {
+                    // there when the last word waits for a value (`git -C`). With no command, the input is the command.
+                    if text.trim().is_empty() || (!text.contains(INPUT) && text.rsplit(' ').next().is_some_and(|l| l.starts_with('-'))) {
                         text = format!("{text} {INPUT}");
                     }
                     changes(&text, &mut input_dirs(&inner), depth + 1, out);
@@ -477,6 +492,12 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // So is a command word from an expansion (`$X -C d reset`), braces or a glob (`pnpm{,} install`, `/bin/p*`).
         if (!shell_name(&program(name.trim_start_matches('='))) && unread_shell(name)) || expands(name) || (live.first().copied().unwrap_or(false) && !matches!(name.as_str(), "[" | "[[")) {
             out.extend(unknown(dirs));
+            // One a variable holds (`$T`, `eval "$T"`, `xargs -I{} sh -c '{}'`) may be any command in any checkout.
+            let var = name.trim_start_matches('=').strip_prefix('$').is_some_and(|v| v.starts_with(|c: char| starts_name(c) || "{@*".contains(c)));
+            if var {
+                let from = dirs.cwd.clone().or(dirs.start.clone()).unwrap_or_default();
+                out.push(Change { folder: outermost_checkout(&from), command: format!("{TOO_COMPLEX}: {}", shown(words)) });
+            }
             continue;
         }
         let (args, live) = (args, &live[1..]);
@@ -588,11 +609,12 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             "cd" | "chdir" | "pushd" | "popd" => continue,
             "sh" | "bash" | "zsh" | "dash" | "ksh" => {
                 if let Some(t) = shell_script(cmds, i, args) {
-                    let mut inner = Dirs { vars: vec![], ..dirs.clone() };
+                    let mut inner = dirs.clone();
+                    inner.enter(&chdir, follow, &shown(&all[..all.len() - words.len()]));
+                    inner.vars.clear();
                     for v in vars.iter().filter_map(|v| git_env_value(v)) {
                         inner.set_git_env(v, false);
                     }
-                    inner.enter(&chdir);
                     changes(&t, &mut inner, depth + 1, out);
                 }
                 continue;
@@ -616,10 +638,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 // `env -C <folder> cmd` runs cmd there. Where the guard can't tell, each folder it may be in, and where a
                 // `cd` that may not have run left it.
                 let places = std::iter::once(dirs.cwd.clone()).chain(dirs.maybe.iter().cloned().map(Some));
-                // `git -C $W` with `W` known (`note` saw this command): the folder it names, where it's followed (`follow`),
-                // as for `cd $W`.
+                // `git -C $W`, `pnpm -C $W` with `W` known (`note` saw this command): the folder it names, where it's
+                // followed (`follow`), as for `cd $W`.
                 let followed: Vec<String>;
-                let args = if name == "git" && follow {
+                let args = if matches!(name, "git" | "cargo" | "npm" | "pnpm" | "yarn" | "bun") && follow {
                     followed = args.iter().map(|a| dirs.known_word(a).unwrap_or_else(|| a.clone())).collect();
                     &followed[..]
                 } else {
@@ -627,12 +649,17 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 };
                 let mut folders = vec![];
                 for cwd in places {
-                    let mut at = Dirs { cwd, ..dirs.clone() };
-                    at.enter(&chdir);
-                    folders.extend(match at.cwd {
+                    let mut at = Dirs { cwd, blind: None, ..dirs.clone() };
+                    at.enter(&chdir, follow, &shown(all));
+                    let found: Vec<PathBuf> = match at.cwd {
                         Some(_) => command_folders(name, args, live, &vars, &mut at, &mut lost),
                         None => unknown_in(&at, None).into_iter().flat_map(|f| command_folders(name, args, live, &vars, &mut Dirs { cwd: Some(f), ..at.clone() }, &mut lost)).collect(),
-                    });
+                    };
+                    // A change after `env -C $X` may be in any checkout, as after `cd $X`.
+                    if let (Some((from, env)), false) = (at.blind.take(), found.is_empty()) {
+                        out.push(Change { folder: outermost_checkout(&from), command: format!("{TOO_COMPLEX}: {env}") });
+                    }
+                    folders.extend(found);
                 }
                 folders
             }
@@ -654,11 +681,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
 pub(super) const INPUT: &str = "$INPUT";
 
 /// The folders for a command `xargs`, `parallel` or `find` runs: a program of its own, whose words this shell
-/// expanded first. Reading `$INPUT` there blurs none here.
+/// expanded first. Reading `$INPUT` there blurs none here. `INPUT` is never known (`note`): it is the input, never a
+/// variable the command set (`INPUT=x; … | xargs …`, `parallel 'INPUT=x; git -C {} …'`).
 pub(super) fn input_dirs(dirs: &Dirs) -> Dirs {
-    // `$INPUT` is the input, never a variable the command set (`INPUT=x; … | xargs …`).
-    let vars = dirs.vars.iter().filter(|(n, _)| n != "INPUT").cloned().collect();
-    Dirs { vars, blurred: Default::default(), named: Default::default(), ..dirs.clone() }
+    Dirs { blurred: Default::default(), named: Default::default(), ..dirs.clone() }
 }
 
 /// The string `xargs` or `parallel` puts its input in place of (`-I {}`, `-J %`, `-i`, `-rI{}`, `--replace=R`), how many
@@ -674,6 +700,11 @@ pub(super) fn input_place(opts: &[String]) -> (Option<String>, usize, bool) {
                 i += 1;
             }
             "-i" | "--replace" => place = Some("{}".into()),
+            // parallel's `--rpl 'TAG perl'`: the tag, braces or not, is a replacement string.
+            "--rpl" => {
+                place = opts.get(i).and_then(|r| r.split_whitespace().next()).map(String::from);
+                i += 1;
+            }
             "-n" | "-L" | "-P" | "-s" | "-E" | "-R" | "-S" | "-d" | "-a" | "-j" | "-N" | "--jobs" | "--delay" | "--timeout" => i += 1,
             o if o.starts_with("--") => match o.strip_prefix("--replace=") {
                 Some(p) => place = Some(p.into()),
@@ -721,7 +752,10 @@ pub(super) fn input_starts(w: &[String], from: usize) -> Vec<(usize, Option<Stri
     while !known && at < w.len() {
         let (p, n, k) = input_place(&w[at + 1..]);
         (place, at, known) = (p.or(place), at + 1 + n, k);
-        starts.push((at, place.clone()));
+        // A later one isn't the input itself (`--bar git -C {} status` read from `{}`): only the first may run it.
+        if !w.get(at).is_some_and(|c| parallel_input(c, place.as_deref()).contains(INPUT)) {
+            starts.push((at, place.clone()));
+        }
     }
     starts
 }
@@ -752,8 +786,21 @@ pub(super) fn input_runs(cmd: &Cmd, start: usize) -> Option<Vec<Vec<Cmd>>> {
         c
     };
     if let Some(at) = w[..start].iter().position(|a| program(a) == "xargs") {
-        let starts = input_starts(w, at + 1).into_iter();
+        // With no command, xargs runs `echo`.
+        let starts = input_starts(w, at + 1).into_iter().filter(|(from, _)| *from < w.len());
         return Some(starts.map(|(from, place)| vec![input_cmd((0..at).chain(from..w.len()).collect(), from, place.as_deref())]).collect());
+    }
+    // `fd -x cmd`, `fd -X cmd` run it with each path for `{}` (`{/}`, `{.}`, …), or after it when it has none.
+    if w.get(start).is_some_and(|a| program(a) == "fd") {
+        let Some(x) = w.iter().skip(start).position(|a| matches!(a.as_str(), "-x" | "--exec" | "-X" | "--exec-batch")) else { return Some(vec![]) };
+        let from = start + x + 1;
+        let end = w[from..].iter().position(|a| a == ";").map_or(w.len(), |e| from + e);
+        let place = w[from..end].iter().any(|a| parallel_input(a, None).contains(INPUT));
+        let mut c = input_cmd((0..start).chain(from..end).collect(), from, place.then_some("{}"));
+        for word in &mut c.words[start..] {
+            *word = parallel_input(word, None);
+        }
+        return Some(vec![vec![c]]);
     }
     if !w.get(start).is_some_and(|a| program(a) == "find") {
         return None;
@@ -780,14 +827,12 @@ pub(super) fn input_runs(cmd: &Cmd, start: usize) -> Option<Vec<Vec<Cmd>>> {
     Some(runs)
 }
 
-/// `text` (what `parallel` runs) with each of its replacement strings (`place`, or `{}`, `{.}`, `{1}`, `{-1}`, `{+/}`,
+/// `text` (what `parallel` runs) with each of its replacement strings (`place`, and `{}`, `{.}`, `{1}`, `{-1}`, `{+/}`,
 /// `{= perl =}`: braces around no space, or `{=` to `=}`) as `$INPUT`. A shell group (`{ git pull; }`) stays. Input
 /// parallel adds after a command with none isn't followed: its `:::` words are in sight.
 pub(super) fn parallel_input(text: &str, place: Option<&str>) -> String {
-    if let Some(p) = place {
-        return text.replace(p, INPUT);
-    }
-    let (mut out, mut rest) = (String::new(), text);
+    let text = place.map_or(text.to_string(), |p| text.replace(p, INPUT));
+    let (mut out, mut rest) = (String::new(), text.as_str());
     while let Some(at) = rest.find('{') {
         let perl = rest[at..].starts_with("{=");
         let end = if perl { rest[at..].find("=}").map(|e| at + e + 1) } else { rest[at..].find('}').map(|e| at + e) };
@@ -928,40 +973,33 @@ pub(super) fn env_chdir(prefix: &[String]) -> Vec<&str> {
 /// `lost` is set when git names a folder with no literal start (`git -C $X reset`): see `git_changes`.
 pub(super) fn command_folders(name: &str, args: &[String], live: &[bool], vars: &[&String], dirs: &mut Dirs, lost: &mut bool) -> Vec<PathBuf> {
     match name {
-        // These read a folder option anywhere: a word from an expansion may be one (`npm install $K`).
-        "cargo" | "npm" | "pnpm" | "yarn" | "bun" if hidden_arg(name, args) => with_named(unknown_in(dirs, None), &option_folders(dirs, args)),
         "git" => git_changes(dirs, vars, args, live, lost),
-        "cargo" => match flags(args, &["--manifest-path"], CARGO_CHANGES) {
-            (manifests, Some(s)) if CARGO_CHANGES.contains(&s) => match manifests[..] {
-                [] => dirs.cwd.clone().into_iter().collect(),
-                _ => manifests
-                    .iter()
-                    .flat_map(|&m| match m {
-                        m if folder_expands(m) => unknown_in(dirs, None),
-                        m => dirs.at(m).and_then(|f| f.parent().map(Path::to_path_buf)).into_iter().collect(),
-                    })
-                    .collect(),
-            },
-            _ => vec![],
-        },
-        pm @ ("npm" | "pnpm" | "yarn" | "bun") => {
-            let dir_flags: &[&str] = match pm {
-                "npm" => &["--prefix", "-C"],
-                "pnpm" => &["--dir", "-C"],
-                _ => &["--cwd"],
+        tool @ ("cargo" | "npm" | "pnpm" | "yarn" | "bun") => {
+            let (dir_flags, subs): (&[&str], _) = match tool {
+                "cargo" => (&["--manifest-path"], CARGO_CHANGES),
+                "npm" => (&["--prefix", "-C"], PM_CHANGES),
+                "pnpm" => (&["--dir", "-C"], PM_CHANGES),
+                _ => (&["--cwd"], PM_CHANGES),
             };
-            // Node folds `..` as text, the kernel after the links: both are asked about.
-            let folders = |dir: Option<&str>| match dir {
-                None => dirs.cwd.clone().into_iter().collect::<Vec<_>>(),
-                Some(d) if folder_expands(d) => unknown_in(dirs, None),
-                Some(d) => [dirs.at_text(d), dirs.at(d)].into_iter().flatten().collect(),
-            };
-            let each = |dirs: Vec<&str>| if dirs.is_empty() { folders(None) } else { dirs.into_iter().flat_map(|d| folders(Some(d))).collect() };
-            match flags(args, dir_flags, PM_CHANGES) {
-                (dir, Some(s)) if PM_CHANGES.contains(&s) => each(dir),
-                (dir, None) if pm == "yarn" => each(dir), // a bare `yarn` installs
-                _ => vec![],
+            let (given, sub) = flags(args, dir_flags, subs);
+            // A bare `yarn` installs.
+            let changes = sub.map_or(tool == "yarn", |s| subs.contains(&s));
+            // These read a folder option anywhere: a word from an expansion may be one (`npm install $K`). A folder or a
+            // subcommand from one with no literal start (`pnpm -C $X install`, `xargs npm`) may be any checkout.
+            if hidden_arg(tool, args) {
+                *lost |= sub.is_some_and(expands) || (changes && given.iter().any(|d| placeless(d)));
+                return with_named(unknown_in(dirs, None), &option_folders(dirs, args));
             }
+            if !changes {
+                return vec![];
+            }
+            // cargo builds in the manifest's folder. Node folds `..` as text, the kernel after the links: both are asked about.
+            let folders = |d: &str| match d {
+                d if folder_expands(d) => unknown_in(dirs, None),
+                d if tool == "cargo" => dirs.at(d).and_then(|f| f.parent().map(Path::to_path_buf)).into_iter().collect(),
+                d => [dirs.at_text(d), dirs.at(d)].into_iter().flatten().collect(),
+            };
+            if given.is_empty() { dirs.cwd.clone().into_iter().collect() } else { given.into_iter().flat_map(folders).collect() }
         }
         "xcodebuild" => {
             let reads = ["-list", "-showBuildSettings", "-version", "-showsdks", "-showdestinations", "-help"];
@@ -1157,8 +1195,10 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
             i += dir_option as usize;
             continue;
         }
-        // An option or subcommand from an expansion (`git $K checkout .`) may be any of them.
+        // An option or subcommand from an expansion (`git $K checkout .`) may be any of them. With no literal start
+        // (`xargs git` with its input as the words), it may be a folder option too: any checkout.
         if expands(a) {
+            *lost |= placeless(a);
             return give_up(&dirs, &hidden, None, lost);
         }
         if hid(i - 1) || (takes_value && hid(i)) {
