@@ -461,7 +461,7 @@ export function DeliveryCard({ task: t, agentById, handed }: { task: Task; agent
           </div>
         </div>
         {!d?.cannot_start && !asking && (
-          <ActionButton ref={startRef} icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => (holder ? setConfirming(true) : begin())}>
+          <ActionButton ref={startRef} variant={holder ? "secondary" : "primary"} icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => (holder ? setConfirming(true) : begin())}>
             {startDeliveryLabel(false)}
           </ActionButton>
         )}
@@ -492,7 +492,7 @@ export function DeliveryCard({ task: t, agentById, handed }: { task: Task; agent
       {confirming && holder && (
         <ConfirmDialog
           title="Start a Delivery anyway?"
-          body={`${holder} already has this ticket (handed by ${handed!.by}). Start a Delivery anyway? The Delivery picks its own Dev.`}
+          body={`${holder} already has this ticket (handed by ${handed!.by}). The Delivery picks its own Dev.`}
           confirmLabel={startDeliveryLabel(false)}
           cancelLabel="Leave it"
           onConfirm={() => {

@@ -281,9 +281,11 @@ test("a ticket a Dev got by message says who has it, and Start delivery asks fir
   const dialog = () => document.querySelector("[role=dialog]");
   const press = (label: RegExp) => act(() => [...dialog()!.querySelectorAll("button")].find((b) => label.test(b.textContent ?? ""))!.click());
 
+  // An agent has it, so Start isn't the page's main action: a plain button, not the accent.
+  assert.equal(startButton(div).classList.contains("btn"), true);
   // Leave it: nothing starts.
   act(() => startButton(div).click());
-  assert.equal(dialog()!.textContent!.includes("Pixel Dev already has this ticket (handed by Nova Lead). Start a Delivery anyway? The Delivery picks its own Dev."), true);
+  assert.equal(dialog()!.textContent!.includes("Pixel Dev already has this ticket (handed by Nova Lead). The Delivery picks its own Dev."), true);
   press(/^Leave it$/);
   await settle();
   assert.equal(dialog(), null);
@@ -302,6 +304,7 @@ test("a ticket nobody was handed starts at once, with no line", async () => {
   posted.length = 0;
   const { div, unmount } = await render();
   assert.equal(div.querySelector("[data-handed]"), null);
+  assert.equal(startButton(div).classList.contains("btn-primary"), true);
   act(() => startButton(div).click());
   await settle();
   assert.equal(document.querySelector("[role=dialog]"), null);
