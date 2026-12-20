@@ -71,6 +71,8 @@ pub(super) struct Dirs {
     pub(super) redefined: Option<Blind>,
     /// The text of each `trap` set so far: it may run at any later point (`DEBUG`, `ERR`, a signal, `EXIT`).
     pub(super) traps: Vec<String>,
+    /// The functions defined so far with a `{ … }` body, by name: a call runs the body where the shell is then.
+    pub(super) functions: Vec<(String, std::rc::Rc<[Cmd]>)>,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -358,7 +360,12 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         }
     };
     let mut since = (out.len(), None);
+    // A function's body is read where it's called, not where it's defined: the commands up to here are its body.
+    let mut body_end = 0;
     for (i, cmd) in cmds.iter().enumerate() {
+        if i < body_end {
+            continue;
+        }
         let scope = &cmd.scope;
         while saved.last().is_some_and(|(s, _)| !scope.contains(s)) {
             // A subshell's own traps run as it ends (`(trap '…' EXIT; cd x)`), and end with it.
@@ -371,6 +378,23 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         traps(dirs, out);
         blind(since, out);
         since = (out.len(), dirs.blind.clone().or(dirs.redefined.clone()));
+        // A function named like a builtin the guard follows (`cd() { … }`, `function cd { … }`): it may go anywhere.
+        if redefines(cmd) {
+            let from = dirs.cwd.clone().or(dirs.start.clone()).unwrap_or_default();
+            let named = if cmd.defines { format!("{}()", shown(&cmd.words)) } else { shown(&cmd.words) };
+            dirs.redefined = dirs.redefined.take().or(Some((from, named)));
+        }
+        // `f() { … }`, `function f { … }`: its names, past keywords and `function`, up to its `{`.
+        if let Some(body) = &cmd.body {
+            let mut at = cmds[i + body.start..i + body.end].to_vec();
+            // In `function f { git reset --hard; }` the body's first command is this one: there it's only a command.
+            at[0].body = None;
+            let at: std::rc::Rc<[Cmd]> = at.into();
+            let names = cmd.words.iter().skip_while(|w| KEYWORDS.contains(&w.as_str()) || *w == "function").take_while(|w| !KEYWORDS.contains(&w.as_str()));
+            dirs.functions.extend(names.map(|n| (n.clone(), at.clone())));
+            body_end = i + body.end;
+            continue;
+        }
         let sure = !cmd.maybe && !dirs.unsure && !piped(cmds, cmd);
         dirs.note(cmd, sure);
         // A variable `note` knows is followed where the command runs in the text's order, even if it may not run
@@ -388,12 +412,6 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 dirs.set_git_env(v, follow);
             }
         }
-        // A function named like a builtin the guard follows (`cd() { … }`, `function cd { … }`): it may go anywhere.
-        if redefines(cmd) {
-            let from = dirs.cwd.clone().or(dirs.start.clone()).unwrap_or_default();
-            let named = if cmd.defines { format!("{}()", shown(all)) } else { shown(all) };
-            dirs.redefined = dirs.redefined.take().or(Some((from, named)));
-        }
         // A function's name (`cd() { … }`) isn't a command.
         if cmd.defines {
             continue;
@@ -402,7 +420,8 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         for t in substitutions(&cmd.expands, &dirs.work) {
             changes(&t, &mut dirs.clone(), depth + 1, out);
         }
-        let words = match unwrap(all, &mut false) {
+        let mut bypass = false;
+        let words = match unwrap(all, &mut bypass) {
             Run::Words(words) => words,
             Run::Text(text, used) => {
                 let used = used.min(all.len());
@@ -452,6 +471,23 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         let Some((name, args)) = words.split_first() else {
             continue;
         };
+        // A function defined earlier (`f() { git reset --hard; }; cd x; f`): its body runs here, where the shell is now,
+        // and may move it. Its variables aren't followed (`later`), as in any function's body.
+        if let Some((_, body)) = dirs.functions.iter().rev().find(|(n, _)| n == name).filter(|_| !bypass) {
+            let body = body.clone();
+            let work = dirs.work.get() + body.iter().flat_map(|c| &c.words).map(|w| w.len() + 1).sum::<usize>() + TEXT_WORK;
+            dirs.work.set(work);
+            if depth >= MAX_DEPTH || work > MAX_WORK {
+                let folder = dirs.start.as_deref().map(outermost_checkout).unwrap_or_default();
+                out.push(Change { folder, command: TOO_COMPLEX.into() });
+                continue;
+            }
+            let unsure = dirs.unsure || cmd.maybe || piped(cmds, cmd);
+            let was = (std::mem::replace(&mut dirs.unsure, unsure), std::mem::replace(&mut dirs.later, true));
+            run(&body, dirs, depth + 1, out);
+            (dirs.unsure, dirs.later) = was;
+            continue;
+        }
         let unknown = |dirs: &Dirs| unknown_in(dirs, None).into_iter().map(|folder| Change { folder, command: words.join(" ") });
         // `source <(…)` and `. =(…)` run text the command makes.
         if matches!(name.as_str(), "source" | ".") && args.iter().any(|a| a.contains("<(") || a.contains("=(")) {

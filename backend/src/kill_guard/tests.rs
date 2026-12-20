@@ -2592,3 +2592,35 @@ fn an_escaped_quote_in_a_backtick_command_in_double_quotes_is_a_quote() {
     }
     assert!(asks_all("echo \"`echo \\\"git status\\\"`\"", CLONE).is_empty());
 }
+
+/// A function's body runs where the function is called, not where it's defined (#1246).
+#[cfg(unix)]
+#[test]
+fn a_functions_body_is_read_where_it_is_called() {
+    let (u, c, user) = (USER, CLONE, vec![PathBuf::from(USER)]);
+    for cmd in [
+        format!("f() {{ git reset --hard; }}; cd {u}; f"),
+        format!("function f {{ git reset --hard; }}; cd {u}; f"),
+        format!("function f\n{{\n  git reset --hard\n}}\ncd {u}\nf"),
+        format!("function f() {{ git reset --hard; }}; cd {u}; f"),
+        format!("f() {{ git reset --hard; }}; cd {u} && f"),
+        format!("f() {{ git reset --hard; }}; true && cd {u} && f"),
+        format!("f() {{ cd -; git reset --hard; }}; cd {u}; cd {c}; f"),
+        format!("f() {{ cd {u}; }}; f; git reset --hard"),
+        format!("g() {{ git reset --hard; }}; f() {{ g; }}; cd {u}; f"),
+        format!("f() {{ git reset --hard; }}; trap f EXIT; cd {u}"),
+    ] {
+        assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
+    }
+    // Called only in the agent's own clone, wherever it was defined.
+    for cmd in [
+        "f() { git reset --hard; }; f".to_string(),
+        format!("cd {u}; f() {{ git reset --hard; }}; cd {c}; f"),
+        format!("cd {u}; function f {{ git reset --hard; }}; cd {c} && f"),
+        format!("cd {u}; f() {{ git reset --hard; }}; git status"),
+    ] {
+        assert!(asks_all(&cmd, c).is_empty(), "should run: {cmd}");
+    }
+    // A function that calls itself asks rather than run on.
+    assert!(!asks_all("f() { f; }; f", c).is_empty());
+}
