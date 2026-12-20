@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { ChevronRight } from "lucide-react";
 import { api, type DiskWrites } from "../lib/api";
 import { writesLine } from "../lib/diskWrites";
 
@@ -13,10 +12,12 @@ export function DiskWritesRow({ onOpen }: { onOpen: () => void }) {
   }, []);
   if (!w) return null;
   return (
-    <Link to="/settings/mac#disk-writes" onClick={onOpen} data-disk-writes className="grid grid-cols-[74px_1fr_auto] items-center gap-2.5 rounded-lg border-t border-line px-3 py-2 text-[12.5px] hover:bg-white/[0.04]">
+    <Link to="/settings/mac#disk-writes" onClick={onOpen} data-disk-writes className="grid grid-cols-[74px_minmax(0,1fr)] items-center gap-2.5 border-t border-line px-3 py-2 text-[12.5px] hover:bg-white/[0.04]">
       <span className="text-fg-3">Disk writes</span>
-      <span className="text-fg-2">{writesLine(w, new Date())}</span>
-      <ChevronRight className="size-3 text-fg-3" aria-hidden />
+      {/* Too long for one line beside the label: it breaks after the dot, never inside a size. */}
+      <span className="whitespace-normal text-right text-[12px] text-fg-2">
+        {writesLine(w, new Date()).split(" · ").map((part, i) => <Fragment key={i}>{i > 0 && " · "}<span className="whitespace-nowrap">{part}</span></Fragment>)}
+      </span>
     </Link>
   );
 }
