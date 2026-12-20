@@ -46,11 +46,14 @@ async function render(el: ReactNode) {
 
 test("the line says today from midnight, or since when Loft started reading after it", () => {
   const w = { ...WRITES, since: new Date(at(0).getTime() - 3600_000).toISOString() };
-  assert.equal(lib.writesLine(w, at(15)), "Loft wrote 2.1 GB today · agents 1.8 GB");
-  assert.equal(lib.dayLabel({ ...w, since: new Date(at(0).getTime() - 30 * 3600_000).toISOString() }, at(15)), "Last 24 h");
+  assert.equal(lib.writesLine(w, at(15)), "Loft 2.1 GB today · agents 1.8 GB");
+  const old = { ...w, since: new Date(at(0).getTime() - 30 * 3600_000).toISOString() };
+  assert.equal(lib.dayLabel(old, at(15)), "Last 24 h");
+  assert.equal(lib.dayLine(old, at(15)), "24 GB in 24 h", "Settings' value is the 24 h total the warning compares, Loft's 3.4 GB and the agents' 21 GB");
   const late = { ...WRITES, since: at(14, 2).toISOString() };
-  assert.match(lib.writesLine(late, at(15)), /^Loft wrote 2\.1 GB since 2:02\sPM · agents 1\.8 GB$/);
+  assert.match(lib.writesLine(late, at(15)), /^Loft 2\.1 GB since 2:02\sPM · agents 1\.8 GB$/);
   assert.match(lib.dayLabel(late, at(15)), /^Since 2:02\sPM$/);
+  assert.match(lib.dayLine(late, at(15)), /^24 GB since 2:02\sPM$/);
 });
 
 test("the This Mac menu's line leads to the breakdown, and there is none where the server doesn't read writes", async () => {
@@ -59,7 +62,7 @@ test("the This Mac menu's line leads to the breakdown, and there is none where t
   const shown = await render(h(DiskWritesRow, { onOpen() {} }));
   const a = shown.div.querySelector<HTMLAnchorElement>("a[data-disk-writes]")!;
   assert.equal(a.getAttribute("href"), "/settings/mac#disk-writes");
-  assert.match(a.textContent!, /^Disk writesLoft wrote 2\.1 GB (today|since .+) · agents 1\.8 GB$/);
+  assert.match(a.textContent!, /^Disk writesLoft 2\.1 GB (today|since .+) · agents 1\.8 GB$/);
   shown.unmount();
   api.diskWrites = async () => null;
   const none = await render(h(DiskWritesRow, { onOpen() {} }));
@@ -76,6 +79,7 @@ test("Settings → Disk breaks the last 24 h down: Loft itself, the top agents t
   const { div, unmount } = await render(h(DiskSettings, props));
   const row = div.querySelector('#disk-writes [data-disk-row="Disk writes"]')!;
   assert.ok(row, "anchored for the menu's line and the Needs you item");
+  assert.match(row.textContent!, /24 GB since /, "the value covers the same 24 h as the list (here since Loft started reading)");
   const rows = [...row.querySelectorAll("[data-writes-row]")].map((r) => [r.getAttribute("data-writes-row"), r.textContent, r.querySelector("a")?.getAttribute("href") ?? null]);
   assert.deepEqual(rows, [
     ["loft", "Loft itself3.4 GB", null],
@@ -85,6 +89,8 @@ test("Settings → Disk breaks the last 24 h down: Loft itself, the top agents t
     ["others", "Other agents1.0 GB", null],
     ["disk", "Whole disk · every app96 GB", null],
   ]);
+  const names = [...row.querySelectorAll("[data-writes-row] .truncate")].map((n) => n.getAttribute("title"));
+  assert.deepEqual(names, ["Loft itself", "Kiln Dev", "A deleted agent", "Kiln QA", "Other agents", "Whole disk · every app"], "a cut-off name shows in full on hover");
   unmount();
 });
 

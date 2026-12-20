@@ -185,7 +185,7 @@ impl Monitor {
         self.spike = line.and_then(|line| {
             let day = self.day();
             // Once on, it stays until back under 90 % of the line: near the line it would come and go.
-            let line = if was { line * CLEAR_PERCENT / 100 } else { line };
+            let line = if was { line / 100 * CLEAR_PERCENT } else { line };
             if day.loft + day.agents_total() > line {
                 return Some(Spike::Total);
             }
@@ -461,6 +461,16 @@ mod tests {
         m.spike = Some(Spike::Total);
         assert!(!m.check(at(2, 0), Some(50 * GB)));
         assert_eq!(m.spike, Some(Spike::Total), "47 GB is over 45 GB: an ongoing warning stays");
+    }
+
+    /// #1279: a huge hand-edited `disk_writes_warn_gb` (past the 100 TB Settings takes) doesn't overflow 90 % of it.
+    #[test]
+    fn an_ongoing_warning_with_a_huge_line_does_not_overflow() {
+        let mut m = Monitor { spike: Some(Spike::Total), ..Default::default() };
+        m.add(at(1, 0), reading(vec![agent(20, "dev", 0)], 0));
+        m.add(at(2, 0), reading(vec![agent(20, "dev", 60 * GB)], 0));
+        let line = line(&crate::settings::Settings { disk_writes_warn_gb: u32::MAX, ..Default::default() });
+        assert!(m.check(at(2, 0), line), "60 GB is far under the line: it ends");
     }
 
     #[test]
