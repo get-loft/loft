@@ -105,10 +105,14 @@ fn json(port: u16, method: &str, path: &str, body: Option<Value>) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{method} {path}: {e}: {text}"))
 }
 
-fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(30);
+fn wait_for(what: &str, ok: impl FnMut() -> bool) {
+    wait_up_to(30, what, ok);
+}
+
+fn wait_up_to(secs: u64, what: &str, mut ok: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(secs);
     while !ok() {
-        assert!(Instant::now() < end, "waited 30 s for {what}");
+        assert!(Instant::now() < end, "waited {secs} s for {what}");
         std::thread::sleep(Duration::from_millis(200));
     }
 }
@@ -192,8 +196,8 @@ fn a_test_loft_comes_up_in_its_folder_talks_to_the_fakes_and_goes_down_with_no_p
     assert_eq!(listing(&machine), before);
 }
 
-#[test]
-fn the_kits_github_takes_a_new_pr_assets_branch_and_gives_it_back() {
+/// Runs `check` with the port of the kit's fake GitHub, started alone on its own seed, and stops it after.
+fn with_github(check: impl FnOnce(u16) + std::panic::UnwindSafe) {
     let scratch = testdir::TempDir::new("kit-github");
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts/test-loft");
     let port_file = scratch.join("port");
@@ -210,7 +214,18 @@ fn the_kits_github_takes_a_new_pr_assets_branch_and_gives_it_back() {
     let outcome = std::panic::catch_unwind(|| {
         let port = || std::fs::read_to_string(&port_file).ok().and_then(|p| p.trim().parse::<u16>().ok());
         wait_for("the fake GitHub's port", || port().is_some());
-        let port = port().unwrap();
+        check(port().unwrap());
+    });
+    let _ = fake.kill();
+    let _ = fake.wait();
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+fn the_kits_github_takes_a_new_pr_assets_branch_and_gives_it_back() {
+    with_github(|port| {
         // As Loft asks when a Delivery starts: is it there, where is the default branch, then make it.
         let assets = "/repos/octo/demo/git/ref/heads/pr-assets";
         assert_eq!(http(port, "GET", assets, None).0, 404);
@@ -219,11 +234,93 @@ fn the_kits_github_takes_a_new_pr_assets_branch_and_gives_it_back() {
         assert_eq!(made.0, 201, "{}", made.1);
         assert_eq!(json(port, "GET", assets, None)["object"]["sha"], main);
     });
-    let _ = fake.kill();
-    let _ = fake.wait();
-    if let Err(e) = outcome {
-        std::panic::resume_unwind(e);
+}
+
+/// GitHub's comments, labels and assignees calls of an issue take a pull request's number, as Loft uses them on a
+/// spec PR: what they change is the pull request's.
+#[test]
+fn the_kits_github_takes_a_pull_requests_number_on_the_issue_calls() {
+    with_github(|port| {
+        let repo = "/repos/octo/demo";
+        let made = json(port, "POST", &format!("{repo}/pulls"), Some(serde_json::json!({ "title": "Spec PR", "head": "spec/1-a-spec", "base": "main" })));
+        let n = made["number"].as_u64().unwrap();
+        let (on, pull) = (format!("{repo}/issues/{n}"), format!("{repo}/pulls/{n}"));
+        let send = |method: &str, path: &str, body: Value| http(port, method, &format!("{on}{path}"), Some(&body));
+        let names = |v: &Value, key: &str| v.as_array().unwrap().iter().map(|x| x[key].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        // A comment is on the PR: read back on the same call, and counted on it.
+        assert_eq!(json(port, "GET", &format!("{on}/comments"), None), serde_json::json!([]));
+        let (status, text) = send("POST", "/comments", serde_json::json!({ "body": "QA passed" }));
+        assert_eq!(status, 201, "{text}");
+        assert!(text.contains(&format!("https://github.com/octo/demo/pull/{n}#issuecomment-")), "{text}");
+        assert_eq!(names(&json(port, "GET", &format!("{on}/comments"), None), "body"), ["QA passed"]);
+        assert_eq!(json(port, "GET", &pull, None)["comments"], 1);
+        let query = format!(r#"{{ p0: repository(owner: "octo", name: "demo") {{ pullRequest(number: {n}) {{ comments {{ totalCount }} }} }} }}"#);
+        let node = json(port, "POST", "/graphql", Some(serde_json::json!({ "query": query })));
+        assert_eq!(node["data"]["p0"]["pullRequest"]["comments"]["totalCount"], 1, "{node}");
+
+        // Labels and assignees added and removed there are the PR's.
+        let labels = || names(&json(port, "GET", &pull, None)["labels"], "name");
+        assert_eq!(send("POST", "/labels", serde_json::json!({ "labels": ["changes-requested", "security:passed"] })).0, 200);
+        assert_eq!(labels(), ["changes-requested", "security:passed"]);
+        assert_eq!(http(port, "DELETE", &format!("{on}/labels/security%3Apassed"), None).0, 200);
+        assert_eq!(labels(), ["changes-requested"]);
+        assert_eq!(send("PUT", "/labels", serde_json::json!({ "labels": ["qa-passed"] })).0, 200);
+        assert_eq!(labels(), ["qa-passed"]);
+        let assignees = || names(&json(port, "GET", &pull, None)["assignees"], "login");
+        let (status, text) = send("POST", "/assignees", serde_json::json!({ "assignees": ["octo-me", "octo-you"] }));
+        assert_eq!(status, 201, "{text}");
+        assert_eq!(assignees(), ["octo-me", "octo-you"]);
+        assert_eq!(send("DELETE", "/assignees", serde_json::json!({ "assignees": ["octo-you"] })).0, 200);
+        assert_eq!(assignees(), ["octo-me"]);
+
+        // An issue's stay its own, and a number that is neither is not found.
+        assert_eq!(json(port, "GET", &format!("{repo}/issues/1/comments"), None), serde_json::json!([]));
+        let none = format!("{repo}/issues/{}", n + 1);
+        assert_eq!(http(port, "GET", &format!("{none}/comments"), None).0, 404);
+        for (method, path) in [("POST", "/comments"), ("POST", "/labels"), ("PUT", "/labels"), ("DELETE", "/labels/ui"), ("POST", "/assignees"), ("DELETE", "/assignees")] {
+            assert_eq!(http(port, method, &format!("{none}{path}"), Some(&serde_json::json!({}))).0, 404, "{method} {path}");
+        }
+    });
+}
+
+/// A Delivery of the sample spec, its Lead, Dev and QA scripted: the QA's verdict is posted on the spec PR and closes
+/// the ticket, with no stub in faults.json.
+#[test]
+fn a_delivery_in_the_kit_posts_the_qas_verdict_on_the_spec_pr() {
+    let machine = testdir::TempDir::new("kit-machine6");
+    let scratch = testdir::TempDir::new("kit6");
+    let up = Up::new(&machine, scratch.join("787"));
+    let (port, folder) = (up.port, up.folder.clone());
+    let rule = |when: &str, tool: &str, arguments: Value| serde_json::json!({ "when": when, "reply": "Done", "tools": [{ "name": tool, "arguments": arguments }] });
+    let replies = serde_json::json!([
+        rule("hand out its tickets", "assign_ticket", serde_json::json!({ "ticket": 2, "dev": "Builder" })),
+        rule("You are the Dev on this Delivery: build ticket #2", "submit_ticket", serde_json::json!({ "number": 2, "commits": ["a".repeat(40)], "map": [{ "criterion": 1, "manual": "Look at an order" }] })),
+        rule("(?s)#2.*review_ticket", "review_ticket", serde_json::json!({ "number": 2, "verdict": "pass", "notes": "Checked the due date" })),
+    ]);
+    std::fs::write(folder.join("claude/replies.json"), replies.to_string()).unwrap();
+    json(port, "POST", "/api/issues/sync", None);
+    for (name, role) in [("Lead", "lead"), ("Builder", "dev"), ("QA", "qa")] {
+        json(port, "POST", "/api/agents", Some(serde_json::json!({ "name": name, "role": role, "project": "demo", "group": "demo" })));
     }
+    let issues = json(port, "GET", "/api/issues", None);
+    let spec = issues.as_array().unwrap().iter().find(|t| t["github"]["number"] == 1).unwrap_or_else(|| panic!("no spec #1: {issues}"));
+    let started = json(port, "POST", &format!("/api/issues/{}/start-delivery?group=demo", spec["id"].as_str().unwrap()), None);
+    let pr = started["pr"].as_u64().unwrap_or_else(|| panic!("no spec PR: {started}"));
+
+    let state = || serde_json::from_str::<Value>(&std::fs::read_to_string(folder.join("github/state.json")).unwrap()).unwrap()["repos"]["octo/demo"].clone();
+    // Three agent runs one after the other, so longer than one step gets.
+    wait_up_to(120, "the ticket to close", || state()["issues"]["2"]["state"] == "closed");
+    let pull = state()["pulls"][pr.to_string()].clone();
+    assert!(pull["comments"].as_array().unwrap().iter().any(|c| c["body"].as_str().unwrap().contains("(QA) passed ticket #2")), "{pull}");
+    assert!(pull["labels"].as_array().unwrap().contains(&Value::from("qa-passed")), "{pull}");
+    let on = format!("/repos/octo/demo/issues/{pr}/");
+    let log = std::fs::read_to_string(folder.join("github/requests.log")).unwrap();
+    let calls: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).filter(|r: &Value| r["path"].as_str().unwrap().starts_with(&on)).collect();
+    assert!(calls.iter().any(|r| r["method"] == "POST" && r["path"].as_str().unwrap().ends_with("/comments") && r["status"] == 201), "{calls:?}");
+    assert!(calls.iter().all(|r| r["status"] != 404), "{calls:?}");
+    assert!(!folder.join("github/faults.json").exists());
+    up.down();
 }
 
 /// Runs git as the test Loft in `folder` does: its home's config, not the user's.
