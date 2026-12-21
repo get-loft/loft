@@ -13,7 +13,8 @@ pub(super) const BUILTINS: &[&str] = &["cd", "chdir", "pushd", "popd", "eval", "
 /// The program a command word runs, as both guards match it: its name without the path (its last part, after `/`, `\\`
 /// or a drive's `:`), case-folded and without a Windows `.exe`, `.cmd`, `.bat` or `.com`. macOS and Windows find a
 /// program under any case (`GIT`, and `baſh` with a long s, run git and bash), and Windows under those extensions
-/// (`git.exe`, `npm.cmd`, `C:\\Windows\\System32\\taskkill.exe`). A shell builtin's name is kept as written.
+/// (`git.exe`, `npm.cmd`, `C:\\Windows\\System32\\taskkill.exe`), and Homebrew's GNU `gxargs` and `gfind` are `xargs` and
+/// `find`. A shell builtin's name is kept as written.
 pub(super) fn program(name: &str) -> String {
     let written = name.rsplit(['/', '\\', ':']).next().unwrap_or_default();
     // Case folding as APFS does it: lower case, and the letters that fold to ASCII ones lower case leaves alone.
@@ -33,6 +34,11 @@ pub(super) fn program(name: &str) -> String {
     }
     let folded = match folded.rsplit_once('.') {
         Some((stem, "exe" | "cmd" | "bat" | "com")) if !stem.is_empty() => stem.to_string(),
+        _ => folded,
+    };
+    // Homebrew's GNU tools: the same programs.
+    let folded = match folded.as_str() {
+        "gxargs" | "gfind" => folded[1..].to_string(),
         _ => folded,
     };
     if BUILTINS.contains(&folded.as_str()) && folded != written { written.to_string() } else { folded }
