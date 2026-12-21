@@ -2959,6 +2959,10 @@ fn arithmetic_keywords_and_other_shells_arguments_still_ask() {
         format!("g() {{ h() ( git -C \"$1\" reset --hard ); h {u}; }}; g ."),
         format!("g() {{ if true; then h() ( git -C \"$1\" reset --hard ); fi; h {u}; }}; g ."),
         format!("function g {{ function h {{ git -C \"$1\" reset --hard; }}; h {u}; }}; g ."),
+        // A quoted empty `"$1"` stays a word; a `<(…)` stays one too (`/dev/fd/N`), and the words after it don't shift.
+        format!("g() {{ git -C \"$1\" reset --hard; }}; cd {u}; g"),
+        format!("clean() {{ xargs -a <(git ls-files -m) git checkout --; }}; cd {u}; clean"),
+        format!("f() {{ xargs -a <(git ls-files -m) git -C {u} checkout --; }}; f"),
     ] {
         assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
     }

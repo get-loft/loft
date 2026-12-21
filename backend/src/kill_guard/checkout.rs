@@ -776,8 +776,9 @@ pub(super) fn with_args(body: &[Cmd], cmd: &Cmd, from: usize) -> Option<Vec<Cmd>
                 continue;
             }
             let new = positional(w, args);
-            // An unquoted word that comes out empty is dropped, as the shell drops it (`cargo $1 build`).
-            if new.is_empty() && !was.quoted[i] {
+            // An unquoted word the filling empties is dropped, as the shell drops it (`cargo $1 build`). A `<(…)`, empty
+            // as written, is a `/dev/fd/N` and stays.
+            if new.is_empty() && !w.is_empty() && !was.quoted[i] {
                 continue;
             }
             live.push(was.live[i] || (new != *w && cmd.live[from..].iter().any(|&l| l)));
