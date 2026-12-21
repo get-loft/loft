@@ -31,7 +31,8 @@ after(() => vite.close());
 const flush = () => act(async () => {});
 const at = (h: number, m = 0) => new Date(2026, 11, 20, h, m);
 const WRITES = {
-  since: at(1).toISOString(),
+  // An hour before the real clock: the components render with it, so "since …" holds on any date.
+  since: new Date(Date.now() - 3600_000).toISOString(),
   today: { loft: 2.1e9, agents: 1.8e9 },
   day: { loft: 3.4e9, agents: 21e9, top: [{ id: "a1", name: "Kiln Dev", bytes: 12e9 }, { id: "a2", name: null, bytes: 5e9 }, { id: "a3", name: "Kiln QA", bytes: 3e9 }], disk: 96e9 },
 };
