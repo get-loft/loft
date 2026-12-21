@@ -30,6 +30,8 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
 
 let vite: ViteDevServer;
 let DeliveryCard: (p: object) => ReactNode;
+let TaskActions: (p: object) => ReactNode;
+let handedBy: (t: object, thread: object[] | null, agentById: Map<string, object>) => { by: string } | undefined;
 let announceIssueDelivery: (t: object) => void;
 let designWaitText: (tickets: string[], started: boolean, standalone?: boolean, noDesigner?: boolean) => string;
 let designWaiting: (tickets: string[], started: boolean) => string;
@@ -38,7 +40,7 @@ let createRoot: typeof import("react-dom/client").createRoot;
 before(async () => {
   ({ createRoot } = await import("react-dom/client"));
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
-  ({ DeliveryCard, announceIssueDelivery } = await vite.ssrLoadModule("/src/pages/TaskActions.tsx"));
+  ({ DeliveryCard, TaskActions, handedBy, announceIssueDelivery } = await vite.ssrLoadModule("/src/pages/TaskActions.tsx"));
   ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
   ({ designWaitText, designWaiting } = await vite.ssrLoadModule("/src/components/DesignWait.tsx"));
 });
@@ -46,10 +48,10 @@ after(() => vite.close());
 
 const task = { id: "t41", title: "Empty state", project: "app", labels: ["ui"], github: { repo: "octo/app", number: 41 } };
 const settle = () => act(() => new Promise((r) => setTimeout(r, 100)));
-async function render() {
+async function render(props: object = { task }) {
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
-  act(() => root.render(h(MemoryRouter as any, {}, h(DeliveryCard as any, { task }))));
+  act(() => root.render(h(MemoryRouter as any, {}, h(DeliveryCard as any, props))));
   await settle();
   return { div, unmount: () => act(() => root.unmount()) };
 }
@@ -268,4 +270,82 @@ test("with a Designer, once started and held only by the design, the buttons sta
 test("the line says the team has no Designer when it has none", () => {
   assert.equal(designWaitText(["#971"], true, false, true), "#971 waits for your design approval, and the team has no Designer.");
   assert.equal(designWaitText(["#971"], false, false, true), "1 ticket waits for your design approval, and the team has no Designer.");
+});
+
+// #1272: a Lead handed the ticket to a Dev by message: the card says who has it, and Start asks before a second agent takes it.
+test("a ticket a Dev got by message says who has it, and Start delivery asks first", async () => {
+  delivery = { state: "planned", started: false, standalone: true };
+  posted.length = 0;
+  const agentById = new Map([["dev1", { id: "dev1", name: "Pixel Dev", avatar: { svg: "" } }]]);
+  const { div, unmount } = await render({ task: { ...task, agent_id: "dev1", status: "in_progress" }, agentById, handed: { by: "Nova Lead" } });
+  assert.equal(div.querySelector("[data-handed]")!.textContent, "With Pixel Dev · handed by Nova Lead");
+  assert.equal(div.querySelector("[data-handed] a")!.getAttribute("href"), "/agents/dev1");
+  const dialog = () => document.querySelector("[role=dialog]");
+  const press = (label: RegExp) => act(() => [...dialog()!.querySelectorAll("button")].find((b) => label.test(b.textContent ?? ""))!.click());
+
+  // An agent has it, so Start isn't the page's main action: a plain button, not the accent.
+  assert.equal(startButton(div).classList.contains("btn"), true);
+  // Leave it: nothing starts.
+  act(() => startButton(div).click());
+  assert.equal(dialog()!.textContent!.includes("Pixel Dev already has this ticket (handed by Nova Lead). The Delivery picks its own Dev."), true);
+  press(/^Leave it$/);
+  await settle();
+  assert.equal(dialog(), null);
+  assert.equal(posted.length, 0);
+
+  // Start it anyway: the Delivery starts.
+  act(() => startButton(div).click());
+  press(/^Start delivery$/);
+  await settle();
+  assert.deepEqual(posted.map((p) => p.url), ["/api/issues/t41/start-delivery"]);
+  unmount();
+});
+
+test("a ticket nobody was handed starts at once, with no line", async () => {
+  delivery = { state: "planned", started: false, standalone: true };
+  posted.length = 0;
+  const { div, unmount } = await render();
+  assert.equal(div.querySelector("[data-handed]"), null);
+  assert.equal(startButton(div).classList.contains("btn-primary"), true);
+  act(() => startButton(div).click());
+  await settle();
+  assert.equal(document.querySelector("[role=dialog]"), null);
+  assert.equal(posted.length, 1);
+  unmount();
+});
+
+// #1276: the issue page reads `handed` off the thread, as the server does: the newest status line naming an agent decides.
+test("an issue is handed while the hand-over is its newest send, and not once the user sends it again", () => {
+  const agentById = new Map([["lead", { id: "lead", name: "Nova Lead" }]]);
+  const running = { ...task, agent_id: "dev1", status: "in_progress" };
+  const handOver = { kind: "status", meta: { handed_by: "lead", to_agent: "dev1", status: "in_progress" } };
+  assert.deepEqual(handedBy(running, [handOver], agentById), { by: "Nova Lead" });
+  // A Lead since removed: the name its line was written with, else "an agent".
+  assert.deepEqual(handedBy(running, [{ ...handOver, meta: { ...handOver.meta, author_name: "Nova Lead" } }], new Map()), { by: "Nova Lead" });
+  assert.deepEqual(handedBy(running, [handOver], new Map()), { by: "an agent" });
+  // The Dev's own progress notes are status lines too, and don't end the hand-over.
+  assert.deepEqual(handedBy(running, [handOver, { kind: "status", meta: { status: "in_progress", author_name: "Pixel Dev" } }], agentById), { by: "Nova Lead" });
+  // A comment the user delivered to the agent isn't a send.
+  assert.deepEqual(handedBy(running, [handOver, { kind: "comment", meta: { to_agent: "dev1" } }], agentById), { by: "Nova Lead" });
+  // Sent again (or sent) from Loft, even to the same agent: an ordinary running issue.
+  assert.equal(handedBy(running, [handOver, { kind: "status", meta: { to_agent: "dev1", status: "in_progress" } }], agentById), undefined);
+  // Another agent has it now, or it isn't running, or the thread hasn't loaded.
+  assert.equal(handedBy({ ...running, agent_id: "dev2" }, [handOver], agentById), undefined);
+  assert.equal(handedBy({ ...running, status: "blocked" }, [handOver], agentById), undefined);
+  assert.equal(handedBy(running, null, agentById), undefined);
+  assert.equal(handedBy(running, [], agentById), undefined);
+});
+
+test("a handed in-progress issue keeps Run with another agent…; one sent from Loft doesn't", async () => {
+  const agents = [{ id: "dev1", name: "Pixel Dev", projects: ["app"], avatar: { svg: "" } }];
+  const running = { ...task, agent_id: "dev1", status: "in_progress", depends_on: [] };
+  const run = (div: Element) => [...div.querySelectorAll("button")].find((b) => b.textContent?.includes("Run with another agent…"));
+  for (const handed of [true, false]) {
+    const div = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(div);
+    act(() => root.render(h(MemoryRouter as any, {}, h(TaskActions as any, { task: running, agents, handed }))));
+    await settle();
+    assert.equal(!!run(div), handed, `handed: ${handed}`);
+    act(() => root.unmount());
+  }
 });
