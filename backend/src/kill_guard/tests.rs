@@ -2972,6 +2972,7 @@ fn arithmetic_keywords_and_other_shells_arguments_still_ask() {
         // zsh keeps an unquoted `$1` whole: a folder with a blank is one word there, two in bash.
         "g() { cd $1 && git reset --hard; }; g \"/nowhere/my dev/loft\"".to_string(),
         "g() { npm --prefix $1 install; }; g \"/nowhere/my dev/loft\"".to_string(),
+        "g() { env -C $1 git reset --hard; }; g \"/nowhere/my dev/loft\"".to_string(),
     ] {
         assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
     }
@@ -2980,6 +2981,8 @@ fn arithmetic_keywords_and_other_shells_arguments_still_ask() {
     assert!(asks_all("f() { eval \"git $@\"; }; f status", CLONE).is_empty());
     assert!(asks_all("function g { git \"$@\"; }; g add .", CLONE).is_empty());
     assert!(asks_all("g() { git $1 $2; }; g add .", CLONE).is_empty());
+    // With a blank in the argument bash and zsh run different words: it asks, as on main.
+    assert!(too_complex("g() { git $1 $2; }; g \"add .\""));
     // A body of many calls stops as soon as its work is spent, without reading the body again for each call.
     let started = std::time::Instant::now();
     assert!(too_complex(&format!("f() {{{} }}; f", " f;".repeat(16000))));
