@@ -695,7 +695,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 };
                 let mut folders = vec![];
                 for cwd in places {
-                    let mut at = Dirs { cwd, blind: None, ..dirs.clone() };
+                    let mut at = Dirs { cwd, ..dirs.clone() };
                     at.enter(&chdir, follow, &shown(all));
                     let found: Vec<PathBuf> = match at.cwd {
                         Some(_) => command_folders(name, args, live, &vars, &mut at, &mut lost),
@@ -843,7 +843,7 @@ pub(super) fn input_runs(cmd: &Cmd, start: usize) -> Option<Vec<Vec<Cmd>>> {
     }
     // `fd -x cmd`, `fd -X cmd` run it with each path for `{}` (`{/}`, `{.}`, …), or after it when it has none.
     if w.get(start).is_some_and(|a| program(a) == "fd") {
-        let Some(x) = w.iter().skip(start).position(|a| matches!(a.as_str(), "-x" | "--exec" | "-X" | "--exec-batch")) else { return Some(vec![]) };
+        let Some(x) = w.iter().skip(start).position(|a| matches!(a.as_str(), "-x" | "--exec" | "-X" | "--exec-batch")) else { return None };
         let from = start + x + 1;
         let end = w[from..].iter().position(|a| a == ";").map_or(w.len(), |e| from + e);
         let place = w[from..end].iter().any(|a| parallel_input(a, None).contains(INPUT));

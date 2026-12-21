@@ -1726,6 +1726,15 @@ fn env_chdir_build_tool_folders_and_words_from_the_input_ask_when_they_change() 
         format!("parallel --rpl 'DIR s/x/y/' git -C DIR reset --hard ::: {USER}"),
         format!("parallel --rpl 'DIR s/x/y/' git -C {{}} reset --hard ::: {USER}"),
         format!("ls | parallel 'INPUT={CLONE}; git -C {{}} reset --hard'"),
+        // A variable is followed only where the command runs in the text's order, as for `cd $W`.
+        format!("W={CLONE}; for i in 1; do env -C $W git reset --hard; done"),
+        format!("f() {{ env -C $W git reset --hard; }}; W={CLONE}; f"),
+        // A command word from the arguments or a variable in braces.
+        format!("\"$@\" -C {USER} reset --hard"),
+        "$* reset --hard".to_string(),
+        "${T} reset --hard".to_string(),
+        // The words after fd's `;` are fd's own, not the command's.
+        "fd -x git -C {} clean -fd \\; -n".to_string(),
     ] {
         assert!(too_complex(&cmd), "should ask: {cmd}");
     }
@@ -1752,6 +1761,11 @@ fn env_chdir_build_tool_folders_and_words_from_the_input_ask_when_they_change() 
         "ls | xargs".to_string(),
         "ls | xargs -n1".to_string(),
         "fd -x git -C {} status".to_string(),
+        // With `{}` in its words, fd adds no path after them: `git branch` lists.
+        "fd -x git -C {} branch".to_string(),
+        // `env -C $W` runs text, or parallel, in the folder `W` names, before that shell drops the variables.
+        format!("W={CLONE}; env -C $W -S 'git reset --hard'"),
+        format!("W={CLONE}; env -C $W parallel git reset --hard ::: a"),
         "fd -e rs -x rustfmt".to_string(),
         format!("parallel -k --bar git -C {{}} status ::: {d}/*"),
         format!("parallel --rpl 'DIR s/x/y/' git -C DIR status ::: {d}/a"),
@@ -2721,9 +2735,6 @@ fn a_function_call_is_read_as_written_too() {
         format!("if [ -n \"$DRY_RUN\" ]; then git() {{ echo; }}; fi; git -C {u} reset --hard"),
         format!("command -v pnpm >/dev/null || pnpm() {{ npx pnpm \"$@\"; }}; cd {u}; pnpm install"),
         format!("yarn() {{ corepack yarn \"$@\"; }}; cd {u}; yarn install"),
-        format!("git() {{ command git \"$@\"; }}; git -C {u} reset --hard"),
-        format!("npm() {{ command npm --silent \"$@\"; }}; npm --prefix {u} install"),
-        format!("cargo() {{ command cargo --quiet \"$@\"; }}; cargo build --manifest-path {u}/Cargo.toml"),
         format!("cd {u}; function f {{ echo $(cd {c} && pwd) }}; f; git reset --hard"),
         format!("cd {u}; f() {{ echo $(cd {c} && pwd) }}; f; f; git reset --hard"),
         format!("cd {u}; f() {{ echo `cd {c} && pwd` }}; f; git reset --hard"),
@@ -2735,6 +2746,18 @@ fn a_function_call_is_read_as_written_too() {
         format!("f() {{ g() {{ git reset --hard; }}; }}; f; cd {u}; g"),
     ] {
         assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
+    }
+    // A body's `git "$@"`, `npm … "$@"` may name any folder (#1248): it asks about the checkout it's run from as well.
+    for cmd in [
+        format!("git() {{ command git \"$@\"; }}; git -C {u} reset --hard"),
+        format!("npm() {{ command npm --silent \"$@\"; }}; npm --prefix {u} install"),
+        format!("cargo() {{ command cargo --quiet \"$@\"; }}; cargo build --manifest-path {u}/Cargo.toml"),
+    ] {
+        assert_eq!(asks_all(&cmd, c), vec![PathBuf::from(c), PathBuf::from(u)], "should ask about both: {cmd}");
+    }
+    // Called with the folder as its words, only the body changes it.
+    for cmd in [format!("f() {{ git \"$@\"; }}; f -C {u} reset --hard"), format!("f() {{ pnpm \"$@\"; }}; f -C {u} install")] {
+        assert!(asks_all(&cmd, c).iter().any(|f| f == Path::new(c)), "should ask: {cmd}");
     }
     // `command f` and `sudo f` don't run the function.
     for cmd in [format!("f() {{ git reset --hard; }}; cd {u}; command f"), format!("f() {{ git reset --hard; }}; cd {u}; sudo f")] {
