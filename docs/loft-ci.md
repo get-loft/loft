@@ -181,8 +181,9 @@ first process is no longer that placeholder (a command ended it) is left alone, 
 program's by then.
 
 **A recipe that starts services stops them.** On macOS and Linux a cancel or a timeout sends the command's process group
-SIGTERM, then SIGKILL once its bash ended or 10 seconds passed, so a `trap … EXIT` in the command runs. A service in a
-session of its own is out of the group's reach (`pg_ctl start` leaves postgres in one), so only that trap stops it:
+SIGTERM, then SIGKILL once the command and everything in its group ended or 10 seconds passed, so a `trap … EXIT` in the
+command runs, and so does one in a script it calls directly (`bash scripts/ci.sh`). A service in a session of its own is
+out of the group's reach (`pg_ctl start` leaves postgres in one), so only that trap stops it:
 
 ```toml
 [[check]]
@@ -196,6 +197,10 @@ npm test
 """
 timeout = "20m"
 ```
+
+Put that trap in the recipe's own command (its `run`), as here, not in a script that `make` or `npm` calls. Both pass the
+SIGTERM on to the process they started, which already got it with its group: it gets SIGTERM twice, and the second can cut
+the trap short, so the service runs on with no owner.
 
 The trap runs when its command ends too, so a service a prepare command starts for the checks after it runs in the
 background instead (`server &`), never as a daemon. On Windows the command's job ends every process it started, those
