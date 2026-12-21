@@ -39,11 +39,11 @@ pub fn raise_open_files() -> Result<u64, String> {
         }
         let want = lim.rlim_max.min(65536);
         if lim.rlim_cur >= want {
-            return Ok(lim.rlim_cur as u64);
+            return Ok(lim.rlim_cur);
         }
         let set = |n: libc::rlim_t| unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &libc::rlimit { rlim_cur: n, rlim_max: lim.rlim_max }) } == 0;
         if set(want) {
-            return Ok(want as u64);
+            return Ok(want);
         }
         let refused = std::io::Error::last_os_error();
         #[cfg(target_os = "macos")]
@@ -52,7 +52,7 @@ pub fn raise_open_files() -> Result<u64, String> {
             let ok = unsafe { libc::sysctlbyname(c"kern.maxfilesperproc".as_ptr(), (&raw mut max).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
             let max = max.max(0) as libc::rlim_t;
             if ok && max > lim.rlim_cur && set(want.min(max)) {
-                return Ok(want.min(max) as u64);
+                return Ok(want.min(max));
             }
         }
         Err(format!("couldn't raise the open file limit from {} to {want}: {refused}", lim.rlim_cur))
