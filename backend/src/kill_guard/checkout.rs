@@ -71,9 +71,9 @@ pub(super) struct Dirs {
     pub(super) redefined: Option<Blind>,
     /// The text of each `trap` set so far: it may run at any later point (`DEBUG`, `ERR`, a signal, `EXIT`).
     pub(super) traps: Vec<String>,
-    /// The functions defined so far with a `{ … }` body, by name, with the body's work: a call runs the body where the
-    /// shell is then.
-    pub(super) functions: Vec<(String, std::rc::Rc<[Cmd]>, usize)>,
+    /// The functions defined so far with a `{ … }` body, by name, with the body's work and how many `$`s it has: a
+    /// call runs the body where the shell is then.
+    pub(super) functions: Vec<(String, std::rc::Rc<[Cmd]>, usize, usize)>,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -411,9 +411,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 c.scope.drain(..cmd.scope.len().min(c.scope.len()));
             }
             let work = at.iter().flat_map(|c| &c.words).map(|w| w.len() + 1).sum::<usize>() + TEXT_WORK;
+            let dollars = at.iter().flat_map(|c| &c.words).map(|w| w.matches('$').count()).sum::<usize>();
             let at: std::rc::Rc<[Cmd]> = at.into();
             let names = cmd.words.iter().skip_while(|w| KEYWORDS.contains(&w.as_str()) || *w == "function").take_while(|w| !KEYWORDS.contains(&w.as_str()));
-            dirs.functions.extend(names.map(|n| (n.clone(), at.clone(), work)));
+            dirs.functions.extend(names.map(|n| (n.clone(), at.clone(), work, dollars)));
             body_end = i + body.end;
             continue;
         }
@@ -434,8 +435,8 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 dirs.set_git_env(v, follow);
             }
         }
-        // A function's name (`cd() { … }`) isn't a command.
-        if cmd.defines {
+        // A function's name (`cd() { … }`) isn't a command, nor is arithmetic (`(( $n > 1 ))`).
+        if cmd.defines || cmd.arith {
             continue;
         }
         // A here-document body may run commands (`$(…)`, backticks), whatever command reads it (a herestring's are parsed).
@@ -446,11 +447,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             Run::Words(words) => words,
             Run::Text(text, used) => {
                 let used = used.min(all.len());
-                // Text `env -C <folder> -S '...'` runs is run from that folder.
-                // Another shell: it has none of this one's variables the guard knows.
+                // Text `env -C <folder> -S '...'` runs is run from that folder. A variable this shell reads in it was
+                // put in before it ran (`watch git -C $W pull`); one it doesn't (`watch 'cd $W'`) blurred them all (`note`).
                 let mut inner = dirs.clone();
                 inner.enter(&env_chdir(&all[..used]), follow, &shown(&all[..used]));
-                inner.vars.clear();
                 // `parallel` puts its input in place of `{}` (`{.}`, `{1}`, `-I`'s string), or after the command.
                 let Some(at) = all[..used].iter().position(|w| program(w) == "parallel") else {
                     changes(&text, &mut inner, depth + 1, out);
@@ -460,7 +460,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 let end = all[at + 1..].iter().position(|w| w.starts_with(":::")).map_or(all.len(), |e| at + 1 + e);
                 let w = &all[..end];
                 for (from, place) in input_starts(w, at + 1) {
-                    let mut text = parallel_input(&w[from..].join(" "), place.as_deref());
+                    let mut text = parallel_input(&w[from..].join(" "), &place);
                     // With none, it adds the input after the words (`-m` several at once, from `:::` or stdin): read it
                     // there when the last word waits for a value (`git -C`). With no command, the input is the command.
                     if text.trim().is_empty() || (!text.contains(INPUT) && text.rsplit(' ').next().is_some_and(|l| l.starts_with('-'))) {
@@ -497,9 +497,11 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // and may move it. Its variables aren't followed (`later`), as in any function's body. `command f`, `sudo f`
         // don't run it; `PATH=… f` does.
         let skips = all[..all.len() - words.len()].iter().any(|w| assignment(w).is_none() && matches!(program(w).as_str(), "command" | "builtin" | "sudo" | "doas"));
-        if let Some((_, body, work)) = dirs.functions.iter().rev().find(|(n, ..)| n == name).filter(|_| !skips) {
+        if let Some((_, body, work, dollars)) = dirs.functions.iter().rev().find(|(n, ..)| n == name).filter(|_| !skips) {
+            // The words the call fills in are read too (`f() { f "$@" "$@"; }; f a` doubles them each time): at most
+            // all of them for each `$`, counted before they're built.
+            let work = dirs.work.get() + work + dollars * args.iter().map(|w| w.len() + 1).sum::<usize>();
             let body = body.clone();
-            let work = dirs.work.get() + work;
             dirs.work.set(work);
             if depth >= MAX_DEPTH || work > MAX_WORK {
                 let folder = dirs.start.as_deref().map(outermost_checkout).unwrap_or_default();
@@ -507,7 +509,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             } else {
                 let unsure = dirs.unsure || cmd.maybe || piped(cmds, cmd);
                 let was = (std::mem::replace(&mut dirs.unsure, unsure), std::mem::replace(&mut dirs.later, true));
-                run(&body, dirs, depth + 1, out);
+                run(&with_args(&body, cmd, all.len() - args.len()).unwrap_or_else(|| body.to_vec()), dirs, depth + 1, out);
                 (dirs.unsure, dirs.later) = was;
             }
             // Its own words are read too: a function may not be defined (`x && git() { … }`), or hand them on
@@ -538,13 +540,16 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // So is a command word from an expansion (`$X -C d reset`), braces or a glob (`pnpm{,} install`, `/bin/p*`).
         if (!shell_name(&program(name.trim_start_matches('='))) && unread_shell(name)) || expands(name) || (live.first().copied().unwrap_or(false) && !matches!(name.as_str(), "[" | "[[")) {
             out.extend(unknown(dirs));
-            // One a variable holds (`$T`, `eval "$T"`, `xargs -I{} sh -c '{}'`) may be any command in any checkout.
-            let var = name.trim_start_matches('=').strip_prefix('$').is_some_and(|v| v.starts_with(|c: char| starts_name(c) || "{@*".contains(c)));
+            // One a variable holds (`$T`, `${CARGO:-cargo}`, `eval "$T"`, `xargs -I{} sh -c '{}'`, `env $G=x`) may be any
+            // command in any checkout. Not a program in a folder from one (`$HOME/.cargo/bin/cargo`).
+            let named = name.trim_start_matches('=');
+            let var = named.strip_prefix('$').is_some_and(|v| v.starts_with(|c: char| starts_name(c) || "{@*".contains(c))) && (base(named).contains('$') || named.contains('='));
             if var {
                 let from = dirs.cwd.clone().or(dirs.start.clone()).unwrap_or_default();
                 out.push(Change { folder: outermost_checkout(&from), command: format!("{TOO_COMPLEX}: {}", shown(words)) });
             }
-            continue;
+            // It's also read as the program it names, which a folder from a variable doesn't change
+            // (`$HOME/.cargo/bin/cargo build`).
         }
         let (args, live) = (args, &live[1..]);
         // zsh's `=zsh` is the path of `zsh`. A program is found under any case and Windows extension (`GIT`, `git.exe`);
@@ -728,6 +733,99 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
     blind(since, out);
 }
 
+/// `body`, a function's, as a call `cmd` runs it: `"$@"`, `$*`, `$1`… as the call's words from `from` on, but in a
+/// function defined in it, which has its own. None when the body may change them (`shift`, `set`), or defines a
+/// function with no `{ … }`.
+pub(super) fn with_args(body: &[Cmd], cmd: &Cmd, from: usize) -> Option<Vec<Cmd>> {
+    if body.iter().any(|c| matches!(unwrap(&c.words, &mut false), Run::Words([w, ..]) if w == "shift" || w == "set")) {
+        return None;
+    }
+    // A function defined in it with no `{ … }` (`h() ( … )`, one in `function g { function h { … }; }`) would get these
+    // words too: it's read as written. The first word of `function g { … }`'s first command is the body's own.
+    let defines = |j: usize, c: &Cmd| c.body.is_none() && (c.defines || c.words.iter().zip(&c.quoted).enumerate().any(|(i, (w, q))| w == "function" && !q && (j, i) != (0, 0)));
+    if body.iter().enumerate().any(|(j, c)| defines(j, c)) {
+        return None;
+    }
+    let args = &cmd.words[from..];
+    let mut out = body.to_vec();
+    let mut nested = 0;
+    for (j, c) in out.iter_mut().enumerate() {
+        if let Some(b) = c.body.as_ref().filter(|_| j >= nested) {
+            nested = j + b.end;
+        }
+        if j < nested {
+            continue;
+        }
+        let was = std::mem::take(c);
+        let (mut words, mut live, mut quoted, mut plain) = (vec![], vec![], vec![], vec![]);
+        for (i, w) in was.words.iter().enumerate() {
+            // Only a `$` this shell reads: in `sh -c 'git -C "$1" …'` it's the other shell's.
+            if !was.plain[i] {
+                words.push(w.clone());
+                live.push(was.live[i]);
+                quoted.push(was.quoted[i]);
+                plain.push(false);
+                continue;
+            }
+            // `"$*"` is one word, `"$@"` one per argument.
+            if matches!(w.as_str(), "$@" | "${@}") && was.quoted[i] {
+                words.extend(args.iter().cloned());
+                live.extend(&cmd.live[from..]);
+                quoted.extend(&cmd.quoted[from..]);
+                plain.extend(&cmd.plain[from..]);
+                continue;
+            }
+            let new = positional(w, args);
+            if new == *w || was.quoted[i] {
+                live.push(was.live[i] || (new != *w && cmd.live[from..].iter().any(|&l| l)));
+                words.push(new);
+                quoted.push(was.quoted[i]);
+                plain.push(was.plain[i]);
+                continue;
+            }
+            // Unquoted, bash splits what it's filled with at blanks and zsh keeps each argument whole; both drop an
+            // empty one (`cargo $1 build`). Filled only when both run the same words, else left as written, and it asks.
+            let whole = matches!(w.as_str(), "$@" | "${@}" | "$*" | "${*}");
+            let zsh: Vec<&str> = if whole { args.iter().map(String::as_str).collect() } else { vec![new.as_str()] };
+            let zsh: Vec<&str> = zsh.into_iter().filter(|a| !a.is_empty()).collect();
+            let bash: Vec<&str> = new.split([' ', '\t', '\n']).filter(|p| !p.is_empty()).collect();
+            let same = zsh == bash;
+            for part in if same { bash } else { vec![w.as_str()] } {
+                live.push(was.live[i] || (same && cmd.live[from..].iter().any(|&l| l)));
+                words.push(part.to_string());
+                quoted.push(false);
+                plain.push(was.plain[i]);
+            }
+        }
+        *c = Cmd { words, live, quoted, plain, ..was };
+    }
+    Some(out)
+}
+
+/// `word` with each `$1`…`$9`, `${N}`, and `$@` or `$*` in a longer word, as the call's `args`.
+pub(super) fn positional(word: &str, args: &[String]) -> String {
+    let (mut out, mut rest) = (String::new(), word);
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let r = &rest[at + 1..];
+        let (n, len) = match r.strip_prefix('{').and_then(|b| b.split_once('}')) {
+            Some((n, _)) if matches!(n, "@" | "*") || (!n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())) => (n, n.len() + 2),
+            _ if r.starts_with(|c: char| matches!(c, '1'..='9' | '@' | '*')) => (&r[..1], 1),
+            _ => {
+                out.push('$');
+                rest = r;
+                continue;
+            }
+        };
+        match n {
+            "@" | "*" => out.push_str(&args.join(" ")),
+            n => out.push_str(n.parse::<usize>().ok().and_then(|n| args.get(n - 1)).map_or("", String::as_str)),
+        }
+        rest = &r[len..];
+    }
+    out + rest
+}
+
 /// What `xargs`, `parallel` or `find` reads its input into: a word that may be any folder.
 pub(super) const INPUT: &str = "$INPUT";
 
@@ -738,11 +836,11 @@ pub(super) fn input_dirs(dirs: &Dirs) -> Dirs {
     Dirs { blurred: Default::default(), named: Default::default(), ..dirs.clone() }
 }
 
-/// The string `xargs` or `parallel` puts its input in place of (`-I {}`, `-J %`, `-i`, `-rI{}`, `--replace=R`), how many
-/// of `opts`, the words after it, are its options, and whether it knew them all. An option it doesn't know
-/// (`--max-args 1`) may take the next word: the command may start at any later word.
-pub(super) fn input_place(opts: &[String]) -> (Option<String>, usize, bool) {
-    let (mut place, mut i, mut known) = (None, 0, true);
+/// The strings `xargs` or `parallel` puts its input in place of (`-I {}`, `-J %`, `-i`, `-rI{}`, `--replace=R`, and
+/// each `--rpl` tag as well), how many of `opts`, the words after it, are its options, and whether it knew them all. An
+/// option it doesn't know (`--max-args 1`) may take the next word: the command may start at any later word.
+pub(super) fn input_place(opts: &[String]) -> (Vec<String>, usize, bool) {
+    let (mut place, mut rpl, mut i, mut known) = (None, vec![], 0, true);
     while let Some(o) = opts.get(i).filter(|o| o.starts_with('-')) {
         i += 1;
         match o.as_str() {
@@ -751,19 +849,21 @@ pub(super) fn input_place(opts: &[String]) -> (Option<String>, usize, bool) {
                 i += 1;
             }
             "-i" | "--replace" => place = Some("{}".into()),
-            // parallel's `--rpl 'TAG perl'`: the tag, braces or not, is a replacement string.
+            // parallel's `--rpl 'TAG perl'`: the tag, braces or not, is a replacement string too.
             "--rpl" => {
-                place = opts.get(i).and_then(|r| r.split_whitespace().next()).map(String::from);
+                rpl.extend(opts.get(i).and_then(|r| r.split_whitespace().next()).map(String::from));
                 i += 1;
             }
             "-n" | "-L" | "-P" | "-s" | "-E" | "-R" | "-S" | "-d" | "-a" | "-j" | "-N" | "--jobs" | "--delay" | "--timeout" => i += 1,
+            "--bar" | "--eta" | "--progress" | "--keep-order" | "--verbose" | "--null" | "--no-run-if-empty" => {}
             o if o.starts_with("--") => match o.strip_prefix("--replace=") {
                 Some(p) => place = Some(p.into()),
                 None => known &= o.contains('='),
             },
-            // A bundle of short options (`-0rI{}`, `-rI {}`): flags, then the place in the rest of the word or the next.
+            // A bundle of short options (`-0rI{}`, `-rI {}`, `-kj4`): flags, then the place or a value in the rest of the
+            // word or the next.
             o => {
-                let mut rest = o[1..].trim_start_matches(|c| "0rtpxo".contains(c)).chars();
+                let mut rest = o[1..].trim_start_matches(|c| "0rtpxokv".contains(c)).chars();
                 let (c, value) = (rest.next(), rest.as_str());
                 match c {
                     Some('i') => place = Some(if value.is_empty() { "{}" } else { value }.into()),
@@ -772,6 +872,7 @@ pub(super) fn input_place(opts: &[String]) -> (Option<String>, usize, bool) {
                         i += 1;
                     }
                     Some('I' | 'J') => place = Some(value.into()),
+                    Some(c) if "nLPsERSdajN".contains(c) => i += value.is_empty() as usize,
                     // A flag it doesn't know (`parallel -kI@@`, `-vI@@`): the place may still be in the rest.
                     Some(_) => {
                         known = false;
@@ -791,22 +892,20 @@ pub(super) fn input_place(opts: &[String]) -> (Option<String>, usize, bool) {
         }
     }
     // `-I` as the last word takes no value: its count stops at the words there are.
-    (place.filter(|p| !p.is_empty()), i.min(opts.len()), known)
+    (place.filter(|p| !p.is_empty()).into_iter().chain(rpl).collect(), i.min(opts.len()), known)
 }
 
 /// The words in `w` a command `xargs` or `parallel` runs may start at, `from` on: the first, and past an option it
 /// doesn't know each later word, with the place for its input the options before it give.
-pub(super) fn input_starts(w: &[String], from: usize) -> Vec<(usize, Option<String>)> {
+pub(super) fn input_starts(w: &[String], from: usize) -> Vec<(usize, Vec<String>)> {
     let (mut place, n, mut known) = input_place(&w[from..]);
     let mut at = from + n;
     let mut starts = vec![(at, place.clone())];
     while !known && at < w.len() {
         let (p, n, k) = input_place(&w[at + 1..]);
-        (place, at, known) = (p.or(place), at + 1 + n, k);
-        // A later one isn't the input itself (`--bar git -C {} status` read from `{}`): only the first may run it.
-        if !w.get(at).is_some_and(|c| parallel_input(c, place.as_deref()).contains(INPUT)) {
-            starts.push((at, place.clone()));
-        }
+        place.extend(p);
+        (at, known) = (at + 1 + n, k);
+        starts.push((at, place.clone()));
     }
     starts
 }
@@ -817,18 +916,18 @@ pub(super) fn input_starts(w: &[String], from: usize) -> Vec<(usize, Option<Stri
 pub(super) fn input_runs(cmd: &Cmd, start: usize) -> Option<Vec<Vec<Cmd>>> {
     let w = &cmd.words;
     // `cmd` with the words at `keep`, the place `from` on as `$INPUT`, and `$INPUT` added after when it has no place.
-    let input_cmd = |keep: Vec<usize>, from: usize, place: Option<&str>| {
+    let input_cmd = |keep: Vec<usize>, from: usize, place: &[String]| {
         let mut c = Cmd { maybe: cmd.maybe, later: cmd.later, ..Default::default() };
         for i in keep {
-            c.words.push(match place {
-                Some(p) if i >= from => w[i].replace(p, INPUT),
-                _ => w[i].clone(),
+            c.words.push(match i >= from {
+                true => place.iter().fold(w[i].clone(), |w, p| w.replace(p, INPUT)),
+                false => w[i].clone(),
             });
             c.live.push(cmd.live[i]);
             c.quoted.push(cmd.quoted[i]);
             c.plain.push(cmd.plain[i]);
         }
-        if place.is_none() {
+        if place.is_empty() {
             c.words.push(INPUT.into());
             c.live.push(false);
             c.quoted.push(false);
@@ -839,17 +938,18 @@ pub(super) fn input_runs(cmd: &Cmd, start: usize) -> Option<Vec<Vec<Cmd>>> {
     if let Some(at) = w[..start].iter().position(|a| program(a) == "xargs") {
         // With no command, xargs runs `echo`.
         let starts = input_starts(w, at + 1).into_iter().filter(|(from, _)| *from < w.len());
-        return Some(starts.map(|(from, place)| vec![input_cmd((0..at).chain(from..w.len()).collect(), from, place.as_deref())]).collect());
+        return Some(starts.map(|(from, place)| vec![input_cmd((0..at).chain(from..w.len()).collect(), from, &place)]).collect());
     }
     // `fd -x cmd`, `fd -X cmd` run it with each path for `{}` (`{/}`, `{.}`, …), or after it when it has none.
     if w.get(start).is_some_and(|a| program(a) == "fd") {
         let Some(x) = w.iter().skip(start).position(|a| matches!(a.as_str(), "-x" | "--exec" | "-X" | "--exec-batch")) else { return None };
         let from = start + x + 1;
         let end = w[from..].iter().position(|a| a == ";").map_or(w.len(), |e| from + e);
-        let place = w[from..end].iter().any(|a| parallel_input(a, None).contains(INPUT));
-        let mut c = input_cmd((0..start).chain(from..end).collect(), from, place.then_some("{}"));
+        let braces = ["{}".to_string()];
+        let place = if w[from..end].iter().any(|a| parallel_input(a, &[]).contains(INPUT)) { &braces[..] } else { &[] };
+        let mut c = input_cmd((0..start).chain(from..end).collect(), from, place);
         for word in &mut c.words[start..] {
-            *word = parallel_input(word, None);
+            *word = parallel_input(word, &[]);
         }
         return Some(vec![vec![c]]);
     }
@@ -868,7 +968,7 @@ pub(super) fn input_runs(cmd: &Cmd, start: usize) -> Option<Vec<Vec<Cmd>>> {
         while w.get(i).is_some_and(|a| a != ";" && a != "+") {
             i += 1;
         }
-        let mut r = vec![input_cmd((0..start).chain(from..i).collect(), from, Some("{}"))];
+        let mut r = vec![input_cmd((0..start).chain(from..i).collect(), from, &["{}".to_string()])];
         if exec.ends_with("dir") {
             let cd = Cmd { words: vec!["cd".into(), INPUT.into()], live: vec![false; 2], quoted: vec![false; 2], plain: vec![true; 2], maybe: cmd.maybe, later: cmd.later, ..Default::default() };
             r.insert(0, cd);
@@ -878,11 +978,11 @@ pub(super) fn input_runs(cmd: &Cmd, start: usize) -> Option<Vec<Vec<Cmd>>> {
     Some(runs)
 }
 
-/// `text` (what `parallel` runs) with each of its replacement strings (`place`, and `{}`, `{.}`, `{1}`, `{-1}`, `{+/}`,
+/// `text` (what `parallel` runs) with each of its replacement strings (each of `place`, and `{}`, `{.}`, `{1}`, `{-1}`, `{+/}`,
 /// `{= perl =}`: braces around no space, or `{=` to `=}`) as `$INPUT`. A shell group (`{ git pull; }`) stays. Input
 /// parallel adds after a command with none isn't followed: its `:::` words are in sight.
-pub(super) fn parallel_input(text: &str, place: Option<&str>) -> String {
-    let text = place.map_or(text.to_string(), |p| text.replace(p, INPUT));
+pub(super) fn parallel_input(text: &str, place: &[String]) -> String {
+    let text = place.iter().fold(text.to_string(), |t, p| t.replace(p, INPUT));
     let (mut out, mut rest) = (String::new(), text.as_str());
     while let Some(at) = rest.find('{') {
         let perl = rest[at..].starts_with("{=");
@@ -1037,9 +1137,14 @@ pub(super) fn command_folders(name: &str, args: &[String], live: &[bool], vars: 
             let changes = sub.map_or(tool == "yarn", |s| subs.contains(&s));
             // These read a folder option anywhere: a word from an expansion may be one (`npm install $K`). A folder or a
             // subcommand from one with no literal start (`pnpm -C $X install`, `xargs npm`) may be any checkout.
+            // One with a literal start (`--prefix ~/dev/$p`) may change the folder it starts in, as for `git -C`.
             if hidden_arg(tool, args) {
                 *lost |= sub.is_some_and(expands) || (changes && given.iter().any(|d| placeless(d)));
-                return with_named(unknown_in(dirs, None), &option_folders(dirs, args));
+                let mut found = unknown_in(dirs, None);
+                if changes {
+                    found.extend(given.iter().filter_map(|d| literal_folder(dirs, d)));
+                }
+                return with_named(found, &option_folders(dirs, args));
             }
             if !changes {
                 return vec![];

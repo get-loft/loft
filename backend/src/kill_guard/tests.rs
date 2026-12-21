@@ -1541,9 +1541,10 @@ fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
     ] {
         assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
     }
-    // Each reading counts toward `MAX_WORK`, and one may hold more (`xargs -n1 xargs -n1 …`): it asks, quickly.
+    // Each reading counts toward `MAX_WORK`, and one may hold more (`xargs -l1 xargs -l1 …`, an option it doesn't know:
+    // each later word may start a command): it asks, quickly.
     let start = std::time::Instant::now();
-    let nested = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("{}git status", "xargs -n1 ".repeat(40)) } }).to_string();
+    let nested = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("{}git status", "xargs -l1 ".repeat(40)) } }).to_string();
     assert_eq!(outside_changes(&nested, &[storage()]).into_iter().map(|c| c.command).collect::<Vec<_>>(), vec![TOO_COMPLEX]);
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
 }
@@ -2747,17 +2748,16 @@ fn a_function_call_is_read_as_written_too() {
     ] {
         assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
     }
-    // A body's `git "$@"`, `npm … "$@"` may name any folder (#1248): it asks about the checkout it's run from as well.
+    // A body's `git "$@"`, `npm … "$@"` gets the call's words (#1281). Called with the folder as its words, only the
+    // body changes it.
     for cmd in [
         format!("git() {{ command git \"$@\"; }}; git -C {u} reset --hard"),
         format!("npm() {{ command npm --silent \"$@\"; }}; npm --prefix {u} install"),
         format!("cargo() {{ command cargo --quiet \"$@\"; }}; cargo build --manifest-path {u}/Cargo.toml"),
+        format!("f() {{ git \"$@\"; }}; f -C {u} reset --hard"),
+        format!("f() {{ pnpm \"$@\"; }}; f -C {u} install"),
     ] {
-        assert_eq!(asks_all(&cmd, c), vec![PathBuf::from(c), PathBuf::from(u)], "should ask about both: {cmd}");
-    }
-    // Called with the folder as its words, only the body changes it.
-    for cmd in [format!("f() {{ git \"$@\"; }}; f -C {u} reset --hard"), format!("f() {{ pnpm \"$@\"; }}; f -C {u} install")] {
-        assert!(asks_all(&cmd, c).iter().any(|f| f == Path::new(c)), "should ask: {cmd}");
+        assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
     }
     // `command f` and `sudo f` don't run the function.
     for cmd in [format!("f() {{ git reset --hard; }}; cd {u}; command f"), format!("f() {{ git reset --hard; }}; cd {u}; sudo f")] {
@@ -2778,4 +2778,217 @@ fn a_fan_out_of_calls_asks_as_too_complex() {
     let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
     let changes = outside_changes(&input, &[storage()]);
     assert!(changes.iter().any(|c| c.command.starts_with(TOO_COMPLEX)), "should ask: {changes:?}");
+}
+
+/// `parallel` and `xargs` options the guard knows, so the command after them is read where it starts, even when it is
+/// the input itself; every `--rpl` tag next to `-I`'s string; a build tool's folder with a literal start and a variable
+/// (#1248 security review).
+#[cfg(unix)]
+#[test]
+fn input_commands_after_known_options_rpl_tags_and_tool_folders_with_a_variable_ask() {
+    let (u, d) = (USER, "/nowhere/dev");
+    // The input is the command, after an option with a value.
+    for cmd in [
+        format!("cd {u}; cat cmds | parallel --retries 2 {{}}"),
+        format!("cd {u}; ls | parallel --joblog /tmp/l {{}}/run.sh"),
+        format!("cd {u}; find . -name '*.sh' | xargs --max-procs 4 -I{{}} {{}}"),
+        format!("cd {u}; cat cmds | parallel --halt now,fail=1 {{}}"),
+        format!("cd {u}; cat cmds | parallel --max-args 1 {{}}"),
+        format!("cd {u}; cat cmds | parallel --colsep , {{1}}"),
+        format!("cd {u}; cat cmds | parallel --results r {{}}"),
+        format!("cd {u}; cat cmds | parallel --bar --eta --progress -I% %"),
+        format!("cd {u}; cat cmds | parallel -kj4 {{}}"),
+        format!("cd {u}; cat cmds | xargs -n1 -P4 -I@ @"),
+    ] {
+        assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+    }
+    for cmd in [
+        format!("parallel --retries 2 {{}} ::: 'git -C {u} reset --hard'"),
+        // parallel replaces `-I`'s string and each `--rpl` tag.
+        format!("parallel -I% --rpl 'A s/x//' git -C % reset --hard ::: {u}"),
+        format!("parallel --rpl 'A s/x//' --rpl 'B s/y//' git -C A reset --hard ::: {u}"),
+        format!("parallel -I% --rpl 'A s/x//' git -C A reset --hard ::: {u}"),
+        // A value after a bundle, and `-I`'s string kept past an option it doesn't know.
+        format!("parallel -kj 4 git -C {{}} reset --hard ::: {u}"),
+        format!("parallel -I% --foo x git -C % reset --hard ::: {u}"),
+        // The strings before an option it doesn't know stay when a later group has its own.
+        format!("parallel -I% --retries 2 --rpl 'A s/x//' git -C % reset --hard ::: {u}"),
+        format!("parallel --rpl 'A s/x//' --retries 2 -I% git -C A reset --hard ::: {u}"),
+        format!("parallel --rpl 'A s/x//' --retries 2 --rpl 'B s/y//' git -C A reset --hard ::: {u}"),
+    ] {
+        assert!(too_complex(&cmd), "should ask: {cmd}");
+    }
+    // A folder option with a literal start: that folder.
+    for (cmd, folder) in [
+        (format!("for p in loft imole; do npm --prefix {d}/$p install; done"), d.to_string()),
+        (format!("pnpm -C {d}/$p install"), d.to_string()),
+        (format!("yarn --cwd {d}/$p"), d.to_string()),
+        (format!("bun --cwd {d}/$p install"), d.to_string()),
+        (format!("cargo build --manifest-path {u}/$X/Cargo.toml"), u.to_string()),
+        (format!("fd -x npm --prefix {u}/{{}} install"), u.to_string()),
+    ] {
+        assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(&folder)], "should ask about {folder}: {cmd}");
+    }
+    // Commands after known options, and reads, still run.
+    for cmd in [
+        "ls | parallel --bar gzip -k {}".to_string(),
+        "parallel --eta wc -l {} ::: a b".to_string(),
+        format!("parallel -kj4 git -C {{}} status ::: {d}/*"),
+        format!("parallel --retries 2 git -C {{}} fetch ::: {d}/*"),
+        format!("npm --prefix {d}/$p run dev"),
+        format!("cargo metadata --manifest-path {u}/$X/Cargo.toml"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+    // Each flag it knows: the command after it is read from its first word, so `{}` isn't read as a command. One it
+    // didn't know would ask. An option with a value it doesn't know (`--retries 2`) is read past too.
+    for opt in [
+        "--retries 2", "--joblog l", "--halt now,fail=1", "--results r", "--colsep ,", "--max-args 1", "--max-procs 4", "--bar", "--eta", "--progress",
+        "--keep-order", "--verbose", "--null", "--no-run-if-empty", "-k", "-kv", "-j4", "-kj 4", "-n1",
+    ] {
+        for tool in ["parallel", "xargs -I{}"] {
+            let cmd = format!("ls | {tool} {opt} git -C {{}} status");
+            assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
+        }
+    }
+}
+
+/// Everyday commands in the agent's own clone that asked as too complex after #1277: arithmetic with a variable, a
+/// program in a folder from a variable, and a wrapper function's `"$@"` or `$1`, which a call now fills with its own
+/// words. Each still asks when it reaches a user's checkout (#1281).
+#[cfg(unix)]
+#[test]
+fn arithmetic_programs_under_a_variable_and_wrapper_arguments_run_in_the_clone() {
+    let u = USER;
+    for cmd in [
+        "n=2; (( $n > 1 )) && echo big",
+        "echo $(( $a + 1 ))",
+        "i=$(($i+1))",
+        "for (( i = $n; i > 0; i-- )); do echo $i; done",
+        "$HOME/.cargo/bin/cargo test",
+        "$PWD/node_modules/.bin/vitest run",
+        "\"$SCRIPT_DIR/run.sh\"",
+        "run() { \"$@\"; }; run cargo test",
+        "git() { command git \"$@\"; }; git status",
+        "r() { git \"$1\" \"$2\"; }; r add x",
+        "f() { git ${*}; }; f status",
+        "f() { git \"${@}\"; }; f status",
+        "f() { git \"${1}\"; }; f status",
+        // Not a `$((`: a subshell in a substitution.
+        "echo $((true) )",
+        "f() { eval \"git $@\"; }; f status",
+        // A variable the call's words don't change is followed as before (`plain`).
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { echo \"$1\" $W; }; f x; cd $W && git reset --hard",
+    ] {
+        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+    for cmd in [
+        format!("cd {u}; (( $n > 1 )) && git reset --hard"),
+        format!("(( $(git -C {u} reset --hard) ))"),
+        format!("echo $(( $(git -C {u} reset --hard) + 1 ))"),
+        format!("$HOME/.cargo/bin/cargo build --manifest-path {u}/Cargo.toml"),
+        format!("cd {u}; $PWD/node_modules/.bin/vitest run"),
+        format!("cd {u}; \"$SCRIPT_DIR/run.sh\""),
+        format!("$X/git -C {u} reset --hard"),
+        format!("run() {{ \"$@\"; }}; run git -C {u} reset --hard"),
+        format!("git() {{ command git \"$@\"; }}; git -C {u} reset --hard"),
+        format!("f() {{ git \"$@\"; }}; f -C {u} reset --hard"),
+        format!("r() {{ git \"$1\" \"$2\" \"$3\" \"$4\"; }}; r -C {u} reset --hard"),
+        format!("f() {{ git ${{1}} \"${{2}}\" $3 $4; }}; f -C {u} reset --hard"),
+        format!("f() {{ git $*; }}; f -C {u} reset --hard"),
+        format!("f() {{ eval \"git $@\"; }}; f -C {u} reset --hard"),
+        format!("f() {{ git -C \"$1\" reset --hard; }}; f {u}"),
+        format!("f() {{ git \"${{@}}\"; }}; f -C {u} reset --hard"),
+        format!("f() {{ git ${{*}}; }}; f -C {u} reset --hard"),
+        format!("f() {{ eval \"git ${{@}}\"; }}; f -C {u} reset --hard"),
+        // A subshell in a subshell, or in a substitution, isn't arithmetic.
+        format!("( (git -C {u} reset --hard))"),
+        format!("echo $((git -C {u} reset --hard) )"),
+        // A variable this shell puts in before another program runs the text.
+        format!("W={u}; watch git -C $W reset --hard"),
+        // A function defined in the body has its own words.
+        format!("f() {{ g() {{ git \"$@\"; }}; g -C {u} reset --hard; }}; f status"),
+        format!("f() {{ g() {{ h() {{ :; }}; git \"$@\"; }}; g -C {u} reset --hard; }}; f status"),
+    ] {
+        assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(u)], "should ask about {u}: {cmd}");
+    }
+    // A glob in the call's word is the shell's: the literal folder it starts in.
+    assert_eq!(asks_all("f() { git -C \"$1\" reset --hard; }; f /nowhere/dev/lo*", CLONE), asks_all("git -C /nowhere/dev/lo* reset --hard", CLONE));
+    assert!(asks_all("git -C /nowhere/dev/lo* reset --hard", CLONE).contains(&PathBuf::from("/nowhere/dev")));
+    // A quoted one in the body stays as written, whatever the call's words.
+    assert_eq!(asks_all("f() { git -C \"/nowhere/dev/lo*\" reset --hard; }; f x*", CLONE), asks_all("git -C \"/nowhere/dev/lo*\" reset --hard", CLONE));
+    for cmd in [
+        // A variable may hold any program, whatever its default.
+        "${CARGO:-cargo} build".to_string(),
+        // A body that moves its words, `$0`, and a variable another program's shell doesn't have, still ask.
+        format!("f() {{ shift; git \"$@\"; }}; f x -C {u} reset --hard"),
+        format!("f() {{ set -- -C {u}; git \"$@\" reset --hard; }}; f status"),
+        "f() { git -C \"${0}\" reset --hard; }; f x".to_string(),
+        // `${D}` isn't one of the call's words, nor is `'$W'` a variable the body reads.
+        "f() { git -C \"${D}\" reset --hard; }; f x".to_string(),
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { echo '$W'; }; f; cd $W && git reset --hard".to_string(),
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; env -S 'git -C ${W} reset --hard'".to_string(),
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; watch 'cd $W && git reset --hard'".to_string(),
+    ] {
+        assert!(too_complex(&cmd), "should ask: {cmd}");
+    }
+    // `env -C` to a folder with a literal start and a variable: the folder it starts in.
+    assert_eq!(asks_all(&format!("env -C {u}/$p git reset --hard"), CLONE), vec![PathBuf::from(u)]);
+}
+
+/// Forms #1281 let run that ask on main (#1248 security review of 7926f504): a keyword-named variable in arithmetic,
+/// a `$1` or `"$@"` in another shell's text, a quoted `"$*"`, an empty unquoted `$1`, a function defined in a body
+/// with no `{ … }`, and a body that grows its words on each call.
+#[cfg(unix)]
+#[test]
+fn arithmetic_keywords_and_other_shells_arguments_still_ask() {
+    let u = USER;
+    for cmd in [
+        format!("(( until > 3 )); git -C {u} reset --hard"),
+        format!("repeat=3; while (( repeat > 0 )); do git -C {u} reset --hard; (( repeat-- )); done"),
+        format!("if (( select > 3 )); then git -C {u} reset --hard; fi"),
+        format!("(( until > 1 )); {{ cd {u}; git reset --hard; }}"),
+        format!("g() {{ sh -c 'git -C \"$1\" reset --hard' _ {u}; }}; g"),
+        format!("g() {{ find {u} -maxdepth 1 -type d -exec sh -c 'git -C \"$1\" reset --hard' _ {{}} \\; ; }}; g"),
+        format!("g() {{ ls -d {u}/*/ | xargs -n1 sh -c 'git -C \"$1\" reset --hard' _; }}; g"),
+        format!("g() {{ bash -c 'git \"$@\"' _ -C {u} reset --hard; }}; g status"),
+        format!("g() {{ sh -c \"$*\"; }}; g git -C {u} reset --hard"),
+        format!("t() {{ cargo $1 build; }}; cd {u}; t"),
+        format!("g() {{ npm $1 --prefix {u} install; }}; g"),
+        format!("g() {{ $1 git -C {u} reset --hard; }}; g"),
+        format!("g() {{ h() ( git -C \"$1\" reset --hard ); h {u}; }}; g ."),
+        format!("g() {{ if true; then h() ( git -C \"$1\" reset --hard ); fi; h {u}; }}; g ."),
+        format!("function g {{ function h {{ git -C \"$1\" reset --hard; }}; h {u}; }}; g ."),
+        // A quoted empty `"$1"` stays a word; a `<(…)` stays one too (`/dev/fd/N`), and the words after it don't shift.
+        format!("g() {{ git -C \"$1\" reset --hard; }}; cd {u}; g"),
+        format!("clean() {{ xargs -a <(git ls-files -m) git checkout --; }}; cd {u}; clean"),
+        format!("f() {{ xargs -a <(git ls-files -m) git -C {u} checkout --; }}; f"),
+        // An unquoted `$1`, `$@` or `$*` splits at blanks: the call's quoted word is several.
+        format!("g() {{ git $1 reset --hard; }}; g \"-C {u}\""),
+        format!("g() {{ git $@; }}; g \"-C {u} reset --hard\""),
+        format!("g() {{ git $*; }}; g \"-C {u} reset --hard\""),
+        format!("g() {{ git $1; }}; cd {u}; g \"reset --hard\""),
+        format!("g() {{ pnpm $1 install; }}; g \"-C {u}\""),
+        // zsh keeps an unquoted `$1` whole: a folder with a blank is one word there, two in bash.
+        "g() { cd $1 && git reset --hard; }; g \"/nowhere/my dev/loft\"".to_string(),
+        "g() { npm --prefix $1 install; }; g \"/nowhere/my dev/loft\"".to_string(),
+        "g() { env -C $1 git reset --hard; }; g \"/nowhere/my dev/loft\"".to_string(),
+    ] {
+        assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+    }
+    // A wrapper's `"$@"` in this shell's quotes is still filled, and a `function g { … }` body is filled too. An
+    // unquoted `$1` whose argument has no blank is filled as well.
+    assert!(asks_all("f() { eval \"git $@\"; }; f status", CLONE).is_empty());
+    assert!(asks_all("function g { git \"$@\"; }; g add .", CLONE).is_empty());
+    assert!(asks_all("g() { git $1 $2; }; g add .", CLONE).is_empty());
+    // With a blank in the argument bash and zsh run different words: it asks, as on main.
+    assert!(too_complex("g() { git $1 $2; }; g \"add .\""));
+    // A body of many calls stops as soon as its work is spent, without reading the body again for each call.
+    let started = std::time::Instant::now();
+    assert!(too_complex(&format!("f() {{{} }}; f", " f;".repeat(16000))));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+    // Each call multiplies the words by eight: it stops, and asks, long before they grow to 8^8 (seconds and a GB).
+    let started = std::time::Instant::now();
+    assert!(too_complex(&format!("f() {{ f{}; }}; f a", " \"$@\"".repeat(8))));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
 }
