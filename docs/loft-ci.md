@@ -174,10 +174,32 @@ Nothing a run left running outlives it, on macOS, Linux and Windows. Each comman
 (a job object on Windows). What a command leaves running once it ends (`server &`, a watcher) keeps running while the
 run goes on, so a server a prepare command starts serves the checks after it. When the run ends (passed, failed,
 failed for the machine, or cancelled, and a recipe the Lead tries too), Loft ends every group its commands left,
-before the next run gets the checkout; before a run from scratch too. On macOS and Linux a placeholder process Loft
+before the next run gets the checkout; before a run from scratch too: on macOS and Linux with SIGTERM, then SIGKILL
+once they all stopped or 10 seconds passed. On macOS and Linux a placeholder process Loft
 starts leads each command's group until then, so the group stays the command's once the command ended: a group whose
 first process is no longer that placeholder (a command ended it) is left alone, since its number may be another
 program's by then.
+
+**A recipe that starts services stops them.** On macOS and Linux a cancel or a timeout sends the command's process group
+SIGTERM, then SIGKILL once its bash ended or 10 seconds passed, so a `trap … EXIT` in the command runs. A service in a
+session of its own is out of the group's reach (`pg_ctl start` leaves postgres in one), so only that trap stops it:
+
+```toml
+[[check]]
+name = "test"
+run = """
+db=$(mktemp -d)
+initdb -D "$db"
+trap 'pg_ctl -D "$db" stop -m fast || true; rm -rf "$db"' EXIT
+pg_ctl -D "$db" -w start
+npm test
+"""
+timeout = "20m"
+```
+
+The trap runs when its command ends too, so a service a prepare command starts for the checks after it runs in the
+background instead (`server &`), never as a daemon. On Windows the command's job ends every process it started, those
+in a session of their own too, with no trap run.
 
 A run Loft was in the middle of when it stopped is recorded as an `error` ("Loft stopped before this CI run ended."),
 and its commands' processes never run on beside the next run in the checkout:
@@ -193,7 +215,7 @@ and its commands' processes never run on beside the next run in the checkout:
 
 A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket (or, in the final Code
 Review, a newer round's commit of the spec PR) replaced it, or its Delivery was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on
-macOS and Linux, its job object on Windows), as on a timeout, the commands after it are skipped, and its log ends with
+macOS and Linux, SIGTERM first; its job object on Windows), as on a timeout, the commands after it are skipped, and its log ends with
 why. A cancel that comes after its last command ended leaves its result as it was. A cancelled run is no result: its
 content runs again when asked for. You can cancel a run yourself with `POST /api/loft-ci/runs/<id>/cancel`.
 
