@@ -358,14 +358,19 @@ for no one to read. So, in a Delivery whose tickets wait for no CI on GitHub, th
   rebase leaves at the end of the base's push, so the base's CI runs after the merge. When it pushes that commit
   depends on the workflows, which Loft reads at the tip of the spec branch, in a public repo as in a private one:
   - **A workflow runs on the PR's `ready_for_review`**: one whose `pull_request` (for the PR's base branch) lists
-    `ready_for_review` in its `types`. Loft pushes the empty commit with the PR still a draft, then marks it ready. The
+    `ready_for_review` in its `types`, and no other workflow the push starts has a job that skips drafts without
+    listing it too. Loft pushes the empty commit with the PR still a draft, then marks it ready. The
     push runs only the jobs that don't skip drafts, and marking the PR ready starts the `ready_for_review` run on the
     empty commit: one run. The other order would start that run on the old head (GitHub starts it though the head
     carries the mark), and the empty commit's run would cancel it a moment later, cancelled jobs still billed a minute
-    each.
-  - **Otherwise** (no workflow lists `ready_for_review`, Loft can't read the workflows, or the PR is ready already):
-    Loft marks the PR ready, then pushes the empty commit, so the jobs that skip drafts run on it. A PR already ready
-    never goes back to draft for it.
+    each. The checks the push left on the draft (`skipped`, for the jobs that skip drafts) aren't the ready PR's CI:
+    Loft waits for the run that marking it ready starts, until the project's CI grace. If only the draft's checks are
+    there by then, the Delivery is done as for a commit no CI ran on, and Loft says so on the PR and the card.
+  - **Otherwise** (no workflow lists `ready_for_review`, another one with jobs that skip drafts doesn't, Loft can't
+    read the workflows, or the PR is ready already): Loft marks the PR ready, then pushes the empty commit, so the jobs
+    that skip drafts run on it. Pushed on the draft, the jobs of a workflow that doesn't list `ready_for_review` would
+    be skipped and never run on the ready PR; with this order, a workflow that lists it still has the run on the old head
+    cancelled. A PR already ready never goes back to draft for it.
 
   Either way the empty commit is recorded on the Delivery before it's pushed. If GitHub refuses to mark the PR ready
   after the empty commit is pushed, Loft tries again on its next poll and marks the same commit ready, with no second

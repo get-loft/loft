@@ -19,9 +19,10 @@
 //! - **The ready commit.** GitHub ran no CI on the branch's commits: as Loft marks the PR ready, it adds an empty commit
 //!   without the mark on top of them, through GitHub's API ([`ready_tree`], [`push_ready`]), and follows that commit's
 //!   CI. Pushed after the PR is marked ready, so the workflows that skip drafts run on it; pushed first, the PR still a
-//!   draft, when a workflow runs on the PR's `ready_for_review` ([`crate::workflows::listens_ready`]): marking it ready
-//!   then starts that run on the ready commit, one run, where the other order starts one on the old head that the
-//!   commit's own run cancels a moment later (#809).
+//!   draft, when a workflow runs on the PR's `ready_for_review` and no other would skip the draft for good
+//!   ([`crate::workflows::ready_runs`]): marking it ready then starts that run on the ready commit, one run, where the
+//!   other order starts one on the old head that the commit's own run cancels a moment later (#809). Loft waits for that
+//!   run: the checks the push left on the draft aren't the ready PR's CI ([`crate::db::ReadyRuns`]).
 //!   The last commit on the branch, it's also what a merge, a squash or a rebase leaves at the end of the base's
 //!   message, so the base's CI runs after the merge.
 //! - **The safety net.** A workflow run GitHub still starts for such a branch on a push or a pull request (a commit

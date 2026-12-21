@@ -92,6 +92,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 final_ci: String::new(),
                 final_ci_since: String::new(),
                 final_ci_fix: String::new(),
+                ready_runs: None,
                 final_no_ci: String::new(),
                 actions_runs: Default::default(),
                 reviewed_to: String::new(),
@@ -5388,7 +5389,7 @@ async fn follow_ci(state: &AppState, d: &Delivery) -> Result<String, String> {
                 numbers.clear();
             }
             // Said before they pass: passing can close them and end the Delivery.
-            let mut out = if matches!(ci, Ci::NoneRan) && !numbers.is_empty() { no_ci_ran(state, d, &numbers, &head, grace).await? } else { flaky };
+            let mut out = if matches!(ci, Ci::NoneRan) && !numbers.is_empty() { no_ci_ran(state, d, &numbers, &head, grace, false).await? } else { flaky };
             for n in numbers {
                 out += &ci_passed(state, &d.repo, d.spec, n, &why).await?;
             }
@@ -5485,6 +5486,68 @@ async fn ci_of(state: &AppState, repo: &str, sha: &str, since: &str, grace: i64)
         return Ok(Ci::Infra(failed_runs, steps));
     }
     Ok(Ci::Red(failed_runs, failed_statuses, logs, steps))
+}
+
+/// What the runs that marking the PR ready starts say of a ready commit pushed on the draft (see [`ready_run`]).
+#[derive(PartialEq)]
+enum ReadyRun {
+    /// None of its workflows has a run on the commit: not started yet, or their `paths` filters skip the PR.
+    Missing,
+    /// A workflow has only the run the push started, on the draft.
+    OnDraft,
+    Running,
+    Done,
+}
+
+/// Where the runs of `ready`'s workflows on its commit are. GitHub's API doesn't say which of a workflow's two runs is
+/// the draft's, and the push's can be listed after the PR is marked ready, so Loft counts them. A workflow with no run
+/// at all beside one that has its own is skipped by its `paths` filter.
+async fn ready_run(state: &AppState, repo: &str, ready: &crate::db::ReadyRuns) -> anyhow::Result<ReadyRun> {
+    let listed = match crate::github::get(state, &format!("/repos/{repo}/actions/runs?head_sha={}&per_page=100", ready.head)).await {
+        Ok(v) => v["workflow_runs"].as_array().cloned().unwrap_or_default(),
+        Err(e) if crate::github::is_gone(&e) => vec![],
+        Err(e) => return Err(e),
+    };
+    let runs: Vec<&Value> = listed.iter().filter(|r| r["event"] == "pull_request" && r["head_sha"] == ready.head.as_str()).collect();
+    let mut started = false;
+    let mut running = false;
+    for (path, want) in &ready.workflows {
+        // A run's path can carry `@ref`.
+        let own: Vec<&&Value> = runs.iter().filter(|r| r["path"].as_str().and_then(|p| p.split('@').next()) == Some(path)).collect();
+        if own.is_empty() {
+            continue;
+        }
+        if own.len() < *want {
+            return Ok(ReadyRun::OnDraft);
+        }
+        started = true;
+        running |= own.iter().any(|r| r["status"] != "completed");
+    }
+    Ok(match (started, running) {
+        (false, _) => ReadyRun::Missing,
+        (true, true) => ReadyRun::Running,
+        (true, false) => ReadyRun::Done,
+    })
+}
+
+/// [`ci_of`] the ready PR's head `head`. A ready commit pushed on the draft (`Delivery::ready_runs`) has checks from
+/// before the PR was ready, `skipped` for the jobs that skip drafts: they pass nothing until the run that marking the
+/// PR ready starts is done too, waited for until `grace` minutes after `since`. Past that, when they're all there is,
+/// no CI ran on the ready PR: `NoneRan`, and true.
+async fn ready_ci_of(state: &AppState, d: &Delivery, head: &str, since: &str, grace: i64) -> anyhow::Result<(Ci, bool)> {
+    let run = match d.ready_runs.as_ref().filter(|r| r.head == head) {
+        Some(r) => ready_run(state, &d.repo, r).await?,
+        None => ReadyRun::Done,
+    };
+    if matches!(run, ReadyRun::Missing | ReadyRun::OnDraft) && !past_grace(since, grace) {
+        return Ok((Ci::Running, false));
+    }
+    Ok(match (ci_of(state, &d.repo, head, since, grace).await?, run) {
+        // Its jobs may not have check runs yet.
+        (Ci::Green | Ci::Absent | Ci::NoneRan, ReadyRun::Running) => (Ci::Running, false),
+        (Ci::Green, ReadyRun::OnDraft) => (Ci::NoneRan, true),
+        (ci, _) => (ci, false),
+    })
 }
 
 /// What a commit's pending checks say: `Queued` when some check run is `queued` and nothing runs (no check run
@@ -5633,15 +5696,18 @@ async fn billing_blocked(state: &AppState, repo: &str, failed_runs: &[Value]) ->
 
 /// `ci` as `d` should take it: a Billing block, an infrastructure failure or a red CI whose checks are all the ones Loft
 /// asked GitHub to re-run is still running, until the re-run's checks take their place, or for `grace` minutes at most
-/// (GitHub didn't re-run them).
+/// (GitHub didn't re-run them). A red CI's re-run can leave an infrastructure failure: its code job passed, and the old
+/// check of the one that failed setting up its runner is still listed.
 fn rerun_pending(d: &Delivery, ci: Ci, grace: i64) -> Ci {
     let pending = |rerun_at: &str, checks: &[i64], runs: &[Value]| {
         !rerun_at.is_empty() && !past_grace(rerun_at, grace) && runs.iter().all(|c| c["id"].as_i64().is_some_and(|id| checks.contains(&id)))
     };
+    let red_pending = |runs: &[Value]| d.ci_rerun.as_ref().is_some_and(|r| !r.passed && pending(&r.rerun_at, &r.checks, runs));
     match (ci, &d.billing, &d.infra) {
         (Ci::Billing(runs), Some(b), _) if pending(&b.rerun_at, &b.checks, &runs) => Ci::Running,
         (Ci::Infra(runs, _), _, Some(f)) if pending(&f.rerun_at, &f.checks, &runs) => Ci::Running,
-        (Ci::Red(runs, statuses, ..), _, _) if statuses.is_empty() && d.ci_rerun.as_ref().is_some_and(|r| !r.passed && pending(&r.rerun_at, &r.checks, &runs)) => Ci::Running,
+        (Ci::Infra(runs, _), _, _) if red_pending(&runs) => Ci::Running,
+        (Ci::Red(runs, statuses, ..), _, _) if statuses.is_empty() && red_pending(&runs) => Ci::Running,
         (ci, _, _) => ci,
     }
 }
@@ -5936,7 +6002,7 @@ fn log_tail(text: &str) -> String {
 /// `grace` minutes of their submit. They still pass (a workflow's `paths` filter can skip a commit), but each keeps
 /// that commit for the card, and the PR gets a comment saying so. The lines for the reply.
 /// With no `tickets`, it's the ready PR's newest commit (see [`follow_ready_ci`]).
-async fn no_ci_ran(state: &AppState, d: &Delivery, tickets: &[i64], head: &str, grace: i64) -> Result<String, String> {
+async fn no_ci_ran(state: &AppState, d: &Delivery, tickets: &[i64], head: &str, grace: i64, on_draft: bool) -> Result<String, String> {
     let d = update(state, &d.repo, d.spec, |d| {
         for n in tickets {
             if let Some(t) = d.ticket_mut(*n) {
@@ -5955,10 +6021,12 @@ async fn no_ci_ran(state: &AppState, d: &Delivery, tickets: &[i64], head: &str, 
     } else {
         format!("which includes {} {names}", if tickets.len() == 1 { "ticket" } else { "tickets" })
     };
-    let body = format!(
-        "**CI**: no CI ran on `{}`, {what}. The repo has active workflows, but no check showed up within {grace} minutes after Loft first saw it (a workflow's `paths` filter can skip a commit), so it passes without one.",
-        short(head)
-    );
+    let why = if on_draft {
+        format!("Its checks are from while the PR was a draft: the run that marking it ready starts didn't show up within {grace} minutes")
+    } else {
+        format!("The repo has active workflows, but no check showed up within {grace} minutes after Loft first saw it (a workflow's `paths` filter can skip a commit)")
+    };
+    let body = format!("**CI**: no CI ran on `{}`, {what}. {why}, so it passes without one.", short(head));
     let what = if tickets.is_empty() { format!("the ready {}", final_tag(&d)) } else { format!("which includes {names}") };
     Ok(match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{pr}/comments", d.repo), Some(json!({ "body": body }))).await {
         Ok(_) => format!("\nNo CI ran on `{}`, {what}: posted on #{pr}.", short(head)),
@@ -6766,7 +6834,8 @@ async fn follow_ready_ci(state: &AppState, d: &Delivery) -> Result<String, Strin
     // No check yet counts from the later of the CI start and Loft's first sight of this head: a push moves the clock.
     let seen = head_seen(state, d, &head)?;
     let since = d.final_ci_since.as_str().max(seen.as_str());
-    let ci = rerun_pending(d, ci_of(state, repo, &head, since, grace).await.map_err(|e| e.to_string())?, grace);
+    let (ci, on_draft) = Box::pin(ready_ci_of(state, d, &head, since, grace)).await.map_err(|e| e.to_string())?;
+    let ci = rerun_pending(d, ci, grace);
     if let Some(stuck) = queue_clock(state, d, &ci)? {
         return Ok(ci_queued_stall(state, d, &stuck, vec![]));
     }
@@ -6785,7 +6854,7 @@ async fn follow_ready_ci(state: &AppState, d: &Delivery) -> Result<String, Strin
             }
             // Said on the PR and the card, like a ticket's: with CI mode `at the end` it's the only CI check. Green only
             // on Loft's re-run is marked flaky (or an infrastructure failure) before the done summary is written.
-            let said = if matches!(ci, Ci::NoneRan) { no_ci_ran(state, d, &[], &head, grace).await? } else { String::new() };
+            let said = if matches!(ci, Ci::NoneRan) { no_ci_ran(state, d, &[], &head, grace, on_draft).await? } else { String::new() };
             let said = if matches!(ci, Ci::Green) { reran_passed(state, d, &head, vec![])? + &said } else { said };
             // The done summary says what it spent, all of it.
             let runs = read_minutes(state, d).await;

@@ -150,6 +150,10 @@ pub struct Delivery {
     /// otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_ci_fix: String,
+    /// The ready commit Loft pushed while the PR was still a draft (crate::skip_checks), and the workflows that marking
+    /// the PR ready starts on it: its CI is theirs, not what the push left on the draft. None in the other order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_runs: Option<ReadyRuns>,
     /// The short SHA of the ready PR's commit that passed with no CI run although the repo has workflows: a line on
     /// the card. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -389,6 +393,16 @@ pub struct InfraFailure {
     /// The re-run passed: its jobs are in `Delivery::infra_failures`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub passed: bool,
+}
+
+/// See [`Delivery::ready_runs`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReadyRuns {
+    /// The ready commit: a newer commit on the ready PR has runs of its own.
+    pub head: String,
+    /// Each workflow's path, and how many `pull_request` runs of it the commit has once the PR is ready
+    /// (`crate::workflows::ready_runs`).
+    pub workflows: std::collections::BTreeMap<String, usize>,
 }
 
 /// See [`Delivery::ci_rerun`].
@@ -2909,6 +2923,7 @@ impl Db {
                 final_ci: String::new(),
                 final_ci_since: String::new(),
                 final_ci_fix: String::new(),
+                ready_runs: None,
                 final_no_ci: String::new(),
                 actions_runs: Default::default(),
                 reviewed_to: String::new(),

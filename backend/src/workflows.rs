@@ -8,7 +8,7 @@ use crate::db::Delivery;
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Pushes to the spec branch per ticket, as measured on Deliveries (spec #453).
 pub const PUSHES_PER_TICKET: f64 = 1.8;
@@ -197,17 +197,31 @@ async fn files(state: &AppState, repo: &str, branch: &str) -> anyhow::Result<Vec
     Ok(files)
 }
 
-/// Whether a workflow of `repo`, read at the tip of `branch` (public or private repo alike), runs on the
-/// `pull_request` of `branch` into `base` and lists `ready_for_review` in its `types`: marking that PR ready starts it.
-/// False when GitHub can't say. For the order of the ready PR's empty commit ([`crate::skip_checks`], #809).
-pub(crate) async fn listens_ready(state: &AppState, repo: &str, branch: &str, base: &str) -> bool {
-    match files(state, repo, branch).await {
-        Ok(files) => files.iter().any(|(_, doc)| events(&doc["on"]).get("pull_request").is_some_and(|f| on_ready(f) && runs_for(f, base, false))),
+/// The workflows of `repo`, read at the tip of `branch` (public or private repo alike), that marking the PR of `branch`
+/// into `base` ready starts: their `pull_request` lists `ready_for_review` in its `types`. By path, each with the
+/// `pull_request` runs it has on a commit pushed on the draft once the PR is marked ready: 2 when the push starts one
+/// too (`synchronize`), else 1. Empty when none does, when GitHub can't say, or when another workflow the push starts
+/// has a job that skips drafts and doesn't list `ready_for_review`: marking the PR ready would never run that job. For
+/// the order of the ready PR's empty commit ([`crate::skip_checks`], #809): pushed first only when there's one.
+pub(crate) async fn ready_runs(state: &AppState, repo: &str, branch: &str, base: &str) -> BTreeMap<String, usize> {
+    let files = match files(state, repo, branch).await {
+        Ok(files) => files,
         Err(e) => {
             tracing::info!("couldn't read the workflows of {repo} on {branch}: {e}");
-            false
+            return BTreeMap::new();
+        }
+    };
+    let mut listen = BTreeMap::new();
+    for (path, doc) in &files {
+        match events(&doc["on"]).get("pull_request") {
+            Some(f) if on_ready(f) && runs_for(f, base, false) => {
+                listen.insert(path.clone(), 1 + usize::from(syncs(f)));
+            }
+            _ if Flow::of(path, doc, branch, base).is_some_and(|f| f.pull_request && f.jobs.iter().any(|j| j.skips_draft)) => return BTreeMap::new(),
+            _ => {}
         }
     }
+    listen
 }
 
 /// A `pull_request` with these filters runs when its PR is marked ready for review.
