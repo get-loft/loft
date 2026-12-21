@@ -3710,7 +3710,7 @@ mod tests {
 
     fn git(dir: &Path, args: &[&str]) {
         fs::create_dir_all(dir).unwrap();
-        let out = crate::sys::command("git").arg("-C").arg(dir).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+        let out = crate::sys::command("git").arg("-C").arg(dir).args(crate::testdir::NO_MAINTENANCE).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
         assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
@@ -5265,15 +5265,53 @@ mod tests {
         age_by(dir, Duration::from_secs(4 * 24 * 60 * 60));
     }
 
+    /// Dates everything in `dir`, and `dir`, `by` back. What something else removes meanwhile is skipped.
     fn age_by(dir: &Path, by: Duration) {
-        let then = SystemTime::now() - by;
-        for e in fs::read_dir(dir).unwrap().flatten() {
-            if e.file_type().unwrap().is_dir() {
-                age_by(&e.path(), by);
+        fn inside(dir: &Path, then: SystemTime) {
+            let entries = match fs::read_dir(dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                r => r.unwrap(),
+            };
+            for e in entries.flatten() {
+                match e.file_type() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    t => {
+                        if t.unwrap().is_dir() {
+                            inside(&e.path(), then);
+                        }
+                    }
+                }
+                crate::testdir::set_modified_if_there(&e.path(), then);
             }
-            crate::testdir::set_modified(&e.path(), then);
         }
+        let then = SystemTime::now() - by;
+        inside(dir, then);
         crate::testdir::set_modified(dir, then);
+    }
+
+    /// As git's own background maintenance does with its lock: a file and a folder come and go while a tree is aged.
+    /// Unix only: on Windows a file being removed can't be opened, which isn't "not found".
+    #[cfg(unix)]
+    #[test]
+    fn ageing_a_tree_skips_what_is_removed_meanwhile() {
+        let dir = temp();
+        file(&dir.join("repo/kept"));
+        let (lock, folder) = (dir.join("repo/maintenance.lock"), dir.join("repo/pack"));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    fs::write(&lock, "").unwrap();
+                    fs::create_dir(&folder).unwrap();
+                    fs::remove_file(&lock).unwrap();
+                    fs::remove_dir(&folder).unwrap();
+                }
+            });
+            let aged = std::panic::catch_unwind(|| (0..2000).for_each(|_| age_by(&dir, Duration::from_secs(60 * 60))));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            aged.unwrap();
+        });
+        assert!(fs::metadata(dir.join("repo/kept")).unwrap().modified().unwrap().elapsed().unwrap() >= Duration::from_secs(60 * 60));
     }
 
     /// An agent whose main project is octo/loft, a fake GitHub that knows #412 (merged PR), #413 (open), #414 (closed

@@ -6726,7 +6726,8 @@ esac
         // request_permission only trims the name: the agent can make it any length.
         let long = "x".repeat(5000);
         let asks = [ask(&st, &a.id, &long).await, ask(&st, &a.id, "Bash").await];
-        decide(&st, &pending(&st, &a.id)[0], "allow", None, None, None).unwrap();
+        let bash = st.db.list_permissions(Some(&a.id)).unwrap().into_iter().find(|p| p.tool_name == "Bash").unwrap().id;
+        decide(&st, &bash, "allow", None, None, None).unwrap();
         until("the Bash ask to end", 60, || st.rt.lock().unwrap().asks.get(&a.id).map(|a| a.0) == Some(1)).await;
         let text = saved(&st, &a.id).1;
         assert!(text.starts_with("Waiting for permission: xxx") && text.chars().count() == 160, "{}", text.len());

@@ -79,18 +79,34 @@ pub fn for_this_process(name: &str) -> PathBuf {
     path
 }
 
-/// Dates the file or folder `p` to `t`. Windows needs a handle that may write attributes (a folder's too), which a
-/// read-only one isn't.
+/// The `-c` settings for the git a test runs in its own repos: without them `git commit`, `merge` and `fetch` leave
+/// `git maintenance` running in the background, which makes and removes files in the repo while the test reads it.
+pub const NO_MAINTENANCE: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
+
+/// Dates the file or folder `p` to `t`.
 pub fn set_modified(p: &Path, t: std::time::SystemTime) {
+    try_set_modified(p, t).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+}
+
+/// [`set_modified`], for a file or folder listed a moment ago: one that is gone by now is skipped.
+pub fn set_modified_if_there(p: &Path, t: std::time::SystemTime) {
+    match try_set_modified(p, t) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        r => r.unwrap_or_else(|e| panic!("{}: {e}", p.display())),
+    }
+}
+
+/// Windows needs a handle that may write attributes (a folder's too), which a read-only one isn't.
+fn try_set_modified(p: &Path, t: std::time::SystemTime) -> std::io::Result<()> {
     #[cfg(unix)]
-    let f = std::fs::File::open(p);
+    let f = std::fs::File::open(p)?;
     #[cfg(windows)]
     let f = {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
-        std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p)
+        std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(p)?
     };
-    f.unwrap_or_else(|e| panic!("{}: {e}", p.display())).set_modified(t).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    f.set_modified(t)
 }
 
 #[cfg(test)]
