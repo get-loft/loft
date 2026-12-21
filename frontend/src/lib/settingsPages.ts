@@ -1,6 +1,6 @@
 /** Settings' seven pages, in list order, each with the cards it holds (each card's id is its `#hash`). */
 export const SETTINGS_PAGES = [
-  { id: "general", label: "General", about: "Where Loft finds your work and how its agents behave.", cards: ["general", "agents", "handoffs", "top-bar"] },
+  { id: "general", label: "General", about: "Where Loft finds your work and how its agents behave.", cards: ["general", "agents", "chat", "handoffs", "top-bar"] },
   { id: "updates", label: "Updates & backups", about: "How Loft updates itself, and where its backups go.", cards: ["updates", "backups"] },
   { id: "accounts", label: "Accounts", about: "The logins Loft runs on: Claude and GitHub, and what they cost.", cards: ["claude-login", "github", "spend"] },
   { id: "mac", label: "This Mac", about: "Disk, voice and macOS permissions on the Mac that runs Loft.", cards: ["workspaces", "voice", "mac-access"] },

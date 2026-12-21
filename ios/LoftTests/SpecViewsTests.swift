@@ -178,7 +178,7 @@ final class SpecViewsTests: XCTestCase {
         let now = JSONCoding.parseDate("2026-11-13T12:06:30Z")!
         XCTAssertEqual(SpecViews.ticketLabel(lines[1].state, waitingForCi: true, ciSince: lines[1].ciSince, now: now), "waiting for CI ·\u{a0}6\u{a0}min")
         XCTAssertEqual(lines[1].shownVerdicts.map(\.role), ["qa"], "the label says it waits for CI: no ci chip")
-        XCTAssertEqual(lines[0].shownVerdicts.map(\.role), ["ci", "qa"], "a ticket not waiting keeps its ci chip")
+        XCTAssertEqual(lines[0].shownVerdicts.map(\.role), ["qa", "ci"], "a ticket not waiting keeps its ci chip")
         XCTAssertEqual(SpecViews.ticketLabel("review"), "in review")
         XCTAssertEqual(SpecViews.ticketLabel("review", waitingForCi: true), "waiting for CI", "no start time, no elapsed")
         XCTAssertEqual(SpecViews.ticketLabel("started", waitingForCi: true), "building", "only a ticket in review waits for CI")

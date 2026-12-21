@@ -30,10 +30,10 @@ export function measuresLine(
   return { parts, text: parts.map((p) => `${p.before ?? ""}${p.num}${p.after}`).join(" · ") };
 }
 
-/** Who asked for a Change round, as the spec page names them: a role's label, or the CI; an unknown role as the server
- *  sends it. */
+/** Who asked for a Change round, as the spec page names them: a role's label, GitHub's CI or Loft CI (its CI run); an
+ *  unknown role as the server sends it. */
 export function askerLabel(who: string): string {
-  return who === "ci" ? "CI" : roleLabel(who);
+  return who === "ci" ? "CI" : who === "loft_ci" ? "Loft CI" : roleLabel(who);
 }
 
 /** "QA", "QA and Security", "QA, Security and CI". */
@@ -48,11 +48,11 @@ export function roundsText(rounds: ChangeRound[] | null | undefined): string {
   return `${rounds.length} ${plural(rounds.length, "Change round")}: ${rounds.map((r) => and(r.by.map(askerLabel))).join(", then ")}`;
 }
 
-// The roles in check-step order, CI last, as the Dev's list of a Change round has them.
+// The roles in check-step order, then GitHub's CI and Loft CI last, as the Dev's list of a Change round has them.
 const ORDER = ["qa", "security", "designer", "code_reviewer"];
-const rank = (who: string) => (who === "ci" ? ORDER.length + 1 : ORDER.includes(who) ? ORDER.indexOf(who) : ORDER.length);
+const rank = (who: string) => (who === "ci" || who === "loft_ci" ? ORDER.length + 1 : ORDER.includes(who) ? ORDER.indexOf(who) : ORDER.length);
 
-/** The spec page's total: how many Change rounds each role (or the CI) asked for, its tickets' and its final review's
+/** The spec page's total: how many Change rounds each role (or a CI) asked for, its tickets' and its final review's
  *  together, only who asked; empty with no round. */
 export function roundsByWho(by: Record<string, number> | null | undefined): { who: string; count: number }[] {
   return Object.entries(by ?? {})

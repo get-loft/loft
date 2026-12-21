@@ -17,6 +17,7 @@ import { errorText, useAction } from "../lib/useAction";
 import { answerBody, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 import { ThumbScroll } from "../components/ScrollThumb";
 import { DismissDialog, FixDialog } from "./FollowUpPanel";
+import { CodeBlock } from "./agents/Components";
 
 
 /** One item: why it waits, its text, where to act and what can be sent from here. One seen before this visit is less
@@ -72,6 +73,8 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
       <div className="min-w-0 flex-1 space-y-2">
         <NeedsYouHead item={item} fresh={fresh} />
         <p className="whitespace-pre-line text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.reason}</p>
+        {/* A change to the CI recipe: what Approve makes count, whole, never cut. */}
+        {item.diff && <CodeBlock code={item.diff.text} language="diff" file={item.diff.file} whole />}
         {view.command && (
           // Whole, never scrolled: what's allowed is all on screen, above the buttons.
           <div role="group" aria-label="Command" className="whitespace-pre-wrap rounded-lg border border-line bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-fg [overflow-wrap:anywhere]" data-needs-you-command>

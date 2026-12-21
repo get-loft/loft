@@ -106,6 +106,8 @@ public struct Agent: Codable, Identifiable, Hashable {
     public var freshContext: String? = nil
     /// Whether that setting applies: to every agent but a Lead that only coordinates (its team has a Dev).
     public var freshContextApplies: Bool? = nil
+    /// The CLI its runs go through: "claude" or "codex" (empty or nil from older servers: Claude Code).
+    public var harness: String? = nil
     /// Loft's own agent, which can't be deleted (nil from older servers).
     public var builtin: Bool? = nil
     /// Free-text name of its team ("Acme"); empty when it has no team (older servers don't send it).
@@ -123,6 +125,16 @@ public struct Agent: Codable, Identifiable, Hashable {
 
     /// Leads its team; it wears a captain hat.
     public var isLead: Bool { role == "lead" }
+
+    /// A Lead that coordinates (its team has a Dev): Loft compacts its context before a run instead of clearing it
+    /// for each Delivery ticket, so its Fresh context setting reads "Compact context before a run" (#1251).
+    public var compactsBeforeRun: Bool { isLead && freshContextApplies == false }
+
+    /// A coordinating Lead on Codex: Codex compacts its context on its own, so Loft never does and the setting is hidden (#1259).
+    public var compactsOnItsOwn: Bool { compactsBeforeRun && harness == "codex" }
+
+    /// The web's hint for that setting (`LEAD_COMPACT_HINT` in `frontend/src/pages/agents/Inspector.tsx`).
+    public static let leadCompactHint = "This Lead coordinates, so Loft compacts its context instead of clearing it. Always does it before every run; Above 80k or a higher threshold only once its context reaches that size. Claude Code summarises the session, so the Lead keeps the thread, and long-term memory is saved first."
 
     /// Every role and how the user sees it, in the backend's order (`planning::ROLES`).
     public static let roles: [(id: String, label: String)] = [("lead", "Lead"), ("dev", "Dev"), ("code_reviewer", "Code reviewer"),
@@ -203,9 +215,11 @@ public struct ChatMessage: Codable, Identifiable, Hashable {
     /// Another agent's reply to an @-mention, copied into this chat (#92).
     public var isMentionReply: Bool { meta?["mention_reply"] == .bool(true) }
     /// The agents your message @-mentioned, and whether it went only to them (the chat's agent wasn't woken).
-    public var mentionedNames: [String] {
+    public var mentionedNames: [String] { mentionedAgents.map(\.name) }
+    /// The same agents with their ids, so the note can open each one's chat.
+    public var mentionedAgents: [(id: String, name: String)] {
         guard case .array(let a)? = meta?["mentions"] else { return [] }
-        return a.compactMap { $0["name"]?.stringValue }
+        return a.compactMap { m in m["name"]?.stringValue.map { (id: m["id"]?.stringValue ?? "", name: $0) } }
     }
     public var mentionsOnly: Bool { meta?["mentions_only"] == .bool(true) }
     /// The specs, issues and pull requests your message tagged with `#` that Loft knows (`meta.tags`).
@@ -288,8 +302,9 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     /// Whether Always allow can save something. A Kill's rule is only ever one Loft made for a program it can
     /// name (the backend checks it), so an empty rule means none.
     public var canAlwaysAllow: Bool {
-        // A change to the user's checkout, and a new heartbeat probe or watch command, are only ever allowed once.
-        toolName != "Checkout" && toolName != "Probe" && (toolName != "Kill" || !(rule ?? "").isEmpty)
+        // A change to the user's checkout, a new heartbeat probe or watch command, and a CI recipe a Lead tries, are only
+        // ever allowed once.
+        !["Checkout", "Probe", "LoftCiTry"].contains(toolName) && (toolName != "Kill" || !(rule ?? "").isEmpty)
     }
 
     /// A new heartbeat probe or watch command: allowing it is remembered for the agent, so its button says Allow, not

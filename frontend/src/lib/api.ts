@@ -24,6 +24,9 @@ export type Agent = {
   project_problems?: { project: string; problem: string; hint?: boolean }[];
   personality: string;
   prompt: string;
+  /** The CLI its runs go through. Missing or empty from servers before harnesses: Claude Code. */
+  harness?: HarnessId | "";
+  /** One of its harness's models. */
   model: string;
   effort: string;
   interval_minutes: number;
@@ -197,9 +200,11 @@ export type IssueDelivery = {
   current?: { number: number; title: string } | null;
   /** What the spec's tickets wait on outside it: starting it before those close leaves them waiting. */
   waits_on?: WaitsOn[];
-  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339).
+  /** `waiting_for_ci`: its reviewers all passed, only its CI is left (no agent on it), since `ci_since` (RFC 3339);
+   *  `waiting_for_loft_ci`: that CI is only its CI run (Loft CI), `loft_ci` the run's id, `loft_ci_run` where it stands
+   *  and `loft_ci_error` why Loft couldn't run it.
    *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
-  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
+  tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; loft_ci?: string | null; loft_ci_run?: import("./loftCi").CiRunBrief | null; loft_ci_error?: string | null; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
@@ -267,6 +272,13 @@ export type WorkflowCheck = {
   measured: boolean;
   text: string;
   checked_at: string;
+  /** When no ticket waits for its CI on GitHub (Loft CI, or At the end): the Delivery's commits carry `skip-checks: true`, so
+   *  the draft spends no Actions minutes, and `text` says so. Absent otherwise, and from an older server. */
+  marks?: boolean;
+  /** When the Delivery's commits aren't marked (each ticket waits for GitHub's CI) and its workflows run heavy jobs on the
+   *  draft: the team's Lead and the message that asks it for the PR making them skip the draft (null with no Lead).
+   *  Loft never edits the workflows itself. Absent otherwise, and from an older server. */
+  ask_lead?: { agent_id: string; agent_name: string; message: string } | null;
 };
 
 export type Task = {
@@ -417,6 +429,9 @@ export type GrillSession = {
 
 /** A link to an issue the planning published. */
 export type PlannedIssue = { number: number; title: string; url: string; /** A UI ticket. */ ui?: boolean };
+
+/** A file attached to a message (`meta.files`): its upload, the name it had and its size in bytes. */
+export type AttachedFile = { file: string; name: string; size: number };
 
 /** The end-of-planning card on a grill's final summary (`meta.grill.end_card`). */
 export type CardSpec = {
@@ -806,6 +821,8 @@ export type UpdateStatus = {
 export type Settings = {
   projects_dir: string;
   claude_bin: string;
+  /** Missing from servers before the Codex harness. */
+  codex_bin?: string;
   ssh_host: string;
   /** Always "" from the server; see SettingsView.github_token_set. */
   github_token: string;
@@ -834,6 +851,8 @@ export type Settings = {
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
   voice: boolean;
+  /** File types (extensions, like "log") the chat attaches besides images and videos: log, txt and json by default. Missing from older servers. */
+  upload_types?: string[];
 };
 
 /** The backups folder, its newest backup and the last attempt's error (a good backup clears it). */
@@ -864,7 +883,7 @@ export type WorkspaceSizes = {
 /** The sizes are the last measured: when the oldest shown was (null: just now), and whether old ones are being
  * measured again (asked again once done, they show the new ones). */
 /** Settings → Disk's categories: the agents' Simulator devices and DerivedData only on the Mac. */
-export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "notes";
+export type DiskCategoryKey = "devices" | "clones" | "scratch" | "transcripts" | "models" | "other_lofts" | "derived" | "build" | "loft_ci" | "notes";
 export type LoftDisk = { total_bytes: number; categories: { key: DiskCategoryKey; bytes: number }[] };
 
 export type MeasuredSizes = { measured_at: string | null; measuring: boolean };
@@ -883,8 +902,10 @@ export type CleanItem = {
   /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
    * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
    * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
-   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked. */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft";
+   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked.
+   * "loft_ci": Loft CI's checkout of a project, in Clean all only, owned by no agent: unticked while a Delivery of its
+   * project is under way, locked while a CI run uses it. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci";
   bytes: number;
   changed: string;
   command: string;
@@ -1110,12 +1131,24 @@ export type RegistryComponent = {
   example: unknown;
   fields: { name: string; type: string; optional: boolean; description: string | null }[];
 };
-export type ProjectSettingsView = { project: string; settings: ProjectSetting[] };
+/** A project's settings, and how its Deliveries are checked (`ci`: the CI mode row's state). */
+export type ProjectSettingsView = { project: string; settings: ProjectSetting[]; ci?: import("./ciMode").CiModeView };
 /** The team defaults new agents of a project start on, shown together with "Apply to the team now". */
 export const TEAM_SETTINGS = ["team_model", "team_effort", "team_subagent_model"];
 export type ProjectBranches = { repo: string; default_branch: string; branches: string[] };
 /** The merge methods a project's repo allows on GitHub, and the one its PRs' Merge uses. */
 export type ProjectMergeMethods = { repo: string; allowed: string[]; method: string };
+
+export type HarnessId = "claude" | "codex";
+
+/** A model a harness offers, and the efforts it takes (lightest first; none: it takes none). */
+export type HarnessModel = { id: string; label: string; description: string; efforts: string[] };
+
+/** A CLI an agent's runs can go through, whether it's on this machine, and its models. */
+export type Harness = { id: HarnessId; label: string; installed: boolean; models: HarnessModel[] };
+
+/** The agent's harness: Claude Code unless it says Codex (older servers say nothing). */
+export const harnessOf = (a: Pick<Agent, "harness">): HarnessId => (a.harness === "codex" ? "codex" : "claude");
 
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(`/api${path}`, {
@@ -1278,6 +1311,7 @@ export const api = {
   weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
   createAgent: (a: Partial<Agent>) => req<Agent & { notice?: string }>("POST", "/agents", a),
   reorderAgents: (ids: string[]) => req<{ ok: boolean }>("PUT", "/agents/order", { ids }),
+  harnesses: () => req<Harness[]>("GET", "/harnesses"),
   updateAgent: (id: string, a: Partial<Agent>) => req<Agent & { notice?: string }>("PATCH", `/agents/${id}`, a),
   /** What deleting the agent with its workspace would free. */
   workspaceSize: (id: string) => req<{ bytes: number }>("GET", `/agents/${id}/workspace-size`),
@@ -1285,9 +1319,9 @@ export const api = {
   messages: (id: string) => req<Message[]>("GET", `/agents/${id}/messages?limit=400`),
   /** `taskId` attaches a task: the agent gets its title, status and latest note with the message. `replyTo`: the id
    * of the message in this chat it replies to, which the agent gets quoted first. */
-  send: (id: string, text: string, images: string[] = [], taskId?: string, replyTo?: number) =>
+  send: (id: string, text: string, images: string[] = [], taskId?: string, replyTo?: number, files: AttachedFile[] = []) =>
     req<{ ok: boolean; queued: boolean }>("POST", `/agents/${id}/messages`, {
-      text, images, ...(taskId ? { meta: { task_id: taskId } } : {}), ...(replyTo != null ? { reply_to: replyTo } : {}),
+      text, images, ...(files.length ? { files: files.map(({ file, name }) => ({ file, name })) } : {}), ...(taskId ? { meta: { task_id: taskId } } : {}), ...(replyTo != null ? { reply_to: replyTo } : {}),
     }),
   /** "Set up the team with lofty" on an end-of-planning card, or "Ask lofty for a Designer" under a UI grill: sends its setup message once. */
   sendTeamSetup: (id: string, messageId: number) =>
@@ -1310,9 +1344,10 @@ export const api = {
   skipDesign: (repo: string, spec: number, ticket?: number) => req<IssueDelivery & { ok: boolean; message: string }>("POST", "/deliveries/skip-design", { repo, spec, ticket }),
   /** Reopen delivery on a chat card: a done Delivery builds the tickets published since; its spec PR goes back to draft. */
   reopenDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/reopen", { repo, spec }),
-  /** Stores a pasted image for the next message; send its `file` in `send`'s images. */
-  upload: async (id: string, image: Blob) => {
-    const res = await fetch(`/api/agents/${id}/uploads`, { method: "POST", body: image });
+  /** Stores a pasted image for the next message; send its `file` in `send`'s images. With `name`, a file of a type
+   *  Settings allows, sent in `send`'s files. */
+  upload: async (id: string, image: Blob, name?: string) => {
+    const res = await fetch(`/api/agents/${id}/uploads${name ? `?name=${encodeURIComponent(name)}` : ""}`, { method: "POST", body: image });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error ?? `${res.status} ${res.statusText}`);
     return data as { file: string };
@@ -1382,6 +1417,12 @@ export const api = {
   /** The Home's Live work: the Deliveries under way in every project, the agents running outside one, the idle ones. */
   liveWork: () => req<import("./liveWork").LiveWork>("GET", "/deliveries/live"),
   issueDelivery: (id: string) => req<IssueDelivery | null>("GET", `/issues/${id}/delivery`),
+  /** A CI run of Loft CI, with each command's result and duration, and the logs of the commands `logs` lists by index
+   *  (every one's when null). */
+  loftCiRun: (id: string, logs: number[] | null = null) =>
+    req<{ run: import("./loftCi").CiRun }>("GET", `/loft-ci/runs/${encodeURIComponent(id)}${logs ? `?logs=${logs.join(",")}` : ""}`),
+  /** Whether a project has Loft CI, and the CI recipe on its base branch. */
+  loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. `group`: the
    *  group picked to deliver it, when the Delivery's read lists `groups`. */
   startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),

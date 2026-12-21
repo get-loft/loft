@@ -39,6 +39,8 @@ export type NeedsYouItem = {
   tool?: string | null;
   /** Follow-up items: its severity (only medium and high ones are items). */
   severity?: "high" | "medium" | null;
+  /** A change to the CI recipe only: the file, and the diff from the base branch's recipe to the branch's, whole. */
+  diff?: { file: string; text: string } | null;
   /** Seen on some client (the list was opened there). Seen items stay listed, less prominent. */
   seen?: boolean;
 };
@@ -128,6 +130,11 @@ export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" 
       return { variant: "primary", icon: "palette", pendingLabel: "Sending…", breathe: false, says: true };
     case "skip":
       return { variant: "secondary", icon: "skip", pendingLabel: "Skipping…", breathe: true, says: false };
+    // A change to the CI recipe (#710): the item leaves once decided, and the spec's thread says so.
+    case "approve_recipe":
+      return { variant: "primary", icon: null, pendingLabel: "Approving…", breathe: true, says: false };
+    case "refuse_recipe":
+      return { variant: "secondary", icon: null, pendingLabel: "Refusing…", breathe: true, says: false };
     default:
       return { variant: a.kind === "deny" ? "secondary" : "primary", icon: null, pendingLabel: "Sending…", breathe: false, says: true };
   }
@@ -235,6 +242,8 @@ export function kindTag(type: string): KindTag {
       return { label: "Design", tone: "warn" };
     case "delivery_checks":
       return { label: "Checks", tone: "warn" };
+    case "ci_recipe":
+      return { label: "Loft CI", tone: "warn" };
     case "follow_up":
       return { label: "Follow-up", tone: "warn" };
     case "loft_big":

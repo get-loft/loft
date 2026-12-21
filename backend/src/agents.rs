@@ -126,7 +126,7 @@ fn show_waiting(state: &AppState, agent_id: &str, bg: &[(String, String)], shell
 }
 
 /// A run the user started has ended with a reply or an error: the agent has an Unread reply.
-fn mark_replied(state: &AppState, agent_id: &str) {
+pub(crate) fn mark_replied(state: &AppState, agent_id: &str) {
     let _emit = READ_EMIT.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(Some(a)) = state.db.update_agent(agent_id, |a| a.replied_at = Some(now())) {
         #[cfg(test)]
@@ -196,7 +196,7 @@ pub fn is_running(state: &AppState, agent_id: &str) -> bool {
     state.rt.lock().unwrap().running.contains_key(agent_id)
 }
 
-fn set_status(state: &AppState, agent_id: &str, status: &str, text: &str) {
+pub(crate) fn set_status(state: &AppState, agent_id: &str, status: &str, text: &str) {
     if let Ok(Some(a)) = state.db.update_agent(agent_id, |a| {
         a.status = status.into();
         a.status_text = text.chars().take(160).collect();
@@ -211,7 +211,7 @@ pub fn set_status_text(state: &AppState, agent_id: &str, text: &str) {
     }
 }
 
-fn set_context_tokens(state: &AppState, agent_id: &str, n: Option<u64>) {
+pub(crate) fn set_context_tokens(state: &AppState, agent_id: &str, n: Option<u64>) {
     if n.is_none() || state.db.get_agent(agent_id).ok().flatten().is_some_and(|a| a.context_tokens == n) {
         return;
     }
@@ -548,6 +548,8 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
     anyhow::ensure!(!(req.tool_name == "Checkout" && decision == "allow_always"), "a change to your checkout can only be allowed once");
     // Each new probe or watch command is shown to the user: no rule allows the next one.
     anyhow::ensure!(!(req.tool_name == crate::heartbeat::PROBE_TOOL && decision == "allow_always"), "a probe or watch command can only be allowed once");
+    // Each CI recipe a Lead tries is shown to the user: no rule allows the next one.
+    anyhow::ensure!(!(req.tool_name == crate::loft_ci::TRY_TOOL && decision == "allow_always"), "a CI recipe to try can only be allowed once");
     // Answers are for these questions only: they are never saved.
     let persist = !asks && (decision == "allow_always" || (allow && req.source == "request"));
     req.status = match (allow, persist) {
@@ -580,7 +582,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
 
 /// The agent's current memory index as it goes in the system prompt (memory.rs). Runs use the copy frozen when the
 /// Session started (`Agent::memory_index`), so this is only built again for a new Session.
-fn memory_block(state: &AppState, agent_id: &str) -> String {
+pub(crate) fn memory_block(state: &AppState, agent_id: &str) -> String {
     crate::memory::index_for(state, agent_id)
 }
 
@@ -674,13 +676,13 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 - The user's projects live in `{projects}`. Never edit them in place. To work on one, clone it into your workspace (`git clone {projects}/<name>` or clone from its remote) and work on the clone.
 - Keep that one clone per project and reuse it for every ticket and review: make a branch per ticket in it, and to check a PR run `git fetch origin pull/<N>/head` and `git checkout --detach <sha>` (the SHA your verdict names). Never clone a project again for a ticket or a review while that clone exists; if it's gone (Loft deletes a clone or worktree once no file in it has changed for {clone_days} and nothing in it is uncommitted, unpushed or stashed), clone the project again first and carry on. Never name a folder after a PR. If you need two branches at once, `git worktree add` from your own clone.
 - Run git only inside your clone (`git -C {ws}/<repo>`), never from the workspace root; if the clone is missing, clone it first, in a command of its own: run git on the new clone in the next command, not in the same one (`git clone x t && git -C t …` asks the user, because the guard can't know yet what the clone brought).
-- Write git commands with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
+- Write git commands, and every `cd` before a change (a git command, a build, an install), with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
 - Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command: the checkout guard asks for those.
 - Before each new branch, `git fetch origin` and create it from the remote: `git switch -c <branch> origin/<base>`, where `<base>` is the branch named in the ticket's `## Branch` section, or otherwise the default branch (`origin/HEAD`, whether it's `main` or `master`). Before each build or review round, `git fetch origin` and `git pull --ff-only` on your branch. Never build a ticket on a local default branch you haven't fetched.
 - Before you submit a ticket, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, re-run the tests, then push. Loft refuses a submission whose branch is behind its base.
 - If your clone's `origin` isn't the project's GitHub remote (`git remote get-url origin`), `git remote set-url origin <the project's GitHub URL>` before fetching.
 - Leave the project's `pr-assets` branch (images for PRs) out of every clone: clone with `git clone --single-branch <url> <clone>` (a plain clone would download it all), then, in the next command, `git -C <clone> config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`, `git -C <clone> config --add remote.origin.fetch '^refs/heads/pr-assets'` and `git -C <clone> fetch origin`. In a clone you already have whose `git -C <clone> config --get-all remote.origin.fetch` lacks `^refs/heads/pr-assets`, add it the same way, then `git -C <clone> update-ref -d refs/remotes/origin/pr-assets`. Never fetch, check out or push `pr-assets` from a clone.
-- Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone: one new file each, in a folder per PR (`pr<N>/`), with `base64 < <image> | tr -d '\n' > <image>.b64` and `gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`, then link `https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`. If the branch doesn't exist yet, create it first: `gh api repos/<owner>/<repo>/git/refs -f ref=refs/heads/pr-assets -f sha=<the default branch's tip>`.
+- Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone: one new file each, in a folder per PR (`pr<N>/`), with `base64 < <image> | tr -d '\n' > <image>.b64` and `gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`, then link `https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`. Loft creates that branch when a Delivery starts; never create it, or any other ref through GitHub's API, yourself. If it isn't there, post no image and don't ask for one: describe in your verdict or your submit (or in your reply, outside a Delivery) what the user should check by hand, and carry on: a missing image never holds a ticket.
 - When your PR is merged: `git fetch --prune origin`, `git switch --detach origin/<base>`, then `git branch -d <branch>` (never `-D`: git refuses if it isn't merged, and then you leave it and say so). If you used a worktree for it, `git worktree remove <path>` without `--force`.
 {team}- Keep a tidy workspace. Knowledge (decisions, how things work, gotchas worth keeping) goes in your memory, or in the repo's docs or ADRs when the team needs it, not in files. Reports (QA or security write-ups, plans, audits) go in `notes/`, kept small: text with a few images. Debug and test output (logs, `.xcresult` bundles, recordings, screenshots for a PR, fixtures) goes in `scratch/<ticket number>/` (for example `scratch/412/`, or `scratch/` when there is no ticket; Loft clears that after a week); Loft deletes a ticket's folder once the ticket is done, and test output left in `notes/` after a week, so never keep anything you need later in either.
 - When a repo you work on has `GLOSSARY.md` or `docs/adr/`, read them before you start and use the glossary's terms in code, docs and chat; respect the decisions the ADRs record.
@@ -832,7 +834,7 @@ fn fresh_threshold(setting: &str) -> u64 {
 }
 
 /// What belongs to one Claude session: dropped together whenever the next run starts a fresh one.
-fn reset_session_fields(a: &mut Agent) {
+pub(crate) fn reset_session_fields(a: &mut Agent) {
     a.session_id = None;
     a.context_tokens = None;
     a.goal = None;
@@ -919,17 +921,21 @@ pub(crate) fn fresh_boundary(state: &AppState, agent_id: &str) {
     }
 }
 
-/// At a ticket boundary: clear the agent's context if its setting says so. Off never, Always whenever it
-/// has a session, and Above Nk (Above 80k is the default) when its context is at N thousand tokens or above.
-fn fresh_if_due(state: &AppState, agent_id: &str) {
-    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
-    let due = a.session_id.is_some()
+/// Whether the agent's Fresh context setting says its context goes now. Off never, Always whenever it has a
+/// session, and Above Nk (Above 80k is the default) when its context is at N thousand tokens or above.
+fn fresh_due(a: &Agent) -> bool {
+    a.session_id.is_some()
         && match a.fresh_context.as_str() {
             "off" => false,
             "always" => true,
             setting => a.context_tokens.is_some_and(|n| n >= fresh_threshold(setting)),
-        };
-    if due {
+        }
+}
+
+/// At a ticket boundary: clear the agent's context if its setting says so (`fresh_due`).
+fn fresh_if_due(state: &AppState, agent_id: &str) {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
+    if fresh_due(&a) {
         clear_context(state, agent_id, "Context cleared for a new ticket. Long-term memory carries over.", json!({ "fresh_context": a.fresh_context }));
     }
 }
@@ -992,7 +998,7 @@ fn add_component(state: &AppState, agent_id: &str, rid: Option<&str>, joined: Op
 
 /// `add_msg` for a run's output; quiet (grill) runs keep only errors. Their run still counts in the All-time spend.
 #[allow(clippy::too_many_arguments)]
-fn run_msg(quiet: bool, state: &AppState, agent_id: &str, rid: Option<&str>, role: &str, kind: &str, content: &str, meta: Value) -> Option<Message> {
+pub(crate) fn run_msg(quiet: bool, state: &AppState, agent_id: &str, rid: Option<&str>, role: &str, kind: &str, content: &str, meta: Value) -> Option<Message> {
     if quiet && kind != "error" {
         if kind == "run_end"
             && let Err(e) = state.db.add_unsaved_run_end(agent_id, &meta) {
@@ -1146,7 +1152,8 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
         // A built update waits for the runs to end: new work waits for its restart, so they drain (#1131).
         if rt.update_hold {
             let idle = !rt.running.contains_key(agent_id);
-            rt.held.push(HeldRun { agent_id: agent_id.to_string(), prompt, trigger: trigger.to_string(), for_user, fresh, delivery, msg, throwaway });
+            let mark = crate::uploads::mark().to_string();
+            rt.held.push(HeldRun { agent_id: agent_id.to_string(), prompt, trigger: trigger.to_string(), for_user, fresh, delivery, msg, throwaway, mark });
             // Counted under the lock, so two holds at once can't leave the older count.
             crate::updater::set_held_runs(state, rt.held.len());
             drop(rt);
@@ -1234,11 +1241,14 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             if !throwaway {
                 fresh_boundary(&state, &agent_id);
             }
+            // A Lead that only coordinates is never cleared: before any run of its work, its setting compacts it
+            // instead (#1251); drawing its avatar or a grill round isn't one. A Stop during that compaction stops the run.
+            let stopped = !throwaway && !matches!(trigger, "compact" | "avatar" | "grill") && !is_command(&prompt) && compact_if_due(&state, &agent_id, kill.clone()).await;
             if trigger == "grill" {
                 prompt = crate::grill::with_brief(&state, &agent_id, prompt);
             }
             // A slash command must stay the whole prompt, and the avatar run does nothing else: FYIs wait for a real run.
-            let fyis = if !is_command(&prompt) && trigger != "avatar" { state.db.take_pending_fyis(&agent_id).unwrap_or_default() } else { vec![] };
+            let fyis = if !stopped && !is_command(&prompt) && trigger != "avatar" { state.db.take_pending_fyis(&agent_id).unwrap_or_default() } else { vec![] };
             let full = with_fyis(&fyis, &prompt);
             // Before a /compact summarises the Session, it saves what's worth keeping (research/always-on/07).
             if !throwaway && (trigger == "compact" || prompt.trim_start().starts_with("/compact")) {
@@ -1246,9 +1256,9 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             }
             // Automatic recall: the memories relevant to this message go with it. Not with a heartbeat's: its prompt is
             // Loft's same text every time, which only matches memories about heartbeats (#1206).
-            let full = if !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact" | "schedule") { with_recall(&state, &agent_id, full).await } else { full };
+            let full = if !stopped && !throwaway && !is_command(&prompt) && !matches!(trigger, "avatar" | "grill" | "compact" | "schedule") { with_recall(&state, &agent_id, full).await } else { full };
             let mut delivered = false;
-            let failed = match run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered).await {
+            let failed = match if stopped { Ok(None) } else { run_once(&state, &agent_id, &full, trigger, for_user, throwaway, kill.clone(), &mut delivered, &mut false).await } {
                 Ok(error) => error,
                 Err(e) => {
                     end_run_info(&state, &agent_id);
@@ -1389,6 +1399,11 @@ pub struct HeldRun {
     pub delivery: Option<crate::delivery::Wake>,
     pub msg: Option<i64>,
     pub throwaway: bool,
+    /// How the image markers in `prompt` start (`uploads::mark`): the next process makes its own, so `take_held`
+    /// swaps it in. A file from before the token has none, and nothing is swapped: its images, held across that one
+    /// update, reach the agent as text (Lead's call on #1264), so outside text can never pick up the live token.
+    #[serde(default)]
+    pub mark: String,
 }
 
 /// Starts a held run: past the hold (`now`) when the hold ends, else as any new work.
@@ -1478,10 +1493,12 @@ pub fn take_held(state: &AppState) -> Vec<HeldRun> {
     let Ok(bytes) = std::fs::read(&path) else { return vec![] };
     let _ = std::fs::remove_file(&path);
     state.rt.lock().unwrap().planned_restart = true;
-    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+    let held: Vec<HeldRun> = serde_json::from_slice(&bytes).unwrap_or_else(|e| {
         tracing::warn!("reading the held runs: {e}");
         vec![]
-    })
+    });
+    let mark = crate::uploads::mark();
+    held.into_iter().map(|h| HeldRun { prompt: if h.mark.is_empty() { h.prompt } else { h.prompt.replace(&h.mark, mark) }, mark: mark.to_string(), ..h }).collect()
 }
 
 /// Once agents can run: the runs `take_held` took start, in order.
@@ -1510,19 +1527,41 @@ async fn with_recall(state: &AppState, agent_id: &str, full: String) -> String {
 
 /// The memory flush (research/always-on/07): a quiet turn on the agent's Session that asks it to save what matters
 /// before the context is summarised, once per Session: before a /compact, or when the context nears the size where
-/// Claude Code compacts on its own.
-async fn flush_memory(state: &AppState, agent_id: &str, kill: Arc<Notify>, before_compact: bool) {
-    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return };
+/// Claude Code compacts on its own. Whether a Stop stopped it.
+async fn flush_memory(state: &AppState, agent_id: &str, kill: Arc<Notify>, before_compact: bool) -> bool {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return false };
     if !crate::dream::flush_due(&a, before_compact) {
-        return;
+        return false;
     }
     let _ = state.db.update_agent(agent_id, |a| a.memory_flushed = true);
-    let mut delivered = false;
-    match run_once(state, agent_id, crate::dream::FLUSH_PROMPT, crate::dream::FLUSH_TRIGGER, false, false, kill, &mut delivered).await {
+    let (mut delivered, mut stopped) = (false, false);
+    match run_once(state, agent_id, crate::dream::FLUSH_PROMPT, crate::dream::FLUSH_TRIGGER, false, false, kill, &mut delivered, &mut stopped).await {
         Ok(None) => tracing::info!("agent {agent_id}: memory flushed before compaction"),
         Ok(Some(e)) => tracing::warn!("agent {agent_id}: memory flush failed: {e}"),
         Err(e) => tracing::warn!("agent {agent_id}: memory flush failed: {e}"),
     }
+    stopped
+}
+
+/// Before a run of a Claude Lead that only coordinates: when its Fresh context setting is due (`fresh_due`), compact the
+/// Session first, its memory flush included, so the run starts from the summary. Everyone else is left alone.
+/// Whether a Stop stopped the flush or the compaction.
+async fn compact_if_due(state: &AppState, agent_id: &str, kill: Arc<Notify>) -> bool {
+    let Ok(Some(a)) = state.db.get_agent(agent_id) else { return false };
+    // Codex compacts its context on its own (run_once refuses the `compact` trigger for it), so it needs no flush either.
+    if a.role != "lead" || a.harness() == crate::harness::CODEX || crate::delivery::fresh_context_applies(state, &a) || !fresh_due(&a) {
+        return false;
+    }
+    if flush_memory(state, agent_id, kill.clone(), true).await {
+        return true;
+    }
+    let (mut delivered, mut stopped) = (false, false);
+    match run_once(state, agent_id, "/compact", "compact", false, false, kill, &mut delivered, &mut stopped).await {
+        Ok(None) => {}
+        Ok(Some(e)) => tracing::warn!("agent {agent_id}: compaction before the run failed: {e}"),
+        Err(e) => tracing::warn!("agent {agent_id}: compaction before the run failed: {e}"),
+    }
+    stopped
 }
 
 /// Ends the run in Loft's books however its task ends: after a panic (or any way out that skipped the normal
@@ -1825,7 +1864,7 @@ fn hook_block_line(goal: bool, reason: &str) -> String {
 
 /// The run is over in Loft's books: drops its info, and puts the messages sent now that claude never took back at
 /// the front of the queue, as they were, for the next run. Returns the info.
-fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::state::RunInfo> {
+pub(crate) fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::state::RunInfo> {
     let info = {
         let mut rt = state.rt.lock().unwrap();
         rt.waiting.remove(agent_id);
@@ -1859,7 +1898,7 @@ pub fn stop(state: &AppState, agent_id: &str) -> bool {
     }
 }
 
-fn tool_summary(name: &str, input: &Value) -> String {
+pub(crate) fn tool_summary(name: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     let short = |p: String| p.rsplit('/').next().unwrap_or(&p).to_string();
     match name {
@@ -1927,7 +1966,7 @@ fn result_text(content: &Value) -> String {
     }
 }
 
-fn truncate(s: &str, max: usize) -> String {
+pub(crate) fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
@@ -1974,11 +2013,12 @@ pub fn remove_old_agent_files(storage_dir: &Path) {
     let _ = std::fs::remove_dir_all(storage_dir.join(OLD_AGENT_FILES));
 }
 
-/// Removes the files claude was started with, when the agent is deleted.
+/// Removes the files claude or codex was started with, when the agent is deleted.
 pub fn remove_agent_files(state: &AppState, agent_id: &str) {
     for kind in AGENT_FILE_KINDS {
         let _ = std::fs::remove_file(agent_file(state, agent_id, kind));
     }
+    crate::codex::remove_profile(state, agent_id);
 }
 
 /// This binary, which claude runs as the Bash hook and as the agent's `kill`, `pkill` and `killall`. Tests run as
@@ -2002,7 +2042,7 @@ fn loft_exe() -> Result<PathBuf> {
 /// and not in the environment: sccache hashes `CARGO_*` variables, so a build dir that differs per agent in the
 /// environment keeps agents from sharing cache hits. A reviewer (`role`, [`crate::sweep::drops_build_cache`]) builds
 /// with no incremental cache: the Sweep would remove it at the end of each ticket anyway.
-fn write_cargo_config(ws: &Path, role: &str) -> Result<()> {
+pub(crate) fn write_cargo_config(ws: &Path, role: &str) -> Result<()> {
     let dir = serde_json::to_string(&ws.join(".cargo-build").to_string_lossy())?;
     let mut text = format!("[build]\nbuild-dir = {dir}\n");
     if crate::sweep::drops_build_cache(role) {
@@ -2093,6 +2133,8 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
         // Workspaces live outside any repo (ADR 0005), but a home folder can be one: git in a workspace with no clone
         // stops here instead of finding it. Git ignores a relative ceiling.
         .env("GIT_CEILING_DIRECTORIES", std::path::absolute(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone()))
+        // Git's hooks that mark the commits of a Delivery with Loft CI, so GitHub runs no workflow on them (#782).
+        .envs(crate::skip_checks::agent_env(state))
         // Vite rejects requests for hostnames it doesn't know; let dev servers answer on the tailnet name.
         .env("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS", crate::tailnet::host().unwrap_or_default())
         .stdin(Stdio::piped())
@@ -2144,7 +2186,7 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
 
 /// Points the agent at Claude session `sid`. A different session than its last one brings the running
 /// total last recorded for it (0 for a new one), so the next run's cost is only what that run adds.
-fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
+pub(crate) fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
     let same = state.db.get_agent(agent_id)?.is_some_and(|a| a.session_id.as_deref() == Some(sid));
     let seed = if same { None } else { Some(state.db.session_total(agent_id, sid)?) };
     state.db.update_agent(agent_id, |a| {
@@ -2159,12 +2201,25 @@ fn set_session(state: &AppState, agent_id: &str, sid: &str) -> Result<()> {
 /// `delivered` is set once a claude process has the prompt and acts on it (a stale session doesn't).
 /// Whether the run failed: claude reported an error, or exited without a result when nobody stopped it.
 /// `throwaway`: run on a new session that isn't saved, leaving the agent's own Session as it was.
+/// `stopped` is set when a Stop or Restart ended it.
 #[allow(clippy::too_many_arguments)]
-async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str, for_user: bool, throwaway: bool, kill: Arc<Notify>, delivered: &mut bool) -> Result<Option<String>> {
+async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str, for_user: bool, throwaway: bool, kill: Arc<Notify>, delivered: &mut bool, stopped: &mut bool) -> Result<Option<String>> {
     let mut resume = !throwaway;
+    let codex = state.db.get_agent(agent_id)?.is_some_and(|a| a.harness() == crate::harness::CODEX);
+    if codex && trigger == "compact" {
+        anyhow::bail!("Codex compacts its context on its own: use Clear for a fresh session.");
+    }
     loop {
-        match run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await? {
-            RunOutcome::Done { error } => return Ok(error),
+        let outcome = if codex {
+            crate::codex::run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await?
+        } else {
+            run_process(state, agent_id, prompt, trigger, for_user, throwaway, kill.clone(), resume, delivered).await?
+        };
+        match outcome {
+            RunOutcome::Done { error, killed } => {
+                *stopped = killed;
+                return Ok(error);
+            }
             RunOutcome::StaleSession if trigger == "compact" => anyhow::bail!("Nothing to compact: the session is gone."),
             RunOutcome::StaleSession if resume => {
                 *delivered = false;
@@ -2182,7 +2237,7 @@ async fn run_once(state: &AppState, agent_id: &str, prompt: &str, trigger: &str,
 /// Stop claude the way it can clean up after itself: SIGTERM ends its background shells too, while
 /// SIGKILL would orphan them. SIGKILL only if it is still alive after the grace period. Windows has no SIGTERM:
 /// there claude and the processes under it in the agent's job end right away.
-async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process::Child) {
+pub(crate) async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         let _ = (state, agent_id);
@@ -2200,9 +2255,9 @@ async fn terminate(state: &AppState, agent_id: &str, child: &mut tokio::process:
     let _ = child.kill().await;
 }
 
-enum RunOutcome {
-    /// `error`: what the run ended with when it failed.
-    Done { error: Option<String> },
+pub(crate) enum RunOutcome {
+    /// `error`: what the run ended with when it failed; `killed`: a Stop or Restart ended it.
+    Done { error: Option<String>, killed: bool },
     StaleSession,
 }
 
@@ -3033,7 +3088,7 @@ async fn run_process(
         let reply = if mirror_after == Some(false) { "" } else { last_text.as_str() };
         crate::mentions::mirror(state, &agent, &mirrors, reply, run_error.is_some());
     }
-    Ok(RunOutcome::Done { error: run_error })
+    Ok(RunOutcome::Done { error: run_error, killed })
 }
 
 // ---- scheduler --------------------------------------------------------
@@ -3221,9 +3276,13 @@ pub(crate) mod tests {
             "- Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone",
             "`gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`",
             "`https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`",
+            "Loft creates that branch when a Delivery starts; never create it, or any other ref through GitHub's API, yourself.",
+            "If it isn't there, post no image and don't ask for one: describe in your verdict or your submit (or in your reply, outside a Delivery) what the user should check by hand, and carry on: a missing image never holds a ticket.",
         ] {
             assert!(p.contains(key), "{key}");
         }
+        // Claude Code's auto mode refuses an agent a new ref: Loft makes the branch (`delivery::start`).
+        assert!(!p.contains("git/refs") && !p.contains("create it first"));
         // Both sit in the Workspace section.
         let ws = &p[p.find("# Workspace").unwrap()..p.find("# Runs").unwrap()];
         assert!(ws.contains("out of every clone") && ws.contains("through GitHub's contents API"));
@@ -3361,7 +3420,7 @@ pub(crate) mod tests {
         let a = crate::tasks::tests::agent(&st, "Worker");
         let p = system_prompt(&st, &a);
         assert!(p.contains(&format!("Run git only inside your clone (`git -C {}/<repo>`), never from the workspace root", crate::sys::forward_slashes(&workspace(&st, &a.id)))), "{p}");
-        assert!(p.contains("Write git commands with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them."), "{p}");
+        assert!(p.contains("Write git commands, and every `cd` before a change (a git command, a build, an install), with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them."), "{p}");
         assert!(p.contains("Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command"), "{p}");
     }
 
@@ -3582,6 +3641,7 @@ case "$prompt" in *"redraw your sticker"*) cost=0.25 sid=s-redraw;; esac
 : "${cost:=0}" "${sid:=s1}"
 echo '{"type":"system","subtype":"init","session_id":"'"$sid"'","slash_commands":["clear","review","doctor"],"skills":["review"],"terminal_slash_commands":["doctor"]}'
 case "$prompt" in *"redraw your sticker"*) while [ ! -f go ]; do sleep 0.05; done;; esac
+case "$prompt" in /compact*) while [ -f hold-compact ]; do sleep 0.05; done;; *"[Loft: memory flush]"*) while [ -f hold-flush ]; do sleep 0.05; done;; esac
 case "$prompt" in /compact*)
   echo '{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":9000,"post_tokens":900}}';;
 esac
@@ -6351,6 +6411,56 @@ esac
         assert_eq!(held.iter().map(|h| h.trigger.as_str()).collect::<Vec<_>>(), vec!["user"]);
     }
 
+    /// A held run's images survive the restart: the next process makes its own marker token, so the saved one is
+    /// swapped for it, and other text stays. A file from before the token (no `mark`) is left as it is: its plain
+    /// `[loft-image:` markers stay text, so no text in it can take the live token (#1264).
+    #[tokio::test]
+    async fn a_held_runs_images_survive_the_restarts_new_marker() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let run = |prompt: &str, mark: Option<&str>| {
+            let mut r = json!({ "agent_id": a.id, "prompt": prompt, "trigger": "user", "for_user": true, "fresh": false, "msg": null, "throwaway": false });
+            if let Some(m) = mark {
+                r["mark"] = json!(m);
+            }
+            r
+        };
+        let saved = json!([run("see [loft-image:x.png]\n[loft-image-old:a.png]", Some("[loft-image-old:")), run("look\n[loft-image:b.png]", None)]);
+        std::fs::write(held_path(&st), saved.to_string()).unwrap();
+        let taken = take_held(&st);
+        let prompts: Vec<&str> = taken.iter().map(|h| h.prompt.as_str()).collect();
+        let m = crate::uploads::marker;
+        assert_eq!(prompts, vec![format!("see [loft-image:x.png]{}", m("a.png")), "look\n[loft-image:b.png]".to_string()]);
+        assert_eq!(crate::uploads::stdin_line(&st, &a.id, prompts[1]).await, None, "the old file's marker stays text");
+    }
+
+    /// A chat message with an image, held for an update's restart, still brings its image after it: the next process
+    /// has another marker token (simulated by rewriting the saved one), and `take_held` swaps it in (#1264 review).
+    #[tokio::test]
+    async fn a_held_message_brings_its_image_after_the_restart() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let img = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.png";
+        std::fs::create_dir_all(crate::uploads::dir(&st, &a.id)).unwrap();
+        std::fs::write(crate::uploads::dir(&st, &a.id).join(img), b"\x89PNG\r\n\x1a\n").unwrap();
+        hold_runs(&st, true);
+        enqueue_chat(&st, &a.id, "look".into(), json!({ "images": [img] })).unwrap();
+        drop(save_held(&st));
+        // The last process's token, not this one's.
+        let saved = std::fs::read_to_string(held_path(&st)).unwrap();
+        assert!(saved.contains(crate::uploads::mark()), "{saved}");
+        std::fs::write(held_path(&st), saved.replace(crate::uploads::mark(), "[loft-image-0ld70ken:")).unwrap();
+        st.rt.lock().unwrap().held.clear();
+        // Still holding, so it is held again, where the test can see it.
+        let taken = take_held(&st);
+        start_held_after_restart(&st, taken);
+        let prompt = st.rt.lock().unwrap().held[0].prompt.clone();
+        let line: Value = serde_json::from_str(&crate::uploads::stdin_line(&st, &a.id, &prompt).await.expect("an image block")).unwrap();
+        let content = &line["message"]["content"];
+        assert_eq!(content[0]["text"], json!(format!("look\n[Image attached: uploads/{img}]")), "{content}");
+        assert_eq!(content[1]["type"], json!("image"), "{content}");
+    }
+
     /// A held Delivery wake on a new ticket isn't saved (the Delivery resumes it as the same ticket): its agent's
     /// Fresh context clear happens when Loft saves the held work, not never (#1131 review).
     #[test]
@@ -6840,6 +6950,126 @@ esac
         set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
         assert!(!crate::delivery::fresh_context_applies(&st, &lead), "a Lead that only coordinates");
         assert!(crate::delivery::fresh_context_applies(&st, &st.db.get_agent(&dev.id).unwrap().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_coordinating_lead_is_compacted_before_a_run_past_its_fresh_context_size() {
+        let (st, a) = fake_claude_state();
+        let dev = crate::tasks::tests::agent(&st, "Dev");
+        set(&st, &a.id, |a| (a.role, a.group) = ("lead".into(), "team".into()));
+        set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
+        let prompts = |id: &str| std::fs::read_to_string(workspace(&st, id).join("prompts.log")).unwrap_or_default();
+        // Runs `text` as `trigger` to its end, and gives the prompts Claude got for it.
+        let go = async |id: &str, text: &str, trigger: &'static str| {
+            let before = prompts(id).len();
+            wake(&st, id, text.into(), trigger);
+            until(text, 60, || !is_running(&st, id) && prompts(id).contains(text)).await;
+            prompts(id)[before..].split("\n---\n").map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect::<Vec<_>>()
+        };
+        go(&a.id, "first", "agent").await;
+        assert_eq!(count(&st, &a.id, "compact"), 0, "a new session is small");
+
+        // Below Above 80k nothing happens; above it, a heartbeat first flushes memory, then compacts, then runs.
+        set(&st, &a.id, |a| a.context_tokens = Some(CONTEXT_WARN_AT - 1));
+        assert_eq!(go(&a.id, "beat-1", "schedule").await.len(), 1, "below 80k");
+        set(&st, &a.id, |a| a.context_tokens = Some(120_000));
+        let p = go(&a.id, "beat-2", "schedule").await;
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(p[0].starts_with("[Loft: memory flush]"), "{p:?}");
+        assert_eq!(p[1], "/compact");
+        assert!(p[2].contains("beat-2"), "{p:?}");
+        assert_eq!(count(&st, &a.id, "compact"), 1);
+        assert_eq!(count(&st, &a.id, "clear"), 0, "never cleared");
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().context_tokens, Some(900), "the run started from the compacted session");
+        assert_eq!(go(&a.id, "msg-1", "agent").await.len(), 1, "small again");
+
+        // Any kind of run: an agent's message too. Always compacts before every run, Off never.
+        set(&st, &a.id, |a| a.context_tokens = Some(200_000));
+        assert_eq!(go(&a.id, "msg-2", "agent").await[1], "/compact");
+        set(&st, &a.id, |a| a.fresh_context = "always".into());
+        assert_eq!(go(&a.id, "msg-3", "user").await.len(), 2, "always, at 900 tokens");
+        assert_eq!(go(&a.id, "msg-4", "schedule").await.len(), 2, "always");
+        // Drawing its avatar and a grill round aren't runs of its work: neither compacts.
+        assert_eq!(go(&a.id, "draw-1", "avatar").await.len(), 1, "an avatar run");
+        assert_eq!(go(&a.id, "grill-1", "grill").await.len(), 1, "a grill round");
+        set(&st, &a.id, |a| (a.fresh_context, a.context_tokens) = ("off".into(), Some(120_000)));
+        assert_eq!(go(&a.id, "msg-5", "schedule").await.len(), 1, "off");
+        assert_eq!(count(&st, &a.id, "compact"), 4);
+
+        // A Dev, and a Lead that builds (120k: under the size where Loft flushes memory on its own, `dream::FLUSH_AT`) the tickets (no Dev in its team), are left as they are.
+        set(&st, &dev.id, |d| (d.session_id, d.context_tokens, d.fresh_context) = (Some("s1".into()), Some(120_000), "always".into()));
+        assert_eq!(go(&dev.id, "dev-beat", "schedule").await.len(), 1, "a Dev");
+        set(&st, &dev.id, |d| d.group = "other".into());
+        set(&st, &a.id, |a| (a.context_tokens, a.fresh_context) = (Some(120_000), "always".into()));
+        assert_eq!(go(&a.id, "builder-beat", "schedule").await.len(), 1, "a Lead that builds");
+        assert_eq!(count(&st, &a.id, "compact"), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_codex_coordinating_lead_is_not_compacted_before_a_run() {
+        let (st, a) = fake_claude_state();
+        let dev = crate::tasks::tests::agent(&st, "Dev");
+        let script = st.cfg.root.join("fake-codex");
+        let log = st.cfg.root.join("codex-prompts.log");
+        let mut s = st.settings.get();
+        s.codex_bin = script.to_string_lossy().into();
+        st.settings.save(s).unwrap();
+        let body = format!("#!/bin/sh\ncat >> '{}'\necho '---' >> '{}'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{}}}}'\n", log.display(), log.display());
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        set(&st, &a.id, |a| (a.role, a.group, a.harness, a.model) = ("lead".into(), "team".into(), "codex".into(), String::new()));
+        set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
+
+        // Past its Fresh context size, and Always: the run's own prompt is the only one Codex gets.
+        for (fresh, beat) in [("above_80k", "beat-1"), ("always", "beat-2")] {
+            set(&st, &a.id, |a| (a.session_id, a.context_tokens, a.fresh_context, a.memory_flushed) = (Some("t-1".into()), Some(120_000), fresh.into(), false));
+            wake(&st, &a.id, beat.into(), "schedule");
+            until(beat, 60, || !is_running(&st, &a.id) && std::fs::read_to_string(&log).unwrap_or_default().contains(beat)).await;
+        }
+        let p = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(p.matches("---").count(), 2, "{p:?}");
+        assert!(!p.contains("[Loft: memory flush]") && !p.contains("/compact"), "{p:?}");
+        assert_eq!(count(&st, &a.id, "compact"), 0);
+        assert_eq!(count(&st, &a.id, "error"), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stop_during_the_compaction_before_a_run_stops_the_run() {
+        let (st, a) = fake_claude_state();
+        let dev = crate::tasks::tests::agent(&st, "Dev");
+        set(&st, &a.id, |a| (a.role, a.group, a.fresh_context) = ("lead".into(), "team".into(), "always".into()));
+        set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
+        let ws = workspace(&st, &a.id);
+        let prompts = || std::fs::read_to_string(ws.join("prompts.log")).unwrap_or_default();
+        wake(&st, &a.id, "first".into(), "agent");
+        until("first", 60, || !is_running(&st, &a.id) && prompts().contains("first")).await;
+
+        // Stopped in the /compact, then in the memory flush before it: the run's own prompt never goes to Claude.
+        for (hold, step) in [("hold-compact", "/compact"), ("hold-flush", "[Loft: memory flush]")] {
+            set(&st, &a.id, |a| (a.context_tokens, a.memory_flushed) = (Some(120_000), false));
+            std::fs::write(ws.join(hold), "").unwrap();
+            let before = prompts().len();
+            let beat = format!("beat-{hold}");
+            wake(&st, &a.id, beat.clone(), "schedule");
+            until(step, 60, || prompts()[before..].contains(step)).await;
+            assert!(stop(&st, &a.id));
+            until("stopped", 60, || !is_running(&st, &a.id)).await;
+            std::fs::remove_file(ws.join(hold)).unwrap();
+            let p = prompts()[before..].to_string();
+            assert!(!p.contains(&beat), "the run went on after Stop: {p:?}");
+            if hold == "hold-flush" {
+                assert!(!p.contains("/compact"), "{p:?}");
+            }
+        }
+
+        // The next run goes as usual.
+        let before = prompts().len();
+        wake(&st, &a.id, "after".into(), "agent");
+        until("after", 60, || !is_running(&st, &a.id) && prompts().contains("after")).await;
+        assert!(prompts()[before..].contains("/compact"));
     }
 
     #[cfg(unix)]

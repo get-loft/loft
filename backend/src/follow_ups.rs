@@ -348,17 +348,14 @@ pub async fn save(state: &AppState, made: &Made) {
 }
 
 /// The list of Follow-ups `made` for a verdict's or submit's comment: those handed in (a heading, then one line each
-/// with its severity and its link in Loft: a path for a note in Loft, `local`; Loft's address on the tailnet for
-/// GitHub), those seen again and those that no longer happen. Empty with none.
-pub fn listed(state: &AppState, made: &Made, local: bool) -> String {
+/// with its severity and where it is in Loft), those seen again and those that no longer happen. Empty with none.
+/// A note in Loft (`local`) links each by its title; on GitHub each is only its Loft issue id, since a Follow-up stays
+/// in Loft until the user decides: no title and no Loft address go to a public repo.
+pub fn listed(made: &Made, local: bool) -> String {
     if made.is_empty() {
         return String::new();
     }
-    let web = if local { Some(String::new()) } else { crate::tailnet::web_url(state.cfg.port) };
-    let link = |t: &Task| match &web {
-        Some(web) => format!("[{}]({web}/issues/{})", t.title, t.id),
-        None => format!("{} (Loft issue `{}`)", t.title, t.id),
-    };
+    let link = |t: &Task| if local { format!("[{}](/issues/{})", t.title, t.id) } else { format!("Loft issue {}", t.id) };
     let sev = |t: &Task| t.follow_up.as_ref().map(|f| f.severity.as_str()).filter(|s| SEVERITIES.contains(s)).unwrap_or("low").to_string();
     let mut parts = vec![];
     if !made.new.is_empty() {
@@ -675,8 +672,9 @@ async fn fix_target(state: &AppState, t: &Task, repo: &str, spec: i64) -> Result
         Err(e) if crate::github::is_gone(&e) => return Err(ended("gone from GitHub")),
         Err(_) => {}
     }
-    if !takes_fixes(&d, &state.db.list_pull_requests(None).unwrap_or_default()) {
-        let card = crate::delivery::tracked_pr(state, &d).map(|p| p.state).filter(|s| s == "closed");
+    let card = crate::delivery::tracked_pr(state, &d);
+    if !takes_fixes(&d, card.as_slice()) {
+        let card = card.map(|p| p.state).filter(|s| s == "closed");
         let known = Some(d.pr_ended.clone()).filter(|s| !s.is_empty()).or(card).unwrap_or_else(|| "merged".into());
         return Err(ended(&known));
     }

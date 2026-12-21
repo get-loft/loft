@@ -17,6 +17,11 @@ test("a probe or watch command never offers it", () => {
   assert.equal(canAlwaysAllow({ tool_name: "Probe", rule: "Bash(gh *)" }), false);
 });
 
+test("a CI recipe a Lead tries never offers it", () => {
+  assert.equal(canAlwaysAllow({ tool_name: "LoftCiTry", rule: "" }), false);
+  assert.equal(canAlwaysAllow({ tool_name: "LoftCiTry", rule: "LoftCiTry(*)" }), false);
+});
+
 test("other tools always offer it", () => {
   assert.equal(canAlwaysAllow({ tool_name: "Bash", rule: "Bash(git *)" }), true);
   assert.equal(canAlwaysAllow({ tool_name: "Bash", rule: "" }), true);

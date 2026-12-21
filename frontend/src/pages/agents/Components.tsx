@@ -5,6 +5,7 @@ import type { Components } from "react-markdown";
 import { ArrowUpRight, ChevronDown, Circle, CircleCheck, CircleDot, Copy, GitPullRequest, Image, ListChecks, Quote, Table } from "lucide-react";
 import { ImageViewer } from "../../components/ImageViewer";
 import { Meter } from "../../components/Meter";
+import { cx } from "../../lib/format";
 import { highlight, type Kind } from "../../lib/syntax";
 import { useCopied } from "../../lib/useCopied";
 import { HtmlComponent, htmlData } from "./HtmlComponent";
@@ -244,6 +245,36 @@ export function ShowAll({ label, area, onOpen }: { label: string; area: RefObjec
   );
 }
 
+/** Past this height (about 8 lines of chat text) [`CutText`] cuts its text, with a fade and Show all. */
+const SHORT_HEIGHT = 184;
+/** Only text clearly taller than that is cut, so Show all never opens a line or two. */
+const CUT_SLACK = 60;
+
+/** Chat text cut past about 8 lines: its last lines fade out (a mask, so it fits any background) and Show all under it
+ *  opens the rest in place, moving keyboard focus to the text. `className` styles the text's box. */
+export function CutText({ className, children }: { className?: string; children: ReactNode }) {
+  const body = useRef<HTMLDivElement>(null);
+  const [all, setAll] = useState(false);
+  const [long, setLong] = useState(false);
+  useLayoutEffect(() => {
+    if (body.current) setLong(body.current.scrollHeight > SHORT_HEIGHT + CUT_SLACK);
+  }, [children]);
+  const cut = long && !all;
+  return (
+    <>
+      <div
+        ref={body}
+        tabIndex={long ? -1 : undefined}
+        className={cx(className, "focus-visible:outline-none", cut && "overflow-hidden [mask-image:linear-gradient(to_bottom,black_calc(100%-3.5rem),transparent)]")}
+        style={cut ? { maxHeight: SHORT_HEIGHT } : undefined}
+      >
+        {children}
+      </div>
+      {cut && <ShowAll label="Show all" area={body} onOpen={() => setAll(true)} />}
+    </>
+  );
+}
+
 /** A table shows this many rows until Show all. */
 const SHORT_ROWS = 10;
 
@@ -372,14 +403,17 @@ const SYNTAX: Record<Exclude<Kind, null>, string> = {
 /** The `code-block`: the code Component and every fenced block in a message's Markdown. A head line with the file
  * name, the language as the agent wrote it and Copy, then the code in the `syntax` colours (plain in a language the
  * highlighter doesn't know). It never wraps: it scrolls sideways inside its frame. Past 24 lines the rest fades out
- * and Show all opens it in place; Copy always copies the whole code. */
-export function CodeBlock({ code, language, file }: { code: string; language?: string; file?: string }) {
+ * and Show all opens it in place; Copy always copies the whole code. Shown `whole` (what the user approves, like a CI
+ * recipe change in Needs you), every line is on screen: no cut, and its lines wrap instead of scrolling sideways, as the
+ * permission command does, so nothing at a line's end hides past the frame. The one exception to DESIGN.md's "never
+ * wraps". */
+export function CodeBlock({ code, language, file, whole = false }: { code: string; language?: string; file?: string; whole?: boolean }) {
   const [all, setAll] = useState(false);
   const [copied, copy] = useCopied();
   const area = useRef<HTMLPreElement>(null);
   const lang = language?.trim();
   const lines = code.replace(/\n$/, "").split("\n");
-  const cut = !all && lines.length > SHORT_LINES;
+  const cut = !whole && !all && lines.length > SHORT_LINES;
   const shown = (cut ? lines.slice(0, SHORT_LINES) : lines).join("\n");
   const tokens = highlight(shown, lang) ?? [{ text: shown, kind: null }];
   return (
@@ -398,7 +432,10 @@ export function CodeBlock({ code, language, file }: { code: string; language?: s
           tabIndex={0}
           role="region"
           aria-label={file || (lang ? `${lang} code` : "Code")}
-          className="code-body overflow-x-auto p-3 font-mono text-[12.5px] leading-[1.6] whitespace-pre text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent"
+          className={cx(
+            "code-body p-3 font-mono text-[12.5px] leading-[1.6] text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
+            whole ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "overflow-x-auto whitespace-pre",
+          )}
         >
           <code>{tokens.map((t, i) => (t.kind ? <span key={i} className={SYNTAX[t.kind]}>{t.text}</span> : t.text))}</code>
         </pre>

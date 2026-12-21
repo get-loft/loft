@@ -473,7 +473,13 @@ mod tests {
         let held = hold_lock(&storage).unwrap();
         assert!(in_use(&dir), "held by this one now");
         drop(held);
-        assert!(!in_use(&dir));
+        // A process another test forks at this moment shares the lock file's descriptor, and so holds the lock, until
+        // it execs (std opens files close-on-exec): let go within a moment, not at once.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while in_use(&dir) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!in_use(&dir), "let go when this one dropped it");
     }
 
     /// #1215: a Loft starting while another Loft's Clean all probes its lock (a shared lock, held for an instant) still

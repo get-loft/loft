@@ -192,6 +192,88 @@ fn a_test_loft_comes_up_in_its_folder_talks_to_the_fakes_and_goes_down_with_no_p
     assert_eq!(listing(&machine), before);
 }
 
+#[test]
+fn the_kits_github_takes_a_new_pr_assets_branch_and_gives_it_back() {
+    let scratch = testdir::TempDir::new("kit-github");
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts/test-loft");
+    let port_file = scratch.join("port");
+    let mut fake = Command::new("python3")
+        .arg(scripts.join("fake_github.py"))
+        .arg("--dir")
+        .arg(scratch.join("github"))
+        .arg("--seed")
+        .arg(scripts.join("github.json"))
+        .arg("--port-file")
+        .arg(&port_file)
+        .spawn()
+        .unwrap();
+    let outcome = std::panic::catch_unwind(|| {
+        let port = || std::fs::read_to_string(&port_file).ok().and_then(|p| p.trim().parse::<u16>().ok());
+        wait_for("the fake GitHub's port", || port().is_some());
+        let port = port().unwrap();
+        // As Loft asks when a Delivery starts: is it there, where is the default branch, then make it.
+        let assets = "/repos/octo/demo/git/ref/heads/pr-assets";
+        assert_eq!(http(port, "GET", assets, None).0, 404);
+        let main = json(port, "GET", "/repos/octo/demo/git/ref/heads/main", None)["object"]["sha"].clone();
+        let made = http(port, "POST", "/repos/octo/demo/git/refs", Some(&serde_json::json!({ "ref": "refs/heads/pr-assets", "sha": main })));
+        assert_eq!(made.0, 201, "{}", made.1);
+        assert_eq!(json(port, "GET", assets, None)["object"]["sha"], main);
+    });
+    let _ = fake.kill();
+    let _ = fake.wait();
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e);
+    }
+}
+
+/// Runs git as the test Loft in `folder` does: its home's config, not the user's.
+fn git_in(folder: &Path, dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).env("HOME", folder.join("home")).env("XDG_CONFIG_HOME", folder.join("home/.config")).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[test]
+fn loft_ci_on_a_sample_project_reads_and_fetches_its_local_remote_never_github_com() {
+    let machine = testdir::TempDir::new("kit-machine4");
+    let scratch = testdir::TempDir::new("kit4");
+    let up = Up::new(&machine, scratch.join("781"));
+    let (port, folder) = (up.port, up.folder.clone());
+    let remotes = folder.join("remotes/git@github.com");
+    let env = std::fs::read_to_string(folder.join("env")).unwrap();
+    assert!(env.contains(&format!("LOFT_GITHUB_GIT_URL={}\n", remotes.display())), "{env}");
+    // Anything git of the test Loft sends github.com goes nowhere instead, so a run that passes fetched locally.
+    let nowhere = format!("file://{}/", folder.join("no-github").display());
+    git_in(&folder, &folder, &["config", "--global", &format!("url.{nowhere}.insteadOf"), "https://github.com/"]);
+
+    // A recipe pushed to the sample project's remote is the project's Loft CI.
+    let demo = folder.join("projects/demo");
+    std::fs::write(demo.join("loft-ci.toml"), "[[check]]\nname = \"readme\"\nrun = \"test -f README.md\"\ntimeout = \"1m\"\n").unwrap();
+    git_in(&folder, &demo, &["add", "loft-ci.toml"]);
+    git_in(&folder, &demo, &["commit", "-q", "-m", "Loft CI recipe"]);
+    git_in(&folder, &demo, &["push", "-q", "origin", "HEAD:main"]);
+    let sha = git_in(&folder, &demo, &["rev-parse", "HEAD"]);
+    let recipe = json(port, "GET", "/api/loft-ci/recipe?project=demo", None);
+    assert_eq!((&recipe["has_recipe"], &recipe["branch"], &recipe["check"][0]["name"]), (&Value::from(true), &Value::from("main"), &Value::from("readme")), "{recipe}");
+
+    // A CI run of its commit fetches it from the local remote and passes.
+    let run = json(port, "POST", "/api/loft-ci/runs", Some(serde_json::json!({ "project": "demo", "sha": sha })));
+    let id = run["run"]["id"].as_str().unwrap().to_string();
+    let mut last = Value::Null;
+    wait_for("the CI run to end", || {
+        last = json(port, "GET", &format!("/api/loft-ci/runs/{id}?logs="), None)["run"].clone();
+        !matches!(last["state"].as_str(), Some("queued" | "running"))
+    });
+    assert_eq!((&last["state"], &last["error"]), (&Value::from("passed"), &Value::Null), "{last}");
+    let checkout = listing(&folder).into_iter().find(|p| p.parent().is_some_and(|d| d.ends_with("checkouts")) && p.file_name().unwrap().to_string_lossy().starts_with("demo-")).expect("no Loft CI checkout of demo");
+    assert_eq!(PathBuf::from(git_in(&folder, &folder.join(checkout), &["remote", "get-url", "origin"])), remotes.join("octo/demo.git"));
+    // The fake GitHub took its "Loft CI" status.
+    wait_for("the status of the run on the fake GitHub", || {
+        std::fs::read_to_string(folder.join("github/requests.log")).unwrap().lines().any(|l| l.contains(&format!("/statuses/{sha}")) && l.contains("\"success\"") && l.ends_with("\"status\": 201}"))
+    });
+    up.down();
+}
+
 /// `down` on a folder `up` never made a test Loft of (a typo, the parent of one, a workspace) stops nothing: it
 /// fails, and leaves the processes naming files in that folder, and the test Lofts under it, running.
 #[test]

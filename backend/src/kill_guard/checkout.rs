@@ -39,6 +39,9 @@ pub(super) struct Dirs {
     pub(super) moved: bool,
     /// The folders an earlier command of the line set `GIT_DIR` or `GIT_WORK_TREE` to (`export GIT_DIR=x/.git`): git uses them.
     pub(super) git_env: Vec<PathBuf>,
+    /// An earlier command of the line set `GIT_DIR` or `GIT_WORK_TREE` to a folder the guard can't place
+    /// (`export GIT_DIR=$X`): git may use any repository.
+    pub(super) git_env_unknown: bool,
     /// The work the whole command has taken so far, shared by every copy: see `MAX_WORK`.
     pub(super) work: std::rc::Rc<std::cell::Cell<usize>>,
     /// Other folders the shell may be in: where it was before a `cd` that may not have run (`false && cd x`), and the
@@ -52,9 +55,22 @@ pub(super) struct Dirs {
     pub(super) cleared: Option<(Option<Blind>, Vec<PathBuf>)>,
     /// The text being followed may not run (`false && eval 'cd x'`): a move in it may leave the shell where it was.
     pub(super) unsure: bool,
+    /// The text being followed may run later or more than once (`for …; do eval "cd $W"; done`): see `Cmd::later`.
+    pub(super) later: bool,
     /// Other folders a `cd -` may go back to: the `old` a move that may not have run replaced (`cd x; [ -d b ] &&
     /// cd b; cd -` goes back to where it was before `cd x` when `b` is missing). A move that surely runs drops them.
     pub(super) olds: Vec<PathBuf>,
+    /// The variables a command surely set to a literal folder (`W=/x/clone; cd $W/backend`), by name: see `note`.
+    pub(super) vars: Vec<(String, String)>,
+    /// Every name the command has used so far other than to read it (`W=x`, `read W`, `X='W=1'`), shared by every copy.
+    pub(super) named: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>>,
+    /// A command may have set a variable the guard can't name (`read $N`, `source x`): no variable is known after it.
+    pub(super) blurred: std::rc::Rc<std::cell::Cell<bool>>,
+    /// A function took the name of a builtin the guard follows (`cd() { builtin cd x; }`): from where, and that command.
+    /// Like `blind`, a change after it asks, but no `cd` clears it.
+    pub(super) redefined: Option<Blind>,
+    /// The text of each `trap` set so far: it may run at any later point (`DEBUG`, `ERR`, a signal, `EXIT`).
+    pub(super) traps: Vec<String>,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -102,9 +118,14 @@ impl Dirs {
         }
     }
 
-    /// `GIT_DIR` or `GIT_WORK_TREE` is set to `value`: git uses that folder.
-    pub(super) fn set_git_env(&mut self, value: &str) {
-        if let Some(p) = self.at(value).filter(|_| !folder_expands(value)) {
+    /// `GIT_DIR` or `GIT_WORK_TREE` is set to `value`: git uses that folder. A variable is followed as for `cd $W`,
+    /// where the command runs in the text's order (`follow`); any other expansion leaves git's folder unknown.
+    pub(super) fn set_git_env(&mut self, value: &str, follow: bool) {
+        let known = self.known(value).filter(|_| follow);
+        let value = known.as_deref().unwrap_or(value);
+        if folder_expands(value) {
+            self.git_env_unknown = true;
+        } else if let Some(p) = self.at(value) {
             self.git_env.push(if p.ends_with(".git") { p.parent().map(Path::to_path_buf).unwrap_or(p) } else { p });
         }
     }
@@ -114,18 +135,138 @@ impl Dirs {
     /// that went there.
     pub(super) fn lose_to(&mut self, path: &str, cd: &str) {
         let from = self.cwd.clone().or(self.start.clone()).unwrap_or_default();
-        let literal: Vec<&str> = path.split('/').take_while(|p| !folder_expands(p) && !p.contains(['*', '?', '[', '{'])).collect();
-        match literal.join("/") {
-            l if l.is_empty() && !path.starts_with('/') => self.blind = self.blind.take().or(Some((from, cd.to_string()))),
-            l => self.maybe.extend(self.at(if l.is_empty() { "/" } else { &l })),
+        if placeless(path) {
+            self.blind = self.blind.take().or(Some((from, cd.to_string())));
+        } else {
+            let l = literal_start(path);
+            self.maybe.extend(self.at(if l.is_empty() { "/" } else { &l }));
         }
         self.lose();
+    }
+
+    /// Follows the variables `cmd` sets, before it runs. One it surely sets (`sure`) to a literal folder (`W=/x/clone`,
+    /// `export W=~/x`), named nowhere else in the command so far, is known from then on; a later command that names it
+    /// (`read W`, `W=y`, `X='W=1'`) makes it unknown again. A command that may set a variable the guard can't name leaves
+    /// none known, for good: one that expands anything but a known variable or `$HOME` (`read $N`, `$(…)`, `'$W'`), has
+    /// a glob (`read ?`), sets `IFS` (the shell would split `$W`) or sources a file (`blur`).
+    pub(super) fn note(&mut self, cmd: &Cmd, sure: bool) {
+        let mut used = vec![];
+        let mut blurs = false;
+        for (i, w) in cmd.words.iter().enumerate() {
+            blurs |= (w.contains('$') && !cmd.plain[i]) || (hides(w, cmd.live[i]) && !matches!(w.as_str(), "[" | "]"));
+            blurs |= !self.names_in(w, &mut used);
+        }
+        for t in cmd.targets.iter().chain([&cmd.expands]) {
+            blurs |= !self.names_in(t, &mut used);
+        }
+        if blurs || used.iter().any(|n| n == "IFS") {
+            self.blur();
+        }
+        self.vars.retain(|(n, _)| !used.contains(n));
+        let export = cmd.words.first().is_some_and(|w| w == "export") && cmd.words.len() > 1;
+        if sure && !self.blurred.get() && cmd.words[export as usize..].iter().all(|w| assignment(w).is_some()) {
+            for (w, &quoted) in cmd.words.iter().zip(&cmd.quoted).skip(export as usize) {
+                let Some((name, value)) = w.split_once('=') else { continue };
+                let once = used.iter().filter(|n| *n == name).count() == 1 && !self.named.borrow().contains(name);
+                if once && !shell_sets(name) && literal_value(value, quoted) {
+                    self.vars.push((name.to_string(), value.to_string()));
+                }
+            }
+        }
+        self.named.borrow_mut().extend(used);
+    }
+
+    /// No variable is known from here on.
+    pub(super) fn blur(&mut self) {
+        self.blurred.set(true);
+        self.vars.clear();
+    }
+
+    /// Adds the names `text` has to `used`, but those it reads (`$W`, `${W}`). False when it expands anything but a
+    /// known variable or `$HOME`.
+    pub(super) fn names_in(&self, text: &str, used: &mut Vec<String>) -> bool {
+        let mut rest = text;
+        while let Some(at) = rest.find(|c: char| starts_name(c) || matches!(c, '$' | '`')) {
+            rest = &rest[at..];
+            let read = rest.strip_prefix('$');
+            let braced = read.and_then(|r| r.strip_prefix('{'));
+            let name_end = |r: &str| r.find(|c: char| !starts_name(c)).unwrap_or(r.len());
+            let (name, after) = match (read, braced) {
+                (_, Some(r)) => match r.split_once('}') {
+                    Some((n, a)) if !n.is_empty() && n.chars().all(starts_name) => (n, a),
+                    _ => return false,
+                },
+                (Some(r), None) if r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => r.split_at(name_end(r)),
+                (Some(_), None) => return false,
+                _ if rest.starts_with('`') => return false,
+                _ => {
+                    let (n, a) = rest.split_at(name_end(rest));
+                    used.push(n.to_string());
+                    rest = a;
+                    continue;
+                }
+            };
+            if name != "HOME" && !self.vars.iter().any(|(n, _)| n == name) {
+                return false;
+            }
+            rest = after;
+        }
+        true
+    }
+
+    /// `word` with the known variable it starts with put in (`$W/x`, `${W}/x` is `/x/clone/x`): None when it starts with
+    /// none, or has another expansion.
+    pub(super) fn known(&self, word: &str) -> Option<String> {
+        let rest = word.strip_prefix('$')?;
+        let (name, rest) = match rest.strip_prefix('{') {
+            Some(r) => r.split_once('}')?,
+            None => rest.split_at(rest.find(|c: char| !starts_name(c)).unwrap_or(rest.len())),
+        };
+        let value = &self.vars.iter().find(|(n, _)| n == name)?.1;
+        // zsh reads what follows the name: `$W:h` is the folder above, `$W[1,5]` a part of it.
+        Some(format!("{value}{rest}")).filter(|w| (rest.is_empty() || rest.starts_with('/')) && !folder_expands(w))
+    }
+
+    /// `known` for `word`, or for what follows its first `=` (`--work-tree=$W`).
+    pub(super) fn known_word(&self, word: &str) -> Option<String> {
+        self.known(word).or_else(|| {
+            let (key, value) = word.split_once('=')?;
+            Some(format!("{key}={}", self.known(value)?))
+        })
     }
 
     /// The folders the shell has been in during the command that it may go back to (`cd -`, `popd`), or may be in.
     pub(super) fn visited(&self) -> Vec<PathBuf> {
         self.stack.iter().flatten().chain(self.old.iter()).chain(&self.maybe).cloned().collect()
     }
+}
+
+/// Whether the shell sets or ties the variable `name` itself (`PWD`, `RANDOM`, zsh's `path`), or it isn't one a word
+/// can set (`_`, `1`): what it holds may not be what the command assigned.
+pub(super) fn shell_sets(name: &str) -> bool {
+    const SET: &[&str] = &[
+        "HOME", "PWD", "OLDPWD", "PATH", "CDPATH", "FPATH", "MANPATH", "MAILPATH", "MODULE_PATH", "IFS", "REPLY", "OPTARG",
+        "OPTIND", "RANDOM", "SRANDOM", "SECONDS", "LINENO", "EPOCHSECONDS", "EPOCHREALTIME", "UID", "EUID", "GID", "EGID",
+        "PPID", "SHLVL", "HISTCMD", "MAPFILE", "COPROC", "COLUMNS", "LINES", "MATCH", "MBEGIN", "MEND", "ARGV", "STATUS",
+        "PIPESTATUS", "DIRSTACK", "TTYIDLE", "ERRNO",
+    ];
+    let upper = name.to_ascii_uppercase();
+    !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') || name == "_" || SET.contains(&upper.as_str()) || upper.starts_with("BASH") || upper.starts_with("ZSH")
+}
+
+/// Whether `value`, assigned as written (`quoted` when part of the word is quoted), is a folder `$W` surely lands in: an
+/// absolute path (`/x`, `~/x`, `$HOME/x`) of characters the shell neither splits nor globs.
+pub(super) fn literal_value(value: &str, quoted: bool) -> bool {
+    let home = ["$HOME", "${HOME}"].iter().find_map(|h| value.strip_prefix(h)).filter(|r| r.is_empty() || r.starts_with('/'));
+    let rest = match value.strip_prefix('/') {
+        Some(r) => r,
+        None if !quoted && (value == "~" || value.starts_with("~/")) => &value[1..],
+        None => match home {
+            Some(r) => r,
+            None => return false,
+        },
+    };
+    rest.chars().all(|c| c.is_alphanumeric() || "/._-+@%,:".contains(c))
 }
 
 /// A command's words as the agent wrote them, near enough to name it: the lexer keeps a `$( )` or backticks as a bare
@@ -208,23 +349,50 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             out.push(Change { folder: outermost_checkout(&from), command: format!("{TOO_COMPLEX}: {cd}") });
         }
     };
+    // A trap's text may run wherever the shell is by then: before each command, and at the end
+    // (`trap 'git reset --hard' EXIT; cd x`). Its moves stay in it: after `trap 'cd x' DEBUG`, a command isn't read
+    // as in x. A variable in it (`trap 'cd $W' EXIT`) blurs them all when the trap is set (`note`), so it follows none.
+    let traps = |dirs: &Dirs, out: &mut Vec<Change>| {
+        for t in &dirs.traps {
+            changes(t, &mut Dirs { traps: vec![], ..dirs.clone() }, depth + 1, out);
+        }
+    };
     let mut since = (out.len(), None);
     for (i, cmd) in cmds.iter().enumerate() {
         let scope = &cmd.scope;
         while saved.last().is_some_and(|(s, _)| !scope.contains(s)) {
+            // A subshell's own traps run as it ends (`(trap '…' EXIT; cd x)`), and end with it.
+            traps(dirs, out);
             *dirs = saved.pop().unwrap().1;
         }
         for &s in &scope[saved.len()..] {
             saved.push((s, dirs.clone()));
         }
+        traps(dirs, out);
         blind(since, out);
-        since = (out.len(), dirs.blind.clone());
+        since = (out.len(), dirs.blind.clone().or(dirs.redefined.clone()));
+        let sure = !cmd.maybe && !dirs.unsure && !piped(cmds, cmd);
+        dirs.note(cmd, sure);
+        // A variable `note` knows is followed where the command runs in the text's order, even if it may not run
+        // (`a && cd $W`): not in a loop or a function's body, which may run after a later command changed it.
+        let follow = !cmd.later && !dirs.later;
         let all = &cmd.words;
-        // `export GIT_DIR=x`, `declare -x GIT_DIR=x`, `GIT_DIR=x;`: later git commands use that folder.
-        if all.first().is_some_and(|w| matches!(base(w), "export" | "declare" | "typeset" | "readonly" | "local")) || all.iter().all(|w| assignment(w).is_some()) {
+        // `export GIT_DIR=x`, `declare -x GIT_DIR=x`, `GIT_DIR=x;`, also past keywords and wrappers (`{ export …`,
+        // `then GIT_DIR=x`, `builtin export …`): later git commands use that folder.
+        let sets = match unwrap(all, &mut false) {
+            Run::Words(past) => past.first().is_none_or(|w| matches!(base(w), "export" | "declare" | "typeset" | "readonly" | "local")),
+            Run::Text(..) => false,
+        };
+        if sets {
             for v in all.iter().filter_map(|w| git_env_value(w)) {
-                dirs.set_git_env(v);
+                dirs.set_git_env(v, follow);
             }
+        }
+        // A function named like a builtin the guard follows (`cd() { … }`, `function cd { … }`): it may go anywhere.
+        if redefines(cmd) {
+            let from = dirs.cwd.clone().or(dirs.start.clone()).unwrap_or_default();
+            let named = if cmd.defines { format!("{}()", shown(all)) } else { shown(all) };
+            dirs.redefined = dirs.redefined.take().or(Some((from, named)));
         }
         // A function's name (`cd() { … }`) isn't a command.
         if cmd.defines {
@@ -237,13 +405,47 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         let words = match unwrap(all, &mut false) {
             Run::Words(words) => words,
             Run::Text(text, used) => {
+                let used = used.min(all.len());
                 // Text `env -C <folder> -S '...'` runs is run from that folder.
-                let mut inner = dirs.clone();
+                // Another shell: it has none of this one's variables the guard knows.
+                let mut inner = Dirs { vars: vec![], ..dirs.clone() };
                 inner.enter(&env_chdir(&all[..used]));
-                changes(&text, &mut inner, depth + 1, out);
+                // `parallel` puts its input in place of `{}` (`{.}`, `{1}`, `-I`'s string), or after the command.
+                let Some(at) = all[..used].iter().position(|w| program(w) == "parallel") else {
+                    changes(&text, &mut inner, depth + 1, out);
+                    continue;
+                };
+                // Its words up to the input it lists (`:::`), counted from past `parallel`: a word before it may start so too.
+                let end = all[at + 1..].iter().position(|w| w.starts_with(":::")).map_or(all.len(), |e| at + 1 + e);
+                let w = &all[..end];
+                for (from, place) in input_starts(w, at + 1) {
+                    let mut text = parallel_input(&w[from..].join(" "), place.as_deref());
+                    // With none, it adds the input after the words (`-m` several at once, from `:::` or stdin): read it
+                    // there when the last word waits for a value (`git -C`).
+                    if !text.contains(INPUT) && text.rsplit(' ').next().is_some_and(|l| l.starts_with('-')) {
+                        text = format!("{text} {INPUT}");
+                    }
+                    changes(&text, &mut input_dirs(&inner), depth + 1, out);
+                }
                 continue;
             }
         };
+        // A command `xargs` or `find -exec` runs with words from its input (`xargs -I{} git -C {} pull`): followed with
+        // the input as `$INPUT`, which may be any folder.
+        if let Some(runs) = input_runs(cmd, all.len() - words.len()) {
+            for r in runs {
+                // Each reading is read in full, and one may hold another (`xargs -n1 xargs -n1 …`): count it as a text.
+                let work = dirs.work.get() + r.iter().flat_map(|c| &c.words).map(|w| w.len() + 1).sum::<usize>() + TEXT_WORK;
+                dirs.work.set(work);
+                if work > MAX_WORK {
+                    let folder = dirs.start.as_deref().map(outermost_checkout).unwrap_or_default();
+                    out.push(Change { folder, command: TOO_COMPLEX.into() });
+                    break;
+                }
+                run(&r, &mut input_dirs(dirs), depth + 1, out);
+            }
+            // The words are also read as they stand: a word only named `xargs` (`sudo -u xargs git …`) hides nothing.
+        }
         let live = &cmd.live[all.len() - words.len()..];
         // `GIT_DIR=x git ...`, `env GIT_WORK_TREE=x git ...`
         let vars: Vec<&String> = all[..all.len() - words.len()].iter().filter(|w| assignment(w).is_some()).collect();
@@ -259,6 +461,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // `source` runs a script in this shell: one from stdin (a heredoc) is read here; a file named by an expansion
         // or stdin may end anywhere.
         if matches!(name.as_str(), "source" | ".") {
+            dirs.blur();
             let body = shell_script(cmds, i, &["-s".to_string()]).unwrap_or_default();
             let unsure = dirs.unsure || cmd.maybe || piped(cmds, cmd);
             let was = std::mem::replace(&mut dirs.unsure, unsure);
@@ -301,13 +504,17 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 dirs.olds.clear();
             }
         }
+        let mut lost = false;
         let folders = match name {
             // zsh's other name for `cd`.
             "cd" | "chdir" if builtin => {
                 let (physical, i) = dir_word(args);
                 // zsh's `cd old new` swaps `old` for `new` in the path.
                 let two_words = args.iter().filter(|a| !a.starts_with('-') && *a != "}").count() >= 2;
-                match i.map(|i| (args[i].as_str(), live[i])) {
+                // `cd $W/x` with `W` known (`note` saw this command): the folder it names. Not in a loop or a function's
+                // body, which may run after `W` changes (`follow`).
+                let known = i.filter(|_| follow).and_then(|i| dirs.known(&args[i]));
+                match i.map(|i| (known.as_deref().unwrap_or(&args[i]), live[i])) {
                     None => dirs.cd(dirs::home_dir()),
                     Some(("-" | "~-" | "$OLDPWD" | "${OLDPWD}", _)) => {
                         dirs.maybe.extend(olds);
@@ -381,22 +588,27 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             "cd" | "chdir" | "pushd" | "popd" => continue,
             "sh" | "bash" | "zsh" | "dash" | "ksh" => {
                 if let Some(t) = shell_script(cmds, i, args) {
-                    let mut inner = dirs.clone();
+                    let mut inner = Dirs { vars: vec![], ..dirs.clone() };
                     for v in vars.iter().filter_map(|v| git_env_value(v)) {
-                        inner.set_git_env(v);
+                        inner.set_git_env(v, false);
                     }
                     inner.enter(&chdir);
                     changes(&t, &mut inner, depth + 1, out);
                 }
                 continue;
             }
+            // The trap's text, past `--`, `-p` and `-l`: read before each later command (`traps`).
+            "trap" => {
+                dirs.traps.extend(args.iter().find(|a| !matches!(a.as_str(), "--" | "-p" | "-l")).cloned());
+                continue;
+            }
             "eval" => {
                 if builtin {
-                    let was = std::mem::replace(&mut dirs.unsure, unsure);
+                    let was = (std::mem::replace(&mut dirs.unsure, unsure), std::mem::replace(&mut dirs.later, !follow));
                     changes(&args.join(" "), dirs, depth + 1, out);
-                    dirs.unsure = was;
+                    (dirs.unsure, dirs.later) = was;
                 } else {
-                    changes(&args.join(" "), &mut dirs.clone(), depth + 1, out);
+                    changes(&args.join(" "), &mut Dirs { later: !follow, ..dirs.clone() }, depth + 1, out);
                 }
                 continue;
             }
@@ -404,21 +616,208 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 // `env -C <folder> cmd` runs cmd there. Where the guard can't tell, each folder it may be in, and where a
                 // `cd` that may not have run left it.
                 let places = std::iter::once(dirs.cwd.clone()).chain(dirs.maybe.iter().cloned().map(Some));
+                // `git -C $W` with `W` known (`note` saw this command): the folder it names, where it's followed (`follow`),
+                // as for `cd $W`.
+                let followed: Vec<String>;
+                let args = if name == "git" && follow {
+                    followed = args.iter().map(|a| dirs.known_word(a).unwrap_or_else(|| a.clone())).collect();
+                    &followed[..]
+                } else {
+                    args
+                };
                 let mut folders = vec![];
                 for cwd in places {
                     let mut at = Dirs { cwd, ..dirs.clone() };
                     at.enter(&chdir);
                     folders.extend(match at.cwd {
-                        Some(_) => command_folders(name, args, live, &vars, &mut at),
-                        None => unknown_in(&at, None).into_iter().flat_map(|f| command_folders(name, args, live, &vars, &mut Dirs { cwd: Some(f), ..at.clone() })).collect(),
+                        Some(_) => command_folders(name, args, live, &vars, &mut at, &mut lost),
+                        None => unknown_in(&at, None).into_iter().flat_map(|f| command_folders(name, args, live, &vars, &mut Dirs { cwd: Some(f), ..at.clone() }, &mut lost)).collect(),
                     });
                 }
                 folders
             }
         };
+        // A git folder with no literal start (`git -C $X reset --hard`) may be any checkout, as after `cd $X`: Loft
+        // asks from where the command is, naming it.
+        if lost {
+            let from = dirs.cwd.clone().or(dirs.start.clone()).unwrap_or_default();
+            let git: Vec<String> = vars.iter().map(|v| v.to_string()).chain(words.iter().cloned()).collect();
+            out.push(Change { folder: outermost_checkout(&from), command: format!("{TOO_COMPLEX}: {}", shown(&git)) });
+        }
         out.extend(folders.into_iter().map(|folder| Change { folder, command: words.join(" ") }));
     }
+    traps(dirs, out);
     blind(since, out);
+}
+
+/// What `xargs`, `parallel` or `find` reads its input into: a word that may be any folder.
+pub(super) const INPUT: &str = "$INPUT";
+
+/// The folders for a command `xargs`, `parallel` or `find` runs: a program of its own, whose words this shell
+/// expanded first. Reading `$INPUT` there blurs none here.
+pub(super) fn input_dirs(dirs: &Dirs) -> Dirs {
+    // `$INPUT` is the input, never a variable the command set (`INPUT=x; … | xargs …`).
+    let vars = dirs.vars.iter().filter(|(n, _)| n != "INPUT").cloned().collect();
+    Dirs { vars, blurred: Default::default(), named: Default::default(), ..dirs.clone() }
+}
+
+/// The string `xargs` or `parallel` puts its input in place of (`-I {}`, `-J %`, `-i`, `-rI{}`, `--replace=R`), how many
+/// of `opts`, the words after it, are its options, and whether it knew them all. An option it doesn't know
+/// (`--max-args 1`) may take the next word: the command may start at any later word.
+pub(super) fn input_place(opts: &[String]) -> (Option<String>, usize, bool) {
+    let (mut place, mut i, mut known) = (None, 0, true);
+    while let Some(o) = opts.get(i).filter(|o| o.starts_with('-')) {
+        i += 1;
+        match o.as_str() {
+            "-I" | "-J" => {
+                place = opts.get(i).cloned();
+                i += 1;
+            }
+            "-i" | "--replace" => place = Some("{}".into()),
+            "-n" | "-L" | "-P" | "-s" | "-E" | "-R" | "-S" | "-d" | "-a" | "-j" | "-N" | "--jobs" | "--delay" | "--timeout" => i += 1,
+            o if o.starts_with("--") => match o.strip_prefix("--replace=") {
+                Some(p) => place = Some(p.into()),
+                None => known &= o.contains('='),
+            },
+            // A bundle of short options (`-0rI{}`, `-rI {}`): flags, then the place in the rest of the word or the next.
+            o => {
+                let mut rest = o[1..].trim_start_matches(|c| "0rtpxo".contains(c)).chars();
+                let (c, value) = (rest.next(), rest.as_str());
+                match c {
+                    Some('i') => place = Some(if value.is_empty() { "{}" } else { value }.into()),
+                    Some('I' | 'J') if value.is_empty() => {
+                        place = opts.get(i).cloned();
+                        i += 1;
+                    }
+                    Some('I' | 'J') => place = Some(value.into()),
+                    // A flag it doesn't know (`parallel -kI@@`, `-vI@@`): the place may still be in the rest.
+                    Some(_) => {
+                        known = false;
+                        if let Some(at) = o.find(['I', 'J']) {
+                            match &o[at + 1..] {
+                                "" => {
+                                    place = opts.get(i).cloned();
+                                    i += 1;
+                                }
+                                v => place = Some(v.into()),
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    // `-I` as the last word takes no value: its count stops at the words there are.
+    (place.filter(|p| !p.is_empty()), i.min(opts.len()), known)
+}
+
+/// The words in `w` a command `xargs` or `parallel` runs may start at, `from` on: the first, and past an option it
+/// doesn't know each later word, with the place for its input the options before it give.
+pub(super) fn input_starts(w: &[String], from: usize) -> Vec<(usize, Option<String>)> {
+    let (mut place, n, mut known) = input_place(&w[from..]);
+    let mut at = from + n;
+    let mut starts = vec![(at, place.clone())];
+    while !known && at < w.len() {
+        let (p, n, k) = input_place(&w[at + 1..]);
+        (place, at, known) = (p.or(place), at + 1 + n, k);
+        starts.push((at, place.clone()));
+    }
+    starts
+}
+
+/// The commands `cmd` runs with words from its input, when `xargs` or `find` runs them: each `xargs` or `find -exec`
+/// command, past the words before `start` (assignments, `env -C`), with `{}` (or `xargs`' own string) as `$INPUT`, or
+/// `$INPUT` after it when `xargs` has none. `-execdir` runs in the folder of what it found: a `cd $INPUT` first.
+pub(super) fn input_runs(cmd: &Cmd, start: usize) -> Option<Vec<Vec<Cmd>>> {
+    let w = &cmd.words;
+    // `cmd` with the words at `keep`, the place `from` on as `$INPUT`, and `$INPUT` added after when it has no place.
+    let input_cmd = |keep: Vec<usize>, from: usize, place: Option<&str>| {
+        let mut c = Cmd { maybe: cmd.maybe, later: cmd.later, ..Default::default() };
+        for i in keep {
+            c.words.push(match place {
+                Some(p) if i >= from => w[i].replace(p, INPUT),
+                _ => w[i].clone(),
+            });
+            c.live.push(cmd.live[i]);
+            c.quoted.push(cmd.quoted[i]);
+            c.plain.push(cmd.plain[i]);
+        }
+        if place.is_none() {
+            c.words.push(INPUT.into());
+            c.live.push(false);
+            c.quoted.push(false);
+            c.plain.push(true);
+        }
+        c
+    };
+    if let Some(at) = w[..start].iter().position(|a| program(a) == "xargs") {
+        let starts = input_starts(w, at + 1).into_iter();
+        return Some(starts.map(|(from, place)| vec![input_cmd((0..at).chain(from..w.len()).collect(), from, place.as_deref())]).collect());
+    }
+    if !w.get(start).is_some_and(|a| program(a) == "find") {
+        return None;
+    }
+    let mut runs = vec![];
+    let mut i = start + 1;
+    while i < w.len() {
+        let exec = &w[i];
+        i += 1;
+        if !matches!(exec.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+            continue;
+        }
+        let from = i;
+        while w.get(i).is_some_and(|a| a != ";" && a != "+") {
+            i += 1;
+        }
+        let mut r = vec![input_cmd((0..start).chain(from..i).collect(), from, Some("{}"))];
+        if exec.ends_with("dir") {
+            let cd = Cmd { words: vec!["cd".into(), INPUT.into()], live: vec![false; 2], quoted: vec![false; 2], plain: vec![true; 2], maybe: cmd.maybe, later: cmd.later, ..Default::default() };
+            r.insert(0, cd);
+        }
+        runs.push(r);
+    }
+    Some(runs)
+}
+
+/// `text` (what `parallel` runs) with each of its replacement strings (`place`, or `{}`, `{.}`, `{1}`, `{-1}`, `{+/}`,
+/// `{= perl =}`: braces around no space, or `{=` to `=}`) as `$INPUT`. A shell group (`{ git pull; }`) stays. Input
+/// parallel adds after a command with none isn't followed: its `:::` words are in sight.
+pub(super) fn parallel_input(text: &str, place: Option<&str>) -> String {
+    if let Some(p) = place {
+        return text.replace(p, INPUT);
+    }
+    let (mut out, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find('{') {
+        let perl = rest[at..].starts_with("{=");
+        let end = if perl { rest[at..].find("=}").map(|e| at + e + 1) } else { rest[at..].find('}').map(|e| at + e) };
+        match end.filter(|&e| !rest[..at].ends_with('$') && (perl || !rest[at + 1..e].contains(char::is_whitespace))) {
+            Some(e) => {
+                out.push_str(&rest[..at]);
+                out.push_str(INPUT);
+                rest = &rest[e + 1..];
+            }
+            None => {
+                out.push_str(&rest[..=at]);
+                rest = &rest[at + 1..];
+            }
+        }
+    }
+    out + rest
+}
+
+/// Builtins the guard follows, which a function may take the name of.
+pub(super) const FOLLOWED: &[&str] = &["cd", "chdir", "pushd", "popd", "builtin", "eval"];
+
+/// Whether `cmd` defines a function named like one of `FOLLOWED`: `cd() …`, `cd pushd () …`, `function cd { … }`.
+pub(super) fn redefines(cmd: &Cmd) -> bool {
+    let w = &cmd.words;
+    let named = |n: &String| FOLLOWED.contains(&n.as_str());
+    if cmd.defines {
+        return w.iter().any(named);
+    }
+    // Each `function`'s names, up to a keyword (`{`), where `function` is a keyword: `echo function cd` defines nothing.
+    (0..w.len()).filter(|&i| w[i] == "function" && !cmd.quoted[i] && command_position(&w[..i], &cmd.quoted[..i])).any(|i| w[i + 1..].iter().take_while(|n| !KEYWORDS.contains(&n.as_str())).any(named))
 }
 
 /// Whether `cmd` is in a pipeline of more than one command, at any level (`{ cd x; } | cat`): bash runs each in a
@@ -526,11 +925,12 @@ pub(super) fn env_chdir(prefix: &[String]) -> Vec<&str> {
 }
 
 /// The folders one command (not a `cd`, a shell or an `eval`) changes, run in `dirs`.
-pub(super) fn command_folders(name: &str, args: &[String], live: &[bool], vars: &[&String], dirs: &mut Dirs) -> Vec<PathBuf> {
+/// `lost` is set when git names a folder with no literal start (`git -C $X reset`): see `git_changes`.
+pub(super) fn command_folders(name: &str, args: &[String], live: &[bool], vars: &[&String], dirs: &mut Dirs, lost: &mut bool) -> Vec<PathBuf> {
     match name {
         // These read a folder option anywhere: a word from an expansion may be one (`npm install $K`).
         "cargo" | "npm" | "pnpm" | "yarn" | "bun" if hidden_arg(name, args) => with_named(unknown_in(dirs, None), &option_folders(dirs, args)),
-        "git" => git_changes(dirs, vars, args, live),
+        "git" => git_changes(dirs, vars, args, live, lost),
         "cargo" => match flags(args, &["--manifest-path"], CARGO_CHANGES) {
             (manifests, Some(s)) if CARGO_CHANGES.contains(&s) => match manifests[..] {
                 [] => dirs.cwd.clone().into_iter().collect(),
@@ -699,40 +1099,71 @@ pub(super) fn inside_ceiling(dir: &str, cwd: &Path, ceiling: &[PathBuf]) -> bool
 /// it. Every subcommand changes them but the ones that only read (`git_reads`).
 ///
 /// What the shell expands (braces, globs) or an earlier command of this run may still make (a folder, a link, a
-/// `.git` file) hides the folder or repository: then the answer is `unknown_in`.
-pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], live: &[bool]) -> Vec<PathBuf> {
+/// `.git` file) hides the folder or repository: then the answer is `unknown_in`. A folder option with no literal start
+/// (`-C $X`, `--git-dir="$(…)"`) may be any checkout, as after `cd $X`: when the subcommand changes it, `lost` is set.
+pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], live: &[bool], lost: &mut bool) -> Vec<PathBuf> {
     let mut dirs = outer.clone();
     let literal = named_folders(&dirs, vars, args);
     let (mut tree, mut git_dir) = (None, None);
+    // The folder options from a variable, a substitution, a glob or braces: whether any has no literal start, and what
+    // they may change. Known only to the shell, so they're asked about once the subcommand is known to change anything.
+    let mut hidden: Option<(bool, Vec<PathBuf>)> = outer.git_env_unknown.then(|| (true, unknown_in(&dirs, None)));
+    fn hide(hidden: &mut Option<(bool, Vec<PathBuf>)>, dirs: &Dirs, d: &str) {
+        let (lost, found) = hidden.get_or_insert_with(Default::default);
+        *lost |= placeless(d);
+        found.extend(unknown_in(dirs, Some(d)));
+    }
+    // A word the guard can't read past: what git may change is unknown, and the folder options hidden so far still ask.
+    let give_up = |dirs: &Dirs, hidden: &Option<(bool, Vec<PathBuf>)>, path: Option<&str>, lost: &mut bool| {
+        let mut found = unknown_in(dirs, path);
+        if let Some((placeless, h)) = hidden {
+            *lost |= placeless;
+            found.extend(h.iter().cloned());
+        }
+        with_named(found, &literal)
+    };
     for v in vars {
-        if let Some(d) = v.strip_prefix("GIT_WORK_TREE=") {
+        if let Some(d) = git_env_value(v).filter(|d| folder_expands(d)) {
+            hide(&mut hidden, &dirs, d);
+        } else if let Some(d) = v.strip_prefix("GIT_WORK_TREE=") {
             tree = Some(dirs.at(d));
         } else if let Some(d) = v.strip_prefix("GIT_DIR=") {
             git_dir = Some(dirs.at(d));
         }
     }
-    // Braces the shell expands before git sees them (`git -C {../..,reset} --hard`).
-    let Some(args) = expand_args(args, live) else { return with_named(unknown_in(&dirs, None), &literal) };
+    // Braces the shell expands before git sees them (`git -C {../..,reset} --hard`). Past the budget, a folder option
+    // may be among the words not read yet (`git -C $X {a,b}…{a,b} reset`): it may be any checkout.
+    let Some(args) = expand_args(args, live) else {
+        *lost = true;
+        return give_up(&dirs, &hidden, None, lost);
+    };
     let hid = |k: usize| args.get(k).is_some_and(|(w, live)| hides(w, *live));
     let mut i = 0;
     let sub = loop {
-        let Some((a, _)) = args.get(i) else { return vec![] };
+        // No subcommand but past a folder from an expansion: it may be several words (`xargs -L1 git -C` adds
+        // `<folder> reset --hard`, bash splits an unquoted `$X`), the subcommand among them.
+        let Some((a, _)) = args.get(i) else {
+            return if hidden.is_some() && args.last().is_some_and(|(w, _)| folder_expands(w)) { give_up(&dirs, &hidden, None, lost) } else { vec![] };
+        };
         i += 1;
         let a = a.as_str();
-        // An option or subcommand from an expansion (`git $K checkout .`) may be any of them.
-        if expands(a) {
-            return with_named(unknown_in(&dirs, None), &literal);
-        }
         let value = |o: &str| a.strip_prefix(o).and_then(|r| r.strip_prefix('='));
         let takes_value = matches!(a, "-C" | "--work-tree" | "--git-dir" | "-c" | "--namespace" | "--config-env" | "--super-prefix");
-        // A variable or a substitution in a folder option: the shell tells git where, the guard can't.
+        // A variable, a substitution, a glob or braces in a folder option: the shell tells git where, the guard can't.
         let dir_option = matches!(a, "-C" | "--work-tree" | "--git-dir");
-        if (dir_option && args.get(i).is_some_and(|(d, _)| folder_expands(d))) || ["--work-tree", "--git-dir"].iter().any(|o| value(o).is_some_and(folder_expands)) {
-            return with_named(unknown_in(&dirs, None), &literal);
+        let dir_value = if dir_option { args.get(i).map(|(d, live)| (d.as_str(), *live)) } else { value("--work-tree").or(value("--git-dir")).map(|d| (d, args[i - 1].1)) };
+        if let Some((d, _)) = dir_value.filter(|(d, live)| folder_expands(d) || hides(d, *live)) {
+            hide(&mut hidden, &dirs, d);
+            i += dir_option as usize;
+            continue;
+        }
+        // An option or subcommand from an expansion (`git $K checkout .`) may be any of them.
+        if expands(a) {
+            return give_up(&dirs, &hidden, None, lost);
         }
         if hid(i - 1) || (takes_value && hid(i)) {
             let path = if takes_value && hid(i) { args.get(i).map(|w| w.0.as_str()) } else { value("--git-dir").or(value("--work-tree")) };
-            return with_named(unknown_in(&dirs, path), &literal);
+            return give_up(&dirs, &hidden, path, lost);
         }
         let mut next = || {
             i += 1;
@@ -759,21 +1190,27 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
             "-c" => {
                 // A key from an expansion (`-c $K=x`, `-c $E`) may be `core.worktree`.
                 if args.get(i).is_some_and(|(w, _)| expands(w.split_once('=').map_or(w.as_str(), |(k, _)| k))) {
-                    return with_named(unknown_in(&dirs, None), &literal);
+                    return give_up(&dirs, &hidden, None, lost);
                 }
                 if let Some((_, v)) = args.get(i).and_then(|(w, _)| w.split_once('=')).filter(|(k, _)| k.eq_ignore_ascii_case("core.worktree")) {
                     // A variable or a substitution, as in any folder option.
                     if folder_expands(v) {
-                        return with_named(unknown_in(&dirs, None), &literal);
+                        hide(&mut hidden, &dirs, v);
+                    } else {
+                        tree = Some(dirs.at(v));
                     }
-                    tree = Some(dirs.at(v));
                 }
                 i += 1;
             }
+            // `--config-env core.worktree=V`: the work tree is in `$V`, which may be any checkout.
             "--config-env" if args.get(i).is_some_and(|(w, _)| w.to_ascii_lowercase().starts_with("core.worktree")) => {
-                return with_named(unknown_in(&dirs, None), &literal);
+                *lost = true;
+                return give_up(&dirs, &hidden, None, lost);
             }
-            _ if a.to_ascii_lowercase().starts_with("--config-env=core.worktree") => return with_named(unknown_in(&dirs, None), &literal),
+            _ if a.to_ascii_lowercase().starts_with("--config-env=core.worktree") => {
+                *lost = true;
+                return give_up(&dirs, &hidden, None, lost);
+            }
             "--namespace" | "--config-env" | "--super-prefix" => i += 1,
             o if o.starts_with('-') => {}
             sub => break sub,
@@ -782,6 +1219,12 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
     let rest: Vec<&str> = args[i..].iter().map(|(w, _)| w.as_str()).collect();
     if git_reads(sub, &rest) || (sub == "config" && rest.iter().any(|a| matches!(*a, "--global" | "--system"))) {
         return vec![];
+    }
+    if let Some((placeless, mut found)) = hidden {
+        *lost |= placeless;
+        // A literal `-C` after a hidden option still moves git (`--work-tree=./$S -C ../..`).
+        found.extend(unknown_in(&dirs, None));
+        return with_named(found, &literal);
     }
     // GIT_DIR or GIT_WORK_TREE anywhere in the command: git may use a repository the guard can't follow. A relative
     // one is read from the folder `-C` moves to, not from the one before it.
@@ -885,17 +1328,20 @@ pub(super) fn unknown_in(dirs: &Dirs, path: Option<&str>) -> Vec<PathBuf> {
     literal.into_iter().chain(hidden).chain(dirs.visited()).collect()
 }
 
-/// The folder a path with a glob or braces starts from: the parts before the first one that has one.
+/// The folder a path with a variable, a substitution, a glob or braces starts from (`literal_start`).
 pub(super) fn literal_folder(dirs: &Dirs, path: &str) -> Option<PathBuf> {
-    let mut keep = vec![];
-    for part in path.split('/') {
-        if part.contains(['*', '?', '[', '{']) {
-            break;
-        }
-        keep.push(part);
-    }
-    let prefix = keep.join("/");
+    let prefix = literal_start(path);
     dirs.at(if prefix.is_empty() && path.starts_with('/') { "/" } else if prefix.is_empty() { "." } else { &prefix })
+}
+
+/// The parts of `path` before the first that has a variable, a substitution, a glob or braces (`~/dev/lo*/x` is `~/dev`).
+pub(super) fn literal_start(path: &str) -> String {
+    path.split('/').take_while(|p| !folder_expands(p) && !p.contains(['*', '?', '[', '{'])).collect::<Vec<_>>().join("/")
+}
+
+/// Whether `path` has no literal start (`$X`, `lo*`, `"$(…)"/x`): it may be any folder.
+pub(super) fn placeless(path: &str) -> bool {
+    literal_start(path).is_empty() && !path.starts_with('/')
 }
 
 /// `path` with symlinks followed, even when it doesn't exist yet (a folder `clone` will make): its nearest folder that

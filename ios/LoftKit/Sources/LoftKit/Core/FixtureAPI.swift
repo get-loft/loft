@@ -285,7 +285,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             ],
             // A finished run, for the chat's "Done in" line.
             "qa": [
-                m(30, "qa", "user", "text", "Run the smoke tests on the staging build.", 93),
+                m(30, "qa", "user", "text", "Run the smoke tests on the staging build.", 93,
+                  meta: ["files": .array([.object(["file": .string("0b1c.log"), "name": .string("staging-build.log"), "size": .number(48213)])])]),
                 ChatMessage(id: 31, agentId: "qa", runId: "qa-r1", role: "system", kind: "run_start", content: "", meta: nil, createdAt: ago(93)),
                 ChatMessage(id: 32, agentId: "qa", runId: "qa-r1", role: "assistant", kind: "text", content: "All 14 smoke tests passed on staging.",
                             meta: nil, createdAt: ago(90.7)),
@@ -798,8 +799,16 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     /// Goes up in quarters a fifth of a second apart, so the progress shows.
     public func upload(agentId: String, file: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+        try await upload(agentId: agentId, file: file, name: nil, progress: progress)
+    }
+
+    public func upload(agentId: String, file: URL, name: String?, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
         try check()
         if mode == .failSends { throw APIError.timeout }
+        // As the server answers a type Settings doesn't allow (#1260).
+        if let name, let ext = name.split(separator: ".").last.map({ $0.lowercased() }), !FileAttachment.defaultTypes.contains(ext) {
+            throw APIError.server(status: 400, message: ".\(ext) files can't be attached. Allowed: images, videos and .log, .txt, .json; Settings → General → Chat adds more types")
+        }
         for p in [0.25, 0.5, 0.75, 1] {
             try await Task.sleep(for: .milliseconds(200))
             progress(p)
@@ -822,6 +831,14 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             nextId += 1
             var tags: [String: JSONValue] = ["client_id": .string(clientId)]
             if !images.isEmpty { tags["images"] = .array(images.map(JSONValue.string)) }
+            // Attached files, as the backend keeps them (#1260): with their size.
+            let files = FileAttachment.files(in: meta)
+            if !files.isEmpty {
+                tags["files"] = .array(files.map { f in
+                    let size = uploads[f.file].flatMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize } ?? 0
+                    return ["file": .string(f.file), "name": .string(f.name), "size": .number(Double(size))]
+                })
+            }
             if let g = meta?["grill"] { tags["grill"] = g }
             // An attached task, as the backend stores it (#116): `task_id`, and first in `task_refs`.
             if let t = meta?["task_id"]?.stringValue {
@@ -1173,6 +1190,9 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
         if ProcessInfo.processInfo.arguments.contains("-fixture-follow-ups"), !done.contains("follow_up:f1") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.followUp.utf8)), at: 0)
+        }
+        if ProcessInfo.processInfo.arguments.contains("-fixture-ci-recipe"), !done.contains("ci_recipe:octo/loft:412:4f1c2a9e") {
+            list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.ciRecipe.utf8)), at: 0)
         }
         if ProcessInfo.processInfo.arguments.contains("-fixture-push-workflows") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.pushWorkflows.utf8)), at: 0)

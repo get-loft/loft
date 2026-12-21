@@ -120,10 +120,12 @@ struct AgentDetailView: View {
                 }
             }
 
-            // A Lead that only coordinates is never cleared by Delivery, so it has no choice to make here.
-            if let fresh = agent.freshContext, agent.freshContextApplies != false {
+            // A Lead that coordinates is never cleared by Delivery: the same setting compacts it before a run instead.
+            // Codex compacts on its own, so a coordinating Codex Lead has nothing to set.
+            if let fresh = agent.freshContext, !agent.compactsOnItsOwn {
+                let compacts = agent.compactsBeforeRun
                 Section {
-                    Picker("Fresh context", selection: Binding(get: { fresh }, set: { v in act { try await store.setFreshContext(agent.id, v) } })) {
+                    Picker(compacts ? "Compact context" : "Fresh context", selection: Binding(get: { fresh }, set: { v in act { try await store.setFreshContext(agent.id, v) } })) {
                         ForEach([80, 100, 120, 150, 180, 200], id: \.self) { n in
                             Text("Above \(n)k").tag("above_\(n)k")
                         }
@@ -133,9 +135,9 @@ struct AgentDetailView: View {
                     .disabled(!store.canWrite || busy)
                     .accessibilityIdentifier("freshContext")
                 } header: {
-                    Text("Each Delivery ticket")
+                    Text(compacts ? "Before a run" : "Each Delivery ticket")
                 } footer: {
-                    Text("Before Delivery starts \(agent.name) on a new ticket, Loft clears its context, like Clear context: long-term memory carries over and the old session can be resumed. Never between review rounds of the same ticket.")
+                    Text(compacts ? Agent.leadCompactHint : "Before Delivery starts \(agent.name) on a new ticket, Loft clears its context, like Clear context: long-term memory carries over and the old session can be resumed. Never between review rounds of the same ticket.")
                 }
             }
 
