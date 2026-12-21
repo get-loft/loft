@@ -50,9 +50,9 @@ test("the cards play runs, the busiest day, PRs, issues, memories, the team, the
   const c = lib.cards(W);
   assert.deepEqual(c.map((x) => x.key), ["runs", "busiest", "prs", "issues", "memories", "team", "project", "summary"]);
   assert.deepEqual(c.map((x) => [x.value, x.line]).slice(0, 7), [
-    [412, "agent runs started"],
+    [412, "agent runs"],
     [58, "runs on Tuesday, Dec 15"],
-    [64, "pull requests opened"],
+    [64, "pull requests tracked"],
     [37, "Loft issues done"],
     [120, "memories saved"],
     [9, "agents in 2 teams"],
@@ -88,7 +88,7 @@ test("Play runs the story: the right half goes on, the left half back, the bars 
   await click(play);
   const card = () => [q("[data-card]")!.getAttribute("data-card"), q("[data-value]")!.textContent, q("[data-line]")!.textContent];
   const bars = () => [...div.querySelectorAll("[data-bar]")].map((b) => ({ done: "■", now: "▶", next: "□" })[b.getAttribute("data-bar")!]).join("");
-  assert.deepEqual(card(), ["runs", "412", "agent runs started"]);
+  assert.deepEqual(card(), ["runs", "412", "agent runs"]);
   assert.equal(bars(), "▶□□□□□□□");
   await click(q('[aria-label="Next card"]'));
   assert.deepEqual(card(), ["busiest", "58", "runs on Tuesday, Dec 15"]);
@@ -97,6 +97,7 @@ test("Play runs the story: the right half goes on, the left half back, the bars 
   assert.equal(card()[0], "runs");
   for (let i = 0; i < 7; i++) await click(q('[aria-label="Next card"]'));
   assert.equal(card()[0], "summary");
+  assert.deepEqual([...q("[data-line]")!.querySelectorAll(".whitespace-nowrap")].map((p) => p.textContent), ["412 runs", "51 merged", "37 issues done"], "the wrap's line breaks only between its parts");
   assert.equal(q('[aria-label="Next card"]'), null, "nothing after the last card");
   await click([...div.querySelectorAll("button")].find((b) => b.textContent!.includes("Play again")));
   assert.equal(card()[0], "runs");
@@ -118,5 +119,14 @@ test("a period with nothing in it plays one friendly card, not zeros", async () 
   assert.equal(div.querySelector("[data-card]")!.getAttribute("data-card"), "empty");
   assert.equal(div.querySelector("[data-value]")!.textContent, "Quiet so far");
   assert.ok(!/\b0\b/.test(div.querySelector("[data-wrapped-story]")!.textContent!));
+  unmount();
+});
+
+test("while the numbers load the page says so, and Play waits", async () => {
+  api.wrapped = () => new Promise(() => {});
+  const { default: WrappedPage } = await vite.ssrLoadModule("/src/pages/Wrapped.tsx");
+  const { div, unmount } = await render(h(WrappedPage));
+  assert.equal(div.querySelector("[data-counting]")!.textContent, "Counting…");
+  assert.ok([...div.querySelectorAll("button")].find((b) => b.textContent!.includes("Play"))!.disabled);
   unmount();
 });

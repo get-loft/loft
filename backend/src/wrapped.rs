@@ -36,6 +36,7 @@ pub struct Wrapped {
     /// Where runs start counting: `from`, or later when the run ledger (`RUN_LEDGER_DAYS`) doesn't reach back to it.
     pub runs_from: String,
     pub busiest_day: Option<Day>,
+    /// PRs Loft first tracked in the period (one agent's PR, then the others that track it later).
     pub prs_opened: i64,
     pub prs_merged: i64,
     pub issues_done: i64,
@@ -86,17 +87,19 @@ pub fn wrapped(state: &AppState, period: &str, now: DateTime<Local>) -> Result<O
     let busiest_day = days.iter().max_by(|a, b| a.1.cmp(b.1).then(b.0.cmp(a.0))).map(|(d, n)| Day { date: d.format("%Y-%m-%d").to_string(), runs: *n });
     let top_agent = by_agent.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| names[b.0.as_str()].cmp(names[a.0.as_str()]))).map(|(id, n)| Named { name: names[id.as_str()].to_string(), count: *n });
 
-    // Pull requests: each one once, though several agents can track it.
-    let (mut opened, mut merged) = (HashSet::new(), HashSet::new());
+    // Pull requests: each one once, though several agents can track it. "Opened" is when Loft first tracked it (the
+    // earliest agent's row): the database has no GitHub open time.
+    let (mut first, mut merged) = (HashMap::<(String, i64), i64>::new(), HashSet::new());
     for (slug, number, created, merged_at) in state.db.pr_times()? {
         let key = (slug.to_lowercase(), number);
         if merged_at.as_deref().is_some_and(|m| in_range(m, lo, hi)) {
             merged.insert(key.clone());
         }
-        if in_range(&created, lo, hi) {
-            opened.insert(key);
+        if let Ok(t) = DateTime::parse_from_rfc3339(&created).map(|t| t.timestamp_millis()) {
+            first.entry(key).and_modify(|e| *e = (*e).min(t)).or_insert(t);
         }
     }
+    let prs_opened = first.values().filter(|t| (lo..hi).contains(*t)).count() as i64;
     let mut by_repo = BTreeMap::<String, i64>::new();
     for (slug, _) in &merged {
         *by_repo.entry(slug.rsplit('/').next().unwrap_or(slug).to_string()).or_default() += 1;
@@ -115,7 +118,7 @@ pub fn wrapped(state: &AppState, period: &str, now: DateTime<Local>) -> Result<O
         runs: ledger.len() as i64,
         runs_from: runs_from.to_rfc3339(),
         busiest_day,
-        prs_opened: opened.len() as i64,
+        prs_opened,
         prs_merged: merged.len() as i64,
         issues_done,
         memories,
@@ -201,6 +204,9 @@ mod tests {
         pr(&ids[2], "octo/notes", 7, day(2, 9), None);
         pr(&ids[2], "octo/notes", 3, day(40, 9), Some(day(1, 9)));
         pr(&ids[2], "octo/notes", 4, day(400, 9), None);
+        // First tracked 30 days ago, then by a reviewer yesterday: not opened in the last 2 weeks.
+        pr(&ids[0], "octo/old", 9, day(30, 9), None);
+        pr(&ids[1], "octo/old", 9, day(1, 9), None);
 
         let task = |id: &str, status: &str, done: DateTime<Local>| {
             let t = Task { id: id.into(), status: status.into(), created_at: utc(done), updated_at: utc(done), completed_at: Some(utc(done)), ..Default::default() };
@@ -221,7 +227,7 @@ mod tests {
         let w = wrapped(&st, "2w", now).unwrap().unwrap();
         assert_eq!((w.runs, w.busiest_day), (5, Some(Day { date: day(1, 0).format("%Y-%m-%d").to_string(), runs: 3 })));
         assert_eq!(w.top_agent, Some(Named { name: "Kiln Dev".into(), count: 3 }));
-        assert_eq!((w.prs_opened, w.prs_merged), (3, 3), "octo/kiln#1 counts once; #3 merged now though opened 40 days ago");
+        assert_eq!((w.prs_opened, w.prs_merged), (3, 3), "octo/kiln#1 counts once; #3 merged now though opened 40 days ago; octo/old#9 was first tracked 30 days ago");
         assert_eq!(w.top_project, Some(Named { name: "kiln".into(), count: 2 }));
         assert_eq!((w.issues_done, w.memories), (1, 1));
         assert_eq!((w.agents, w.teams), (3, 1));
@@ -231,7 +237,8 @@ mod tests {
         let y = wrapped(&st, "year", now).unwrap().unwrap();
         let this_year = day(20, 0).year() == now.year();
         assert_eq!((y.runs, y.issues_done, y.memories), if this_year { (6, 2, 2) } else { (5, 1, 1) });
-        assert_eq!((y.prs_opened, y.prs_merged), (if day(40, 0).year() == now.year() { 4 } else { 3 }, 3));
+        let earlier = [40, 30].iter().filter(|n| day(**n, 0).year() == now.year()).count() as i64;
+        assert_eq!((y.prs_opened, y.prs_merged), (3 + earlier, 3));
         // Runs reach back only as far as the run ledger keeps them.
         let kept = now - chrono::Duration::days(crate::db::RUN_LEDGER_DAYS);
         assert_eq!(y.runs_from, start("year", now).unwrap().max(kept).to_rfc3339());

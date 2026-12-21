@@ -45,9 +45,10 @@ export function cards(w: Wrapped): Card[] {
     return [{ key: "empty", value: "Quiet so far", line: "Nothing ran in this period yet.", sub: "Start an agent on something, and it shows up here." }];
   }
   const late = new Date(w.runs_from).getTime() > new Date(w.from).getTime();
-  const out: Card[] = [{ key: "runs", value: w.runs, line: `agent ${plural(w.runs, "run", "runs")} started`, sub: late ? `Counted since ${shortDate(new Date(w.runs_from))}.` : undefined }];
+  const out: Card[] = [{ key: "runs", value: w.runs, line: `agent ${plural(w.runs, "run", "runs")}`, sub: late ? `Counted since ${shortDate(new Date(w.runs_from))}.` : undefined }];
   if (w.busiest_day) out.push({ key: "busiest", value: w.busiest_day.runs, line: `${plural(w.busiest_day.runs, "run", "runs")} on ${dayName(w.busiest_day.date)}`, sub: "Your busiest day." });
-  out.push({ key: "prs", value: w.prs_opened, line: `pull ${plural(w.prs_opened, "request", "requests")} opened`, sub: `${w.prs_merged} merged.` });
+  // Loft has no GitHub open time: a PR counts from when Loft first tracked it.
+  out.push({ key: "prs", value: w.prs_opened, line: `pull ${plural(w.prs_opened, "request", "requests")} tracked`, sub: `${w.prs_merged} merged.` });
   out.push({ key: "issues", value: w.issues_done, line: `Loft ${plural(w.issues_done, "issue", "issues")} done` });
   out.push({ key: "memories", value: w.memories, line: `${plural(w.memories, "memory", "memories")} saved`, sub: "Things your agents will know next time." });
   out.push({

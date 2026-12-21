@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Play, RotateCcw, X } from "lucide-react";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
@@ -10,9 +10,6 @@ import { Segmented } from "./home/StatCharts";
 
 /** How long a card shows before the next one plays. */
 const CARD_MS = 5000;
-
-/** Each card's flat colour, in play order; the summary and the empty card sit on ink. */
-const TONES = ["bg-accent", "bg-chart-3", "bg-chart-2", "bg-chart-4", "bg-chart-5", "bg-accent", "bg-chart-3"];
 
 /** Loft Wrapped (#1287): pick a period, press Play, and a short story of Loft's own numbers plays card by card. */
 export default function WrappedPage() {
@@ -48,6 +45,7 @@ export default function WrappedPage() {
         <Segmented label="Period" value={period} onChange={(p) => setPeriod(p)} options={PERIODS} />
       </div>
       {err && <p className="text-[13px] text-bad">Couldn't load the numbers: {err}</p>}
+      {!data && !err && <p data-counting className="text-[13px] text-fg-3">Counting…</p>}
       {playing && data && <Story key={period} cards={cards(data)} period={PERIODS.find(([p]) => p === period)![1]} onClose={() => setPlaying(false)} />}
     </div>
   );
@@ -74,14 +72,13 @@ function Story({ cards, period, onClose }: { cards: Card[]; period: string; onCl
     return () => window.removeEventListener("keydown", key);
   }, [onClose]);
   const card = cards[at];
-  const tone = card.key === "summary" || card.key === "empty" ? "bg-ink-850 text-fg" : cx(TONES[at % TONES.length], "text-ink-950");
   return (
     <section
       aria-label="Loft Wrapped story"
       data-wrapped-story
       className="motion-calm z-50 mx-auto max-sm:fixed max-sm:inset-0 sm:aspect-[9/16] sm:h-[min(78vh,760px)]"
     >
-      <div key={`${round}-${at}`} data-card={card.key} className={cx("wrapped-in relative flex h-full flex-col overflow-hidden p-6 sm:rounded-2xl", tone)}>
+      <div key={`${round}-${at}`} data-card={card.key} className="wrapped-in relative flex h-full flex-col overflow-hidden bg-ink-850 p-6 text-fg sm:rounded-2xl sm:border sm:border-line">
         <div className="flex gap-1" aria-hidden>
           {cards.map((c, i) => (
             <span key={c.key} data-bar={i < at ? "done" : i === at ? "now" : "next"} className="h-[3px] flex-1 overflow-hidden rounded-full bg-current/25">
@@ -90,15 +87,15 @@ function Story({ cards, period, onClose }: { cards: Card[]; period: string; onCl
             </span>
           ))}
         </div>
-        <div className="mt-3 flex items-center justify-between font-mono text-[11px] uppercase tracking-[0.12em] opacity-70">
+        <div className="mt-3 flex items-center justify-between font-mono text-[11px] uppercase tracking-[0.12em] text-fg-3">
           <span>Loft Wrapped · {period}</span>
-          <button type="button" aria-label="Close" onClick={onClose} className="relative z-10 -m-2 p-2 opacity-90 hover:opacity-100">
+          <button type="button" aria-label="Close" onClick={onClose} className="relative z-10 -m-2 p-2 hover:text-fg">
             <X className="size-4" aria-hidden />
           </button>
         </div>
         <CardBody card={card} />
         {last && (
-          <button type="button" onClick={() => { setAt(0); setRound((r) => r + 1); }} className="btn relative z-10 mx-auto inline-flex items-center gap-1.5 bg-fg text-ink-950 hover:bg-white">
+          <button type="button" onClick={() => { setAt(0); setRound((r) => r + 1); }} className="btn btn-primary relative z-10 mx-auto inline-flex items-center gap-1.5">
             <RotateCcw className="size-3.5" aria-hidden /> Play again
           </button>
         )}
@@ -110,16 +107,21 @@ function Story({ cards, period, onClose }: { cards: Card[]; period: string; onCl
   );
 }
 
+/** A card on ink: its number (or name) big in the serif and the accent, the wrap's and the empty card's title in `fg`. */
 function CardBody({ card }: { card: Card }) {
   const n = useCountUp(typeof card.value === "number" ? card.value : null);
   const big = typeof card.value === "number" ? (n ?? 0).toLocaleString("en-US") : card.value;
+  const title = card.key === "summary" || card.key === "empty";
   return (
     <div className="flex flex-1 flex-col justify-center gap-3">
-      <div data-value className={cx("break-words font-serif leading-[0.95] tracking-[-0.02em] tabular-nums", typeof card.value === "number" ? "text-[112px] max-sm:text-[96px]" : "text-[60px]")}>
+      <div data-value className={cx("break-words font-serif leading-[0.95] tabular-nums", title ? "text-fg" : "text-accent", typeof card.value === "number" ? "text-[112px] max-sm:text-[96px]" : "text-[60px]")}>
         {big}
       </div>
-      <p data-line className="text-[22px] font-medium leading-tight">{card.line}</p>
-      {card.sub && <p className="text-[15px] leading-snug opacity-75">{card.sub}</p>}
+      {/* A line with dots breaks between its parts, never inside one. */}
+      <p data-line className="text-[22px] font-medium leading-tight">
+        {card.line.split(" · ").map((part, i) => <Fragment key={i}>{i > 0 && " · "}<span className="whitespace-nowrap">{part}</span></Fragment>)}
+      </p>
+      {card.sub && <p className="text-[15px] leading-snug text-fg-2">{card.sub}</p>}
     </div>
   );
 }
