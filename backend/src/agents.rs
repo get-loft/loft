@@ -6548,11 +6548,15 @@ esac
         assert!(prompts(&st, &a.id).contains("hello"));
     }
 
-    /// The agent's `n`th run has started and its first event (the session) has come in, so the quiet
-    /// clock it sets can be moved back.
+    /// The agent's `n`th run has started and all it says before it hangs has come in (the session, and "On it." for a
+    /// "chatty" one), so the quiet clock each event sets can be moved back and stays there. A run after the first must
+    /// be chatty: the session is the same in every run, so it can't tell whether a later run's has come in.
     async fn started(st: &AppState, id: &str, n: usize) {
         until("the run to start", 60, || prompts(st, id).matches("\n---\n").count() == n && st.rt.lock().unwrap().runs.contains_key(id)).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let chatty = prompts(st, id).matches("chatty").count();
+        assert!(chatty + 1 >= n, "run {n} says nothing to wait for");
+        let said = || st.db.list_messages(id, 400, None).unwrap().iter().filter(|m| m.role == "assistant" && m.content == "On it.").count();
+        until("the run's output", 60, || st.db.get_agent(id).unwrap().unwrap().session_id.is_some() && said() == chatty).await;
     }
 
     #[cfg(unix)]
@@ -6786,11 +6790,14 @@ esac
         // A third quiet spell: not restarted; Needs you says why.
         go_quiet(&st, &a.id, 21);
         restart_quiet(&st).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A restart is counted and marked before `restart_quiet` returns, so a third one shows here at once.
+        assert_eq!(st.rt.lock().unwrap().auto_restarts.get(&a.id), Some(&2), "no third restart");
+        assert!(!st.rt.lock().unwrap().restarting.contains_key(&a.id), "no third restart");
+        let stuck = || crate::needs_you::snapshot(&st).unwrap()["items"].as_array().unwrap().iter().find(|i| i["type"] == "stuck").cloned();
+        until("the stuck item in Needs you", 60, || stuck().is_some()).await;
         assert_eq!(runs(&st), 3);
         assert!(is_running(&st, &a.id));
-        let snap = crate::needs_you::snapshot(&st).unwrap();
-        let stuck = snap["items"].as_array().unwrap().iter().find(|i| i["type"] == "stuck").unwrap();
+        let stuck = stuck().unwrap();
         assert!(stuck["reason"].as_str().unwrap().contains("after 2 automatic restarts"), "{stuck}");
         let _ = crate::api::stop_agent(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone())).await;
     }
