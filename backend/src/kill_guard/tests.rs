@@ -2678,3 +2678,81 @@ fn an_escaped_quote_in_a_backtick_command_in_double_quotes_is_a_quote() {
     assert!(asks_all("echo \"`echo \\\"git status\\\"`\"", CLONE).is_empty());
 }
 
+/// A function's body runs where the function is called, not where it's defined (#1246).
+#[cfg(unix)]
+#[test]
+fn a_functions_body_is_read_where_it_is_called() {
+    let (u, c, user) = (USER, CLONE, vec![PathBuf::from(USER)]);
+    for cmd in [
+        format!("f() {{ git reset --hard; }}; cd {u}; f"),
+        format!("function f {{ git reset --hard; }}; cd {u}; f"),
+        format!("function f\n{{\n  git reset --hard\n}}\ncd {u}\nf"),
+        format!("function f() {{ git reset --hard; }}; cd {u}; f"),
+        format!("f() {{ git reset --hard; }}; cd {u} && f"),
+        format!("f() {{ git reset --hard; }}; true && cd {u} && f"),
+        format!("f() {{ cd -; git reset --hard; }}; cd {u}; cd {c}; f"),
+        format!("f() {{ cd {u}; }}; f; git reset --hard"),
+        format!("g() {{ git reset --hard; }}; f() {{ g; }}; cd {u}; f"),
+        format!("f() {{ git reset --hard; }}; trap f EXIT; cd {u}"),
+    ] {
+        assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
+    }
+    // Called only in the agent's own clone, wherever it was defined.
+    for cmd in [
+        "f() { git reset --hard; }; f".to_string(),
+        format!("cd {u}; f() {{ git reset --hard; }}; cd {c}; f"),
+        format!("cd {u}; function f {{ git reset --hard; }}; cd {c} && f"),
+        format!("cd {u}; f() {{ git reset --hard; }}; git status"),
+    ] {
+        assert!(asks_all(&cmd, c).is_empty(), "should run: {cmd}");
+    }
+    // A function that calls itself asks rather than run on.
+    assert!(!asks_all("f() { f; }; f", c).is_empty());
+}
+
+/// A call of a function is still read as written: the function may not be defined, or hands its words on; a subshell a
+/// body leaves open ends with it; `PATH=… f` calls it (#1246 security review).
+#[cfg(unix)]
+#[test]
+fn a_function_call_is_read_as_written_too() {
+    let (u, c, user) = (USER, CLONE, vec![PathBuf::from(USER)]);
+    for cmd in [
+        format!("[ -n \"$DRY_RUN\" ] && git() {{ echo \"+ git $*\"; }}; cd {u} && git pull"),
+        format!("if [ -n \"$DRY_RUN\" ]; then git() {{ echo; }}; fi; git -C {u} reset --hard"),
+        format!("command -v pnpm >/dev/null || pnpm() {{ npx pnpm \"$@\"; }}; cd {u}; pnpm install"),
+        format!("yarn() {{ corepack yarn \"$@\"; }}; cd {u}; yarn install"),
+        format!("git() {{ command git \"$@\"; }}; git -C {u} reset --hard"),
+        format!("npm() {{ command npm --silent \"$@\"; }}; npm --prefix {u} install"),
+        format!("cargo() {{ command cargo --quiet \"$@\"; }}; cargo build --manifest-path {u}/Cargo.toml"),
+        format!("cd {u}; function f {{ echo $(cd {c} && pwd) }}; f; git reset --hard"),
+        format!("cd {u}; f() {{ echo $(cd {c} && pwd) }}; f; f; git reset --hard"),
+        format!("cd {u}; f() {{ echo `cd {c} && pwd` }}; f; git reset --hard"),
+        format!("cd {u}; eval '(cd {c})'; git reset --hard"),
+        format!("( f() {{ cd {u}; }}; f; git reset --hard )"),
+        format!("f() {{ git -C {u} reset --hard; }}; PATH=/opt/x/bin:$PATH f"),
+        format!("f() {{ git reset --hard; }}; cd {u}; PATH=/opt/x/bin:$PATH f"),
+        format!("f() {{ git reset --hard; }}; cd {u}; SUDO=/usr/bin/sudo f"),
+        format!("f() {{ g() {{ git reset --hard; }}; }}; f; cd {u}; g"),
+    ] {
+        assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
+    }
+    // `command f` and `sudo f` don't run the function.
+    for cmd in [format!("f() {{ git reset --hard; }}; cd {u}; command f"), format!("f() {{ git reset --hard; }}; cd {u}; sudo f")] {
+        assert!(asks_all(&cmd, c).is_empty(), "should run: {cmd}");
+    }
+}
+
+/// A call's body counts toward `MAX_WORK`: a function that calls the next one nine times, seven levels deep, asks "too
+/// complex" at once instead of running millions of bodies.
+#[cfg(unix)]
+#[test]
+fn a_fan_out_of_calls_asks_as_too_complex() {
+    let mut cmd = String::new();
+    for i in 0..7 {
+        cmd += &format!("f{i}() {{ {} }}; ", format!("f{}; ", i + 1).repeat(9));
+    }
+    cmd += "f7() { echo; }; f0";
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    let changes = outside_changes(&input, &[storage()]);
+    assert!(changes.iter().any(|c| c.command.starts_with(TOO_COMPLEX)), "should ask: {changes:?}");
+}
