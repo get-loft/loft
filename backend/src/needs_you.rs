@@ -1819,7 +1819,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
 /// The disk writes item while they spike: who wrote most, and how much.
 fn disk_writes_item(state: &AppState) -> Option<Item> {
     use crate::disk_writes::{ITEM, Spike};
-    let names = crate::disk_writes::names(state);
+    // No spike (the usual case on each tick) returns here, before any agent is read.
     let (spike, day, (hour, _)) = {
         let rt = state.rt.lock().unwrap();
         let m = &rt.disk_writes;
@@ -1830,7 +1830,7 @@ fn disk_writes_item(state: &AppState) -> Option<Item> {
         Spike::Total => {
             let line = crate::disk_writes::line(&state.settings.get()).unwrap_or(0);
             let top = match day.agents.first() {
-                Some((id, b)) if *b > day.loft => format!("{} ({})", names.get(id).map_or("A deleted agent", String::as_str), size_text(*b)),
+                Some((id, b)) if *b > day.loft => format!("{} ({})", crate::disk_writes::names(state).get(id).map_or("A deleted agent", String::as_str), size_text(*b)),
                 _ => format!("Loft itself ({})", size_text(day.loft)),
             };
             (format!("Loft and its agents wrote {} in 24 h", size_text(total)), format!("Over the {} warning in Settings → Disk. Most: {top}.", size_text(line)))

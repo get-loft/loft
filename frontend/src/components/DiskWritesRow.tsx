@@ -14,7 +14,7 @@ export function DiskWritesRow({ onOpen }: { onOpen: () => void }) {
   return (
     <Link to="/settings/mac#disk-writes" onClick={onOpen} data-disk-writes className="grid grid-cols-[74px_minmax(0,1fr)] items-center gap-2.5 border-t border-line px-3 py-2 text-[12.5px] hover:bg-white/[0.04]">
       <span className="text-fg-3">Disk writes</span>
-      {/* Too long for one line beside the label: it breaks after the dot, never inside a size. */}
+      {/* One line; "since …" after a restart can be too long for it: then it breaks after the dot, never inside a size. */}
       <span className="whitespace-normal text-right text-[12px] text-fg-2">
         {writesLine(w, new Date()).split(" · ").map((part, i) => <Fragment key={i}>{i > 0 && " · "}<span className="whitespace-nowrap">{part}</span></Fragment>)}
       </span>

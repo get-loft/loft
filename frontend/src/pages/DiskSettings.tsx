@@ -8,7 +8,7 @@ import { HelpHint } from "../components/HelpHint";
 import { CleanLogView } from "../components/CleanLog";
 import { errorText } from "../lib/useAction";
 import { BUILD_OUTPUT_DAYS, DISK_WRITES_WARN_GB, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, daysText, diskWritesWarnGbError, fmtBytes, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
-import { dayLabel, writesLine } from "../lib/diskWrites";
+import { dayLabel, dayLine } from "../lib/diskWrites";
 import { cleanOwner, diskCategories, followLog, sizesAge, type DiskCategory } from "../lib/clean";
 import { usePoll } from "../hooks/usePoll";
 import { relTime } from "../lib/time";
@@ -130,7 +130,7 @@ function WritesBreakdown({ w }: { w: NonNullable<DiskWrites> }) {
         {rows.map((r) => {
           const line = (
             <>
-              <span className={cx("min-w-0 truncate", r.muted ? "text-fg-3" : "text-fg")}>{r.name}</span>
+              <span title={r.name} className={cx("min-w-0 truncate", r.muted ? "text-fg-3" : "text-fg")}>{r.name}</span>
               <span className={cx("text-right font-mono text-[12px] tabular-nums", r.muted ? "text-fg-3" : "text-fg")}>{fmtBytes(r.bytes)}</span>
             </>
           );
@@ -200,7 +200,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
         </Row>
         {writes && (
           <div id="disk-writes" className="scroll-mt-20">
-            <Row label="Disk writes" help="What Loft's own process and its agents' processes wrote, from macOS's counters, read once a minute. Writes are what wear an SSD out. Kept in memory only: after a restart they count again from then." value={writesLine(writes, new Date())}>
+            <Row label="Disk writes" help="What Loft's own process and its agents' processes wrote, from macOS's counters, read once a minute. Writes are what wear an SSD out. Kept in memory only: after a restart they count again from then." value={dayLine(writes, new Date())}>
               <WritesBreakdown w={writes} />
             </Row>
           </div>
