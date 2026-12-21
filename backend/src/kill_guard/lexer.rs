@@ -254,6 +254,8 @@ pub(super) struct Cmd {
     /// It names a function whose `{ … }` body is these commands, counted from it: the function's name and, for
     /// `function f { … }`, its body's first command too.
     pub(super) body: Option<std::ops::Range<usize>>,
+    /// Its words are arithmetic (`(( $n > 1 ))`, `$(( $a + 1 ))`): they run nothing.
+    pub(super) arith: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -283,6 +285,8 @@ pub(super) struct Frame {
     /// The first command of the list being lexed in it, since its last `;`, newline or `&`: a `&` runs the whole list in
     /// the background (bash; zsh only its last pipeline).
     pub(super) list: usize,
+    /// It is arithmetic's `(( … ))`: its commands are `Cmd::arith`.
+    pub(super) arith: bool,
 }
 
 #[derive(Default)]
@@ -354,8 +358,9 @@ impl Level {
 
     /// The command being lexed, started if need be.
     pub(super) fn cmd(&mut self, p: &mut Parse) -> usize {
+        let arith = self.frames.last().is_some_and(|f| f.arith);
         *self.cur.get_or_insert_with(|| {
-            p.cmds.push(Cmd { scope: p.scope.clone(), maybe: self.chained, later: std::mem::take(&mut self.body), ..Default::default() });
+            p.cmds.push(Cmd { scope: p.scope.clone(), maybe: self.chained, later: std::mem::take(&mut self.body), arith, ..Default::default() });
             p.cmds.len() - 1
         })
     }
@@ -697,7 +702,9 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
             }
             ' ' | '\t' => l.end_word(p),
             '(' => {
-                if arith > 0 || (next == Some('(') && !l.in_word && closes_arithmetic(c, i)) {
+                // `((`, or the second `(` of `$((`, where its `$(` began this text.
+                let dollar = i >= 3 && c[i - 3..i - 1] == ['$', '('];
+                if arith > 0 || (next == Some('(') && !l.in_word && closes_arithmetic(c, i)) || (dollar && closes_arithmetic(c, i - 1)) {
                     arith += 1;
                 }
                 if stop == Some(')') {
@@ -707,7 +714,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 l.end(p);
                 l.paren_cmd = named;
                 // A function's body in a subshell (`f() ( … )`) runs when it is called.
-                l.frames.push(Frame { later: l.body, list: p.cmds.len(), ..Default::default() });
+                l.frames.push(Frame { later: l.body, list: p.cmds.len(), arith: arith > 0, ..Default::default() });
                 p.open_scope();
             }
             ')' if stop == Some(')') && depth == 0 => break,

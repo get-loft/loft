@@ -434,8 +434,8 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 dirs.set_git_env(v, follow);
             }
         }
-        // A function's name (`cd() { … }`) isn't a command.
-        if cmd.defines {
+        // A function's name (`cd() { … }`) isn't a command, nor is arithmetic (`(( $n > 1 ))`).
+        if cmd.defines || cmd.arith {
             continue;
         }
         // A here-document body may run commands (`$(…)`, backticks), whatever command reads it (a herestring's are parsed).
@@ -446,11 +446,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             Run::Words(words) => words,
             Run::Text(text, used) => {
                 let used = used.min(all.len());
-                // Text `env -C <folder> -S '...'` runs is run from that folder.
-                // Another shell: it has none of this one's variables the guard knows.
+                // Text `env -C <folder> -S '...'` runs is run from that folder. A variable this shell reads in it was
+                // put in before it ran (`watch git -C $W pull`); one it doesn't (`watch 'cd $W'`) blurred them all (`note`).
                 let mut inner = dirs.clone();
                 inner.enter(&env_chdir(&all[..used]), follow, &shown(&all[..used]));
-                inner.vars.clear();
                 // `parallel` puts its input in place of `{}` (`{.}`, `{1}`, `-I`'s string), or after the command.
                 let Some(at) = all[..used].iter().position(|w| program(w) == "parallel") else {
                     changes(&text, &mut inner, depth + 1, out);
@@ -507,7 +506,7 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             } else {
                 let unsure = dirs.unsure || cmd.maybe || piped(cmds, cmd);
                 let was = (std::mem::replace(&mut dirs.unsure, unsure), std::mem::replace(&mut dirs.later, true));
-                run(&body, dirs, depth + 1, out);
+                run(&with_args(&body, cmd, all.len() - args.len()).unwrap_or_else(|| body.to_vec()), dirs, depth + 1, out);
                 (dirs.unsure, dirs.later) = was;
             }
             // Its own words are read too: a function may not be defined (`x && git() { … }`), or hand them on
@@ -538,13 +537,16 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // So is a command word from an expansion (`$X -C d reset`), braces or a glob (`pnpm{,} install`, `/bin/p*`).
         if (!shell_name(&program(name.trim_start_matches('='))) && unread_shell(name)) || expands(name) || (live.first().copied().unwrap_or(false) && !matches!(name.as_str(), "[" | "[[")) {
             out.extend(unknown(dirs));
-            // One a variable holds (`$T`, `eval "$T"`, `xargs -I{} sh -c '{}'`) may be any command in any checkout.
-            let var = name.trim_start_matches('=').strip_prefix('$').is_some_and(|v| v.starts_with(|c: char| starts_name(c) || "{@*".contains(c)));
+            // One a variable holds (`$T`, `${CARGO:-cargo}`, `eval "$T"`, `xargs -I{} sh -c '{}'`, `env $G=x`) may be any
+            // command in any checkout. Not a program in a folder from one (`$HOME/.cargo/bin/cargo`).
+            let named = name.trim_start_matches('=');
+            let var = named.strip_prefix('$').is_some_and(|v| v.starts_with(|c: char| starts_name(c) || "{@*".contains(c))) && (base(named).contains('$') || named.contains('='));
             if var {
                 let from = dirs.cwd.clone().or(dirs.start.clone()).unwrap_or_default();
                 out.push(Change { folder: outermost_checkout(&from), command: format!("{TOO_COMPLEX}: {}", shown(words)) });
             }
-            continue;
+            // It's also read as the program it names, which a folder from a variable doesn't change
+            // (`$HOME/.cargo/bin/cargo build`).
         }
         let (args, live) = (args, &live[1..]);
         // zsh's `=zsh` is the path of `zsh`. A program is found under any case and Windows extension (`GIT`, `git.exe`);
@@ -726,6 +728,67 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
     }
     traps(dirs, out);
     blind(since, out);
+}
+
+/// `body`, a function's, as a call `cmd` runs it: `"$@"`, `$*`, `$1`… as the call's words from `from` on, but in a
+/// function defined in it, which has its own. None when the body may change them (`shift`, `set`).
+pub(super) fn with_args(body: &[Cmd], cmd: &Cmd, from: usize) -> Option<Vec<Cmd>> {
+    if body.iter().any(|c| matches!(unwrap(&c.words, &mut false), Run::Words([w, ..]) if w == "shift" || w == "set")) {
+        return None;
+    }
+    let args = &cmd.words[from..];
+    let mut out = body.to_vec();
+    let mut nested = 0;
+    for (j, c) in out.iter_mut().enumerate() {
+        if let Some(b) = c.body.as_ref().filter(|_| j >= nested) {
+            nested = j + b.end;
+        }
+        if j < nested {
+            continue;
+        }
+        let was = std::mem::take(c);
+        let (mut words, mut live, mut quoted, mut plain) = (vec![], vec![], vec![], vec![]);
+        for (i, w) in was.words.iter().enumerate() {
+            if matches!(w.as_str(), "$@" | "$*" | "${@}" | "${*}") {
+                words.extend(args.iter().cloned());
+                live.extend(&cmd.live[from..]);
+                quoted.extend(&cmd.quoted[from..]);
+                plain.extend(&cmd.plain[from..]);
+                continue;
+            }
+            let new = positional(w, args);
+            live.push(was.live[i] || (new != *w && cmd.live[from..].iter().any(|&l| l)));
+            words.push(new);
+            quoted.push(was.quoted[i]);
+            plain.push(was.plain[i]);
+        }
+        *c = Cmd { words, live, quoted, plain, ..was };
+    }
+    Some(out)
+}
+
+/// `word` with each `$1`…`$9`, `${N}`, and `$@` or `$*` in a longer word, as the call's `args`.
+pub(super) fn positional(word: &str, args: &[String]) -> String {
+    let (mut out, mut rest) = (String::new(), word);
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let r = &rest[at + 1..];
+        let (n, len) = match r.strip_prefix('{').and_then(|b| b.split_once('}')) {
+            Some((n, _)) if matches!(n, "@" | "*") || (!n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())) => (n, n.len() + 2),
+            _ if r.starts_with(|c: char| matches!(c, '1'..='9' | '@' | '*')) => (&r[..1], 1),
+            _ => {
+                out.push('$');
+                rest = r;
+                continue;
+            }
+        };
+        match n {
+            "@" | "*" => out.push_str(&args.join(" ")),
+            n => out.push_str(n.parse::<usize>().ok().and_then(|n| args.get(n - 1)).map_or("", String::as_str)),
+        }
+        rest = &r[len..];
+    }
+    out + rest
 }
 
 /// What `xargs`, `parallel` or `find` reads its input into: a word that may be any folder.

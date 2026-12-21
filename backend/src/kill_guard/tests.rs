@@ -2748,17 +2748,16 @@ fn a_function_call_is_read_as_written_too() {
     ] {
         assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
     }
-    // A body's `git "$@"`, `npm … "$@"` may name any folder (#1248): it asks about the checkout it's run from as well.
+    // A body's `git "$@"`, `npm … "$@"` gets the call's words (#1281). Called with the folder as its words, only the
+    // body changes it.
     for cmd in [
         format!("git() {{ command git \"$@\"; }}; git -C {u} reset --hard"),
         format!("npm() {{ command npm --silent \"$@\"; }}; npm --prefix {u} install"),
         format!("cargo() {{ command cargo --quiet \"$@\"; }}; cargo build --manifest-path {u}/Cargo.toml"),
+        format!("f() {{ git \"$@\"; }}; f -C {u} reset --hard"),
+        format!("f() {{ pnpm \"$@\"; }}; f -C {u} install"),
     ] {
-        assert_eq!(asks_all(&cmd, c), vec![PathBuf::from(c), PathBuf::from(u)], "should ask about both: {cmd}");
-    }
-    // Called with the folder as its words, only the body changes it.
-    for cmd in [format!("f() {{ git \"$@\"; }}; f -C {u} reset --hard"), format!("f() {{ pnpm \"$@\"; }}; f -C {u} install")] {
-        assert!(asks_all(&cmd, c).iter().any(|f| f == Path::new(c)), "should ask: {cmd}");
+        assert_eq!(asks_all(&cmd, c), user, "should ask about the checkout: {cmd}");
     }
     // `command f` and `sudo f` don't run the function.
     for cmd in [format!("f() {{ git reset --hard; }}; cd {u}; command f"), format!("f() {{ git reset --hard; }}; cd {u}; sudo f")] {
@@ -2848,4 +2847,87 @@ fn input_commands_after_known_options_rpl_tags_and_tool_folders_with_a_variable_
             assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
         }
     }
+}
+
+/// Everyday commands in the agent's own clone that asked as too complex after #1277: arithmetic with a variable, a
+/// program in a folder from a variable, and a wrapper function's `"$@"` or `$1`, which a call now fills with its own
+/// words. Each still asks when it reaches a user's checkout (#1281).
+#[cfg(unix)]
+#[test]
+fn arithmetic_programs_under_a_variable_and_wrapper_arguments_run_in_the_clone() {
+    let u = USER;
+    for cmd in [
+        "n=2; (( $n > 1 )) && echo big",
+        "echo $(( $a + 1 ))",
+        "i=$(($i+1))",
+        "for (( i = $n; i > 0; i-- )); do echo $i; done",
+        "$HOME/.cargo/bin/cargo test",
+        "$PWD/node_modules/.bin/vitest run",
+        "\"$SCRIPT_DIR/run.sh\"",
+        "run() { \"$@\"; }; run cargo test",
+        "git() { command git \"$@\"; }; git status",
+        "r() { git \"$1\" \"$2\"; }; r add x",
+        "f() { git ${*}; }; f status",
+        "f() { git \"${@}\"; }; f status",
+        "f() { git \"${1}\"; }; f status",
+        // Not a `$((`: a subshell in a substitution.
+        "echo $((true) )",
+        "f() { eval \"git $@\"; }; f status",
+        // A variable the call's words don't change is followed as before (`plain`).
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { echo \"$1\" $W; }; f x; cd $W && git reset --hard",
+    ] {
+        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+    for cmd in [
+        format!("cd {u}; (( $n > 1 )) && git reset --hard"),
+        format!("(( $(git -C {u} reset --hard) ))"),
+        format!("echo $(( $(git -C {u} reset --hard) + 1 ))"),
+        format!("$HOME/.cargo/bin/cargo build --manifest-path {u}/Cargo.toml"),
+        format!("cd {u}; $PWD/node_modules/.bin/vitest run"),
+        format!("cd {u}; \"$SCRIPT_DIR/run.sh\""),
+        format!("$X/git -C {u} reset --hard"),
+        format!("run() {{ \"$@\"; }}; run git -C {u} reset --hard"),
+        format!("git() {{ command git \"$@\"; }}; git -C {u} reset --hard"),
+        format!("f() {{ git \"$@\"; }}; f -C {u} reset --hard"),
+        format!("r() {{ git \"$1\" \"$2\" \"$3\" \"$4\"; }}; r -C {u} reset --hard"),
+        format!("f() {{ git ${{1}} \"${{2}}\" $3 $4; }}; f -C {u} reset --hard"),
+        format!("f() {{ git $*; }}; f -C {u} reset --hard"),
+        format!("f() {{ eval \"git $@\"; }}; f -C {u} reset --hard"),
+        format!("f() {{ git -C \"$1\" reset --hard; }}; f {u}"),
+        format!("f() {{ git \"${{@}}\"; }}; f -C {u} reset --hard"),
+        format!("f() {{ git ${{*}}; }}; f -C {u} reset --hard"),
+        format!("f() {{ eval \"git ${{@}}\"; }}; f -C {u} reset --hard"),
+        // A subshell in a subshell, or in a substitution, isn't arithmetic.
+        format!("( (git -C {u} reset --hard))"),
+        format!("echo $((git -C {u} reset --hard) )"),
+        // A variable this shell puts in before another program runs the text.
+        format!("W={u}; watch git -C $W reset --hard"),
+        // A function defined in the body has its own words.
+        format!("f() {{ g() {{ git \"$@\"; }}; g -C {u} reset --hard; }}; f status"),
+        format!("f() {{ g() {{ h() {{ :; }}; git \"$@\"; }}; g -C {u} reset --hard; }}; f status"),
+    ] {
+        assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(u)], "should ask about {u}: {cmd}");
+    }
+    // A glob in the call's word is the shell's: the literal folder it starts in.
+    assert_eq!(asks_all("f() { git -C \"$1\" reset --hard; }; f /nowhere/dev/lo*", CLONE), asks_all("git -C /nowhere/dev/lo* reset --hard", CLONE));
+    assert!(asks_all("git -C /nowhere/dev/lo* reset --hard", CLONE).contains(&PathBuf::from("/nowhere/dev")));
+    // A quoted one in the body stays as written, whatever the call's words.
+    assert_eq!(asks_all("f() { git -C \"/nowhere/dev/lo*\" reset --hard; }; f x*", CLONE), asks_all("git -C \"/nowhere/dev/lo*\" reset --hard", CLONE));
+    for cmd in [
+        // A variable may hold any program, whatever its default.
+        "${CARGO:-cargo} build".to_string(),
+        // A body that moves its words, `$0`, and a variable another program's shell doesn't have, still ask.
+        format!("f() {{ shift; git \"$@\"; }}; f x -C {u} reset --hard"),
+        format!("f() {{ set -- -C {u}; git \"$@\" reset --hard; }}; f status"),
+        "f() { git -C \"${0}\" reset --hard; }; f x".to_string(),
+        // `${D}` isn't one of the call's words, nor is `'$W'` a variable the body reads.
+        "f() { git -C \"${D}\" reset --hard; }; f x".to_string(),
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { echo '$W'; }; f; cd $W && git reset --hard".to_string(),
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; env -S 'git -C ${W} reset --hard'".to_string(),
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; watch 'cd $W && git reset --hard'".to_string(),
+    ] {
+        assert!(too_complex(&cmd), "should ask: {cmd}");
+    }
+    // `env -C` to a folder with a literal start and a variable: the folder it starts in.
+    assert_eq!(asks_all(&format!("env -C {u}/$p git reset --hard"), CLONE), vec![PathBuf::from(u)]);
 }
