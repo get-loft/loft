@@ -2963,11 +2963,23 @@ fn arithmetic_keywords_and_other_shells_arguments_still_ask() {
         format!("g() {{ git -C \"$1\" reset --hard; }}; cd {u}; g"),
         format!("clean() {{ xargs -a <(git ls-files -m) git checkout --; }}; cd {u}; clean"),
         format!("f() {{ xargs -a <(git ls-files -m) git -C {u} checkout --; }}; f"),
+        // An unquoted `$1`, `$@` or `$*` splits at blanks: the call's quoted word is several.
+        format!("g() {{ git $1 reset --hard; }}; g \"-C {u}\""),
+        format!("g() {{ git $@; }}; g \"-C {u} reset --hard\""),
+        format!("g() {{ git $*; }}; g \"-C {u} reset --hard\""),
+        format!("g() {{ git $1; }}; cd {u}; g \"reset --hard\""),
+        format!("g() {{ pnpm $1 install; }}; g \"-C {u}\""),
     ] {
         assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
     }
-    // A wrapper's `"$@"` in this shell's quotes is still filled.
+    // A wrapper's `"$@"` in this shell's quotes is still filled, and a `function g { … }` body is filled too.
     assert!(asks_all("f() { eval \"git $@\"; }; f status", CLONE).is_empty());
+    assert!(asks_all("function g { git \"$@\"; }; g add .", CLONE).is_empty());
+    assert!(asks_all("g() { git $1 $2; }; g \"add .\"", CLONE).is_empty());
+    // A body of many calls stops as soon as its work is spent, without reading the body again for each call.
+    let started = std::time::Instant::now();
+    assert!(too_complex(&format!("f() {{{} }}; f", " f;".repeat(16000))));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
     // Each call multiplies the words by eight: it stops, and asks, long before they grow to 8^8 (seconds and a GB).
     let started = std::time::Instant::now();
     assert!(too_complex(&format!("f() {{ f{}; }}; f a", " \"$@\"".repeat(8))));

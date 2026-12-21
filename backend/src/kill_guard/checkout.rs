@@ -71,9 +71,9 @@ pub(super) struct Dirs {
     pub(super) redefined: Option<Blind>,
     /// The text of each `trap` set so far: it may run at any later point (`DEBUG`, `ERR`, a signal, `EXIT`).
     pub(super) traps: Vec<String>,
-    /// The functions defined so far with a `{ … }` body, by name, with the body's work: a call runs the body where the
-    /// shell is then.
-    pub(super) functions: Vec<(String, std::rc::Rc<[Cmd]>, usize)>,
+    /// The functions defined so far with a `{ … }` body, by name, with the body's work and how many `$`s it has: a
+    /// call runs the body where the shell is then.
+    pub(super) functions: Vec<(String, std::rc::Rc<[Cmd]>, usize, usize)>,
 }
 
 /// The folder a `cd` the guard can't place left, and that `cd`.
@@ -411,9 +411,10 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
                 c.scope.drain(..cmd.scope.len().min(c.scope.len()));
             }
             let work = at.iter().flat_map(|c| &c.words).map(|w| w.len() + 1).sum::<usize>() + TEXT_WORK;
+            let dollars = at.iter().flat_map(|c| &c.words).map(|w| w.matches('$').count()).sum::<usize>();
             let at: std::rc::Rc<[Cmd]> = at.into();
             let names = cmd.words.iter().skip_while(|w| KEYWORDS.contains(&w.as_str()) || *w == "function").take_while(|w| !KEYWORDS.contains(&w.as_str()));
-            dirs.functions.extend(names.map(|n| (n.clone(), at.clone(), work)));
+            dirs.functions.extend(names.map(|n| (n.clone(), at.clone(), work, dollars)));
             body_end = i + body.end;
             continue;
         }
@@ -496,10 +497,9 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // and may move it. Its variables aren't followed (`later`), as in any function's body. `command f`, `sudo f`
         // don't run it; `PATH=… f` does.
         let skips = all[..all.len() - words.len()].iter().any(|w| assignment(w).is_none() && matches!(program(w).as_str(), "command" | "builtin" | "sudo" | "doas"));
-        if let Some((_, body, work)) = dirs.functions.iter().rev().find(|(n, ..)| n == name).filter(|_| !skips) {
+        if let Some((_, body, work, dollars)) = dirs.functions.iter().rev().find(|(n, ..)| n == name).filter(|_| !skips) {
             // The words the call fills in are read too (`f() { f "$@" "$@"; }; f a` doubles them each time): at most
             // all of them for each `$`, counted before they're built.
-            let dollars = body.iter().flat_map(|c| &c.words).map(|w| w.matches('$').count()).sum::<usize>();
             let work = dirs.work.get() + work + dollars * args.iter().map(|w| w.len() + 1).sum::<usize>();
             let body = body.clone();
             dirs.work.set(work);
@@ -767,8 +767,8 @@ pub(super) fn with_args(body: &[Cmd], cmd: &Cmd, from: usize) -> Option<Vec<Cmd>
                 plain.push(false);
                 continue;
             }
-            // `"$*"` is one word, `"$@"` and an unquoted `$*` one per argument.
-            if matches!(w.as_str(), "$@" | "${@}") || (matches!(w.as_str(), "$*" | "${*}") && !was.quoted[i]) {
+            // `"$*"` is one word, `"$@"` one per argument.
+            if matches!(w.as_str(), "$@" | "${@}") && was.quoted[i] {
                 words.extend(args.iter().cloned());
                 live.extend(&cmd.live[from..]);
                 quoted.extend(&cmd.quoted[from..]);
@@ -776,15 +776,21 @@ pub(super) fn with_args(body: &[Cmd], cmd: &Cmd, from: usize) -> Option<Vec<Cmd>
                 continue;
             }
             let new = positional(w, args);
-            // An unquoted word the filling empties is dropped, as the shell drops it (`cargo $1 build`). A `<(…)`, empty
-            // as written, is a `/dev/fd/N` and stays.
-            if new.is_empty() && !w.is_empty() && !was.quoted[i] {
+            if new == *w || was.quoted[i] {
+                live.push(was.live[i] || (new != *w && cmd.live[from..].iter().any(|&l| l)));
+                words.push(new);
+                quoted.push(was.quoted[i]);
+                plain.push(was.plain[i]);
                 continue;
             }
-            live.push(was.live[i] || (new != *w && cmd.live[from..].iter().any(|&l| l)));
-            words.push(new);
-            quoted.push(was.quoted[i]);
-            plain.push(was.plain[i]);
+            // Unquoted, what it's filled with splits at blanks, and an empty one is dropped (`cargo $1 build`,
+            // `git $1` with `"-C x"`).
+            for part in new.split_whitespace() {
+                live.push(was.live[i] || cmd.live[from..].iter().any(|&l| l));
+                words.push(part.to_string());
+                quoted.push(false);
+                plain.push(was.plain[i]);
+            }
         }
         *c = Cmd { words, live, quoted, plain, ..was };
     }
