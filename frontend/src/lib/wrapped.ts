@@ -31,6 +31,9 @@ export type Card = { key: string; value: number | string; line: string; sub?: st
 
 const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
 
+/** A count as every card writes it: 1,204. */
+export const num = (n: number) => n.toLocaleString("en-US");
+
 const shortDate = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
 
 /** A YYYY-MM-DD local date as "Tuesday, Dec 15". */
@@ -48,16 +51,16 @@ export function cards(w: Wrapped): Card[] {
   const out: Card[] = [{ key: "runs", value: w.runs, line: `agent ${plural(w.runs, "run", "runs")}`, sub: late ? `Counted since ${shortDate(new Date(w.runs_from))}.` : undefined }];
   if (w.busiest_day) out.push({ key: "busiest", value: w.busiest_day.runs, line: `${plural(w.busiest_day.runs, "run", "runs")} on ${dayName(w.busiest_day.date)}`, sub: "Your busiest day." });
   // Loft has no GitHub open time: a PR counts from when Loft first tracked it.
-  out.push({ key: "prs", value: w.prs_opened, line: `pull ${plural(w.prs_opened, "request", "requests")} tracked`, sub: `${w.prs_merged} merged.` });
+  out.push({ key: "prs", value: w.prs_opened, line: `pull ${plural(w.prs_opened, "request", "requests")} tracked`, sub: `${num(w.prs_merged)} merged.` });
   out.push({ key: "issues", value: w.issues_done, line: `Loft ${plural(w.issues_done, "issue", "issues")} done` });
   out.push({ key: "memories", value: w.memories, line: `${plural(w.memories, "memory", "memories")} saved`, sub: "Things your agents will know next time." });
   out.push({
     key: "team",
     value: w.agents,
-    line: `${plural(w.agents, "agent", "agents")}${w.teams ? ` in ${w.teams} ${plural(w.teams, "team", "teams")}` : ""}`,
-    sub: w.top_agent ? `${w.top_agent.name} ran the most: ${w.top_agent.count} ${plural(w.top_agent.count, "run", "runs")}.` : undefined,
+    line: `${plural(w.agents, "agent", "agents")}${w.teams ? ` in ${num(w.teams)} ${plural(w.teams, "team", "teams")}` : ""}`,
+    sub: w.top_agent ? `${w.top_agent.name} ran the most: ${num(w.top_agent.count)} ${plural(w.top_agent.count, "run", "runs")}.` : undefined,
   });
-  if (w.top_project) out.push({ key: "project", value: w.top_project.name, line: "your top project", sub: `${w.top_project.count} pull ${plural(w.top_project.count, "request", "requests")} merged.` });
-  out.push({ key: "summary", value: "That's a wrap", line: `${w.runs} runs · ${w.prs_merged} merged · ${w.issues_done} issues done` });
+  if (w.top_project) out.push({ key: "project", value: w.top_project.name, line: "your top project", sub: `${num(w.top_project.count)} pull ${plural(w.top_project.count, "request", "requests")} merged.` });
+  out.push({ key: "summary", value: "That's a wrap", line: `${num(w.runs)} ${plural(w.runs, "run", "runs")} · ${num(w.prs_merged)} merged · ${num(w.issues_done)} ${plural(w.issues_done, "issue", "issues")} done` });
   return out;
 }

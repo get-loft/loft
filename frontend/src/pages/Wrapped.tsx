@@ -3,7 +3,7 @@ import { Play, RotateCcw, X } from "lucide-react";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
 import { errorText } from "../lib/useAction";
-import { cards, PERIODS, type Card, type Period, type Wrapped } from "../lib/wrapped";
+import { cards, num, PERIODS, type Card, type Period, type Wrapped } from "../lib/wrapped";
 import { useCountUp } from "../hooks/useCountUp";
 import { PageHeader } from "../components/PageHeader";
 import { Segmented } from "./home/StatCharts";
@@ -51,7 +51,8 @@ export default function WrappedPage() {
   );
 }
 
-/** The story: a 9:16 frame (full screen on a phone), progress bars on top, the right half goes on and the left half back. */
+/** The story: a 9:16 frame over the dimmed page, as tall as the window allows (full screen on a phone), progress bars on
+ *  top; the right half goes on and the left half back. */
 function Story({ cards, period, onClose }: { cards: Card[]; period: string; onClose: () => void }) {
   const [at, setAt] = useState(0);
   const [round, setRound] = useState(0);
@@ -76,9 +77,9 @@ function Story({ cards, period, onClose }: { cards: Card[]; period: string; onCl
     <section
       aria-label="Loft Wrapped story"
       data-wrapped-story
-      className="motion-calm z-50 mx-auto max-sm:fixed max-sm:inset-0 sm:aspect-[9/16] sm:h-[min(78vh,760px)]"
+      className="motion-calm fixed inset-0 z-50 flex items-center justify-center sm:bg-ink-950/80 sm:p-6 sm:backdrop-blur"
     >
-      <div key={`${round}-${at}`} data-card={card.key} className="wrapped-in relative flex h-full flex-col overflow-hidden bg-ink-850 p-6 text-fg sm:rounded-2xl sm:border sm:border-line">
+      <div key={`${round}-${at}`} data-card={card.key} className="wrapped-in relative flex h-full w-full flex-col overflow-hidden bg-ink-850 p-6 text-fg sm:aspect-[9/16] sm:h-[min(100%,760px)] sm:w-auto sm:rounded-2xl sm:border sm:border-line sm:shadow-xl">
         <div className="flex gap-1" aria-hidden>
           {cards.map((c, i) => (
             <span key={c.key} data-bar={i < at ? "done" : i === at ? "now" : "next"} className="h-[3px] flex-1 overflow-hidden rounded-full bg-current/25">
@@ -110,7 +111,7 @@ function Story({ cards, period, onClose }: { cards: Card[]; period: string; onCl
 /** A card on ink: its number (or name) big in the serif and the accent, the wrap's and the empty card's title in `fg`. */
 function CardBody({ card }: { card: Card }) {
   const n = useCountUp(typeof card.value === "number" ? card.value : null);
-  const big = typeof card.value === "number" ? (n ?? 0).toLocaleString("en-US") : card.value;
+  const big = typeof card.value === "number" ? num(n ?? 0) : card.value;
   const title = card.key === "summary" || card.key === "empty";
   return (
     <div className="flex flex-1 flex-col justify-center gap-3">

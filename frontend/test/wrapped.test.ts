@@ -108,6 +108,8 @@ test("Play runs the story: the right half goes on, the left half back, the bars 
   await click(play);
   assert.deepEqual(asked, ["2w", "month"]);
   assert.equal(card()[1], "1,200");
+  for (let i = 0; i < 7; i++) await click(q('[aria-label="Next card"]'));
+  assert.equal(q("[data-line]")!.textContent, "1,200 runs · 51 merged · 37 issues done", "the wrap writes counts as the cards do");
   unmount();
 });
 
