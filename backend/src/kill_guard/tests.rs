@@ -1541,9 +1541,10 @@ fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
     ] {
         assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
     }
-    // Each reading counts toward `MAX_WORK`, and one may hold more (`xargs -n1 xargs -n1 …`): it asks, quickly.
+    // Each reading counts toward `MAX_WORK`, and one may hold more (`xargs -l1 xargs -l1 …`, an option it doesn't know:
+    // each later word may start a command): it asks, quickly.
     let start = std::time::Instant::now();
-    let nested = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("{}git status", "xargs -n1 ".repeat(40)) } }).to_string();
+    let nested = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("{}git status", "xargs -l1 ".repeat(40)) } }).to_string();
     assert_eq!(outside_changes(&nested, &[storage()]).into_iter().map(|c| c.command).collect::<Vec<_>>(), vec![TOO_COMPLEX]);
     assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
 }
@@ -2778,4 +2779,73 @@ fn a_fan_out_of_calls_asks_as_too_complex() {
     let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
     let changes = outside_changes(&input, &[storage()]);
     assert!(changes.iter().any(|c| c.command.starts_with(TOO_COMPLEX)), "should ask: {changes:?}");
+}
+
+/// `parallel` and `xargs` options the guard knows, so the command after them is read where it starts, even when it is
+/// the input itself; every `--rpl` tag next to `-I`'s string; a build tool's folder with a literal start and a variable
+/// (#1248 security review).
+#[cfg(unix)]
+#[test]
+fn input_commands_after_known_options_rpl_tags_and_tool_folders_with_a_variable_ask() {
+    let (u, d) = (USER, "/nowhere/dev");
+    // The input is the command, after an option with a value.
+    for cmd in [
+        format!("cd {u}; cat cmds | parallel --retries 2 {{}}"),
+        format!("cd {u}; ls | parallel --joblog /tmp/l {{}}/run.sh"),
+        format!("cd {u}; find . -name '*.sh' | xargs --max-procs 4 -I{{}} {{}}"),
+        format!("cd {u}; cat cmds | parallel --halt now,fail=1 {{}}"),
+        format!("cd {u}; cat cmds | parallel --max-args 1 {{}}"),
+        format!("cd {u}; cat cmds | parallel --colsep , {{1}}"),
+        format!("cd {u}; cat cmds | parallel --results r {{}}"),
+        format!("cd {u}; cat cmds | parallel --bar --eta --progress -I% %"),
+        format!("cd {u}; cat cmds | parallel -kj4 {{}}"),
+        format!("cd {u}; cat cmds | xargs -n1 -P4 -I@ @"),
+    ] {
+        assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+    }
+    for cmd in [
+        format!("parallel --retries 2 {{}} ::: 'git -C {u} reset --hard'"),
+        // parallel replaces `-I`'s string and each `--rpl` tag.
+        format!("parallel -I% --rpl 'A s/x//' git -C % reset --hard ::: {u}"),
+        format!("parallel --rpl 'A s/x//' --rpl 'B s/y//' git -C A reset --hard ::: {u}"),
+        format!("parallel -I% --rpl 'A s/x//' git -C A reset --hard ::: {u}"),
+        // A value after a bundle, and `-I`'s string kept past an option it doesn't know.
+        format!("parallel -kj 4 git -C {{}} reset --hard ::: {u}"),
+        format!("parallel -I% --foo x git -C % reset --hard ::: {u}"),
+    ] {
+        assert!(too_complex(&cmd), "should ask: {cmd}");
+    }
+    // A folder option with a literal start: that folder.
+    for (cmd, folder) in [
+        (format!("for p in loft imole; do npm --prefix {d}/$p install; done"), d.to_string()),
+        (format!("pnpm -C {d}/$p install"), d.to_string()),
+        (format!("yarn --cwd {d}/$p"), d.to_string()),
+        (format!("bun --cwd {d}/$p install"), d.to_string()),
+        (format!("cargo build --manifest-path {u}/$X/Cargo.toml"), u.to_string()),
+        (format!("fd -x npm --prefix {u}/{{}} install"), u.to_string()),
+    ] {
+        assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(&folder)], "should ask about {folder}: {cmd}");
+    }
+    // Commands after known options, and reads, still run.
+    for cmd in [
+        "ls | parallel --bar gzip -k {}".to_string(),
+        "parallel --eta wc -l {} ::: a b".to_string(),
+        format!("parallel -kj4 git -C {{}} status ::: {d}/*"),
+        format!("parallel --retries 2 git -C {{}} fetch ::: {d}/*"),
+        format!("npm --prefix {d}/$p run dev"),
+        format!("cargo metadata --manifest-path {u}/$X/Cargo.toml"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+    // Each flag it knows: the command after it is read from its first word, so `{}` isn't read as a command. One it
+    // didn't know would ask. An option with a value it doesn't know (`--retries 2`) is read past too.
+    for opt in [
+        "--retries 2", "--joblog l", "--halt now,fail=1", "--results r", "--colsep ,", "--max-args 1", "--max-procs 4", "--bar", "--eta", "--progress",
+        "--keep-order", "--verbose", "--null", "--no-run-if-empty", "-k", "-kv", "-j4", "-kj 4", "-n1",
+    ] {
+        for tool in ["parallel", "xargs -I{}"] {
+            let cmd = format!("ls | {tool} {opt} git -C {{}} status");
+            assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
+        }
+    }
 }
