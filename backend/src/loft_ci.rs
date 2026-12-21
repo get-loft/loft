@@ -1558,6 +1558,40 @@ fn log_file(logs: &Path, i: usize) -> PathBuf {
     logs.join(format!("{i}.log"))
 }
 
+/// How long what a CI run's command started gets to stop after SIGTERM, before SIGKILL, which comes sooner once all of
+/// its process group ended: time for bash to run the recipe's `trap … EXIT`, or that of a script it calls, which stops
+/// what runs in a session of its own (a `pg_ctl start`), out of the group's reach.
+#[cfg(unix)]
+const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How often Loft looks whether what a CI run left running stopped, up to [`STOP_GRACE`].
+#[cfg(unix)]
+const STOP_CHECK: Duration = Duration::from_millis(100);
+
+/// Sends `sig` to process group `pgid`, one whose placeholder ([`run_command`]) Loft hasn't reaped, so its number is no
+/// other program's.
+#[cfg(unix)]
+fn signal_group(pgid: i32, sig: i32) {
+    // SAFETY: no pointers.
+    unsafe { libc::kill(-pgid, sig) };
+}
+
+/// Whether one of process groups `pgids` has a process running besides the placeholder that leads it. When `ps` can't
+/// tell, it may.
+#[cfg(unix)]
+async fn still_running(pgids: &[i32]) -> bool {
+    if pgids.is_empty() {
+        return false;
+    }
+    let ps = crate::sys::async_command("/bin/ps").args(["-axo", "pid=,pgid=,stat="]).kill_on_drop(true).output().await;
+    let Some(out) = ps.ok().filter(|o| o.status.success()) else { return true };
+    String::from_utf8_lossy(&out.stdout).lines().any(|l| {
+        let mut f = l.split_whitespace();
+        let (Some(pid), Some(pgid), Some(stat)) = (f.next(), f.next(), f.next()) else { return false };
+        // A zombie has ended: it only waits for its parent to reap it.
+        pid != pgid && !stat.starts_with('Z') && pgid.parse().is_ok_and(|g| pgids.contains(&g))
+    })
+}
+
 /// What the commands of a CI run's attempt left running once they ended: a server a prepare command started serves
 /// the commands after it, then [`Left::end`] ends all of it as the attempt ends.
 #[derive(Default)]
@@ -1573,19 +1607,34 @@ struct Left {
 impl Left {
     /// Ends every process the commands of CI run `run` left running: on Unix each command's process group, even once a
     /// command ended its placeholder (`kill 0`, `pkill sleep`), as its number stays the group's until Loft reaps it.
+    /// Each group gets SIGTERM, and SIGKILL once they all stopped or [`STOP_GRACE`] passed.
     async fn end(self, run: &str) {
         #[cfg(unix)]
-        for mut leader in self.leaders {
-            // Not reaped yet (only waiting for it reaps it), its PID, the group's number, is no other program's: ended or
-            // dying, the placeholder keeps it, and so does the group while anything in it runs.
-            match leader.id() {
-                // SAFETY: no pointers; the group this placeholder leads.
-                Some(pid) => unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                },
-                None => tracing::info!("CI run {run}: left a command's process group alone, its first process was reaped"),
+        {
+            let mut groups = vec![];
+            for leader in &self.leaders {
+                // Not reaped yet (only waiting for it reaps it), its PID, the group's number, is no other program's: ended
+                // or dying, the placeholder keeps it, and so does the group while anything in it runs.
+                match leader.id() {
+                    Some(pid) => groups.push(pid as i32),
+                    None => tracing::info!("CI run {run}: left a command's process group alone, its first process was reaped"),
+                }
             }
-            let _ = leader.wait().await;
+            for g in &groups {
+                signal_group(*g, libc::SIGTERM);
+            }
+            let stopped = async {
+                while still_running(&groups).await {
+                    tokio::time::sleep(STOP_CHECK).await;
+                }
+            };
+            let _ = tokio::time::timeout(STOP_GRACE, stopped).await;
+            for g in &groups {
+                signal_group(*g, libc::SIGKILL);
+            }
+            for mut leader in self.leaders {
+                let _ = leader.wait().await;
+            }
         }
         #[cfg(windows)]
         {
@@ -1599,9 +1648,10 @@ impl Left {
 
 /// Runs one command in `dir`, as a script in bash (Git Bash on Windows) that stops at the first line that fails,
 /// with its output and errors in its log: `passed`, `failed`, `timed_out` or `cancelled` (its run was, through
-/// `cancel`), its exit code and how long it took. On a timeout or a cancel every process it started is ended; once it
-/// ended by itself, what it left running goes in `left`, for its attempt to end. `running` gets its process group
-/// (Unix) once it runs.
+/// `cancel`), its exit code and how long it took. On a timeout or a cancel every process it started is ended, on Unix
+/// with SIGTERM first, so its bash and the scripts it calls run their `trap … EXIT`, and SIGKILL once it and everything
+/// in its process group ended or [`STOP_GRACE`] passed; once it ended by itself, what it left running goes in `left`,
+/// for its attempt to end. `running` gets its process group (Unix) once it runs.
 #[allow(clippy::too_many_arguments)]
 async fn run_command(
     dir: &Path,
@@ -1658,16 +1708,26 @@ async fn run_command(
     }
     // Its processes in a group (a job on Windows) of their own, so a timeout ends all of them, and so does its
     // attempt's end what it left running. On Unix a placeholder that only waits leads the group until then: the group
-    // stays the command's once its bash ended, and a Loft that started again tells it by its first process.
+    // stays the command's once its bash ended, and a Loft that started again tells it by its first process. It ignores
+    // SIGTERM, so it still leads the group while the rest stops ([`STOP_GRACE`]), and a Loft that stops meanwhile ends it.
     #[cfg(unix)]
-    let mut leader = match crate::sys::async_command("sleep")
+    let mut placeholder = crate::sys::async_command("sleep");
+    #[cfg(unix)]
+    placeholder
         .arg("2147483647")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .spawn()
-    {
+        .process_group(0);
+    // SAFETY: between fork and exec it only calls `signal`, which is async-signal-safe.
+    #[cfg(unix)]
+    unsafe {
+        placeholder.pre_exec(|| {
+            if libc::signal(libc::SIGTERM, libc::SIG_IGN) == libc::SIG_ERR { Err(std::io::Error::last_os_error()) } else { Ok(()) }
+        })
+    };
+    #[cfg(unix)]
+    let mut leader = match placeholder.spawn() {
         Ok(c) => c,
         Err(e) => return failed(format!("couldn't start its process group: {e}")),
     };
@@ -1733,14 +1793,24 @@ async fn run_command(
     };
     #[cfg(unix)]
     {
-        // SAFETY: no pointers; the group its placeholder leads, which Loft hasn't reaped.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        signal_group(pgid, libc::SIGTERM);
+        // Its bash may end before a script it called, whose trap still runs: one grace for both.
+        let stopped = async {
+            let _ = child.wait().await;
+            while still_running(&[pgid]).await {
+                tokio::time::sleep(STOP_CHECK).await;
+            }
+        };
+        let _ = tokio::time::timeout(STOP_GRACE, stopped).await;
+        signal_group(pgid, libc::SIGKILL);
         let _ = leader.wait().await;
     }
     #[cfg(windows)]
     tree.end().await;
     let _ = child.kill().await;
     let _ = child.wait().await;
+    // It may have written on while it stopped.
+    cap_log(&log, LOG_MAX, LOG_TAIL);
     use std::io::Write;
     if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&log) {
         let _ = match &stopped {
@@ -4394,6 +4464,253 @@ pub(crate) mod tests {
         new.block_on(async { interrupted(&st) });
         let r = get(&st, &id).unwrap();
         assert_eq!(r.commands.iter().map(|c| (c.state.as_str(), c.group.is_none())).collect::<Vec<_>>(), [("passed", true), ("skipped", true)]);
+        nothing_left(&marks);
+    }
+
+    // ---- A CI run stopped before its end lets its commands stop what they started (#816) ----
+
+    /// A command that starts a process in a session of its own, out of its process group's reach as `pg_ctl start` does,
+    /// writes its PID in `marks` (a bash word, `child`), and waits; its `trap … EXIT` stops that process and writes
+    /// `trapped`.
+    #[cfg(unix)]
+    fn trapping(m: &str) -> String {
+        format!(
+            "perl -MPOSIX -e 'setsid(); exec \"sleep\", \"1000\"' &\nchild=$!\ntrap 'kill $child; touch \"{m}/trapped\"' EXIT\necho $child > '{m}/child.new'\nmv '{m}/child.new' '{m}/child'\n{}",
+            gated("never")
+        )
+    }
+
+    /// The PID of the process [`trapping`] started, once it runs in a session of its own.
+    #[cfg(unix)]
+    async fn child_of(marks: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(marks.join("child")).ok().and_then(|p| p.trim().parse().ok())
+                // SAFETY: no pointers.
+                && unsafe { libc::getsid(pid) } == pid
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the command never started its process");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Checks the trap of [`trapping`] ran, and that process `child` ended.
+    #[cfg(unix)]
+    async fn trap_ran(marks: &Path, child: i32) {
+        assert!(marks.join("trapped").exists(), "the command's EXIT trap ran");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: no pointers; signal 0 only checks the process exists.
+        while unsafe { libc::kill(child, 0) } == 0 {
+            assert!(Instant::now() < deadline, "process {child}, in a session of its own, still runs");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_command_runs_its_exit_trap_and_ends_as_soon_as_it_ran() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-trap-cancel");
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &trapping(&crate::sys::bash_path(&marks)), "10m")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        let child = child_of(&marks).await;
+        let asked = Instant::now();
+        assert!(cancel(&st, &id, "its Delivery was paused"));
+        let run = until(&st, &id, "was cancelled", |r| r.state == "cancelled").await;
+        assert!(asked.elapsed() < STOP_GRACE, "it didn't wait the whole grace: {:?}", asked.elapsed());
+        assert_eq!(run.commands[0].state, "cancelled");
+        assert!(read_log(&logs_dir(&st, &id), 0).0.ends_with("Loft CI stopped this command: its CI run was cancelled (its Delivery was paused).\n"));
+        trap_ran(&marks, child).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_past_its_timeout_runs_its_exit_trap_and_its_run_fails_for_the_timeout() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-trap-timeout");
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("slow", &trapping(&crate::sys::bash_path(&marks)), "5s")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        let child = child_of(&marks).await;
+        let run = finished(&st, &id).await;
+        assert_eq!((run["state"].as_str(), run["commands"][0]["state"].as_str()), (Some("failed"), Some("timed_out")), "{run}");
+        assert_eq!(run["environment"]["why"], "`slow` ran past its timeout of 5s");
+        assert!(run["commands"][0]["log"].as_str().unwrap().ends_with("Loft CI stopped this command: it ran past its timeout.\n"), "{run}");
+        trap_ran(&marks, child).await;
+    }
+
+    /// Both the command a cancel stops and what a command before it left running ignore SIGTERM: each gets its grace,
+    /// then SIGKILL.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_ignores_sigterm_is_killed_once_its_grace_passed() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-stubborn");
+        let m = crate::sys::bash_path(&marks);
+        let server = format!("trap '' TERM\n{}", serving(&m));
+        let check = format!("trap '' TERM\necho $$ > '{m}/pid'\n{}\ntouch '{m}/waiting'\n{}", pinging(&m), gated("never"));
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[("server", &server)], &[("test", &check, "10m")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        until(&st, &id, "waited", |_| marks.join("waiting").exists()).await;
+        let asked = Instant::now();
+        assert!(cancel(&st, &id, "its Delivery was paused"));
+        let run = until(&st, &id, "was cancelled", |r| r.state == "cancelled").await;
+        let took = asked.elapsed();
+        // Room for a busy machine, far from the command's own end.
+        assert!(took >= STOP_GRACE * 2 && took < STOP_GRACE * 2 + Duration::from_secs(20), "{took:?}");
+        assert_eq!(run.commands.iter().map(|c| c.state.as_str()).collect::<Vec<_>>(), ["passed", "cancelled"]);
+        let bash: i32 = std::fs::read_to_string(marks.join("pid")).unwrap().trim().parse().unwrap();
+        // SAFETY: no pointers; signal 0 only checks the process exists. Loft reaped it.
+        assert_ne!(unsafe { libc::kill(bash, 0) }, 0, "the command's bash still runs");
+        nothing_left(&marks);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_command_left_running_gets_sigterm_and_time_to_stop_as_its_run_ends() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-left-term");
+        let m = crate::sys::bash_path(&marks);
+        // On SIGTERM the background process takes a moment, then writes that it stopped.
+        let check = format!(
+            "(trap 'sleep 0.5; touch \"{m}/stopped\"; exit 0' TERM; touch '{m}/ready'; {}) &\n{}",
+            looping("true", "sleep 0.05 || true"),
+            looping_for(20, &format!("[ ! -f '{m}/ready' ]"), "sleep 0.05")
+        );
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &check, "1m")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        let run = finished(&st, &id).await;
+        assert_eq!(run["state"], "passed", "{run}");
+        assert!(marks.join("stopped").exists(), "it stopped by itself on SIGTERM, before SIGKILL");
+    }
+
+    /// Loft stops (a Restart, an update) while a cancelled command that doesn't stop on SIGTERM is in its grace: its
+    /// group is still recorded and led by the placeholder, so it ends at once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_loft_that_stops_ends_at_once_a_command_still_in_its_grace() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-grace-stop");
+        let m = crate::sys::bash_path(&marks);
+        let check = format!(
+            "trap 'touch \"{m}/termed\"' TERM\n{}",
+            looping("true", &format!("echo beat >> '{m}/beats'; sleep 0.05 || true"))
+        );
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &check, "10m")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        until(&st, &id, "beat", |_| beats(&marks) > 0).await;
+        assert!(cancel(&st, &id, "its Delivery was paused"));
+        until(&st, &id, "got SIGTERM", |_| marks.join("termed").exists()).await;
+        assert!(!beats_stopped(&marks), "it runs on after SIGTERM");
+        let stopping = Instant::now();
+        end_commands(&st);
+        until(&st, &id, "was cancelled", |r| r.state == "cancelled").await;
+        assert!(beats_stopped(&marks));
+        assert!(stopping.elapsed() < STOP_GRACE - Duration::from_secs(2), "{:?}", stopping.elapsed());
+    }
+
+    // ---- It lets a script its command calls run its trap too (#844) ----
+
+    /// A script, for a command to call, that starts a process as [`trapping`] does; its `trap … EXIT` takes a moment,
+    /// stops that process, then writes `trapped`.
+    #[cfg(unix)]
+    fn trapping_script(m: &str) -> String {
+        trapping(m).replace("trap 'kill", "trap 'sleep 0.5; kill")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_command_lets_a_script_it_calls_run_its_exit_trap_to_its_end() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-script-cancel");
+        let script = trapping_script(&crate::sys::bash_path(&marks));
+        let sha = repo.commit(&[("ci.sh", &script), (RECIPE_FILE, &recipe(&[], &[("test", "bash ci.sh", "10m")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        let child = child_of(&marks).await;
+        let asked = Instant::now();
+        assert!(cancel(&st, &id, "its Delivery was paused"));
+        let run = until(&st, &id, "was cancelled", |r| r.state == "cancelled").await;
+        assert!(asked.elapsed() < STOP_GRACE, "it didn't wait the whole grace: {:?}", asked.elapsed());
+        assert_eq!(run.commands[0].state, "cancelled");
+        trap_ran(&marks, child).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_past_its_timeout_lets_a_script_it_calls_run_its_exit_trap_to_its_end() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-script-timeout");
+        let script = trapping_script(&crate::sys::bash_path(&marks));
+        let sha = repo.commit(&[("ci.sh", &script), (RECIPE_FILE, &recipe(&[], &[("slow", "bash ci.sh", "5s")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        let child = child_of(&marks).await;
+        let run = finished(&st, &id).await;
+        assert_eq!((run["state"].as_str(), run["commands"][0]["state"].as_str()), (Some("failed"), Some("timed_out")), "{run}");
+        assert_eq!(run["environment"]["why"], "`slow` ran past its timeout of 5s");
+        trap_ran(&marks, child).await;
+    }
+
+    /// A command that leaves a process that ignores SIGTERM in its group, beating in `marks`, while its bash, whose PID
+    /// it writes there (`pid`), waits: on SIGTERM bash runs `on_exit`, then ends.
+    #[cfg(unix)]
+    fn outlived(m: &str, on_exit: &str) -> String {
+        format!(
+            "ps -o pgid= -p $$ | tr -d ' ' > '{m}/pgid'\necho $$ > '{m}/pid'\ntrap '{on_exit}' EXIT\n(trap '' TERM; {}) &\n{}",
+            looping("true", &format!("echo beat >> '{m}/beats'; sleep 0.05")),
+            gated("never")
+        )
+    }
+
+    /// The command's bash takes most of the grace to end, and a process of its group ignores SIGTERM: SIGKILL comes once
+    /// one grace passed since SIGTERM, not a second one since bash ended.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_process_that_outlives_its_commands_bash_is_killed_after_a_single_grace() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-one-grace");
+        let check = outlived(&crate::sys::bash_path(&marks), "sleep 8");
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &check, "10m")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        until(&st, &id, "beat", |_| beats(&marks) > 0).await;
+        let asked = Instant::now();
+        assert!(cancel(&st, &id, "its Delivery was paused"));
+        until(&st, &id, "was cancelled", |r| r.state == "cancelled").await;
+        let took = asked.elapsed();
+        // A grace of its own for each wait would take 18 s.
+        assert!(took >= STOP_GRACE && took < STOP_GRACE + Duration::from_secs(7), "{took:?}");
+        nothing_left(&marks);
+    }
+
+    /// Loft stops while a cancelled command's bash has ended and a process of its group, which ignores SIGTERM, is in its
+    /// grace: it ends at once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_loft_that_stops_ends_at_once_what_outlives_a_cancelled_commands_bash() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-outlived-stop");
+        let check = outlived(&crate::sys::bash_path(&marks), ":");
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &check, "10m")]))], "Recipe");
+        let id = post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap().to_string();
+        until(&st, &id, "beat", |_| beats(&marks) > 0).await;
+        let bash: i32 = std::fs::read_to_string(marks.join("pid")).unwrap().trim().parse().unwrap();
+        assert!(cancel(&st, &id, "its Delivery was paused"));
+        // SAFETY: no pointers; signal 0 only checks the process exists. Loft reaps it.
+        until(&st, &id, "ended its bash", |_| unsafe { libc::kill(bash, 0) } != 0).await;
+        assert!(!beats_stopped(&marks), "a process of its group runs on after SIGTERM");
+        let stopping = Instant::now();
+        end_commands(&st);
+        until(&st, &id, "was cancelled", |r| r.state == "cancelled").await;
+        assert!(stopping.elapsed() < STOP_GRACE - Duration::from_secs(2), "{:?}", stopping.elapsed());
         nothing_left(&marks);
     }
 }

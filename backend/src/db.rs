@@ -150,6 +150,10 @@ pub struct Delivery {
     /// otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_ci_fix: String,
+    /// The ready commit Loft pushed while the PR was still a draft (crate::skip_checks), and the workflows that marking
+    /// the PR ready starts on it: its CI is theirs, not what the push left on the draft. None in the other order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ready_runs: Option<ReadyRuns>,
     /// The short SHA of the ready PR's commit that passed with no CI run although the repo has workflows: a line on
     /// the card. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -176,7 +180,7 @@ pub struct Delivery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub billing: Option<BillingBlock>,
     /// The last CI failure that wasn't the code's but GitHub's infrastructure (a job cancelled with no newer run,
-    /// failed to start, stale, or failed with no log), and Loft's re-run of it. A second one on the same commit stalls.
+    /// failed to start, stale, failed setting up its runner, or failed with no log), and Loft's re-run of it. A second one on the same commit stalls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub infra: Option<InfraFailure>,
     /// The last red CI Loft re-ran once before a Change round: its failed jobs, on one commit. Kept once done, so a
@@ -187,6 +191,10 @@ pub struct Delivery {
     /// API list them, so an intermittent bug isn't hidden. Kept across reopens.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flaky: Vec<Flaky>,
+    /// The CI jobs that failed for GitHub's infrastructure (see [`Delivery::infra`]) and then passed on Loft's re-run,
+    /// oldest first: the done summary, Needs you and the API list them apart, never as flaky. Kept across reopens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub infra_failures: Vec<Flaky>,
     /// The changes its branch made to the CI recipe (spec #703), one per version of the branch's recipe, oldest first:
     /// its CI runs keep the base branch's recipe until the user approves one in Needs you (`crate::loft_ci`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -379,6 +387,22 @@ pub struct InfraFailure {
     /// When Loft (or Resume) asked GitHub to re-run them (RFC 3339); empty while the Delivery is stalled for it.
     #[serde(default)]
     pub rerun_at: String,
+    /// The failed jobs, each with the link to its failed run: what a pass lists in `Delivery::infra_failures`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jobs: Vec<FlakyJob>,
+    /// The re-run passed: its jobs are in `Delivery::infra_failures`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passed: bool,
+}
+
+/// See [`Delivery::ready_runs`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReadyRuns {
+    /// The ready commit: a newer commit on the ready PR has runs of its own.
+    pub head: String,
+    /// Each workflow's path, and how many `pull_request` runs of it the commit has once the PR is ready
+    /// (`crate::workflows::ready_runs`).
+    pub workflows: std::collections::BTreeMap<String, usize>,
 }
 
 /// See [`Delivery::ci_rerun`].
@@ -404,10 +428,14 @@ pub struct CiRerun {
 pub struct FlakyJob {
     pub name: String,
     pub url: String,
+    /// The runner's step it failed in (`Set up job`, `Initialize containers`) when it failed setting up its runner, an
+    /// Infrastructure failure: a pass lists it in `Delivery::infra_failures`, never as flaky. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runner_step: String,
 }
 
-/// See [`Delivery::flaky`]: a CI job that failed on commit `head` and passed on Loft's re-run, at `at` (RFC 3339), with
-/// the link to its failed run. `tickets` are those waiting for that CI; empty for the ready PR's.
+/// See [`Delivery::flaky`] and [`Delivery::infra_failures`]: a CI job that failed on commit `head` and passed on Loft's
+/// re-run, at `at` (RFC 3339), with the link to its failed run. `tickets` are those waiting for that CI; empty for the ready PR's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Flaky {
     pub at: String,
@@ -2895,6 +2923,7 @@ impl Db {
                 final_ci: String::new(),
                 final_ci_since: String::new(),
                 final_ci_fix: String::new(),
+                ready_runs: None,
                 final_no_ci: String::new(),
                 actions_runs: Default::default(),
                 reviewed_to: String::new(),
@@ -2903,6 +2932,7 @@ impl Db {
                 infra: None,
                 ci_rerun: None,
                 flaky: vec![],
+                infra_failures: vec![],
                 recipe_changes: vec![],
                 recipe_step: String::new(),
                 recipe_step_why: String::new(),
