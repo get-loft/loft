@@ -2935,3 +2935,37 @@ fn arithmetic_programs_under_a_variable_and_wrapper_arguments_run_in_the_clone()
     // `env -C` to a folder with a literal start and a variable: the folder it starts in.
     assert_eq!(asks_all(&format!("env -C {u}/$p git reset --hard"), CLONE), vec![PathBuf::from(u)]);
 }
+
+/// Forms #1281 let run that ask on main (#1248 security review of 7926f504): a keyword-named variable in arithmetic,
+/// a `$1` or `"$@"` in another shell's text, a quoted `"$*"`, an empty unquoted `$1`, a function defined in a body
+/// with no `{ … }`, and a body that grows its words on each call.
+#[cfg(unix)]
+#[test]
+fn arithmetic_keywords_and_other_shells_arguments_still_ask() {
+    let u = USER;
+    for cmd in [
+        format!("(( until > 3 )); git -C {u} reset --hard"),
+        format!("repeat=3; while (( repeat > 0 )); do git -C {u} reset --hard; (( repeat-- )); done"),
+        format!("if (( select > 3 )); then git -C {u} reset --hard; fi"),
+        format!("(( until > 1 )); {{ cd {u}; git reset --hard; }}"),
+        format!("g() {{ sh -c 'git -C \"$1\" reset --hard' _ {u}; }}; g"),
+        format!("g() {{ find {u} -maxdepth 1 -type d -exec sh -c 'git -C \"$1\" reset --hard' _ {{}} \\; ; }}; g"),
+        format!("g() {{ ls -d {u}/*/ | xargs -n1 sh -c 'git -C \"$1\" reset --hard' _; }}; g"),
+        format!("g() {{ bash -c 'git \"$@\"' _ -C {u} reset --hard; }}; g status"),
+        format!("g() {{ sh -c \"$*\"; }}; g git -C {u} reset --hard"),
+        format!("t() {{ cargo $1 build; }}; cd {u}; t"),
+        format!("g() {{ npm $1 --prefix {u} install; }}; g"),
+        format!("g() {{ $1 git -C {u} reset --hard; }}; g"),
+        format!("g() {{ h() ( git -C \"$1\" reset --hard ); h {u}; }}; g ."),
+        format!("g() {{ if true; then h() ( git -C \"$1\" reset --hard ); fi; h {u}; }}; g ."),
+        format!("function g {{ function h {{ git -C \"$1\" reset --hard; }}; h {u}; }}; g ."),
+    ] {
+        assert!(!asks_all(&cmd, CLONE).is_empty(), "should ask: {cmd}");
+    }
+    // A wrapper's `"$@"` in this shell's quotes is still filled.
+    assert!(asks_all("f() { eval \"git $@\"; }; f status", CLONE).is_empty());
+    // Each call multiplies the words by eight: it stops, and asks, long before they grow to 8^8 (seconds and a GB).
+    let started = std::time::Instant::now();
+    assert!(too_complex(&format!("f() {{ f{}; }}; f a", " \"$@\"".repeat(8))));
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+}

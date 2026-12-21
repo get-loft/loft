@@ -398,7 +398,8 @@ impl Level {
     /// A quoted or escaped word is never a keyword.
     pub(super) fn command_word(&mut self, p: &mut Parse, id: usize, word: String, live: bool, quoted: bool, plain: bool) {
         let closed = std::mem::take(&mut self.closed);
-        let keyword = !quoted;
+        // In `(( … ))` no word is a keyword: `(( until > 3 ))` is a variable, and opens nothing.
+        let keyword = !quoted && !self.frame().arith;
         if self.frame().pattern == Some(true) && !(keyword && matches!(word.as_str(), "esac" | "}")) {
             return; // a `case` pattern
         }
@@ -633,7 +634,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                             i = next;
                         }
                         _ => {
-                            l.reads += (q == '$' && c.get(i).is_some_and(|&n| n == '{' || starts_name(n))) as usize;
+                            l.reads += (q == '$' && c.get(i).is_some_and(|&n| matches!(n, '{' | '@' | '*') || starts_name(n))) as usize;
                             l.word.push(q);
                         }
                     }
@@ -849,7 +850,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 }
             }
             _ => {
-                l.reads += (ch == '$' && next.is_some_and(starts_name)) as usize;
+                l.reads += (ch == '$' && next.is_some_and(|n| matches!(n, '@' | '*') || starts_name(n))) as usize;
                 l.word.push(ch);
                 l.in_word = true;
                 l.live |= matches!(ch, '*' | '?' | '[' | '{');

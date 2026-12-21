@@ -497,8 +497,11 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // don't run it; `PATH=… f` does.
         let skips = all[..all.len() - words.len()].iter().any(|w| assignment(w).is_none() && matches!(program(w).as_str(), "command" | "builtin" | "sudo" | "doas"));
         if let Some((_, body, work)) = dirs.functions.iter().rev().find(|(n, ..)| n == name).filter(|_| !skips) {
+            // The words the call fills in are read too (`f() { f "$@" "$@"; }; f a` doubles them each time): at most
+            // all of them for each `$`, counted before they're built.
+            let dollars = body.iter().flat_map(|c| &c.words).map(|w| w.matches('$').count()).sum::<usize>();
+            let work = dirs.work.get() + work + dollars * args.iter().map(|w| w.len() + 1).sum::<usize>();
             let body = body.clone();
-            let work = dirs.work.get() + work;
             dirs.work.set(work);
             if depth >= MAX_DEPTH || work > MAX_WORK {
                 let folder = dirs.start.as_deref().map(outermost_checkout).unwrap_or_default();
@@ -731,9 +734,16 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
 }
 
 /// `body`, a function's, as a call `cmd` runs it: `"$@"`, `$*`, `$1`… as the call's words from `from` on, but in a
-/// function defined in it, which has its own. None when the body may change them (`shift`, `set`).
+/// function defined in it, which has its own. None when the body may change them (`shift`, `set`), or defines a
+/// function with no `{ … }`.
 pub(super) fn with_args(body: &[Cmd], cmd: &Cmd, from: usize) -> Option<Vec<Cmd>> {
     if body.iter().any(|c| matches!(unwrap(&c.words, &mut false), Run::Words([w, ..]) if w == "shift" || w == "set")) {
+        return None;
+    }
+    // A function defined in it with no `{ … }` (`h() ( … )`, one in `function g { function h { … }; }`) would get these
+    // words too: it's read as written. The first word of `function g { … }`'s first command is the body's own.
+    let defines = |j: usize, c: &Cmd| c.body.is_none() && (c.defines || c.words.iter().zip(&c.quoted).enumerate().any(|(i, (w, q))| w == "function" && !q && (j, i) != (0, 0)));
+    if body.iter().enumerate().any(|(j, c)| defines(j, c)) {
         return None;
     }
     let args = &cmd.words[from..];
@@ -749,7 +759,16 @@ pub(super) fn with_args(body: &[Cmd], cmd: &Cmd, from: usize) -> Option<Vec<Cmd>
         let was = std::mem::take(c);
         let (mut words, mut live, mut quoted, mut plain) = (vec![], vec![], vec![], vec![]);
         for (i, w) in was.words.iter().enumerate() {
-            if matches!(w.as_str(), "$@" | "$*" | "${@}" | "${*}") {
+            // Only a `$` this shell reads: in `sh -c 'git -C "$1" …'` it's the other shell's.
+            if !was.plain[i] {
+                words.push(w.clone());
+                live.push(was.live[i]);
+                quoted.push(was.quoted[i]);
+                plain.push(false);
+                continue;
+            }
+            // `"$*"` is one word, `"$@"` and an unquoted `$*` one per argument.
+            if matches!(w.as_str(), "$@" | "${@}") || (matches!(w.as_str(), "$*" | "${*}") && !was.quoted[i]) {
                 words.extend(args.iter().cloned());
                 live.extend(&cmd.live[from..]);
                 quoted.extend(&cmd.quoted[from..]);
@@ -757,6 +776,10 @@ pub(super) fn with_args(body: &[Cmd], cmd: &Cmd, from: usize) -> Option<Vec<Cmd>
                 continue;
             }
             let new = positional(w, args);
+            // An unquoted word that comes out empty is dropped, as the shell drops it (`cargo $1 build`).
+            if new.is_empty() && !was.quoted[i] {
+                continue;
+            }
             live.push(was.live[i] || (new != *w && cmd.live[from..].iter().any(|&l| l)));
             words.push(new);
             quoted.push(was.quoted[i]);
