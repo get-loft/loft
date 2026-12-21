@@ -1012,8 +1012,17 @@ async fn mark_ready(state: &AppState, d: &crate::db::Delivery) -> Result<Option<
         Some(head) => crate::skip_checks::ready_tree(state, d, head).await,
         None => Ok(None),
     };
-    // The ready commit an earlier try pushed first, then couldn't mark the PR ready: the head still, it's the one.
-    let pushed = head.filter(|h| d.final_ci.is_empty() && d.final_ci_fix == *h);
+    // The ready commit an earlier try pushed first, then couldn't mark the PR ready: the head still, or the branch's while
+    // GitHub hasn't moved the PR's head to it, it's the one.
+    let earlier = Some(d.final_ci_fix.as_str()).filter(|c| d.final_ci.is_empty() && !c.is_empty());
+    let pushed = match earlier {
+        Some(c) if head == Some(c) => Some(c),
+        Some(c) if d.ready_runs.as_ref().is_some_and(|r| r.head == c) => {
+            let tip = crate::delivery::branch_head(state, d).await.map_err(|e| format!("couldn't read the branch of spec PR #{pr}: {e}"))?;
+            (tip == c).then_some(c)
+        }
+        _ => None,
+    };
     let base = p["base"]["ref"].as_str().map(String::from).or_else(|| crate::delivery::pr_base(state, d)).unwrap_or_else(|| "main".into());
     let runs = if pushed.is_none() && draft && matches!(tree, Ok(Some(_))) { crate::workflows::ready_runs(state, slug, branch, &base).await } else { Default::default() };
     let (first, runs) = (!runs.is_empty(), &runs);
@@ -1035,6 +1044,15 @@ async fn mark_ready(state: &AppState, d: &crate::db::Delivery) -> Result<Option<
         ready_commit = push(tree.clone()).await.map_err(added)?;
     }
     if draft {
+        // Pushed first, by this try or an earlier one: GitHub takes the push into the PR before it's marked ready.
+        let ready = match &ready_commit {
+            Some(c) if first => Some(crate::db::ReadyRuns { head: c.clone(), workflows: runs.clone() }),
+            Some(c) => d.ready_runs.clone().filter(|r| r.head == *c),
+            None => None,
+        };
+        if let Some(ready) = ready {
+            Box::pin(crate::delivery::push_taken(state, slug, pr, &ready)).await.map_err(|e| format!("couldn't mark spec PR #{pr} ready for review: {e}"))?;
+        }
         let query = "mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }";
         let v = crate::github::request(state, reqwest::Method::POST, "/graphql", Some(json!({ "query": query, "variables": { "id": p["node_id"] } })))
             .await
@@ -16128,7 +16146,8 @@ pub(crate) mod tests {
                 (t.state, t.loft_ci) = ("closed".into(), format!("ci-{}", t.number));
             }
         });
-        pr_500_at(fake, slug, CI_HEAD, draft);
+        // GitHub moves the PR's head to the ready commit as the branch does.
+        fake.in_turn("GET", &format!("/repos/{slug}/pulls/500"), if draft { vec![(200, pr_500(CI_HEAD, true)), (200, pr_500(READY_COMMIT, true))] } else { vec![(200, pr_500(CI_HEAD, false))] });
         fake.route("GET", &format!("/repos/{slug}/git/commits/{CI_HEAD}"), 200, json!({ "sha": CI_HEAD, "message": "API\n\n\nskip-checks: true", "tree": { "sha": "7ree" } }));
         fake.route("POST", &format!("/repos/{slug}/git/commits"), 201, json!({ "sha": READY_COMMIT }));
         fake.route("PATCH", &format!("/repos/{slug}/git/refs/heads/spec/40-rounds"), 200, json!({ "object": { "sha": READY_COMMIT } }));
@@ -16136,7 +16155,11 @@ pub(crate) mod tests {
     }
 
     fn pr_500_at(fake: &Fake, slug: &str, head: &str, draft: bool) {
-        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": draft, "head": { "ref": "spec/40-rounds", "sha": head }, "base": { "ref": "main" } }));
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, pr_500(head, draft));
+    }
+
+    fn pr_500(head: &str, draft: bool) -> Value {
+        json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": draft, "head": { "ref": "spec/40-rounds", "sha": head }, "base": { "ref": "main" } })
     }
 
     /// What Loft asked GitHub to make the PR ready, in order: `commit` (the ready commit made), `push` (the branch moved
@@ -16302,9 +16325,8 @@ pub(crate) mod tests {
             pr_500_at(fake, slug, READY_COMMIT, true);
             fake.route("POST", "/graphql", 200, json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }));
         } else {
-            // Read as a draft at the old head, then ready at the ready commit.
-            let pr = |head: &str, draft: bool| (200, json!({ "number": 500, "node_id": "PR_500", "state": "open", "draft": draft, "head": { "ref": "spec/40-rounds", "sha": head }, "base": { "ref": "main" } }));
-            fake.in_turn("GET", &format!("/repos/{slug}/pulls/500"), vec![pr(CI_HEAD, true), pr(READY_COMMIT, false)]);
+            // Read as a draft at the old head, then at the ready commit, and then ready.
+            fake.in_turn("GET", &format!("/repos/{slug}/pulls/500"), vec![(200, pr_500(CI_HEAD, true)), (200, pr_500(READY_COMMIT, true)), (200, pr_500(READY_COMMIT, false))]);
         }
         assert_eq!(ready_if_done(st, &delivery(st, slug)).await, Ok(Some(500)));
         pr_500_at(fake, slug, READY_COMMIT, false);
@@ -16367,6 +16389,62 @@ pub(crate) mod tests {
         assert_eq!((d.done_at.is_empty(), d.final_no_ci.as_str()), (false, &READY_COMMIT[..7]));
         let said = posts(&fake, slug, "issues/500/comments");
         assert!(said.iter().any(|c| c["body"].as_str().unwrap_or_default().contains("Its checks are from while the PR was a draft")), "{said:?}");
+    }
+
+    /// How many times Loft listed the ready commit's runs before it marked the PR ready.
+    fn looks_before_ready(fake: &Fake) -> usize {
+        fake.seen("/").iter().take_while(|s| s.path != "/graphql").filter(|s| s.path.contains(&format!("head_sha={READY_COMMIT}"))).count()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pr_github_hasnt_moved_to_the_ready_commit_isnt_marked_ready_until_a_later_poll_finds_it_there() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ready-head-late";
+        ready_with_loft_ci(&st, &fake, slug, true);
+        workflow_on(&fake, slug, true, ON_READY);
+        ready_commit_runs(&fake, slug, &[]);
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": READY_COMMIT } }));
+        // The branch moved, the PR's head didn't: marked ready now, its `ready_for_review` run would be on the old head.
+        // Nor on the next poll, which finds the ready commit on the branch and makes no second one.
+        pr_500_at(&fake, slug, CI_HEAD, true);
+        for _ in 0..2 {
+            let e = ready_if_done(&st, &delivery(&st, slug)).await.unwrap_err();
+            assert!(e.contains("GitHub hasn't moved it to the pushed commit `4ead4ea` yet"), "{e}");
+            assert_eq!(ready_calls(&fake, slug), ["commit", "push"]);
+            let d = delivery(&st, slug);
+            assert_eq!((d.state.as_str(), d.final_ci.as_str(), d.final_ci_fix.as_str(), d.ready_retry), ("final_review", "", READY_COMMIT, true));
+        }
+        // The head moved, and the push's run is listed a moment later: the retry waits for it too.
+        pr_500_at(&fake, slug, READY_COMMIT, true);
+        let run = json!({ "id": 1, "path": ".github/workflows/ci.yml", "event": "pull_request", "status": "in_progress", "head_sha": READY_COMMIT });
+        fake.in_turn("GET", &format!("/repos/{slug}/actions/runs?head_sha={READY_COMMIT}&per_page=100"), vec![(200, json!({ "workflow_runs": [] })), (200, json!({ "workflow_runs": [run] }))]);
+        assert_eq!(ready_if_done(&st, &delivery(&st, slug)).await, Ok(Some(500)));
+        assert_eq!(ready_calls(&fake, slug), ["commit", "push", "ready"]);
+        assert_eq!(looks_before_ready(&fake), 2);
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_ci.as_str(), d.final_ci_fix.as_str(), d.ready_retry), ("ready", "following", READY_COMMIT, false));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pr_is_marked_ready_once_the_pushs_run_is_listed_or_after_a_short_wait_when_none_ever_is() {
+        let only_ready = ON_READY.replace("opened, synchronize, reopened, ", "");
+        // The run listed at the third look; never (a `paths` filter); and a workflow the push doesn't start: none to wait for.
+        for (n, ci, listed, looks) in [(0, ON_READY, true, 3), (1, ON_READY, false, crate::delivery::PUSH_LOOKS), (2, only_ready.as_str(), false, 0)] {
+            let st = state();
+            let fake = own_fake(&st);
+            let slug = &format!("octo/ready-run-late-{n}");
+            ready_with_loft_ci(&st, &fake, slug, true);
+            workflow_on(&fake, slug, true, ci);
+            let run = json!({ "id": 1, "path": ".github/workflows/ci.yml@refs/pull/500/merge", "event": "pull_request", "status": "queued", "head_sha": READY_COMMIT });
+            // A run of another event isn't the push's on the PR.
+            let push = json!({ "id": 3, "path": ".github/workflows/ci.yml", "event": "push", "status": "queued", "head_sha": READY_COMMIT });
+            let none = (200, json!({ "workflow_runs": [push] }));
+            let last = if listed { (200, json!({ "workflow_runs": [run] })) } else { none.clone() };
+            fake.in_turn("GET", &format!("/repos/{slug}/actions/runs?head_sha={READY_COMMIT}&per_page=100"), vec![none.clone(), none, last]);
+            assert_eq!(ready_if_done(&st, &delivery(&st, slug)).await, Ok(Some(500)), "{n}");
+            assert_eq!((ready_calls(&fake, slug), looks_before_ready(&fake)), (vec!["commit", "push", "ready"], looks), "{n}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

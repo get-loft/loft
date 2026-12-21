@@ -359,8 +359,11 @@ for no one to read. So, in a Delivery whose tickets wait for no CI on GitHub, th
   depends on the workflows, which Loft reads at the tip of the spec branch, in a public repo as in a private one:
   - **A workflow runs on the PR's `ready_for_review`**: one whose `pull_request` (for the PR's base branch) lists
     `ready_for_review` in its `types`, and no other workflow the push starts has a job that skips drafts without
-    listing it too. Loft pushes the empty commit with the PR still a draft, then marks it ready. The
-    push runs only the jobs that don't skip drafts, and marking the PR ready starts the `ready_for_review` run on the
+    listing it too. Loft pushes the empty commit with the PR still a draft, waits up to about 10 seconds for GitHub
+    to take the push into the PR (its head is the empty commit, and the run the push starts is listed), then marks it
+    ready: sooner, the `ready_for_review` run could start on the old head, or be cancelled by the push's own run,
+    started after it. If the PR's head hasn't moved by then, Loft tries again on its next poll; if only the run doesn't
+    show up (a `paths` filter), it marks the PR ready all the same. The push runs only the jobs that don't skip drafts, and marking the PR ready starts the `ready_for_review` run on the
     empty commit: one run. The other order would start that run on the old head (GitHub starts it though the head
     carries the mark), and the empty commit's run would cancel it a moment later, cancelled jobs still billed a minute
     each. The checks the push left on the draft (`skipped`, for the jobs that skip drafts) aren't the ready PR's CI:
@@ -372,8 +375,8 @@ for no one to read. So, in a Delivery whose tickets wait for no CI on GitHub, th
     be skipped and never run on the ready PR; with this order, a workflow that lists it still has the run on the old head
     cancelled. A PR already ready never goes back to draft for it.
 
-  Either way the empty commit is recorded on the Delivery before it's pushed. If GitHub refuses to mark the PR ready
-  after the empty commit is pushed, Loft tries again on its next poll and marks the same commit ready, with no second
+  Either way the empty commit is recorded on the Delivery before it's pushed. If the PR isn't marked ready
+  after the empty commit is pushed (GitHub refused, or hasn't moved the PR's head yet), Loft tries again on its next poll and marks the same commit ready, with no second
   empty commit.
 - **A workflow run GitHub still starts** on the branch for a push or a pull request (a commit without the mark: a git
   older than 2.54, a push from outside Loft) is cancelled by Loft within a minute. Runs of other events (a

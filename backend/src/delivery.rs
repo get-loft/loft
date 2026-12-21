@@ -3953,7 +3953,7 @@ async fn refuse_unpushed(state: &AppState, d: &Delivery, commits: &[String]) -> 
 }
 
 /// The newest commit of `d`'s branch on GitHub.
-async fn branch_head(state: &AppState, d: &Delivery) -> Result<String, String> {
+pub(crate) async fn branch_head(state: &AppState, d: &Delivery) -> Result<String, String> {
     let head = crate::github::get(state, &format!("/repos/{}/git/ref/heads/{}", d.repo, d.branch)).await.map_err(|e| e.to_string())?;
     head["object"]["sha"].as_str().map(String::from).ok_or_else(|| format!("GitHub gave the branch `{}` no commit", d.branch))
 }
@@ -5499,21 +5499,70 @@ enum ReadyRun {
     Done,
 }
 
-/// Where the runs of `ready`'s workflows on its commit are. GitHub's API doesn't say which of a workflow's two runs is
-/// the draft's, and the push's can be listed after the PR is marked ready, so Loft counts them. A workflow with no run
-/// at all beside one that has its own is skipped by its `paths` filter.
-async fn ready_run(state: &AppState, repo: &str, ready: &crate::db::ReadyRuns) -> anyhow::Result<ReadyRun> {
+/// How many times Loft looks at GitHub for the push of the ready commit before it marks the PR ready, and how long it
+/// waits between two looks: about 10 seconds, as the caller holds the repo's publish lock.
+pub(crate) const PUSH_LOOKS: usize = 10;
+const PUSH_LOOK_EVERY: std::time::Duration = if cfg!(test) { std::time::Duration::from_millis(10) } else { std::time::Duration::from_secs(1) };
+
+/// Waits for GitHub to take the push of `ready`'s commit into the draft PR #`pr`, before Loft marks it ready: GitHub
+/// moves the PR's head, and starts the push's runs, a moment after the branch moves. Marked ready before the head moves,
+/// the `ready_for_review` run would be on the old head; before the push's run starts, that run, whose event still says
+/// draft, would be the newer one and cancel the real one. An error when the head doesn't move in time: a later try goes
+/// on from the same commit. A run that doesn't show up (a `paths` filter skips the PR) holds nothing.
+pub(crate) async fn push_taken(state: &AppState, repo: &str, pr: i64, ready: &crate::db::ReadyRuns) -> Result<(), String> {
+    let mut moved = false;
+    for look in 0..PUSH_LOOKS {
+        if look > 0 {
+            tokio::time::sleep(PUSH_LOOK_EVERY).await;
+        }
+        if !moved {
+            let p = crate::github::get(state, &format!("/repos/{repo}/pulls/{pr}")).await.map_err(|e| e.to_string())?;
+            moved = p["head"]["sha"] == ready.head.as_str();
+        }
+        if moved {
+            match pushes_run(state, repo, ready).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => tracing::info!("{repo}#{pr}: couldn't read the runs of `{}`: {e}", short(&ready.head)),
+            }
+        }
+    }
+    if moved { Ok(()) } else { Err(format!("GitHub hasn't moved it to the pushed commit `{}` yet", short(&ready.head))) }
+}
+
+/// Whether each of `ready`'s workflows that its push starts too has a run on its commit.
+async fn pushes_run(state: &AppState, repo: &str, ready: &crate::db::ReadyRuns) -> anyhow::Result<bool> {
+    if ready.workflows.values().all(|want| *want < 2) {
+        return Ok(true);
+    }
+    let runs = runs_on_ready(state, repo, ready).await?;
+    Ok(ready.workflows.iter().filter(|(_, want)| **want > 1).all(|(path, _)| runs.iter().any(|r| of_workflow(r, path))))
+}
+
+/// The `pull_request` workflow runs GitHub lists on `ready`'s commit.
+async fn runs_on_ready(state: &AppState, repo: &str, ready: &crate::db::ReadyRuns) -> anyhow::Result<Vec<Value>> {
     let listed = match crate::github::get(state, &format!("/repos/{repo}/actions/runs?head_sha={}&per_page=100", ready.head)).await {
         Ok(v) => v["workflow_runs"].as_array().cloned().unwrap_or_default(),
         Err(e) if crate::github::is_gone(&e) => vec![],
         Err(e) => return Err(e),
     };
-    let runs: Vec<&Value> = listed.iter().filter(|r| r["event"] == "pull_request" && r["head_sha"] == ready.head.as_str()).collect();
+    Ok(listed.into_iter().filter(|r| r["event"] == "pull_request" && r["head_sha"] == ready.head.as_str()).collect())
+}
+
+/// Whether workflow run `r` is of the workflow at `path`: a run's path can carry `@ref`.
+fn of_workflow(r: &Value, path: &str) -> bool {
+    r["path"].as_str().and_then(|p| p.split('@').next()) == Some(path)
+}
+
+/// Where the runs of `ready`'s workflows on its commit are. GitHub's API doesn't say which of a workflow's two runs is
+/// the draft's, so Loft counts them. A workflow with no run at all beside one that has its own is skipped by its `paths`
+/// filter.
+async fn ready_run(state: &AppState, repo: &str, ready: &crate::db::ReadyRuns) -> anyhow::Result<ReadyRun> {
+    let runs = runs_on_ready(state, repo, ready).await?;
     let mut started = false;
     let mut running = false;
     for (path, want) in &ready.workflows {
-        // A run's path can carry `@ref`.
-        let own: Vec<&&Value> = runs.iter().filter(|r| r["path"].as_str().and_then(|p| p.split('@').next()) == Some(path)).collect();
+        let own: Vec<&Value> = runs.iter().filter(|r| of_workflow(r, path)).collect();
         if own.is_empty() {
             continue;
         }
