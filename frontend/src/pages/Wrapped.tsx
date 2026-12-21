@@ -1,0 +1,125 @@
+import { useEffect, useState } from "react";
+import { Play, RotateCcw, X } from "lucide-react";
+import { api } from "../lib/api";
+import { cx } from "../lib/format";
+import { errorText } from "../lib/useAction";
+import { cards, PERIODS, type Card, type Period, type Wrapped } from "../lib/wrapped";
+import { useCountUp } from "../hooks/useCountUp";
+import { PageHeader } from "../components/PageHeader";
+import { Segmented } from "./home/StatCharts";
+
+/** How long a card shows before the next one plays. */
+const CARD_MS = 5000;
+
+/** Each card's flat colour, in play order; the summary and the empty card sit on ink. */
+const TONES = ["bg-accent", "bg-chart-3", "bg-chart-2", "bg-chart-4", "bg-chart-5", "bg-accent", "bg-chart-3"];
+
+/** Loft Wrapped (#1287): pick a period, press Play, and a short story of Loft's own numbers plays card by card. */
+export default function WrappedPage() {
+  const [period, setPeriod] = useState<Period>("2w");
+  const [data, setData] = useState<Wrapped | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [playing, setPlaying] = useState(false);
+  useEffect(() => {
+    let live = true;
+    setData(null);
+    setErr(null);
+    api
+      .wrapped(period)
+      .then((w) => live && setData(w))
+      .catch((e) => live && setErr(errorText(e)));
+    return () => {
+      live = false;
+    };
+  }, [period]);
+  return (
+    <div className="mx-auto flex w-full max-w-[900px] flex-col gap-4 px-4 pb-8 sm:px-5">
+      <PageHeader
+        title="Loft Wrapped"
+        back={{ to: "/stats", label: "Stats" }}
+        subtitle="A short recap of what you and your agents did in Loft. Counts only: no spend."
+        actions={
+          <button type="button" className="btn btn-primary inline-flex items-center gap-1.5" disabled={!data} onClick={() => setPlaying(true)}>
+            <Play className="size-3.5" aria-hidden /> Play
+          </button>
+        }
+      />
+      <div className="self-start">
+        <Segmented label="Period" value={period} onChange={(p) => setPeriod(p)} options={PERIODS} />
+      </div>
+      {err && <p className="text-[13px] text-bad">Couldn't load the numbers: {err}</p>}
+      {playing && data && <Story key={period} cards={cards(data)} period={PERIODS.find(([p]) => p === period)![1]} onClose={() => setPlaying(false)} />}
+    </div>
+  );
+}
+
+/** The story: a 9:16 frame (full screen on a phone), progress bars on top, the right half goes on and the left half back. */
+function Story({ cards, period, onClose }: { cards: Card[]; period: string; onClose: () => void }) {
+  const [at, setAt] = useState(0);
+  const [round, setRound] = useState(0);
+  const last = at === cards.length - 1;
+  const go = (d: number) => setAt((i) => Math.max(0, Math.min(cards.length - 1, i + d)));
+  useEffect(() => {
+    if (last) return;
+    const t = setTimeout(() => go(1), CARD_MS);
+    return () => clearTimeout(t);
+  }, [at, round, last]);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") go(1);
+      else if (e.key === "ArrowLeft") go(-1);
+      else if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, [onClose]);
+  const card = cards[at];
+  const tone = card.key === "summary" || card.key === "empty" ? "bg-ink-850 text-fg" : cx(TONES[at % TONES.length], "text-ink-950");
+  return (
+    <section
+      aria-label="Loft Wrapped story"
+      data-wrapped-story
+      className="motion-calm z-50 mx-auto max-sm:fixed max-sm:inset-0 sm:aspect-[9/16] sm:h-[min(78vh,760px)]"
+    >
+      <div key={`${round}-${at}`} data-card={card.key} className={cx("wrapped-in relative flex h-full flex-col overflow-hidden p-6 sm:rounded-2xl", tone)}>
+        <div className="flex gap-1" aria-hidden>
+          {cards.map((c, i) => (
+            <span key={c.key} data-bar={i < at ? "done" : i === at ? "now" : "next"} className="h-[3px] flex-1 overflow-hidden rounded-full bg-current/25">
+              {i < at && <span className="block h-full w-full bg-current" />}
+              {i === at && <span className="wrapped-bar block h-full w-full bg-current" style={{ animationDuration: `${CARD_MS}ms` }} />}
+            </span>
+          ))}
+        </div>
+        <div className="mt-3 flex items-center justify-between font-mono text-[11px] uppercase tracking-[0.12em] opacity-70">
+          <span>Loft Wrapped · {period}</span>
+          <button type="button" aria-label="Close" onClick={onClose} className="relative z-10 -m-2 p-2 opacity-90 hover:opacity-100">
+            <X className="size-4" aria-hidden />
+          </button>
+        </div>
+        <CardBody card={card} />
+        {last && (
+          <button type="button" onClick={() => { setAt(0); setRound((r) => r + 1); }} className="btn relative z-10 mx-auto inline-flex items-center gap-1.5 bg-fg text-ink-950 hover:bg-white">
+            <RotateCcw className="size-3.5" aria-hidden /> Play again
+          </button>
+        )}
+        {/* The halves: back on the left, on to the next card on the right. */}
+        <button type="button" aria-label="Previous card" onClick={() => go(-1)} className="absolute inset-y-0 left-0 w-1/2 cursor-w-resize" />
+        {!last && <button type="button" aria-label="Next card" onClick={() => go(1)} className="absolute inset-y-0 right-0 w-1/2 cursor-e-resize" />}
+      </div>
+    </section>
+  );
+}
+
+function CardBody({ card }: { card: Card }) {
+  const n = useCountUp(typeof card.value === "number" ? card.value : null);
+  const big = typeof card.value === "number" ? (n ?? 0).toLocaleString("en-US") : card.value;
+  return (
+    <div className="flex flex-1 flex-col justify-center gap-3">
+      <div data-value className={cx("break-words font-serif leading-[0.95] tracking-[-0.02em] tabular-nums", typeof card.value === "number" ? "text-[112px] max-sm:text-[96px]" : "text-[60px]")}>
+        {big}
+      </div>
+      <p data-line className="text-[22px] font-medium leading-tight">{card.line}</p>
+      {card.sub && <p className="text-[15px] leading-snug opacity-75">{card.sub}</p>}
+    </div>
+  );
+}
