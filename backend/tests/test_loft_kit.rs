@@ -192,6 +192,40 @@ fn a_test_loft_comes_up_in_its_folder_talks_to_the_fakes_and_goes_down_with_no_p
     assert_eq!(listing(&machine), before);
 }
 
+#[test]
+fn the_kits_github_takes_a_new_pr_assets_branch_and_gives_it_back() {
+    let scratch = testdir::TempDir::new("kit-github");
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts/test-loft");
+    let port_file = scratch.join("port");
+    let mut fake = Command::new("python3")
+        .arg(scripts.join("fake_github.py"))
+        .arg("--dir")
+        .arg(scratch.join("github"))
+        .arg("--seed")
+        .arg(scripts.join("github.json"))
+        .arg("--port-file")
+        .arg(&port_file)
+        .spawn()
+        .unwrap();
+    let outcome = std::panic::catch_unwind(|| {
+        let port = || std::fs::read_to_string(&port_file).ok().and_then(|p| p.trim().parse::<u16>().ok());
+        wait_for("the fake GitHub's port", || port().is_some());
+        let port = port().unwrap();
+        // As Loft asks when a Delivery starts: is it there, where is the default branch, then make it.
+        let assets = "/repos/octo/demo/git/ref/heads/pr-assets";
+        assert_eq!(http(port, "GET", assets, None).0, 404);
+        let main = json(port, "GET", "/repos/octo/demo/git/ref/heads/main", None)["object"]["sha"].clone();
+        let made = http(port, "POST", "/repos/octo/demo/git/refs", Some(&serde_json::json!({ "ref": "refs/heads/pr-assets", "sha": main })));
+        assert_eq!(made.0, 201, "{}", made.1);
+        assert_eq!(json(port, "GET", assets, None)["object"]["sha"], main);
+    });
+    let _ = fake.kill();
+    let _ = fake.wait();
+    if let Err(e) = outcome {
+        std::panic::resume_unwind(e);
+    }
+}
+
 /// Runs git as the test Loft in `folder` does: its home's config, not the user's.
 fn git_in(folder: &Path, dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git").arg("-C").arg(dir).args(args).env("HOME", folder.join("home")).env("XDG_CONFIG_HOME", folder.join("home/.config")).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();

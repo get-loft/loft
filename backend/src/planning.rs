@@ -1529,14 +1529,15 @@ pub(crate) mod tests {
         spec_pr_on(fake, slug);
     }
 
-    /// What making the spec branch and spec PR on the fake needs: no spec branch or PR yet, and the PR
-    /// opened as #500, from `spec/the-branch` when its tickets read it.
+    /// What making the spec branch and spec PR on the fake needs: no spec branch or PR yet, the `pr-assets`
+    /// branch there, and the PR opened as #500, from `spec/the-branch` when its tickets read it.
     fn spec_pr_on(fake: &Fake, slug: &str) {
         fake.route("GET", &format!("/repos/{slug}"), 200, json!({ "default_branch": "main" }));
         fake.route("GET", &format!("/repos/{slug}/git/ref/heads/main"), 200, json!({ "object": { "sha": "main-sha" } }));
         fake.route("GET", &format!("/repos/{slug}/git/commits/main-sha"), 200, json!({ "sha": "main-sha", "tree": { "sha": "main-tree" } }));
         fake.route("POST", &format!("/repos/{slug}/git/commits"), 201, json!({ "sha": "start-sha" }));
         fake.route("POST", &format!("/repos/{slug}/git/refs"), 201, json!({}));
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/pr-assets"), 200, json!({ "object": { "sha": "assets-sha" } }));
         fake.route("GET", &format!("/repos/{slug}/pulls"), 200, json!([]));
         fake.route("POST", &format!("/repos/{slug}/pulls"), 201, json!({ "number": 500 }));
         fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, json!({ "number": 500, "head": { "ref": "spec/the-branch" } }));
@@ -9535,6 +9536,94 @@ pub(crate) mod tests {
         // Pressed again: refused, nothing new.
         assert_eq!(start_refused(&st, &a, &m, json!({})).await, "This Delivery is already running.");
         assert_eq!(posts(&fake, slug, "pulls").len(), 1);
+    }
+
+    /// The refs Loft made on `slug` for its PRs' images.
+    fn assets_made(fake: &Fake, slug: &str) -> Vec<Value> {
+        posts(fake, slug, "git/refs").into_iter().filter(|b| b["ref"] == "refs/heads/pr-assets").collect()
+    }
+
+    /// Waits until Loft looked for `slug`'s `pr-assets` branch, then gives what follows time to happen.
+    async fn assets_looked_for(fake: &Fake, slug: &str) {
+        crate::agents::tests::until("the look for pr-assets", 30, || !fake.seen(&format!("/repos/{slug}/git/ref/heads/pr-assets")).is_empty()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
+    #[tokio::test]
+    async fn a_delivery_that_starts_makes_the_pr_assets_branch_at_the_default_branchs_tip() {
+        // A standalone ticket.
+        let st = state();
+        let fake = own_fake(&st);
+        let (a, m, _team) = standalone(&st, &fake, "assets-solo", &["dev"]).await;
+        let slug = "octo/assets-solo";
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/pr-assets"), 404, json!({ "message": "Not Found" }));
+        press(&st, &a, &m).await.unwrap();
+        crate::agents::tests::until("pr-assets", 30, || !assets_made(&fake, slug).is_empty()).await;
+        assert_eq!(assets_made(&fake, slug), [json!({ "ref": "refs/heads/pr-assets", "sha": "main-sha" })]);
+
+        // A spec, handed out by its Lead.
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/assets-spec";
+        let (a, m) = planned(&st, &fake, "assets-spec", vec![ticket("Store", &[])]).await;
+        busy(&st, "Lead", "assets-spec", "lead");
+        busy(&st, "Dev", "assets-spec", "dev");
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/pr-assets"), 404, json!({ "message": "Not Found" }));
+        assert!(assets_made(&fake, slug).is_empty(), "not before it starts");
+        press(&st, &a, &m).await.unwrap();
+        crate::agents::tests::until("pr-assets", 30, || !assets_made(&fake, slug).is_empty()).await;
+        assert_eq!(assets_made(&fake, slug), [json!({ "ref": "refs/heads/pr-assets", "sha": "main-sha" })]);
+    }
+
+    #[tokio::test]
+    async fn a_repo_that_has_the_pr_assets_branch_keeps_it_as_it_is() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/assets-there";
+        let (a, m, _team) = standalone(&st, &fake, "assets-there", &["dev"]).await;
+        press(&st, &a, &m).await.unwrap();
+        assets_looked_for(&fake, slug).await;
+        assert!(assets_made(&fake, slug).is_empty());
+        assert!(fake.seen(&format!("/repos/{slug}/git/refs/heads/pr-assets")).is_empty(), "not moved either");
+    }
+
+    #[tokio::test]
+    async fn a_delivery_starts_when_github_refuses_the_pr_assets_branch_and_only_the_log_says_so() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/assets-refused";
+        // Every role the LoftFlow checks with, so Needs you has no "Checks skipped" item.
+        let (a, m, team) = standalone(&st, &fake, "assets-refused", &["dev", "qa", "security", "code_reviewer"]).await;
+        // Its ticket branch is there already, so the refused ref is only pr-assets.
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/ticket/41-store"), 200, json!({ "object": { "sha": "start-sha" } }));
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/pr-assets"), 404, json!({ "message": "Not Found" }));
+        fake.route("POST", &format!("/repos/{slug}/git/refs"), 403, json!({ "message": "Resource not accessible by integration" }));
+
+        let log = crate::stats::tests::Sink::default();
+        let sink = log.clone();
+        let logs = tracing::subscriber::set_default(tracing_subscriber::fmt().with_ansi(false).with_writer(move || sink.clone()).finish());
+        press(&st, &a, &m).await.unwrap();
+        let said = "delivery octo/assets-refused#41: couldn't create the branch `pr-assets` for its images: GitHub 403: Resource not accessible by integration";
+        crate::agents::tests::until("the warning", 30, || log.text().contains(said)).await;
+        drop(logs);
+
+        assert_eq!(assets_made(&fake, slug).len(), 1, "asked once");
+        let d = st.db.get_delivery(slug, 41).unwrap().unwrap();
+        assert_eq!((d.state.as_str(), d.tickets[0].state.as_str()), ("running", "started"));
+        assert_eq!(woken(&st, &team[0]).len(), 1, "the Dev builds");
+        assert_eq!(crate::needs_you::snapshot(&st).unwrap()["items"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_delivery_kept_in_loft_asks_github_nothing_about_pr_assets() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (a, m, team, _dir) = local_plan(&st, "assets-local", &["dev"]).await;
+        press(&st, &a, &m).await.unwrap();
+        assert_eq!(woken(&st, &team[0]).len(), 1, "started");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let seen: Vec<String> = fake.seen("/").into_iter().map(|s| format!("{} {}", s.method, s.path)).collect();
+        assert!(seen.is_empty(), "{seen:?}");
     }
 
     #[tokio::test]

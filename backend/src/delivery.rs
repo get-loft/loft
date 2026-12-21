@@ -1704,14 +1704,52 @@ pub(crate) fn checks_setup_message(state: &AppState, d: &Delivery, roles: &[Stri
 
 /// Once `d` started: logs [`outside_reviewer_lines`] on the spec's thread and records the roles it starts without
 /// ([`unchecked_roles`]) for its Needs you warning, and has the git hooks mark its commits for Loft CI from the first
-/// ([`crate::skip_checks`]). A Start that fails and is tried again doesn't do it twice, and one
-/// on a running Delivery never gets here: once per Delivery.
+/// ([`crate::skip_checks`]), and makes the branch the agents put a PR's images on ([`make_pr_assets`]). A Start that
+/// fails and is tried again doesn't do it twice, and one on a running Delivery never gets here: once per Delivery.
 fn on_started(state: &AppState, d: &Delivery) {
     log_outside_reviewers(state, d);
     crate::skip_checks::follow_soon(state);
+    make_pr_assets_soon(state, d);
     let roles = unchecked_roles(state, d);
     if !roles.is_empty() {
         update(state, &d.repo, d.spec, |d| d.unchecked = roles);
+    }
+}
+
+/// The branch the agents put a PR's images on, as their prompt says (agents.rs). Loft makes it, never an agent:
+/// Claude Code's auto mode refuses them a new ref.
+const PR_ASSETS: &str = "pr-assets";
+
+/// [`make_pr_assets`] in the background, so a slow or absent GitHub doesn't hold the Start. A failure is only logged:
+/// the agents then describe what to check instead of posting an image. A plan kept in Loft has no PR, so nothing to make.
+fn make_pr_assets_soon(state: &AppState, d: &Delivery) {
+    if d.local {
+        return;
+    }
+    let (state, repo, spec) = (state.clone(), d.repo.clone(), d.spec);
+    tokio::spawn(async move {
+        if let Err(e) = make_pr_assets(&state, &repo).await {
+            tracing::warn!("delivery {repo}#{spec}: couldn't create the branch `{PR_ASSETS}` for its images: {e}");
+        }
+    });
+}
+
+/// Makes [`PR_ASSETS`] on `repo` at the tip of its default branch, unless it's there.
+async fn make_pr_assets(state: &AppState, repo: &str) -> anyhow::Result<()> {
+    match crate::github::get(state, &format!("/repos/{repo}/git/ref/heads/{PR_ASSETS}")).await {
+        Ok(_) => return Ok(()),
+        Err(e) if crate::github::is_gone(&e) => {}
+        Err(e) => return Err(e),
+    }
+    let meta = crate::github::get(state, &format!("/repos/{repo}")).await?;
+    let base = meta["default_branch"].as_str().filter(|b| !b.is_empty()).ok_or_else(|| anyhow::anyhow!("GitHub didn't give the repo's default branch"))?;
+    let head = crate::github::get(state, &format!("/repos/{repo}/git/ref/heads/{}", crate::workflows::encode(base))).await?;
+    let sha = head["object"]["sha"].as_str().ok_or_else(|| anyhow::anyhow!("GitHub gave no commit for `{base}`"))?;
+    let body = json!({ "ref": format!("refs/heads/{PR_ASSETS}"), "sha": sha });
+    match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{repo}/git/refs"), Some(body)).await {
+        // Another Delivery on the repo, started at the same time, made it first.
+        Err(e) if e.to_string().contains("Reference already exists") => Ok(()),
+        made => made.map(|_| ()),
     }
 }
 
