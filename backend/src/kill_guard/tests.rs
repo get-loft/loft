@@ -351,10 +351,7 @@ fn settings_run_this_binary_as_the_bash_hook() {
 fn during_an_update_s_build_the_hook_runs_the_set_aside_build() {
     let dir = crate::testdir::for_this_test("hook-set-aside");
     let (exe, old) = (dir.join("it's loft"), dir.join("it's loft.old"));
-    let fake = |p: &std::path::Path, name: &str| {
-        std::fs::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n")).unwrap();
-        crate::owner_only::executable(p).unwrap();
-    };
+    let fake = |p: &std::path::Path, name: &str| crate::fake_program::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n"));
     let command = hooks_on(&exe, true)["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
     let run = || String::from_utf8_lossy(&crate::sys::command("/bin/bash").arg("-c").arg(&command).output().unwrap().stdout).into_owned();
     fake(&old, "old");

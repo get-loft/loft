@@ -3925,12 +3925,9 @@ esac
         let mut st = crate::tasks::tests::state();
         let dir = st.cfg.root.as_path().to_path_buf();
         let script = dir.join("fake-claude");
-        std::fs::write(&script, FAKE_CLAUDE).unwrap();
+        crate::fake_program::write(&script, FAKE_CLAUDE);
         #[cfg(unix)]
-        let bin = {
-            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-            script
-        };
+        let bin = script;
         // Windows runs no `#!` script: a batch file next to it hands it to Git Bash, the way `claude.cmd` hands
         // the real one to node.
         #[cfg(windows)]
@@ -7018,8 +7015,7 @@ esac
         s.codex_bin = script.to_string_lossy().into();
         st.settings.save(s).unwrap();
         let body = format!("#!/bin/sh\ncat >> '{}'\necho '---' >> '{}'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{}}}}'\n", log.display(), log.display());
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&script, body);
         set(&st, &a.id, |a| (a.role, a.group, a.harness, a.model) = ("lead".into(), "team".into(), "codex".into(), String::new()));
         set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
 

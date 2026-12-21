@@ -15,6 +15,8 @@ mod delivery;
 mod design;
 mod design_md;
 mod derived_data;
+#[cfg(test)]
+mod fake_program;
 mod file_search;
 mod folders;
 mod follow_ups;

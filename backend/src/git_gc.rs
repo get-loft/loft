@@ -481,13 +481,7 @@ pub(crate) mod tests {
         for dir in [loft.join(".git/hooks"), hooks.clone()] {
             fs::create_dir_all(&dir).unwrap();
             for h in ["pre-auto-gc", "reference-transaction", "post-checkout", "post-rewrite", "post-index-change", "pre-commit"] {
-                let f = dir.join(h);
-                fs::write(&f, &script).unwrap();
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
-                }
+                crate::fake_program::write(&dir.join(h), &script);
             }
         }
         // A hook run would show here.

@@ -620,8 +620,7 @@ esac
         let mut st = crate::tasks::tests::state();
         let dir = st.cfg.root.as_path().to_path_buf();
         let bin = dir.join("fake-claude-brief");
-        std::fs::write(&bin, FAKE).unwrap();
-        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&bin, FAKE);
         st.settings = std::sync::Arc::new(crate::settings::Store::load(&dir).unwrap());
         let mut s = st.settings.get();
         s.claude_bin = bin.to_string_lossy().into();
@@ -687,8 +686,7 @@ esac
     #[cfg(unix)]
     fn fake_fm(st: &AppState, body: &str) {
         let bin = st.cfg.root.as_path().join("fake-fm");
-        std::fs::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.args\"\n{body}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&bin, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.args\"\n{body}\n"));
         FAKE_FM.with(|f| *f.borrow_mut() = Some(bin));
     }
 
@@ -817,8 +815,7 @@ esac
     fn fake_helper(st: &AppState, body: &str) {
         let bin = helper(st);
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&bin, format!("#!/bin/sh\n{body}\n"));
     }
 
     async fn talk(st: &AppState, session: &str, audio: &[u8], last: bool) -> Result<Value, (StatusCode, String)> {
