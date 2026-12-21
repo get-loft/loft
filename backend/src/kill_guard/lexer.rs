@@ -13,7 +13,8 @@ pub(super) const BUILTINS: &[&str] = &["cd", "chdir", "pushd", "popd", "eval", "
 /// The program a command word runs, as both guards match it: its name without the path (its last part, after `/`, `\\`
 /// or a drive's `:`), case-folded and without a Windows `.exe`, `.cmd`, `.bat` or `.com`. macOS and Windows find a
 /// program under any case (`GIT`, and `baſh` with a long s, run git and bash), and Windows under those extensions
-/// (`git.exe`, `npm.cmd`, `C:\\Windows\\System32\\taskkill.exe`). A shell builtin's name is kept as written.
+/// (`git.exe`, `npm.cmd`, `C:\\Windows\\System32\\taskkill.exe`), and Homebrew's GNU `gxargs` and `gfind` are `xargs` and
+/// `find`. A shell builtin's name is kept as written.
 pub(super) fn program(name: &str) -> String {
     let written = name.rsplit(['/', '\\', ':']).next().unwrap_or_default();
     // Case folding as APFS does it: lower case, and the letters that fold to ASCII ones lower case leaves alone.
@@ -33,6 +34,11 @@ pub(super) fn program(name: &str) -> String {
     }
     let folded = match folded.rsplit_once('.') {
         Some((stem, "exe" | "cmd" | "bat" | "com")) if !stem.is_empty() => stem.to_string(),
+        _ => folded,
+    };
+    // Homebrew's GNU tools: the same programs.
+    let folded = match folded.as_str() {
+        "gxargs" | "gfind" => folded[1..].to_string(),
         _ => folded,
     };
     if BUILTINS.contains(&folded.as_str()) && folded != written { written.to_string() } else { folded }
@@ -214,7 +220,7 @@ pub(super) fn unwrap<'a>(words: &'a [String], bypass: &mut bool) -> Run<'a> {
 }
 
 /// One simple command, and where its input comes from and its output goes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Cmd {
     /// Its words with quotes removed. Redirections aren't words.
     pub(super) words: Vec<String>,
@@ -245,6 +251,11 @@ pub(super) struct Cmd {
     /// It may run after a later command of the text, or more than once: in a loop (its condition too) or a function's
     /// body, or in a substitution of such a command. A variable it reads may hold what a later command set.
     pub(super) later: bool,
+    /// It names a function whose `{ … }` body is these commands, counted from it: the function's name and, for
+    /// `function f { … }`, its body's first command too.
+    pub(super) body: Option<std::ops::Range<usize>>,
+    /// Its words are arithmetic (`(( $n > 1 ))`, `$(( $a + 1 ))`): they run nothing.
+    pub(super) arith: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -269,9 +280,13 @@ pub(super) struct Frame {
     pub(super) maybe: bool,
     /// Its commands may run later or more than once (`Cmd::later`): a loop or a function's body.
     pub(super) later: bool,
+    /// It is a function's `{ … }` body: the command that names the function, and the body's first command.
+    pub(super) body: Option<(usize, usize)>,
     /// The first command of the list being lexed in it, since its last `;`, newline or `&`: a `&` runs the whole list in
     /// the background (bash; zsh only its last pipeline).
     pub(super) list: usize,
+    /// It is arithmetic's `(( … ))`: its commands are `Cmd::arith`.
+    pub(super) arith: bool,
 }
 
 #[derive(Default)]
@@ -343,8 +358,9 @@ impl Level {
 
     /// The command being lexed, started if need be.
     pub(super) fn cmd(&mut self, p: &mut Parse) -> usize {
+        let arith = self.frames.last().is_some_and(|f| f.arith);
         *self.cur.get_or_insert_with(|| {
-            p.cmds.push(Cmd { scope: p.scope.clone(), maybe: self.chained, later: std::mem::take(&mut self.body), ..Default::default() });
+            p.cmds.push(Cmd { scope: p.scope.clone(), maybe: self.chained, later: std::mem::take(&mut self.body), arith, ..Default::default() });
             p.cmds.len() - 1
         })
     }
@@ -382,7 +398,8 @@ impl Level {
     /// A quoted or escaped word is never a keyword.
     pub(super) fn command_word(&mut self, p: &mut Parse, id: usize, word: String, live: bool, quoted: bool, plain: bool) {
         let closed = std::mem::take(&mut self.closed);
-        let keyword = !quoted;
+        // In `(( … ))` no word is a keyword: `(( until > 3 ))` is a variable, and opens nothing.
+        let keyword = !quoted && !self.frame().arith;
         if self.frame().pattern == Some(true) && !(keyword && matches!(word.as_str(), "esac" | "}")) {
             return; // a `case` pattern
         }
@@ -392,11 +409,20 @@ impl Level {
                 // The command the `{` begins (`{ cd x; }`) is in the group. A group after `&&` or `||`, or a function's
                 // body (`function f { cd x; }`), may not run.
                 "{" => {
+                    let names = |c: &Cmd| c.words.iter().zip(&c.quoted).any(|(w, q)| w == "function" && !q);
+                    // `function f {`, or a `{` right after `f()` or `function f` and a newline.
+                    let body = if names(&p.cmds[id]) {
+                        Some((id, id))
+                    } else {
+                        let prev = id.checked_sub(1).map(|i| &p.cmds[i]);
+                        let named = prev.is_some_and(|c| c.defines || (names(c) && command_position(&c.words, &c.quoted)));
+                        (p.cmds[id].words.is_empty() && named).then(|| (id - 1, id))
+                    };
                     let cmd = &mut p.cmds[id];
-                    let function = cmd.words.iter().zip(&cmd.quoted).any(|(w, q)| w == "function" && !q);
+                    let function = names(cmd);
                     cmd.maybe |= function;
                     cmd.later |= function;
-                    self.frames.push(Frame { maybe: cmd.maybe, later: cmd.later, list: id, ..Default::default() });
+                    self.frames.push(Frame { maybe: cmd.maybe, later: cmd.later, body, list: id, ..Default::default() });
                 }
                 // A function's body with no braces (`f() if …; fi`) runs when it is called.
                 "if" => self.frames.push(Frame { maybe: true, later: p.cmds[id].later, list: id, ..Default::default() }),
@@ -406,8 +432,8 @@ impl Level {
                 // zsh's short `if [[ … ]] { … } else { … }`: the first `}` closed the `if`, so its `else` may not run.
                 // `coproc` runs in another process: what it does may or may not have happened here.
                 "else" | "elif" | "coproc" => p.cmds[id].maybe = true,
-                "}" | "done" | "fi" | "esac" if self.frames.len() > 1 => self.pop(),
-                "end" if self.frames.len() > 1 && self.frame().foreach => self.pop(),
+                "}" | "done" | "fi" | "esac" if self.frames.len() > 1 => self.pop(p),
+                "end" if self.frames.len() > 1 && self.frame().foreach => self.pop(p),
                 _ => {}
             }
         }
@@ -427,7 +453,7 @@ impl Level {
                 let (maybe, later) = (self.frame().maybe, self.frame().later);
                 p.cmds[id].maybe |= maybe;
                 p.cmds[id].later |= later;
-                self.pop();
+                self.pop(p);
             }
             return self.end(p);
         }
@@ -439,9 +465,13 @@ impl Level {
         }
     }
 
-    /// Closes the compound command open.
-    pub(super) fn pop(&mut self) {
-        self.closed = self.frames.pop().is_some();
+    /// Closes the compound command open. A function's body ends with the command that closes it.
+    pub(super) fn pop(&mut self, p: &mut Parse) {
+        let frame = self.frames.pop();
+        if let Some((named, first)) = frame.as_ref().and_then(|f| f.body) {
+            p.cmds[named].body = Some(first - named..p.cmds.len() - named);
+        }
+        self.closed = frame.is_some();
     }
 
     /// Ends the command being lexed: it takes its place in each open pipeline.
@@ -604,7 +634,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                             i = next;
                         }
                         _ => {
-                            l.reads += (q == '$' && c.get(i).is_some_and(|&n| n == '{' || starts_name(n))) as usize;
+                            l.reads += (q == '$' && c.get(i).is_some_and(|&n| matches!(n, '{' | '@' | '*') || starts_name(n))) as usize;
                             l.word.push(q);
                         }
                     }
@@ -673,7 +703,9 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
             }
             ' ' | '\t' => l.end_word(p),
             '(' => {
-                if arith > 0 || (next == Some('(') && !l.in_word && closes_arithmetic(c, i)) {
+                // `((`, or the second `(` of `$((`, where its `$(` began this text.
+                let dollar = i >= 3 && c[i - 3..i - 1] == ['$', '('];
+                if arith > 0 || (next == Some('(') && !l.in_word && closes_arithmetic(c, i)) || (dollar && closes_arithmetic(c, i - 1)) {
                     arith += 1;
                 }
                 if stop == Some(')') {
@@ -683,7 +715,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 l.end(p);
                 l.paren_cmd = named;
                 // A function's body in a subshell (`f() ( … )`) runs when it is called.
-                l.frames.push(Frame { later: l.body, list: p.cmds.len(), ..Default::default() });
+                l.frames.push(Frame { later: l.body, list: p.cmds.len(), arith: arith > 0, ..Default::default() });
                 p.open_scope();
             }
             ')' if stop == Some(')') && depth == 0 => break,
@@ -818,7 +850,7 @@ pub(super) fn lex(p: &mut Parse, c: &[char], mut i: usize, stop: Option<char>) -
                 }
             }
             _ => {
-                l.reads += (ch == '$' && next.is_some_and(starts_name)) as usize;
+                l.reads += (ch == '$' && next.is_some_and(|n| matches!(n, '@' | '*') || starts_name(n))) as usize;
                 l.word.push(ch);
                 l.in_word = true;
                 l.live |= matches!(ch, '*' | '?' | '[' | '{');

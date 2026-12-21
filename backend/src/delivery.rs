@@ -1124,7 +1124,31 @@ fn flow_group(state: &AppState, d: &Delivery) -> String {
     if !d.group.is_empty() {
         return d.group.clone();
     }
-    team_group(&state.db.list_agents().unwrap_or_default(), d)
+    team_group(&agents(state), d)
+}
+
+thread_local! {
+    /// The agents [`read_agents_once`] read, while it runs.
+    static AGENTS: std::cell::RefCell<Option<std::rc::Rc<Vec<crate::db::Agent>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Every agent: read once for the whole of [`read_agents_once`], else from the database.
+fn agents(state: &AppState) -> std::rc::Rc<Vec<crate::db::Agent>> {
+    AGENTS.with_borrow(|a| a.clone()).unwrap_or_else(|| std::rc::Rc::new(state.db.list_agents().unwrap_or_default()))
+}
+
+/// Runs `f`, which only reads, with every agent read once: a board of hundreds of Deliveries asks for them a few
+/// times per Delivery and per ticket, and each read parses every agent.
+fn read_agents_once<R>(state: &AppState, f: impl FnOnce() -> R) -> R {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            AGENTS.set(None);
+        }
+    }
+    AGENTS.set(Some(std::rc::Rc::new(state.db.list_agents().unwrap_or_default())));
+    let _clear = Clear;
+    f()
 }
 
 /// `group`'s LoftFlow turned its Design step off: its running Deliveries' UI tickets that waited for a design start
@@ -1604,7 +1628,7 @@ fn role_on(agents: &[crate::db::Agent], group: &str, project: &str, role: &str) 
 /// if any: its group's ([`on_team`]). A group without a reviewer role borrows the project's; without the Lead or a
 /// Dev, only an agent with no group that works in the project fills it in. With no group the rule is by project.
 pub(crate) fn team_role(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
-    let agents = state.db.list_agents().ok()?;
+    let agents = agents(state);
     role_on(&agents, &team_group(&agents, d), &d.project, role)
 }
 
@@ -3005,7 +3029,7 @@ fn refuse_outsider(state: &AppState, d: &Delivery, me: &crate::db::Agent) -> Res
 /// The agents with `role` on `d`'s team ([`on_team`]), in list order: its group's, or the ones the project lends a
 /// group without that reviewer role. With no group, the ones that work in the project.
 fn agents_in_role(state: &AppState, d: &Delivery, role: &str) -> Vec<crate::db::Agent> {
-    let agents = state.db.list_agents().unwrap_or_default();
+    let agents = agents(state);
     roles_on(&agents, &team_group(&agents, d), &d.project, role)
 }
 
@@ -7700,7 +7724,7 @@ fn delivery_of_issue(state: &AppState, id: &str) -> Result<Delivery, crate::api:
 
 /// The Delivery of issue `t`: on GitHub by its number, or kept in Loft by its Loft issue id.
 /// One kept in Loft stays its Delivery after the issue is published to GitHub.
-fn delivery_of_task(state: &AppState, t: &crate::db::Task) -> Option<Delivery> {
+pub(crate) fn delivery_of_task(state: &AppState, t: &crate::db::Task) -> Option<Delivery> {
     let github = t.github.as_ref().and_then(|g| state.db.get_delivery(&g.repo, g.number).ok().flatten().filter(|d| !d.local));
     github.or_else(|| local_of_issue(state, &t.id))
 }
@@ -8866,7 +8890,7 @@ pub async fn summary_route(State(state): State<AppState>) -> ApiResult<Value> {
     let ds = state.db.all_deliveries()?;
     // Read once for every Delivery's Follow-ups: a merged spec's page has only this read to show them.
     let tasks = state.db.list_tasks().unwrap_or_default();
-    let out: Vec<Value> = ds
+    let out: Vec<Value> = read_agents_once(&state, || ds
         .iter()
         .map(|d| {
             let mut v = delivery_json(&state, d);
@@ -8891,7 +8915,7 @@ pub async fn summary_route(State(state): State<AppState>) -> ApiResult<Value> {
             }
             v
         })
-        .collect();
+        .collect());
     Ok(Json(json!(out)))
 }
 
@@ -10964,6 +10988,32 @@ mod tests {
         let v = summary_route(State(st)).await.unwrap().0;
         let agents: Vec<&str> = v[0]["tickets"].as_array().unwrap().iter().map(|t| t["agent_name"].as_str().unwrap()).collect();
         assert_eq!(agents, vec!["Backend Dev", "Dev 2"]);
+    }
+
+    /// The board (#1285) reads the agents once for all its Deliveries: the same JSON as reading them per Delivery,
+    /// and a read that ends with it.
+    #[tokio::test]
+    async fn the_board_reads_the_agents_once_and_gives_the_same_json() {
+        let st = crate::planning::tests::state();
+        let role = |name: &str, role: &str| {
+            let a = crate::tasks::tests::agent(&st, name);
+            st.db.save_agent(&crate::db::Agent { role: role.into(), projects: vec!["app".into()], ..a }).unwrap();
+        };
+        role("Dev", "dev");
+        role("Security", "security");
+        let mut d: Delivery = serde_json::from_value(json!({ "repo": "o/r", "spec": 9, "project": "app", "state": "running", "created_at": "" })).unwrap();
+        d.tickets = vec![ticket(1, "", "open")];
+        st.db.save_delivery(&d).unwrap();
+        let plain = delivery_json(&st, &d);
+        assert_eq!(plain["tickets"][0]["reviewers"], json!(["security"]), "{plain}");
+        assert_eq!(read_agents_once(&st, || delivery_json(&st, &d)), plain);
+        // Read once: an agent added while it runs isn't seen there, and is by the next read.
+        read_agents_once(&st, || {
+            role("QA", "qa");
+            assert_eq!(delivery_json(&st, &d), plain);
+        });
+        assert_eq!(delivery_json(&st, &d)["tickets"][0]["reviewers"], json!(["qa", "security"]));
+        assert_eq!(summary_route(State(st.clone())).await.unwrap().0[0]["tickets"][0]["reviewers"], json!(["qa", "security"]));
     }
 
     /// A ticket waiting for the user isn't running: the summary gives it no agent and lists it as waiting on

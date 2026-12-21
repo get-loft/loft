@@ -1487,6 +1487,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tasks_created ON tasks(created_at DESC);
+-- `task_of_issue` looks a task up by its GitHub number for every Delivery a board lists: without this it parses every task.
+CREATE INDEX IF NOT EXISTS tasks_github_number ON tasks(json_extract(data, '$.github.number'));
 CREATE TABLE IF NOT EXISTS grill_sessions (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -4071,6 +4073,17 @@ mod tests {
             .query_row("EXPLAIN QUERY PLAN SELECT min(id) FROM messages WHERE agent_id = 'a' AND run_id = 'r'", [], |r| r.get(3))
             .unwrap();
         assert!(plan.contains("messages_run"), "{plan}");
+    }
+
+    #[test]
+    fn the_loft_issue_of_a_github_issue_is_found_by_index_on_an_older_database() {
+        let path = crate::testdir::for_this_test("task-of-issue-index").join("d.db");
+        Db::open(&path).unwrap().0.lock().unwrap().execute_batch("DROP INDEX tasks_github_number").unwrap();
+        let db = Db::open(&path).unwrap();
+        let plan: String = db.0.lock().unwrap()
+            .query_row("EXPLAIN QUERY PLAN SELECT data FROM tasks WHERE json_extract(data, '$.github.number') = 12 AND lower(json_extract(data, '$.github.repo')) = lower('o/r') ORDER BY created_at DESC LIMIT 1", [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("USING INDEX tasks_github_number"), "{plan}");
     }
 
     #[test]
