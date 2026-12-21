@@ -672,8 +672,9 @@ async fn fix_target(state: &AppState, t: &Task, repo: &str, spec: i64) -> Result
         Err(e) if crate::github::is_gone(&e) => return Err(ended("gone from GitHub")),
         Err(_) => {}
     }
-    if !takes_fixes(&d, &state.db.list_pull_requests(None).unwrap_or_default()) {
-        let card = crate::delivery::tracked_pr(state, &d).map(|p| p.state).filter(|s| s == "closed");
+    let card = crate::delivery::tracked_pr(state, &d);
+    if !takes_fixes(&d, card.as_slice()) {
+        let card = card.map(|p| p.state).filter(|s| s == "closed");
         let known = Some(d.pr_ended.clone()).filter(|s| !s.is_empty()).or(card).unwrap_or_else(|| "merged".into());
         return Err(ended(&known));
     }

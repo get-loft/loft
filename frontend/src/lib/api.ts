@@ -24,6 +24,9 @@ export type Agent = {
   project_problems?: { project: string; problem: string; hint?: boolean }[];
   personality: string;
   prompt: string;
+  /** The CLI its runs go through. Missing or empty from servers before harnesses: Claude Code. */
+  harness?: HarnessId | "";
+  /** One of its harness's models. */
   model: string;
   effort: string;
   interval_minutes: number;
@@ -427,6 +430,9 @@ export type GrillSession = {
 /** A link to an issue the planning published. */
 export type PlannedIssue = { number: number; title: string; url: string; /** A UI ticket. */ ui?: boolean };
 
+/** A file attached to a message (`meta.files`): its upload, the name it had and its size in bytes. */
+export type AttachedFile = { file: string; name: string; size: number };
+
 /** The end-of-planning card on a grill's final summary (`meta.grill.end_card`). */
 export type CardSpec = {
   repo: string;
@@ -815,6 +821,8 @@ export type UpdateStatus = {
 export type Settings = {
   projects_dir: string;
   claude_bin: string;
+  /** Missing from servers before the Codex harness. */
+  codex_bin?: string;
   ssh_host: string;
   /** Always "" from the server; see SettingsView.github_token_set. */
   github_token: string;
@@ -843,6 +851,8 @@ export type Settings = {
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
   voice: boolean;
+  /** File types (extensions, like "log") the chat attaches besides images and videos: log, txt and json by default. Missing from older servers. */
+  upload_types?: string[];
 };
 
 /** The backups folder, its newest backup and the last attempt's error (a good backup clears it). */
@@ -1129,6 +1139,17 @@ export type ProjectBranches = { repo: string; default_branch: string; branches: 
 /** The merge methods a project's repo allows on GitHub, and the one its PRs' Merge uses. */
 export type ProjectMergeMethods = { repo: string; allowed: string[]; method: string };
 
+export type HarnessId = "claude" | "codex";
+
+/** A model a harness offers, and the efforts it takes (lightest first; none: it takes none). */
+export type HarnessModel = { id: string; label: string; description: string; efforts: string[] };
+
+/** A CLI an agent's runs can go through, whether it's on this machine, and its models. */
+export type Harness = { id: HarnessId; label: string; installed: boolean; models: HarnessModel[] };
+
+/** The agent's harness: Claude Code unless it says Codex (older servers say nothing). */
+export const harnessOf = (a: Pick<Agent, "harness">): HarnessId => (a.harness === "codex" ? "codex" : "claude");
+
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(`/api${path}`, {
     method,
@@ -1290,6 +1311,7 @@ export const api = {
   weekStats: () => req<import("./weekStats").WeekStats>("GET", "/stats/weeks"),
   createAgent: (a: Partial<Agent>) => req<Agent & { notice?: string }>("POST", "/agents", a),
   reorderAgents: (ids: string[]) => req<{ ok: boolean }>("PUT", "/agents/order", { ids }),
+  harnesses: () => req<Harness[]>("GET", "/harnesses"),
   updateAgent: (id: string, a: Partial<Agent>) => req<Agent & { notice?: string }>("PATCH", `/agents/${id}`, a),
   /** What deleting the agent with its workspace would free. */
   workspaceSize: (id: string) => req<{ bytes: number }>("GET", `/agents/${id}/workspace-size`),
@@ -1297,9 +1319,9 @@ export const api = {
   messages: (id: string) => req<Message[]>("GET", `/agents/${id}/messages?limit=400`),
   /** `taskId` attaches a task: the agent gets its title, status and latest note with the message. `replyTo`: the id
    * of the message in this chat it replies to, which the agent gets quoted first. */
-  send: (id: string, text: string, images: string[] = [], taskId?: string, replyTo?: number) =>
+  send: (id: string, text: string, images: string[] = [], taskId?: string, replyTo?: number, files: AttachedFile[] = []) =>
     req<{ ok: boolean; queued: boolean }>("POST", `/agents/${id}/messages`, {
-      text, images, ...(taskId ? { meta: { task_id: taskId } } : {}), ...(replyTo != null ? { reply_to: replyTo } : {}),
+      text, images, ...(files.length ? { files: files.map(({ file, name }) => ({ file, name })) } : {}), ...(taskId ? { meta: { task_id: taskId } } : {}), ...(replyTo != null ? { reply_to: replyTo } : {}),
     }),
   /** "Set up the team with lofty" on an end-of-planning card, or "Ask lofty for a Designer" under a UI grill: sends its setup message once. */
   sendTeamSetup: (id: string, messageId: number) =>
@@ -1322,9 +1344,10 @@ export const api = {
   skipDesign: (repo: string, spec: number, ticket?: number) => req<IssueDelivery & { ok: boolean; message: string }>("POST", "/deliveries/skip-design", { repo, spec, ticket }),
   /** Reopen delivery on a chat card: a done Delivery builds the tickets published since; its spec PR goes back to draft. */
   reopenDelivery: (repo: string, spec: number) => req<{ ok: boolean; message: string }>("POST", "/deliveries/reopen", { repo, spec }),
-  /** Stores a pasted image for the next message; send its `file` in `send`'s images. */
-  upload: async (id: string, image: Blob) => {
-    const res = await fetch(`/api/agents/${id}/uploads`, { method: "POST", body: image });
+  /** Stores a pasted image for the next message; send its `file` in `send`'s images. With `name`, a file of a type
+   *  Settings allows, sent in `send`'s files. */
+  upload: async (id: string, image: Blob, name?: string) => {
+    const res = await fetch(`/api/agents/${id}/uploads${name ? `?name=${encodeURIComponent(name)}` : ""}`, { method: "POST", body: image });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error ?? `${res.status} ${res.statusText}`);
     return data as { file: string };

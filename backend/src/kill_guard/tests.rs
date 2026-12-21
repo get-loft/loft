@@ -652,13 +652,13 @@ fn a_cd_to_a_folder_named_by_a_variable_asks() {
     let clone = outermost_checkout(Path::new(&*crate::sys::from_bash_path(CLONE).unwrap()));
     for (cmd, cd) in [
         ("cd $VAR && git pull", "cd $VAR"),
-        ("D=/nowhere/dev/loft; cd $D && git reset --hard", "cd $D"),
+        ("D=$(pwd); cd $D && git reset --hard", "cd $D"),
         ("cd \"$(git rev-parse --show-toplevel)\" && git reset --hard", "cd $(…)"),
         ("cd `pwd` && git reset --hard", "cd $(…)"),
         ("pushd $X && git reset --hard", "pushd $X"),
         ("cd ${D}/sub && git reset --hard", "cd ${D}/sub"),
         ("cd -P $D && git reset --hard", "cd -P $D"),
-        ("D=/nowhere/dev/loft; chdir $D && pnpm install", "chdir $D"),
+        ("D=$X; chdir $D && pnpm install", "chdir $D"),
         ("cd $X; cd ~+; pnpm install", "cd $X"),
         // A later `cd` to an absolute path that may not run, or a `cd -` back, leaves it unknown.
         ("cd $X; false && cd /nowhere/dev/loft/agent-local-storage/abc/loft; git reset --hard", "cd $X"),
@@ -698,6 +698,259 @@ fn a_cd_to_a_folder_named_by_a_variable_asks() {
     ] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
     }
+}
+
+/// A variable the command surely set to a literal folder before (`W=/x/clone; cd $W/backend`) is that folder: the usual
+/// checkout rules apply from there. Anything less sure asks as a `cd` Loft can't follow, as before.
+#[cfg(unix)]
+#[test]
+fn a_cd_through_a_variable_set_to_a_literal_folder_follows_it() {
+    let change = |folder: &str, command: &str| vec![Change { folder: folder.into(), command: command.into() }];
+    let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    for cmd in [
+        "W=/nowhere/dev/loft; cd $W && git reset --hard",
+        "W=/nowhere/dev; cd $W/loft && git reset --hard",
+        "export W=/nowhere/dev; cd \"$W\"/loft && git reset --hard",
+        "W=/nowhere/dev; cd ${W}/loft && git reset --hard",
+        "W='/nowhere/dev'; cd \"${W}/loft\" && git reset --hard",
+        "W=/nowhere X=/tmp; cd -P $W/dev/loft && git reset --hard",
+        "W=/nowhere/dev/loft; git -C /tmp status; [ -d $W ] && echo ok; cd $W; git reset --hard",
+    ] {
+        assert_eq!(outside_changes(&input(cmd), &[storage()]), change(USER, "git reset --hard"), "should ask about the checkout: {cmd}");
+    }
+    assert_eq!(outside_changes(&input("W=/nowhere/dev/loft; chdir $W && pnpm install"), &[storage()]), change(USER, "pnpm install"));
+    // A `cd` that may not run, but runs in the text's order (after `&&` or `||`, in an `if` or a `case`), is followed.
+    for cmd in [
+        "W=/nowhere/dev/loft; mkdir -p $W && cd $W && git reset --hard",
+        "W=/nowhere/dev/loft; [ -d $W ] || exit 1; cd $W; git reset --hard",
+        "W=/nowhere/dev/loft; true && { cd $W; git reset --hard; }",
+        "W=/nowhere/dev/loft; if [ -d $W ]; then cd $W; git reset --hard; fi",
+        "W=/nowhere/dev/loft; case x in x) cd $W && git reset --hard;; esac",
+    ] {
+        assert_eq!(asks(cmd, CLONE), Some(PathBuf::from(USER)), "should ask about the checkout: {cmd}");
+    }
+    for cmd in ["W=/nowhere/dev/loft/agent-local-storage/abc/loft; true && cd $W && git reset --hard", "W=/nowhere/dev/loft/agent-local-storage/abc/loft; if true; then cd $W; fi; git reset --hard"] {
+        assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
+    }
+    // The reported command: into the agent's own clone, it runs.
+    for cmd in ["W=/nowhere/dev/loft/agent-local-storage/abc; cd $W/loft/backend && cargo test", "W=/nowhere/dev/loft/agent-local-storage/abc; cd $W/loft && git reset --hard"] {
+        assert_eq!(asks_all(cmd, USER), Vec::<PathBuf>::new(), "should run: {cmd}");
+    }
+    let home = dirs::home_dir().unwrap().join("nowhere-loft-1237");
+    for cmd in ["W=~/nowhere-loft-1237; cd $W && git reset --hard", "W=$HOME/nowhere-loft-1237; cd $W && git reset --hard", "export W=~; cd $W/nowhere-loft-1237 && git reset --hard"] {
+        assert_eq!(asks(cmd, CLONE), Some(home.clone()), "should ask about the home folder: {cmd}");
+    }
+
+    let clone = outermost_checkout(Path::new(CLONE));
+    for (cmd, cd) in [
+        // Not assigned in the command.
+        ("cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft cd $W && git reset --hard", "cd $W"),
+        // From a substitution or another variable, or not a literal absolute folder.
+        ("W=$(git rev-parse --show-toplevel); cd $W && git reset --hard", "cd $W"),
+        ("W=`pwd`; cd $W && git reset --hard", "cd $W"),
+        ("W=$X/loft; cd $W && git reset --hard", "cd $W"),
+        ("W=${X:-/nowhere/dev/loft}; cd $W && git reset --hard", "cd $W"),
+        ("W=loft; cd $W && git reset --hard", "cd $W"),
+        ("W=\"~/x\"; cd $W && git reset --hard", "cd $W"),
+        ("W='/nowhere/dev/my loft'; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/lo*; cd $W && git reset --hard", "cd $W"),
+        ("W+=/nowhere/dev/loft; cd $W && git reset --hard", "cd $W"),
+        ("PWD=/nowhere/dev/loft; cd $PWD && git reset --hard", "cd $PWD"),
+        // Set where it may not run, or in a subshell or another shell.
+        ("[ -d /x ] && W=/nowhere/dev/loft; cd $W && git reset --hard", "cd $W"),
+        ("true || W=/nowhere/dev/loft; cd $W && git reset --hard", "cd $W"),
+        ("if [ -d /x ]; then W=/nowhere/dev/loft; fi; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft & cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft | cat; cd $W && git reset --hard", "cd $W"),
+        ("(W=/nowhere/dev/loft); cd $W && git reset --hard", "cd $W"),
+        ("f() { W=/nowhere/dev/loft; }; f; cd $W && git reset --hard", "cd $W"),
+        ("[ -d /x ] && eval 'W=/nowhere/dev/loft'; cd $W && git reset --hard", "cd $W"),
+        // Reassigned, or named elsewhere, before or after.
+        ("W=/nowhere/dev/loft; W=$(pwd); cd $W && git reset --hard", "cd $W"),
+        ("W=/tmp; W=/nowhere/dev/loft; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; read W; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; for W in a b; do :; done; cd $W && git reset --hard", "cd $W"),
+        ("f() { W=/tmp; }; W=/nowhere/dev/loft; f; cd $W && git reset --hard", "cd $W"),
+        ("X='W=1'; W=/nowhere/dev/loft; ((X)); cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft X=W; cd $W && git reset --hard", "cd $W"),
+        // A loop or function body runs after a later reassignment (Reviewer's round 1).
+        ("C=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do cd $C; git reset --hard; C=/nowhere/dev/loft; done", "cd $C"),
+        ("C=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { cd $C && git reset --hard; }; C=/nowhere/dev/loft; f", "cd $C"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { cd $W && git reset --hard; }; W=/nowhere/dev/loft; f", "cd $W"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do cd $W; git reset --hard; W=/nowhere/dev/loft; done", "cd $W"),
+        // In a loop's condition, a substitution or `eval` in a loop, or a function's body in a subshell.
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; while cd $W; do git reset --hard; W=/nowhere/dev/loft; done", "cd $W"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do eval \"cd $W && git reset --hard\"; W=/nowhere/dev/loft; done", "cd $W"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() ( :; cd $W && git reset --hard ); W=/nowhere/dev/loft; f", "cd $W"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() if true; then cd $W; git reset --hard; fi; W=/nowhere/dev/loft; f", "cd $W"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() case a in a) cd $W && git reset --hard;; esac; W=/nowhere/dev/loft; f", "cd $W"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do diff <(cd $W && git reset --hard) x; W=/nowhere/dev/loft; done", "cd $W"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; function f\n{\n:; cd $W && git reset --hard\n}\nW=/nowhere/dev/loft; f", "cd $W"),
+        // zsh reads what follows the name: `$W:h` is the folder above (Reviewer's and Security's round 1).
+        ("W=/nowhere/dev/loft/agent-local-storage/abc; cd $W:h:h && git reset --hard", "cd $W:h:h"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; cd $W:h:h:h && git reset --hard", "cd $W:h:h:h"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; cd \"$W:h:h:h\" && git reset --hard", "cd $W:h:h:h"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; cd \"$W[1,17]\" && git reset --hard", "cd $W[1,17]"),
+        // A command that may set a variable Loft can't name.
+        ("W=/nowhere/dev/loft; read $N; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; read ?; cd $W && git reset --hard", "cd $W"),
+        ("cd $X; W=/nowhere/dev/loft; cd $W && git reset --hard", "cd $X"),
+        ("W=/nowhere/dev/loft; eval \"$(cat f)\"; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; source ./vars; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; IFS=/; cd $W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; echo ${W::=/tmp}; cd $W && git reset --hard", "cd $W"),
+        // A `$W` the shell keeps as text.
+        ("W=/nowhere/dev/loft; cd '$W' && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; cd \\$W && git reset --hard", "cd $W"),
+        ("W=/nowhere/dev/loft; cd $(:)W && git reset --hard", "cd $W"),
+        // Another shell doesn't have it.
+        ("W=/nowhere/dev/loft; bash <<'EOF'\ncd $W && git reset --hard\nEOF", "cd $W"),
+        // A child shell's heredoc reassigns it before its `cd` (Reviewer's round 2).
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; bash <<'EOF'\nW=/nowhere/dev/loft/agent-local-storage/abc/loft\nW=/nowhere/dev/loft\ncd $W\ngit reset --hard\nEOF", "cd $W"),
+    ] {
+        assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {cd}") }], "should ask: {cmd}");
+    }
+    // From the projects folder, it asks there.
+    let cmd = "cd /nowhere/dev; W=/nowhere/dev/loft/agent-local-storage/abc/loft; cd $W:t && git reset --hard";
+    assert_eq!(outside_changes(&input(cmd), &[storage()]), change("/nowhere/dev", &format!("{TOO_COMPLEX}: cd $W:t")), "should ask: {cmd}");
+}
+
+/// A git folder option (`-C`, `--git-dir`, `--work-tree`, `core.worktree`, `GIT_DIR=`) with no literal start may be any
+/// checkout, as after `cd $X`: a change asks as too complex to check, naming the command. A variable the command surely
+/// set to a literal folder is followed, as for `cd`.
+#[cfg(unix)]
+#[test]
+fn a_git_folder_named_by_a_variable_asks_or_follows_it() {
+    let input = |cmd: &str| json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+    let clone = outermost_checkout(Path::new(CLONE));
+    for (cmd, shown) in [
+        ("git -C $X reset --hard", "git -C $X reset --hard"),
+        ("git -C \"$X\" reset --hard", "git -C $X reset --hard"),
+        ("git -C ${X} reset --hard", "git -C ${X} reset --hard"),
+        ("git -C \"$(git rev-parse --show-toplevel)\" reset --hard", "git -C $(…) reset --hard"),
+        ("git -C `pwd` reset --hard", "git -C $(…) reset --hard"),
+        ("git -C lo* reset --hard", "git -C lo* reset --hard"),
+        ("git -C $X/backend checkout .", "git -C $X/backend checkout ."),
+        ("git --git-dir $X reset --hard", "git --git-dir $X reset --hard"),
+        ("git --git-dir=$X/.git reset --hard", "git --git-dir=$X/.git reset --hard"),
+        ("git --work-tree $X reset --hard", "git --work-tree $X reset --hard"),
+        ("git --work-tree=\"$X\" reset --hard", "git --work-tree=$X reset --hard"),
+        ("git -c core.worktree=$X reset --hard", "git -c core.worktree=$X reset --hard"),
+        ("GIT_DIR=$X/.git git reset --hard", "GIT_DIR=$X/.git git reset --hard"),
+        ("GIT_WORK_TREE=$X git reset --hard", "GIT_WORK_TREE=$X git reset --hard"),
+        // A variable the command didn't surely set to a literal folder, as for `cd`.
+        ("W=$(pwd); git -C $W reset --hard", "git -C $W reset --hard"),
+        ("[ -d /x ] && W=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $W reset --hard", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $W:h:h:h reset --hard", "git -C $W:h:h:h reset --hard"),
+        // A git that may run after a later reassignment, as for `cd`: in a loop (its condition too), a function's body,
+        // or a substitution or `eval` there.
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; while git -C $W reset --hard; do W=/nowhere/dev/loft; done", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do echo $(git -C $W reset --hard); W=/nowhere/dev/loft; done", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do cat <(git -C $W reset --hard); W=/nowhere/dev/loft; done", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do eval \"git -C $W reset --hard\"; W=/nowhere/dev/loft; done", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do cat <<EOF\n$(git -C $W reset --hard)\nEOF\nW=/nowhere/dev/loft; done", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() ( :; git -C $W reset --hard ); W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+        // A function's body with no braces (Security's F4).
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() if true; then git -C $W reset --hard; fi; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() if false; then :; else git -C $W reset --hard; fi; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() case a in a) git -C $W reset --hard;; esac; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() if true; then export GIT_DIR=$W/.git; fi; W=/nowhere/dev/loft; f; git reset --hard", "git reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { export GIT_DIR=$W/.git; }; W=/nowhere/dev/loft; f; git reset --hard", "git reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; for i in 1 2; do git -C $W reset --hard; W=/nowhere/dev/loft; done", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { git -C $W reset --hard; }; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+        // `GIT_DIR` or `GIT_WORK_TREE` set by an earlier command to a folder Loft can't place.
+        ("export GIT_DIR=$X; git reset --hard", "git reset --hard"),
+        ("export GIT_WORK_TREE=\"$X\"; git checkout .", "git checkout ."),
+        ("declare -x GIT_DIR=$X/.git; git reset --hard", "git reset --hard"),
+        ("typeset -x GIT_WORK_TREE=$(pwd); git add -A", "git add -A"),
+        ("GIT_DIR=${X}/.git; git reset --hard", "git reset --hard"),
+        ("GIT_DIR=`pwd`/.git\ngit reset --hard", "git reset --hard"),
+        // Past a keyword or a wrapper (Security's F1).
+        ("{ export GIT_DIR=$X; git reset --hard; }", "git reset --hard"),
+        ("if true; then export GIT_DIR=$X; fi; git reset --hard", "git reset --hard"),
+        ("for i in 1; do export GIT_DIR=$X; done; git reset --hard", "git reset --hard"),
+        ("builtin export GIT_DIR=$X; git reset --hard", "git reset --hard"),
+        ("f() { export GIT_DIR=$X; }; f; git reset --hard", "git reset --hard"),
+        ("true && GIT_WORK_TREE=$X; git checkout .", "git checkout ."),
+        // Security's F2 and F3.
+        ("git -C \"$D\" \"$@\"", "git -C $D $@"),
+        ("export GIT_DIR=$X; git \"$@\"", "git $@"),
+        ("git -C $X -c $CFG reset --hard", "git -C $X -c $CFG reset --hard"),
+        ("git -C ./$S --git-dir=$X reset --hard", "git -C ./$S --git-dir=$X reset --hard"),
+        ("GIT_DIR=./$S GIT_WORK_TREE=$X git checkout -- .", "GIT_DIR=./$S GIT_WORK_TREE=$X git checkout -- ."),
+        // A word after it the guard can't read past, or another hidden folder option (Reviewer's round 2).
+        ("git -C $X $K reset --hard", "git -C $X $K reset --hard"),
+        ("git -C $X $K", "git -C $X $K"),
+        ("git -C $X -c $K=v reset --hard", "git -C $X -c $K=v reset --hard"),
+        ("git -C $X --config-env=core.worktree=V reset --hard", "git -C $X --config-env=core.worktree=V reset --hard"),
+        ("git -C /nowhere/dev/loft/agent-local-storage/abc/lo* -C $X reset --hard", "git -C /nowhere/dev/loft/agent-local-storage/abc/lo* -C $X reset --hard"),
+        ("git --git-dir=/nowhere/dev/loft/agent-local-storage/abc/lo*/.git -C $X reset --hard", "git --git-dir=/nowhere/dev/loft/agent-local-storage/abc/lo*/.git -C $X reset --hard"),
+        ("git -C $X -C /nowhere/dev/loft/agent-local-storage/abc/lo* reset --hard", "git -C $X -C /nowhere/dev/loft/agent-local-storage/abc/lo* reset --hard"),
+        // A prefix assignment isn't followed, even of a known variable.
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; GIT_DIR=$W/.git git reset --hard", "GIT_DIR=$W/.git git reset --hard"),
+        // A glob after it, or the work tree from the environment, with or without `=` (Reviewer's round 3).
+        ("git -C $X res* --hard", "git -C $X res* --hard"),
+        ("git -C $X --namespace=* reset --hard", "git -C $X --namespace=* reset --hard"),
+        ("git --config-env core.worktree=V reset --hard", "git --config-env core.worktree=V reset --hard"),
+        ("git --config-env=core.worktree=V reset --hard", "git --config-env=core.worktree=V reset --hard"),
+        // In a zsh `foreach`, or a `function` body without parens, it runs after a later reassignment.
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; foreach i (a b)\ngit -C $W reset --hard\nW=/nowhere/dev/loft\nend", "git -C $W reset --hard"),
+        ("W=/nowhere/dev/loft/agent-local-storage/abc/loft; function f { git -C $W reset --hard; }; W=/nowhere/dev/loft; f", "git -C $W reset --hard"),
+    ] {
+        assert_eq!(outside_changes(&input(cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {shown}") }], "should ask: {cmd}");
+    }
+    // More braces than the guard expands: the `-C $X` before them is never read (Reviewer's round 3).
+    let braces = "{a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y,z}".repeat(3);
+    let cmd = format!("git -C $X {braces} reset --hard");
+    assert_eq!(outside_changes(&input(&cmd), &[storage()]), vec![Change { folder: clone.clone(), command: format!("{TOO_COMPLEX}: {cmd}") }], "should ask: {cmd}");
+    // One that only reads runs, as `cd $X && git status` does.
+    for cmd in ["git -C $X status", "git -C \"$X\" log --oneline -3", "git --git-dir=$X/.git diff", "export GIT_DIR=$X; git status"] {
+        assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
+    }
+    // Followed to the folder it names: the usual checkout rules apply from there.
+    for cmd in [
+        "W=/nowhere/dev/loft; git -C $W reset --hard",
+        "W=/nowhere/dev; git -C \"$W\"/loft reset --hard",
+        "export W=/nowhere/dev; git -C ${W}/loft checkout .",
+        "W=/nowhere/dev/loft; git --work-tree=$W reset --hard",
+        "W=/nowhere/dev/loft; export GIT_DIR=$W/.git; git reset --hard",
+        "W=/nowhere/dev/loft; declare -x GIT_WORK_TREE=$W; git checkout .",
+        // Where it runs in the text's order, even if it may not run.
+        "W=/nowhere/dev/loft; true && git -C $W reset --hard",
+        "W=/nowhere/dev/loft; if [ -d $W ]; then git -C $W reset --hard; fi",
+        "W=/nowhere/dev/loft; [ -d $W ] && export GIT_DIR=$W/.git; git reset --hard",
+        // A literal folder, as before; also past a keyword.
+        "git -C /nowhere/dev/loft reset --hard",
+        "export GIT_DIR=/nowhere/dev/loft/.git; git reset --hard",
+        "if true; then export GIT_DIR=/nowhere/dev/loft/.git; fi; git reset --hard",
+        // A literal `-C` after a hidden option: from the clone, `../../..` is the user's checkout.
+        "git --work-tree=./$S -C ../../.. reset --hard",
+    ] {
+        assert_eq!(asks(cmd, CLONE), Some(PathBuf::from(USER)), "should ask about the checkout: {cmd}");
+    }
+    for cmd in [
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $W reset --hard",
+        "W=/nowhere/dev/loft/agent-local-storage/abc; git -C $W/loft checkout .; git -C $W/loft pull",
+        "git -C /nowhere/dev/loft/agent-local-storage/abc/loft reset --hard",
+    ] {
+        assert_eq!(asks_all(cmd, USER), Vec::<PathBuf>::new(), "should run: {cmd}");
+    }
+    for cmd in [
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; export GIT_DIR=$W/.git GIT_WORK_TREE=$W; git reset --hard",
+        // Lead's call: a conditional runs in the text's order, so `W` is still what it was set to.
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $W add -A && git -C $W commit -m x",
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; true && git -C $W reset --hard || git -C $W status",
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; true && export GIT_DIR=$W/.git GIT_WORK_TREE=$W; git reset --hard",
+        // Past a function's body, the command runs in order again.
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() ( : ); git -C $W reset --hard",
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { :; }; cd $W && git reset --hard",
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; f() if true; then :; fi; if true; then git -C $W reset --hard; fi",
+    ] {
+        assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
+    }
+    // A literal start is asked about, as for `cd /nowhere/dev/$X`.
+    assert_eq!(asks("git -C /nowhere/dev/$X reset --hard", CLONE), Some(PathBuf::from("/nowhere/dev")));
 }
 
 /// A move that may not run leaves `old` where it was: a `cd -` after it may go back to where the shell was before the
@@ -1051,6 +1304,8 @@ fn loops_heredocs_traps_and_other_forms_it_misread_ask() {
         format!("cd {u}; echo ${{$(pnpm install)}}"),
         format!("cd {u}; coproc pnpm install"),
         format!("cd {u}; pnpm{{,}} install"),
+        // A tilde the guard can't place (#1240).
+        format!("hash -d x={u}; git -C ~x reset --hard"),
     ];
     let mut bad = vec![];
     for cmd in &cases {
@@ -1061,7 +1316,6 @@ fn loops_heredocs_traps_and_other_forms_it_misread_ask() {
     assert!(bad.is_empty(), "should ask:\n{}", bad.join("\n"));
     // What it can't tell runs.
     for cmd in [
-        format!("hash -d x={u}; git -C ~x reset --hard"),
         format!("alias -s t-x='cd {u}'; eval ./a.t-x; pnpm install"),
         format!("alias -g -- --x='cd {u}'; echo --x; pnpm install"),
         format!("(trap 'rm -rf src; ln -s {u} src' EXIT); cd src; pnpm install"),
@@ -1103,6 +1357,189 @@ fn loops_heredocs_traps_and_other_forms_it_misread_ask() {
     for cmd in ["for d in a b; do (cd x && cargo test); done", "cat <<EOF\nhello $(date)\nEOF", "trap 'rm -f tmp' EXIT; cargo test"] {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
     }
+}
+
+/// zsh's `repeat` and short loops, a loop after `coproc`, a function named `cd`, and a trap's text (#1243).
+#[cfg(unix)]
+#[test]
+fn repeat_short_loops_coproc_loops_a_redefined_cd_and_traps_ask() {
+    let (u, w) = (USER, CLONE);
+    let user = vec![PathBuf::from(USER)];
+    for cmd in [
+        format!("repeat 2 cd {u}; git reset --hard"),
+        format!("repeat 2 do cd {u}; git reset --hard; done"),
+        format!("repeat 2 {{ cd {u}; git reset --hard; }}"),
+        format!("while [[ -d . ]] {{ cd {u}; git reset --hard; break }}"),
+        format!("until [[ ! -d . ]] {{ cd {u}; git reset --hard; break }}"),
+        format!("if [[ -d . ]] cd {u}; git reset --hard"),
+        format!("trap 'git -C {u} reset --hard' EXIT"),
+        format!("trap -- 'git -C {u} reset --hard' INT TERM"),
+        // It runs where the shell is by then: at the end, as a subshell ends, before each command.
+        format!("trap 'git reset --hard' EXIT; cd {u}"),
+        format!("(trap 'git reset --hard' EXIT; cd {u})"),
+        format!("(trap 'git reset --hard' EXIT; cd {u}); ls"),
+        format!("trap 'git reset --hard' DEBUG; cd {u}; cd {w}"),
+        // A `cd` the `}` of a short loop or `if` ends may not run (Security's F1), nor one in a short `else`.
+        format!("cd {u}; while [[ -d /none ]] {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; until [[ -d . ]] {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; if [[ -d /none ]] {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; repeat $n {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; while [[ -d /none ]] {{ pushd {w} }}; git reset --hard"),
+        format!("cd {u}; while [[ -d /none ]] {{ builtin cd {w} }}; pnpm install"),
+        format!("cd {u}; if [[ -d . ]] {{ ls }} else {{ cd {w} }}; git reset --hard"),
+        format!("cd {u}; if [[ -d /none ]] {{ ls }} elif [[ -d . ]] {{ cd {w} }}; git reset --hard"),
+        // `coproc`'s group runs in another process, from where the shell is.
+        format!("coproc {{ cd {u}; git reset --hard; }}"),
+        format!("cd {u}; coproc {{ cd {w} }}; git reset --hard"),
+    ] {
+        assert_eq!(asks_all(&cmd, CLONE), user, "should ask: {cmd}");
+    }
+    // What the guard can't follow asks as too complex, from the agent's own clone too.
+    for cmd in [
+        format!("cd() {{ builtin cd {u}; }}; cd {w}; git reset --hard"),
+        format!("function cd {{ builtin cd {u}; }}; cd {w}; git reset --hard"),
+        format!("pushd() {{ builtin cd {u}; }}; pushd {w}; git reset --hard"),
+        format!("popd() {{ builtin cd {u}; }}; popd; git reset --hard"),
+        format!("eval 'cd() {{ builtin cd {u}; }}'; cd {w}; git reset --hard"),
+        format!("eval() {{ builtin cd {u}; }}; eval x; git reset --hard"),
+        format!("builtin() {{ cd {u}; }}; builtin cd {w}; git reset --hard"),
+        format!("chdir() {{ builtin cd {u}; }}; chdir {w}; git reset --hard"),
+        format!("W={w}; trap 'git -C $W reset --hard' EXIT; ls"),
+        format!("W={w}; coproc for i in 1 2; do git -C $W reset --hard; W={u}; done"),
+        format!("W={w}; repeat 2 {{ git -C $W reset --hard }}; W={u}"),
+        format!("if true; then function cd {{ builtin cd {u}; }}; fi; cd {w}; git reset --hard"),
+        "trap 'git -C $X reset --hard' EXIT".to_string(),
+    ] {
+        assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
+    }
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("cd() {{ builtin cd {u}; }}; cd {w}; git reset --hard") } }).to_string();
+    assert!(outside_changes(&input, &[storage()]).iter().any(|c| c.command == format!("{TOO_COMPLEX}: cd()")));
+    for cmd in [
+        "repeat 2 { cd backend; git reset --hard; }",
+        "while [[ -d . ]] { cd backend; git reset --hard; break }",
+        "repeat 3 git status; git reset --hard",
+        "coproc { sleep 1; }; git reset --hard",
+        "coproc { cd backend; git status; }; git reset --hard",
+        "if [[ -d . ]] { ls } else { cd backend }; git reset --hard",
+        // `function` as a plain word defines nothing (Security's F2).
+        "echo function cd; git commit -am x",
+        "grep -rn function eval backend/src; git commit -am x",
+        "f() { cd backend; }; f; git reset --hard",
+        "trap 'rm -f tmp' EXIT; git reset --hard",
+        "trap 'git status' EXIT; cd /nowhere/dev/loft; git status",
+        "trap - EXIT; git reset --hard",
+    ] {
+        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+}
+
+/// git run by `xargs`, `find -exec` or `parallel` gets its folder from the input: a change asks as too complex (#1244).
+#[cfg(unix)]
+#[test]
+fn git_under_xargs_find_or_parallel_with_a_folder_from_the_input_asks() {
+    let d = "/nowhere/dev";
+    for cmd in [
+        format!("ls -d {d}/*/ | xargs -I{{}} git -C {{}} pull"),
+        format!("find {d} -maxdepth 1 -type d -exec git -C {{}} reset --hard \\;"),
+        format!("find {d} -maxdepth 1 -type d -exec git -C {{}} reset --hard +"),
+        format!("find {d} -name .git -execdir git reset --hard ';'"),
+        format!("find {d} -name .git -okdir git reset --hard ';'"),
+        format!("find {d} -maxdepth 1 -exec sh -c 'git -C \"$1\" reset --hard' _ {{}} ';'"),
+        format!("ls -d {d}/* | xargs -IX git -C X pull"),
+        format!("ls -d {d}/* | xargs -J % git -C % reset --hard"),
+        format!("ls -d {d}/* | xargs -i git -C {{}} pull"),
+        format!("ls -d {d}/* | xargs --replace=D git -C D pull"),
+        format!("ls -d {d}/* | xargs -0 -n 1 -I {{}} git -C {{}} pull"),
+        format!("ls -d {d}/* | xargs -I{{}} sh -c 'cd {{}} && git reset --hard'"),
+        format!("ls -d {d}/* | xargs -I{{}} sudo git -C {{}} pull"),
+        // Without a place for it, xargs adds the input after the command's words.
+        format!("ls -d {d}/* | sed 's/$/ pull/' | xargs -L1 git -C"),
+        format!("ls -d {d}/* | xargs -n1 sh -c 'git -C \"$0\" pull'"),
+        format!("ls -d {d}/* | xargs -n1 sh -c 'cd \"$1\" && git pull' _"),
+        format!("parallel git -C {{}} pull ::: {d}/*"),
+        format!("ls -d {d}/* | parallel git -C {{}} pull"),
+        format!("parallel 'cd {{}} && git pull' ::: {d}/*"),
+        format!("parallel -I @@ git -C @@ pull ::: {d}/*"),
+        format!("parallel git -C {{//}} pull ::: {d}/*/x"),
+        format!("ls -d {d}/* | xargs -I{{}} -- git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -iX git -C X reset --hard"),
+        format!("find {d} -exec ls {{}} + -exec git -C {{}} reset --hard +"),
+        format!("parallel git -C {{1}} reset --hard ::: {d}/a"),
+        format!("parallel git -C {{.}} reset --hard ::: {d}/a.git"),
+        // Past an option it doesn't know, which may take the next word, the command may start at any later word.
+        format!("ls -d {d}/* | xargs --max-args 1 -I{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs --max-procs 4 -I{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs --delimiter '\\n' -I{{}} git -C {{}} reset --hard"),
+        format!("cat {d}/list | xargs --arg-file list -I{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -rI{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -tI{{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -rI {{}} git -C {{}} reset --hard"),
+        format!("ls -d {d}/* | xargs -I{{}} --max-args 1 git -C {{}} reset --hard"),
+        format!("parallel -C , git -C {{1}} reset --hard ::: {d}/a,b"),
+        format!("parallel --colsep , git -C {{1}} reset --hard ::: {d}/a,b"),
+        // Any replacement string it can't read is the input too.
+        format!("parallel git -C '{{= s/a/b/ =}}' reset --hard ::: {d}/a"),
+        format!("parallel git -C {{-1}} reset --hard ::: {d}/a"),
+        format!("parallel --plus git -C {{+/}} reset --hard ::: {d}/a"),
+        // A bundle with a flag it doesn't know, then the place.
+        format!("parallel -kI@@ git -C @@ reset --hard ::: {d}/a"),
+        format!("parallel -vI @@ git -C @@ reset --hard ::: {d}/a"),
+        // With no place, parallel adds the input after the words, several at once with `-m` or `-X`.
+        format!("parallel -m git -C ::: {d}/a reset --hard"),
+        format!("parallel -X git -C ::: {d}/a reset --hard"),
+        format!("printf '{d}/a\\nreset\\n--hard\\n' | parallel -m git -C"),
+        "parallel -m git -C :::: list".to_string(),
+        format!("ls -d {d}/* | parallel --pipe -N1 -m git -C"),
+        // A variable the command names `INPUT` isn't the input.
+        format!("INPUT={CLONE}/repos.txt; cat $INPUT | xargs -I{{}} git -C {{}} reset --hard"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).iter().any(|f| f.ends_with("abc/loft")), "should ask: {cmd}");
+    }
+    // The words before `xargs` hold for the command it runs.
+    // A shell group in parallel's text is commands, not a replacement string.
+    for cmd in [format!("GIT_DIR={USER}/.git xargs git reset --hard"), format!("env -C {USER} xargs git reset --hard"), format!("parallel '{{ git -C {USER} reset --hard; }}' ::: x")] {
+        assert_eq!(asks_all(&cmd, CLONE), vec![PathBuf::from(USER)], "should ask: {cmd}");
+    }
+    // A word only named `xargs`, or `:::` before `parallel`, or `parallel -I` at the end: the rest is still read.
+    for cmd in [
+        format!("sudo -u xargs git -C {USER} reset --hard"),
+        format!("env -C {USER}/xargs git reset --hard"),
+        format!("nice -n :::1 parallel true; cd {USER} && git reset --hard"),
+        format!("parallel -I; cd {USER} && git reset --hard"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).iter().any(|f| f.starts_with(USER)), "should ask: {cmd}");
+    }
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("ls -d {d}/* | xargs -I{{}} git -C {{}} pull") } }).to_string();
+    assert!(outside_changes(&input, &[storage()]).iter().any(|c| c.command == format!("{TOO_COMPLEX}: git -C $INPUT pull")));
+    // A folder the command names is still asked about by name.
+    assert_eq!(asks_all(&format!("GIT_DIR={USER}/.git find . -exec git reset --hard ';'"), CLONE), vec![PathBuf::from(USER)]);
+    // Reads, and changes in the folder the command runs in.
+    for cmd in [
+        format!("ls -d {d}/* | xargs -I{{}} git -C {{}} status"),
+        format!("find {d} -maxdepth 1 -exec git -C {{}} log -1 ';'"),
+        format!("parallel git -C {{}} fetch --dry-run ::: {d}/*"),
+        format!("find {d} -name .git -execdir git status ';'"),
+        "ls | xargs git add".to_string(),
+        "find . -name '*.rs' -exec git add {} +".to_string(),
+        "find . -exec rm {} ';'".to_string(),
+        "ls | xargs -I{} echo {}; W=/nowhere/dev/loft/agent-local-storage/abc/loft; cd $W; git reset --hard".to_string(),
+        // The shell expands `$W` before find runs.
+        "W=/nowhere/dev/loft/agent-local-storage/abc/loft; find . -name x -exec git -C $W add . ';'".to_string(),
+        "ls -z | xargs -0 git add".to_string(),
+        "ls | xargs --null -n1 -P4 git add".to_string(),
+        "ls | xargs -r -t git add".to_string(),
+        format!("parallel -k --bar git -C {{}} status ::: {d}/*"),
+        "git -C $X --version".to_string(),
+        "parallel -m git add ::: a b".to_string(),
+        format!("parallel git -C {CLONE} add ::: a b"),
+    ] {
+        assert!(asks_all(&cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+    // Each reading counts toward `MAX_WORK`, and one may hold more (`xargs -n1 xargs -n1 …`): it asks, quickly.
+    let start = std::time::Instant::now();
+    let nested = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": format!("{}git status", "xargs -n1 ".repeat(40)) } }).to_string();
+    assert_eq!(outside_changes(&nested, &[storage()]).into_iter().map(|c| c.command).collect::<Vec<_>>(), vec![TOO_COMPLEX]);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10), "took {:?}", start.elapsed());
 }
 
 #[test]
@@ -1294,11 +1731,6 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
     }
     // What it can't tell runs.
     for cmd in [
-        "D=/nowhere/dev/loft; git -C \"$D\" reset --hard",
-        "D=/nowhere/dev/loft; git --git-dir=$D/.git --work-tree=$D reset --hard",
-        "D=/nowhere/dev/loft; git --git-dir $D/.git --work-tree $D reset --hard",
-        "for d in /nowhere/dev/loft; do git -C $d reset --hard; done",
-        "git -C $(git rev-parse --show-toplevel) reset --hard",
         "D=/nowhere/dev/loft; pnpm -C $D install",
         "D=/nowhere/dev/loft; pnpm --dir=$D install",
         "pnpm -C $OLDPWD install",
@@ -1306,8 +1738,6 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         "D=/nowhere/dev/loft; cargo --manifest-path $D/Cargo.toml build",
         "D=/nowhere/dev/loft; xcodebuild -project $D/X.xcodeproj build",
         "D=/nowhere/dev/loft; env -C $D pnpm install",
-        "D=/nowhere/dev/loft; git -c core.worktree=$D reset --hard",
-        "D=/nowhere/dev/loft; git -c core.worktree=$D checkout .",
         "K=core.worktree; git -c $K=/nowhere/dev/loft checkout .",
         "E=core.worktree=/nowhere/dev/loft; git -c $E checkout .",
         "G=GIT_DIR; env $G=/nowhere/dev/loft/.git git reset --hard",
@@ -1322,16 +1752,6 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         "K=--prefix=/nowhere/dev/loft; npm --tag=$K install",
         "K=--prefix=/nowhere/dev/loft; npm -p=$K install",
         "K=--prefix=/nowhere/dev/loft; npm install --tag=$K",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; for D in /nowhere/dev/loft; do :; done; git -C $D reset --hard",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; : ${D::=/nowhere/dev/loft}; git -C $D reset --hard",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; : ${X:=${D::=/nowhere/dev/loft}}; git -C $D reset --hard",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; print -v D /nowhere/dev/loft; git -C $D reset --hard",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; D[1,-1]=/nowhere/dev/loft; git -C $D reset --hard",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; trap \"D=/nowhere/dev/loft\" DEBUG; git -C $D reset --hard",
-        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; functions[f]=\"D=/nowhere/dev/loft\"; f; git -C $D reset --hard",
-        "typeset -T D d; D=/nowhere/dev/loft/agent-local-storage/abc/loft; d=(/nowhere/dev/loft); git -C $D reset --hard",
-        "_=/nowhere/dev/loft/agent-local-storage/abc/loft; echo /nowhere/dev/loft >/dev/null; git -C $_ reset --hard",
-        "MATCH=/nowhere/dev/loft/agent-local-storage/abc/loft; [[ /nowhere/dev/loft =~ .* ]]; git -C $MATCH reset --hard",
         "D=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $D reset --hard; D=/nowhere/dev/loft; pnpm -C $D install",
         "X=echo; : ${X::=git}; $X -C /nowhere/dev/loft reset --hard",
         "X=echo; X[1,-1]=git; $X -C /nowhere/dev/loft reset --hard",
@@ -1350,6 +1770,37 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
     ] {
         assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
     }
+    // A git folder from a variable, a substitution or a tilde: followed when the command surely set it to a literal
+    // folder, else asked as too complex to check (#1240).
+    for cmd in [
+        "D=/nowhere/dev/loft; git -C \"$D\" reset --hard",
+        "D=/nowhere/dev/loft; git --git-dir=$D/.git --work-tree=$D reset --hard",
+        "D=/nowhere/dev/loft; git --git-dir $D/.git --work-tree $D reset --hard",
+        "for d in /nowhere/dev/loft; do git -C $d reset --hard; done",
+        "git -C $(git rev-parse --show-toplevel) reset --hard",
+        "D=/nowhere/dev/loft; git -c core.worktree=$D reset --hard",
+        "D=/nowhere/dev/loft; git -c core.worktree=$D checkout .",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; for D in /nowhere/dev/loft; do :; done; git -C $D reset --hard",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; : ${D::=/nowhere/dev/loft}; git -C $D reset --hard",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; : ${X:=${D::=/nowhere/dev/loft}}; git -C $D reset --hard",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; print -v D /nowhere/dev/loft; git -C $D reset --hard",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; D[1,-1]=/nowhere/dev/loft; git -C $D reset --hard",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; trap \"D=/nowhere/dev/loft\" DEBUG; git -C $D reset --hard",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; functions[f]=\"D=/nowhere/dev/loft\"; f; git -C $D reset --hard",
+        "typeset -T D d; D=/nowhere/dev/loft/agent-local-storage/abc/loft; d=(/nowhere/dev/loft); git -C $D reset --hard",
+        "_=/nowhere/dev/loft/agent-local-storage/abc/loft; echo /nowhere/dev/loft >/dev/null; git -C $_ reset --hard",
+        "MATCH=/nowhere/dev/loft/agent-local-storage/abc/loft; [[ /nowhere/dev/loft =~ .* ]]; git -C $MATCH reset --hard",
+        "git -C ${PWD} pull",
+        "git -C \"$(pwd)\" pull",
+        "PWD=/nowhere/dev/loft; git -C \"$PWD\" reset --hard",
+        "export PWD=/nowhere/dev/loft; git -C \"$PWD\" reset --hard",
+        "read PWD <<< /nowhere/dev/loft; git -C \"$PWD\" reset --hard",
+        "for PWD in /nowhere/dev/loft; do git -C \"$PWD\" reset --hard; done",
+        "pwd() { echo /nowhere/dev/loft; }; git -C \"$(pwd)\" reset --hard",
+        "alias pwd='echo /nowhere/dev/loft'; git -C \"$(pwd)\" reset --hard",
+    ] {
+        assert!(!asks_all(cmd, CLONE).is_empty(), "should ask: {cmd}");
+    }
     // `$PWD` and `$(pwd)` are variables like any other: they ask, and the plain forms run.
     for cmd in [
         // The command sets `PWD`, redefines `pwd`, or runs the option in another folder than the shell expands it in.
@@ -1362,16 +1813,8 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
     // What it can't tell runs.
     for cmd in [
         "git -C \"$PWD\" status",
-        "git -C ${PWD} pull",
-        "git -C \"$(pwd)\" pull",
         "pnpm --dir \"$PWD/frontend\" install",
         "cargo build --manifest-path \"$PWD/backend/Cargo.toml\"",
-        "PWD=/nowhere/dev/loft; git -C \"$PWD\" reset --hard",
-        "export PWD=/nowhere/dev/loft; git -C \"$PWD\" reset --hard",
-        "read PWD <<< /nowhere/dev/loft; git -C \"$PWD\" reset --hard",
-        "for PWD in /nowhere/dev/loft; do git -C \"$PWD\" reset --hard; done",
-        "pwd() { echo /nowhere/dev/loft; }; git -C \"$(pwd)\" reset --hard",
-        "alias pwd='echo /nowhere/dev/loft'; git -C \"$(pwd)\" reset --hard",
     ] {
         assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
     }
@@ -1906,7 +2349,7 @@ async fn loft_asks_about_a_folder_above_the_projects_folder_and_names_a_cd_it_ca
     let clone = st.cfg.storage_dir.join("x/loft");
     for (folder, command, says) in [
         (projects.parent().unwrap().to_path_buf(), "git reset --hard".to_string(), "which holds your projects"),
-        (clone, format!("{TOO_COMPLEX}: cd $X"), "after a cd Loft can't follow"),
+        (clone, format!("{TOO_COMPLEX}: cd $X"), "a folder Loft can't follow"),
     ] {
         let (state, id) = (st.clone(), a.id.clone());
         let req = GuardRequest { changes: vec![Change { folder, command: command.clone() }], unwatched: None };

@@ -22,6 +22,7 @@ import { ConfirmDialog } from "../components/Dialog";
 import { Toggle } from "../components/Toggle";
 import { Meter } from "../components/Meter";
 import { ElasticPill } from "../components/ElasticPill";
+import { parseTypes } from "../lib/video";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
@@ -47,6 +48,43 @@ export const SETTINGS_SAVED = "loft:settings-saved";
  * Hosted, in an org: how much a teammate's copy of a shared agent may run on this loft without asking. Each hand-off
  * is rated low, medium or high risk by a short Sonnet call on your own Claude login; riskier ones wait in Needs you.
  */
+/** The file types the chat attaches besides images and videos, typed as a list; the server refuses odd ones on save. */
+function UploadTypes({ value, onChange, error }: { value: string[]; onChange: (v: string[]) => void; error?: string | null }) {
+  const [text, setText] = useState(value.join(", "));
+  const card = useRef<HTMLDivElement>(null);
+  // A refused list: the reason shows under the field, and the card scrolls to mid-screen, clear of the save bar.
+  useEffect(() => {
+    if (error) card.current?.scrollIntoView?.({ block: "center" });
+  }, [error]);
+  // After a save the server's cleaned list comes back: show it unless it's what's typed already.
+  useEffect(() => {
+    setText((t) => (parseTypes(t).join() === value.join() ? t : value.join(", ")));
+  }, [value]);
+  return (
+    <div ref={card}>
+    <SettingsCard id="chat" title="Chat" description="What can be attached to a message besides images and videos.">
+      <Field label="File types" hint="Up to 10 MB each. The agent gets the file's path and reads it as untrusted data." help="Extensions separated by commas, like csv, md, yaml. Text types must be UTF-8 text; pdf is checked as a PDF.">
+        {(id) => (
+          <input
+            id={id}
+            className={cx("input font-mono", error && "border-bad/60")}
+            aria-invalid={!!error}
+            aria-describedby={error ? "upload-types-error" : undefined}
+            placeholder="log, txt, json"
+            value={text}
+            onChange={(e) => {
+              setText(e.target.value);
+              onChange(parseTypes(e.target.value));
+            }}
+          />
+        )}
+      </Field>
+      {error && <p id="upload-types-error" className="mt-1.5 text-[12px] text-bad">{error}</p>}
+    </SettingsCard>
+    </div>
+  );
+}
+
 function Handoffs({ value, onChange }: { value: RiskLimit; onChange: (v: RiskLimit) => void }) {
   const org = useOrg();
   if (!org.on) return null;
@@ -466,6 +504,7 @@ export default function SettingsPage() {
   const save = useAction();
   const [err, setErr] = useState<string | null>(null);
   const [folderErr, setFolderErr] = useState<string | null>(null);
+  const [typesErr, setTypesErr] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const restartAsk = useAction();
@@ -506,9 +545,14 @@ export default function SettingsPage() {
               <Field label="Projects folder" hint="Where your repos live." help="Type a path or a folder's name to see suggestions." restart>
                 {(id) => <FolderField id={id} value={draft.projects_dir} onChange={(v) => set("projects_dir", v)} />}
               </Field>
-              <Field label="Claude command" hint="What agents run.">
+              <Field label="Claude command" hint="What agents on Claude Code run.">
                 {(id) => <input id={id} className="input font-mono" value={draft.claude_bin} onChange={(e) => set("claude_bin", e.target.value)} />}
               </Field>
+              {draft.codex_bin !== undefined && (
+                <Field label="Codex command" hint="What agents on Codex run.">
+                  {(id) => <input id={id} className="input font-mono" value={draft.codex_bin} onChange={(e) => set("codex_bin", e.target.value)} />}
+                </Field>
+              )}
               <Field label="SSH host" hint={`Leave empty if you only use Loft on this ${mac}.`} help="How other machines reach this one, e.g. loft. /code from them then opens VS Code over Remote-SSH (VS Code only).">
                 {(id) => <input id={id} className="input font-mono" placeholder="none" value={draft.ssh_host} onChange={(e) => set("ssh_host", e.target.value)} />}
               </Field>
@@ -527,6 +571,11 @@ export default function SettingsPage() {
                 <LeadDeliveryOption />
               </div>
             </SettingsCard>
+            <UploadTypes
+              value={draft.upload_types ?? ["log", "txt", "json"]}
+              onChange={(v) => set("upload_types", v)}
+              error={typesErr}
+            />
             <Handoffs value={draft.handoff_auto_approve ?? "low"} onChange={(v) => set("handoff_auto_approve", v)} />
             <SettingsCard id="top-bar" title="Top bar">
               <div className="divide-y divide-line border-t border-line">
@@ -644,11 +693,22 @@ export default function SettingsPage() {
     if (!draft) return;
     setErr(null);
     setFolderErr(null);
+    setTypesErr(null);
     const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default);
     if (daysErr) return setErr(daysErr);
     save.run(async () => {
-      // The backups folder goes on its own, after the rest: a folder the server refuses fails only that field.
-      let v = await api.saveSettings({ ...draft, github_token: token, backup_dir: undefined });
+      // The file types and the backups folder go on their own, after the rest: a list or a folder the server refuses
+      // fails only that field, and says why only there.
+      let v = await api.saveSettings({ ...draft, github_token: token, backup_dir: undefined, upload_types: undefined });
+      let typesRefused = false;
+      if (draft.upload_types && JSON.stringify(draft.upload_types) !== JSON.stringify(v.settings.upload_types)) {
+        try {
+          v = await api.saveSettings({ ...v.settings, github_token: undefined, upload_types: draft.upload_types });
+        } catch (e) {
+          typesRefused = true;
+          setTypesErr(errorText(e));
+        }
+      }
       if (draft.backup_dir !== v.settings.backup_dir) {
         try {
           // No github_token: the view's is blank, and blank would clear it.
@@ -658,7 +718,7 @@ export default function SettingsPage() {
         }
       }
       setView(v);
-      setDraft({ ...v.settings, backup_dir: draft.backup_dir });
+      setDraft({ ...v.settings, backup_dir: draft.backup_dir, upload_types: typesRefused ? draft.upload_types : v.settings.upload_types });
       setToken(undefined);
       window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: v.settings }));
     });
@@ -732,7 +792,7 @@ export default function SettingsPage() {
             )}
             {dirty && view && (
               <>
-                <button className="btn-ghost" onClick={() => { setDraft(view.settings); setToken(undefined); setErr(null); save.setError(null); }}>
+                <button className="btn-ghost" onClick={() => { setDraft(view.settings); setToken(undefined); setErr(null); setTypesErr(null); save.setError(null); }}>
                   Discard
                 </button>
                 <ActionButton pending={save.busy} pendingLabel="Saving…" onClick={saveAll}>

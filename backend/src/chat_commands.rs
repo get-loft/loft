@@ -10,8 +10,6 @@ use crate::agents::{add_msg, emit_agent};
 use crate::api::{bad, not_found, ApiResult};
 use crate::state::AppState;
 
-const MODELS: [&str; 4] = ["sonnet", "opus", "fable", "haiku"];
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Deserialize)]
 pub struct Body {
@@ -21,7 +19,7 @@ pub struct Body {
 }
 
 /// Shows or sets one agent setting: its name, its choices, and whether "default" is one (it clears the setting).
-fn setting(state: &AppState, id: &str, (what, choices, allow_default): (&str, &[&str], bool), arg: &str, current: String, set: fn(&mut crate::db::Agent, String)) -> Result<String, crate::api::ApiError> {
+fn setting(state: &AppState, id: &str, (what, choices, allow_default): (&str, &[String], bool), arg: &str, current: String, set: fn(&mut crate::db::Agent, String)) -> Result<String, crate::api::ApiError> {
     let arg = arg.trim().to_lowercase();
     let list = if allow_default { format!("{}, default", choices.join(", ")) } else { choices.join(", ") };
     if arg.is_empty() {
@@ -29,7 +27,7 @@ fn setting(state: &AppState, id: &str, (what, choices, allow_default): (&str, &[
         return Ok(format!("{what}: {now}. Choices: {list}."));
     }
     let value = if allow_default && arg == "default" { String::new() } else { arg };
-    if !value.is_empty() && !choices.contains(&value.as_str()) {
+    if !value.is_empty() && !choices.contains(&value) {
         return Err(bad(format!("{what} is one of {list}.")));
     }
     let a = state.db.update_agent(id, |a| set(a, value.clone()))?.ok_or_else(not_found)?;
@@ -72,8 +70,24 @@ async fn usage_text(state: &AppState, id: &str, with_plan: bool) -> Result<Strin
 pub async fn run(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<Body>) -> ApiResult<Value> {
     let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
     let text = match b.name.as_str() {
-        "model" => setting(&state, &id, ("Model", &MODELS, false), &b.arg, a.model, |a, v| a.model = v)?,
-        "effort" => setting(&state, &id, ("Effort", &EFFORTS, true), &b.arg, a.effort, |a, v| a.effort = v)?,
+        // The choices are the agent's harness's: its models, and the efforts its model takes.
+        "model" => {
+            let models: Vec<String> = crate::harness::models(a.harness()).into_iter().map(|m| m.id).filter(|m| !m.is_empty()).collect();
+            let what = format!("Model ({})", crate::harness::label(a.harness()));
+            let text = setting(&state, &id, (&what, &models, false), &b.arg, a.model, |a, v| a.model = v)?;
+            // An effort the new model doesn't take goes back to its default.
+            if let Some(x) = state.db.get_agent(&id)?
+                && crate::harness::check(x.harness(), &x.model, &x.effort).is_err()
+                && let Some(x) = state.db.update_agent(&id, |x| x.effort = String::new())?
+            {
+                emit_agent(&state, &x);
+            }
+            text
+        }
+        "effort" => {
+            let efforts = crate::harness::models(a.harness()).into_iter().find(|m| m.id == a.model).map(|m| m.efforts).unwrap_or_else(|| ["low", "medium", "high", "xhigh", "max"].map(String::from).to_vec());
+            setting(&state, &id, ("Effort", &efforts, true), &b.arg, a.effort, |a, v| a.effort = v)?
+        }
         "login" => crate::login::text().await,
         "cost" => usage_text(&state, &id, false).await?,
         "status" => usage_text(&state, &id, true).await?,
