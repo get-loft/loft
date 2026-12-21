@@ -868,7 +868,8 @@ pub(super) fn input_starts(w: &[String], from: usize) -> Vec<(usize, Vec<String>
     let mut starts = vec![(at, place.clone())];
     while !known && at < w.len() {
         let (p, n, k) = input_place(&w[at + 1..]);
-        (place, at, known) = (if p.is_empty() { place } else { p }, at + 1 + n, k);
+        place.extend(p);
+        (at, known) = (at + 1 + n, k);
         starts.push((at, place.clone()));
     }
     starts

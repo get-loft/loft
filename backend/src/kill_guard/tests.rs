@@ -2811,6 +2811,10 @@ fn input_commands_after_known_options_rpl_tags_and_tool_folders_with_a_variable_
         // A value after a bundle, and `-I`'s string kept past an option it doesn't know.
         format!("parallel -kj 4 git -C {{}} reset --hard ::: {u}"),
         format!("parallel -I% --foo x git -C % reset --hard ::: {u}"),
+        // The strings before an option it doesn't know stay when a later group has its own.
+        format!("parallel -I% --retries 2 --rpl 'A s/x//' git -C % reset --hard ::: {u}"),
+        format!("parallel --rpl 'A s/x//' --retries 2 -I% git -C A reset --hard ::: {u}"),
+        format!("parallel --rpl 'A s/x//' --retries 2 --rpl 'B s/y//' git -C A reset --hard ::: {u}"),
     ] {
         assert!(too_complex(&cmd), "should ask: {cmd}");
     }
