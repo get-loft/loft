@@ -783,10 +783,15 @@ pub(super) fn with_args(body: &[Cmd], cmd: &Cmd, from: usize) -> Option<Vec<Cmd>
                 plain.push(was.plain[i]);
                 continue;
             }
-            // Unquoted, what it's filled with splits at blanks, and an empty one is dropped (`cargo $1 build`,
-            // `git $1` with `"-C x"`).
-            for part in new.split_whitespace() {
-                live.push(was.live[i] || cmd.live[from..].iter().any(|&l| l));
+            // Unquoted, bash splits what it's filled with at blanks and zsh keeps each argument whole; both drop an
+            // empty one (`cargo $1 build`). Filled only when both run the same words, else left as written, and it asks.
+            let whole = matches!(w.as_str(), "$@" | "${@}" | "$*" | "${*}");
+            let zsh: Vec<&str> = if whole { args.iter().map(String::as_str).collect() } else { vec![new.as_str()] };
+            let zsh: Vec<&str> = zsh.into_iter().filter(|a| !a.is_empty()).collect();
+            let bash: Vec<&str> = new.split([' ', '\t', '\n']).filter(|p| !p.is_empty()).collect();
+            let same = zsh == bash;
+            for part in if same { bash } else { vec![w.as_str()] } {
+                live.push(was.live[i] || (same && cmd.live[from..].iter().any(|&l| l)));
                 words.push(part.to_string());
                 quoted.push(false);
                 plain.push(was.plain[i]);
