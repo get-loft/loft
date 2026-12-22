@@ -8,6 +8,11 @@
 //! that waits for its project or a CI lock takes no CI slot, so it never holds back a run of another project asked for
 //! after it that doesn't list that name. A run that waits keeps its CI locks for itself: one asked for after it that
 //! lists one of them waits behind it, instead of starting first and making it wait longer.
+//!
+//! A CI run that replaces another ([`Queue::ask`]: a newer submit of its ticket, a reviewer's commits on it, a new
+//! commit of the final review) takes its place in line: the place it waited at, or, when it ran, the first. A run a
+//! Change round cancelled keeps its place for the run that replaces it ([`Queue::keep`]) while a run that waited behind
+//! it then still waits; one cancelled because its Delivery paused or ended, or by the user, keeps none.
 
 use std::collections::HashSet;
 
@@ -92,6 +97,142 @@ pub fn schedule(slots: usize, running: &[Entry], waiting: &[Entry]) -> Plan {
         kept.extend(e.locks.iter().map(String::as_str));
     }
     plan
+}
+
+/// The CI runs running and those that wait, in the order they start, each waiting one with `T` (what tells it to
+/// start), among the places kept for runs a Change round cancelled.
+pub struct Queue<T> {
+    pub running: Vec<Entry>,
+    line: Vec<Place<T>>,
+    /// The runs whose place is kept when they leave ([`Queue::keep`]).
+    keep: HashSet<String>,
+    /// How many runs were asked for: each place's number in that order.
+    asked: u64,
+}
+
+/// A place in line.
+enum Place<T> {
+    /// A CI run waiting, in the place of the `asked`th run asked for (its own, or that of the run it replaced).
+    Run { entry: Entry, with: T, asked: u64 },
+    /// The place of run `id`, which a Change round cancelled, kept for the run that replaces it while a run that waited
+    /// behind it then (asked for by the `made`th) still waits.
+    Kept { id: String, asked: u64, made: u64 },
+}
+
+impl<T> Place<T> {
+    fn id(&self) -> &str {
+        match self {
+            Place::Run { entry, .. } => &entry.id,
+            Place::Kept { id, .. } => id,
+        }
+    }
+
+    fn asked(&self) -> u64 {
+        match self {
+            Place::Run { asked, .. } | Place::Kept { asked, .. } => *asked,
+        }
+    }
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Queue { running: vec![], line: vec![], keep: HashSet::new(), asked: 0 }
+    }
+}
+
+impl<T> Queue<T> {
+    /// The CI runs that wait, in the order they start: what [`schedule`] takes.
+    pub fn waiting(&self) -> Vec<Entry> {
+        self.line.iter().filter_map(|p| if let Place::Run { entry, .. } = p { Some(entry.clone()) } else { None }).collect()
+    }
+
+    /// The CI runs that wait, to change their CI locks.
+    pub fn waiting_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.line.iter_mut().filter_map(|p| if let Place::Run { entry, .. } = p { Some(entry) } else { None })
+    }
+
+    /// Queues CI run `entry`, with `with`: at the end of the line, or, when it replaces run `replaces`, in its place.
+    /// That is where that run waits or its place is kept, or, when it runs, the first place. A run that replaces none
+    /// in line, or isn't named, goes at the end: another ticket's run never takes a place.
+    pub fn ask(&mut self, entry: Entry, with: T, replaces: Option<&str>) {
+        self.asked += 1;
+        let (mut at, mut asked) = (self.line.len(), self.asked);
+        if let Some(old) = replaces {
+            // Its run is replaced: the new one has its place from now on, so none is kept when it leaves.
+            self.keep.remove(old);
+            if let Some(i) = self.line.iter().position(|p| p.id() == old) {
+                (at, asked) = (i, self.line[i].asked());
+                if let Place::Kept { .. } = self.line[i] {
+                    self.line.remove(i);
+                }
+            } else if self.running.iter().any(|e| e.id == old) {
+                at = 0;
+            }
+        }
+        self.line.insert(at, Place::Run { entry, with, asked });
+    }
+
+    /// Run `id`, waiting or running, was cancelled by a Change round: its place is kept for the run that replaces it
+    /// once it leaves ([`Queue::leave`]). Whether it is in the queue.
+    pub fn keep(&mut self, id: &str) -> bool {
+        let here = self.running.iter().any(|e| e.id == id) || self.line.iter().any(|p| matches!(p, Place::Run { entry, .. } if entry.id == id));
+        if here {
+            self.keep.insert(id.to_string());
+        }
+        here
+    }
+
+    /// Run `id` keeps no place: its Delivery paused or ended, or the user cancelled it.
+    pub fn forget(&mut self, id: &str) {
+        self.keep.remove(id);
+        self.line.retain(|p| !matches!(p, Place::Kept { id: kept, .. } if kept == id));
+    }
+
+    /// Run `id` starts: it leaves the line for the runs running. What tells it to start, None when it isn't waiting.
+    pub fn start(&mut self, id: &str) -> Option<T> {
+        let at = self.line.iter().position(|p| matches!(p, Place::Run { entry, .. } if entry.id == id))?;
+        let Place::Run { entry, with, .. } = self.line.remove(at) else { return None };
+        self.running.push(entry);
+        self.prune();
+        Some(with)
+    }
+
+    /// Run `id` leaves the queue: it ended, or was cancelled. A place [`Queue::keep`] kept for it stays where it waited,
+    /// or first when it ran.
+    pub fn leave(&mut self, id: &str) {
+        let keep = self.keep.remove(id);
+        let made = self.asked;
+        let kept = |asked| Place::Kept { id: id.to_string(), asked, made };
+        if let Some(at) = self.line.iter().position(|p| matches!(p, Place::Run { entry, .. } if entry.id == id)) {
+            let asked = self.line[at].asked();
+            match keep {
+                true => self.line[at] = kept(asked),
+                false => _ = self.line.remove(at),
+            }
+        } else if let Some(at) = self.running.iter().position(|e| e.id == id) {
+            self.running.remove(at);
+            if keep {
+                self.line.insert(0, kept(self.asked));
+            }
+        }
+        self.prune();
+    }
+
+    /// Drops the kept places no run waits behind any more, of those that waited behind it when it was kept: a run
+    /// asked for after that would wait at the end anyway.
+    fn prune(&mut self) {
+        let mut i = 0;
+        while i < self.line.len() {
+            let alive = match &self.line[i] {
+                Place::Kept { made, .. } => self.line[i + 1..].iter().any(|p| matches!(p, Place::Run { asked, .. } if asked <= made)),
+                Place::Run { .. } => true,
+            };
+            match alive {
+                true => i += 1,
+                false => _ = self.line.remove(i),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -226,5 +367,164 @@ mod tests {
         assert_eq!(plan_locked(2, &["a1:pg"], &["b1"]), (ids(&["b1"]), waits(&[])));
         // b's project added pg while b1 waited: it waits for it now.
         assert_eq!(plan_locked(2, &["a1:pg"], &["b1:redis,pg"]), (ids(&[]), waits(&[("b1", lock("pg"))])));
+    }
+
+    // ---- A run that replaces another takes its place (#833) ----
+
+    /// A queue with `running` running and `waiting` waiting, asked for in that order (ids as in [`entries`]).
+    fn queue(running: &[&str], waiting: &[&str]) -> Queue<()> {
+        let mut q = Queue::default();
+        for e in entries(running) {
+            let id = e.id.clone();
+            q.ask(e, (), None);
+            q.start(&id);
+        }
+        for e in entries(waiting) {
+            q.ask(e, (), None);
+        }
+        q
+    }
+
+    /// The ids waiting, in the order they start.
+    fn line(q: &Queue<()>) -> Vec<String> {
+        q.waiting().into_iter().map(|e| e.id).collect()
+    }
+
+    fn ask(q: &mut Queue<()>, id: &str, replaces: Option<&str>) {
+        q.ask(entries(&[id]).remove(0), (), replaces);
+    }
+
+    #[test]
+    fn a_run_that_replaces_a_waiting_run_takes_its_place_and_the_replaced_one_leaves_it() {
+        let mut q = queue(&["x1"], &["b1", "a1", "c1"]);
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["b1", "a2", "a1", "c1"]));
+        // The replaced run is cancelled: the new one stays where it waited.
+        q.leave("a1");
+        assert_eq!(line(&q), ids(&["b1", "a2", "c1"]));
+        // A run asked for after them all, replacing none, goes at the end.
+        ask(&mut q, "d1", None);
+        assert_eq!(line(&q), ids(&["b1", "a2", "c1", "d1"]));
+        // And the queue starts them in that order.
+        assert_eq!(schedule(1, &[], &q.waiting()).start, ids(&["b1"]));
+    }
+
+    #[test]
+    fn a_run_that_replaces_a_running_run_is_the_next_to_start() {
+        let mut q = queue(&["a1"], &["b1", "c1"]);
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["a2", "b1", "c1"]));
+        // It waits for its project while the replaced run ends, holding back no other project's run.
+        assert_eq!(schedule(2, &q.running, &q.waiting()), Plan { start: ids(&["b1"]), waits: waits(&[("a2", Wait::Project), ("c1", Wait::Slot)]) });
+        q.leave("a1");
+        // The slot it frees is its.
+        assert_eq!(schedule(1, &q.running, &q.waiting()).start, ids(&["a2"]));
+    }
+
+    #[test]
+    fn a_run_of_another_ticket_never_takes_a_place_nor_does_one_naming_a_run_not_in_the_queue() {
+        let mut q = queue(&["x1"], &["a1", "b1"]);
+        q.keep("a1");
+        q.leave("a1");
+        // b's next run names a run that isn't a's: it goes at the end, a's place stays kept.
+        ask(&mut q, "b2", Some("b9"));
+        ask(&mut q, "c1", None);
+        assert_eq!(line(&q), ids(&["b1", "b2", "c1"]));
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["a2", "b1", "b2", "c1"]));
+        // An empty queue: the run goes first, of course, and nothing is kept for a run that ended.
+        let mut q = queue(&[], &[]);
+        q.leave("a1");
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["a2"]));
+    }
+
+    #[test]
+    fn a_run_a_change_round_cancelled_keeps_its_place_while_the_runs_behind_it_still_wait() {
+        // a1 waited second: cancelled by a Change round, its place stays for a's next submit.
+        let mut q = queue(&["x1"], &["b1", "a1", "c1", "d1"]);
+        assert!(q.keep("a1"));
+        q.leave("a1");
+        assert_eq!(line(&q), ids(&["b1", "c1", "d1"]), "a kept place holds no run");
+        ask(&mut q, "e1", None);
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["b1", "a2", "c1", "d1", "e1"]));
+
+        // a1 ran: its place is the first.
+        let mut q = queue(&["a1"], &["b1", "c1"]);
+        q.keep("a1");
+        q.leave("a1");
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["a2", "b1", "c1"]));
+    }
+
+    #[test]
+    fn a_kept_place_goes_once_every_run_that_waited_behind_it_started() {
+        let mut q = queue(&["x1"], &["a1", "b1"]);
+        q.keep("a1");
+        q.leave("a1");
+        // c1 is asked for after the Change round: it doesn't keep the place.
+        ask(&mut q, "c1", None);
+        q.leave("x1");
+        q.start("b1");
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["c1", "a2"]), "no run that waited behind it still waits: the end");
+
+        // A run that waited behind it and was replaced since still holds it.
+        let mut q = queue(&["x1"], &["a1", "b1"]);
+        q.keep("a1");
+        q.leave("a1");
+        ask(&mut q, "b2", Some("b1"));
+        q.leave("b1");
+        ask(&mut q, "c1", None);
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["a2", "b2", "c1"]));
+    }
+
+    #[test]
+    fn a_run_cancelled_for_a_pause_an_end_or_by_the_user_keeps_no_place() {
+        // Cancelled without a Change round: its place goes with it.
+        let mut q = queue(&["x1"], &["a1", "b1"]);
+        q.leave("a1");
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["b1", "a2"]));
+        // Kept by a Change round, then its Delivery paused: forgotten.
+        let mut q = queue(&["x1"], &["a1", "b1"]);
+        q.keep("a1");
+        q.leave("a1");
+        q.forget("a1");
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["b1", "a2"]));
+        // Forgotten while it was still ending: nothing kept either.
+        let mut q = queue(&["a1"], &["b1"]);
+        q.keep("a1");
+        q.forget("a1");
+        q.leave("a1");
+        ask(&mut q, "a2", Some("a1"));
+        assert_eq!(line(&q), ids(&["b1", "a2"]));
+        // A run no longer in the queue can't be kept.
+        assert!(!q.keep("a1"));
+    }
+
+    #[test]
+    fn replacements_one_after_the_other_keep_the_first_ones_place() {
+        let mut q = queue(&["x1"], &["b1", "a1", "c1"]);
+        // A reviewer's commits replace a1, then a Change round cancels their run, then the Dev's fix replaces it.
+        ask(&mut q, "a2", Some("a1"));
+        q.leave("a1");
+        ask(&mut q, "d1", None);
+        q.keep("a2");
+        q.leave("a2");
+        ask(&mut q, "e1", None);
+        ask(&mut q, "a3", Some("a2"));
+        assert_eq!(line(&q), ids(&["b1", "a3", "c1", "d1", "e1"]));
+        // And again while it runs: first in line.
+        q.leave("x1");
+        q.start("b1");
+        q.leave("b1");
+        q.start("a3");
+        ask(&mut q, "a4", Some("a3"));
+        q.leave("a3");
+        assert_eq!(line(&q), ids(&["a4", "c1", "d1", "e1"]));
     }
 }

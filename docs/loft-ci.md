@@ -175,6 +175,14 @@ recipe the Lead tries counts as one of its project's runs. The others wait (`que
 first, starts each that has a free slot and no run of its project running or queued before it. A run that waits for its
 own project takes no slot, so it never holds back a run of another project asked for after it.
 
+**A run that replaces another takes its place.** The CI run of a newer submit of a ticket, of a reviewer's commits on
+it, or of a new commit in the final Code Review replaces the run before it, and takes its place in the queue instead of
+going to the end: where that run waited, or, when it ran, first in line, so it starts as soon as a CI slot, its project
+and its CI locks allow. A run a Change round cancelled keeps its place for the run of the ticket's next submit, while a
+run that waited behind it then still waits. One of another ticket never takes it, and a run cancelled because its
+Delivery was paused or ended, or by you, keeps none: the run asked for after it goes at the end. One ticket's
+replacements one after the other keep the first one's place.
+
 **CI locks.** Two projects whose checks need the same thing on the machine (a fixed port, a shared database, a
 simulator) list the same name among their **CI locks** (Project settings › Delivery, `ci_locks`, like `port:5432`):
 their CI runs never run together, whatever the free slots. Prefer a service each run has to itself (a port it picks
@@ -241,7 +249,8 @@ and its commands' processes never run on beside the next run in the checkout:
   handle on it closes, however Loft stops.
 
 A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket (or, in the final Code
-Review, a newer round's commit of the spec PR) replaced it, or its Delivery was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on
+Review, a newer round's commit of the spec PR) replaced it, in its place in the queue, a Change round made it moot, or
+its Delivery was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on
 macOS and Linux, SIGTERM first; its job object on Windows), as on a timeout, the commands after it are skipped, and its log ends with
 why. Only that run's processes end: another run running beside it goes on. A cancel that comes after its last command ended leaves its result as it was. A cancelled run is no result: its
 content runs again when asked for. You can cancel a run yourself with `POST /api/loft-ci/runs/<id>/cancel`.

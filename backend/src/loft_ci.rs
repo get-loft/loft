@@ -15,9 +15,10 @@
 //!   (`loft-ci/logs/<run>/`). It is recorded (the `ci_runs` table) for a hash of the commit's tree and the recipe's
 //!   text: asking for a content that already has a green CI run returns that one instead of running again, whatever
 //!   commit it came from. A Loft runs as many CI runs at once as it has CI slots (the `ci_slots` setting, 1 until the
-//!   user changes it), at most one of each project; the others are queued, oldest first ([`crate::ci_queue`]). A run
-//!   can be cancelled ([`cancel`]: a newer submit of its ticket replaced it, or its Delivery paused or ended): queued,
-//!   it never runs; running, every process it started is ended, as on a timeout.
+//!   user changes it), at most one of each project; the others are queued, oldest first ([`crate::ci_queue`]), but a
+//!   run that replaces another takes its place. A run can be cancelled ([`cancel`]: a newer submit of its ticket
+//!   replaced it, or its Delivery paused or ended; [`moot`]: a Change round, keeping its place): queued, it never runs;
+//!   running, every process it started is ended, as on a timeout.
 //! - **On disk** (ADR 0013, Disposable): a project's checkout stays while one of its Deliveries is under way, and goes
 //!   when the last one ends ([`delivery_ended`]), once no CI run uses it. A CI run's logs go 7 days after it ended, its
 //!   record stays ([`sweep`]); the daily Sweep also removes a checkout left with no Delivery under way, never one during
@@ -285,12 +286,9 @@ pub struct Ci {
     pub(crate) fake_free: Mutex<Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>>,
 }
 
-/// The CI runs running in this Loft, and those that wait to, oldest first, each with what tells it to start.
-#[derive(Default)]
-struct Queue {
-    running: Vec<crate::ci_queue::Entry>,
-    waiting: Vec<(crate::ci_queue::Entry, tokio::sync::oneshot::Sender<()>)>,
-}
+/// The CI runs running in this Loft, and those that wait to, in the order they start, each with what tells it to
+/// start.
+type Queue = crate::ci_queue::Queue<tokio::sync::oneshot::Sender<()>>;
 
 /// A CI run's place in the queue, from when it is asked for until its end: dropped, the run leaves the queue (it
 /// ended, or was cancelled while it waited) and the runs it held back start.
@@ -301,20 +299,17 @@ struct Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        {
-            let mut q = self.state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
-            q.running.retain(|e| e.id != self.id);
-            q.waiting.retain(|(e, _)| e.id != self.id);
-        }
+        self.state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).leave(&self.id);
         admit(&self.state);
     }
 }
 
-/// Queues CI run `id` of `project`: its seat, and what tells it to start, which may be at once.
-fn queue(state: &AppState, id: &str, project: &str) -> (Seat, tokio::sync::oneshot::Receiver<()>) {
+/// Queues CI run `id` of `project`, in the place of run `replaces` when it replaces one ([`crate::ci_queue::Queue::ask`]):
+/// its seat, and what tells it to start, which may be at once.
+fn queue(state: &AppState, id: &str, project: &str, replaces: Option<&str>) -> (Seat, tokio::sync::oneshot::Receiver<()>) {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let entry = crate::ci_queue::Entry { id: id.to_string(), project: project.to_string(), locks: vec![] };
-    state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.push((entry, tx));
+    state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).ask(entry, tx, replaces);
     let seat = Seat { state: state.clone(), id: id.to_string() };
     admit(state);
     (seat, rx)
@@ -326,16 +321,14 @@ fn admit(state: &AppState) {
     let slots = state.settings.get().ci_slots as usize;
     let locks = waiting_locks(state);
     let mut q = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
-    for (e, _) in q.waiting.iter_mut() {
+    for e in q.waiting_mut() {
         e.locks = locks.get(&e.project).cloned().unwrap_or_else(|| crate::project_settings::ci_locks(state, &e.project));
     }
-    let waiting: Vec<_> = q.waiting.iter().map(|(e, _)| e.clone()).collect();
-    for id in crate::ci_queue::schedule(slots, &q.running, &waiting).start {
-        let Some(at) = q.waiting.iter().position(|(e, _)| e.id == id) else { continue };
-        let (entry, tx) = q.waiting.remove(at);
-        q.running.push(entry);
+    for id in crate::ci_queue::schedule(slots, &q.running, &q.waiting()).start {
         // Its run was cancelled meanwhile: its seat, dropped next, frees the slot again.
-        let _ = tx.send(());
+        if let Some(tx) = q.start(&id) {
+            let _ = tx.send(());
+        }
     }
 }
 
@@ -353,7 +346,7 @@ pub fn locks_changed(state: &AppState) {
 
 /// The CI locks of each project with a CI run waiting, read before the queue is locked (they are Project settings).
 fn waiting_locks(state: &AppState) -> HashMap<String, Vec<String>> {
-    let projects: std::collections::HashSet<String> = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.iter().map(|(e, _)| e.project.clone()).collect();
+    let projects: std::collections::HashSet<String> = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting().into_iter().map(|e| e.project).collect();
     projects.into_iter().map(|p| (crate::project_settings::ci_locks(state, &p), p)).map(|(locks, p)| (p, locks)).collect()
 }
 
@@ -372,7 +365,7 @@ struct Waiting {
 fn waiting_for(state: &AppState, id: &str) -> Option<Waiting> {
     let slots = state.settings.get().ci_slots as usize;
     let q = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
-    let waiting: Vec<_> = q.waiting.iter().map(|(e, _)| e.clone()).collect();
+    let waiting = q.waiting();
     let why = crate::ci_queue::schedule(slots, &q.running, &waiting).waits.into_iter().find(|(w, _)| w == id)?.1;
     let at = waiting.iter().position(|e| e.id == id)?;
     let before = match &why {
@@ -822,7 +815,7 @@ fn content_key(tree: &str, recipe: &str) -> String {
 /// that is queued or running, or a new one, queued to run in its turn. The commit shows it on GitHub as the "Loft CI"
 /// status, on the repo `on_github` (a Delivery's), else on the project's `origin` when that is on GitHub.
 pub async fn request(state: &AppState, project: &str, sha: &str, on_github: Option<&str>) -> Result<(CiRun, bool), Refusal> {
-    request_in(state, project, sha, on_github, &[], None, None).await.map(|(run, reused, _)| (run, reused))
+    request_in(state, project, sha, on_github, &[], None, None, None).await.map(|(run, reused, _)| (run, reused))
 }
 
 /// The CI recipe a commit has when it differs from its base branch's: a change a branch made, which counts only once
@@ -854,8 +847,10 @@ pub fn recipe_version(text: &str) -> String {
 /// [`request`] for a commit of a Delivery's branch: its CI run uses the base branch's recipe, unless the commit's own
 /// differs from it and its version is one of `approved` (the changes the user approved for that Delivery). A commit whose
 /// recipe differs from the base branch's comes back with the change, approved or not. `first`, the first recipe the
-/// user approved for that Delivery (#783), stands in for the base branch's when it has none.
-pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String], first: Option<&str>, base: Option<&str>) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
+/// user approved for that Delivery (#783), stands in for the base branch's when it has none. A new CI run that replaces
+/// run `replaces` (the ticket's, or the final review's, before this commit) takes its place in the queue.
+#[allow(clippy::too_many_arguments)]
+pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String], first: Option<&str>, base: Option<&str>, replaces: Option<&str>) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
     let sha = sha.trim();
     if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(Refusal::Bad(format!("`{sha}` isn't a commit SHA.")));
@@ -870,7 +865,7 @@ pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: O
         (read.text, read.approved) = (c.text.clone(), true);
     }
     let repo = on_github.map(str::to_string).or_else(|| read.remote.slug.clone());
-    let (run, reused) = start(state, read, project, commit.clone(), tree).await?;
+    let (run, reused) = start(state, read, project, commit.clone(), tree, replaces.filter(|r| !r.is_empty())).await?;
     if let Some(repo) = repo {
         show(state, &repo, &commit, &run);
     }
@@ -1041,9 +1036,9 @@ pub fn diff(old: &str, new: &str) -> String {
 
 /// The CI run of `commit` (its tree `tree`) with `read`'s recipe: the green one its content has (`reused`), the one
 /// queued or running, or a new one, queued until a CI slot is free and no other run of its project runs
-/// ([`crate::ci_queue`]). A run of a recipe the base branch doesn't have (the Lead's try) leaves no checkout behind once
-/// it ends, unless another run needs it.
-async fn start(state: &AppState, read: Read, project: String, commit: String, tree: String) -> Result<(CiRun, bool), Refusal> {
+/// ([`crate::ci_queue`]), in the place of run `replaces` when it replaces one. A run of a recipe the base branch doesn't
+/// have (the Lead's try) leaves no checkout behind once it ends, unless another run needs it.
+async fn start(state: &AppState, read: Read, project: String, commit: String, tree: String, replaces: Option<&str>) -> Result<(CiRun, bool), Refusal> {
     let content = content_key(&tree, &read.text);
     let _record = state.ci.record.lock().await;
     if let Some(found) = recorded(state, &project, &content)? {
@@ -1095,7 +1090,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
     let (dir, remote, on_base) = (read.dir, read.remote, read.on_base || read.approved);
     let (tx, mut cancel) = tokio::sync::watch::channel(None);
     state.ci.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(run.id.clone(), tx);
-    let (seat, turn) = queue(state, &run.id, &run.project);
+    let (seat, turn) = queue(state, &run.id, &run.project, replaces);
     tokio::spawn(async move {
         let project = queued.project.clone();
         {
@@ -1133,8 +1128,22 @@ async fn cancelled(rx: &mut tokio::sync::watch::Receiver<Option<String>>) -> Str
 }
 
 /// Cancels CI run `id` (`why`, like "a newer submit of #41 replaced it"), when it is queued or running in this Loft:
-/// queued, it never runs; running, every process it started is ended. Whether there was one to cancel.
+/// queued, it never runs; running, every process it started is ended. Whether there was one to cancel. It keeps no
+/// place in the queue, nor does a place kept for it stay ([`moot`]).
 pub fn cancel(state: &AppState, id: &str, why: &str) -> bool {
+    state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).forget(id);
+    signal(state, id, why)
+}
+
+/// Cancels CI run `id` as [`cancel`] does, for a Change round that made it moot: its place in the queue is kept for the
+/// run of the ticket's next submit, while a run that waited behind it still waits ([`crate::ci_queue::Queue::keep`]).
+pub fn moot(state: &AppState, id: &str, why: &str) -> bool {
+    state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).keep(id);
+    signal(state, id, why)
+}
+
+/// Tells CI run `id` it is cancelled (`why`), when it is queued or running in this Loft and wasn't yet.
+fn signal(state: &AppState, id: &str, why: &str) -> bool {
     let cancels = state.ci.cancels.lock().unwrap_or_else(|e| e.into_inner());
     let Some(tx) = cancels.get(id) else { return false };
     tx.send_if_modified(|w| {
@@ -1407,7 +1416,7 @@ pub async fn try_recipe(state: &AppState, lead: &crate::db::Agent, project: &str
             }
             // The Lead's earlier try is moot now: it stops, rather than hold its project's turn this one waits for.
             cancel_tried(state, &project, &content_key(&tree, text));
-            start(state, read, project.clone(), commit, tree).await.map(Ok)
+            start(state, read, project.clone(), commit, tree, None).await.map(Ok)
         }
         .await;
         drop(git);
@@ -2616,7 +2625,7 @@ pub(crate) mod tests {
         };
         // The queue as Loft keeps it, with nothing to start the runs: what waits_for reads.
         let entry = |id: &str, project: &str| crate::ci_queue::Entry { id: id.into(), project: project.into(), locks: vec![] };
-        let waiting = |id: &str, project: &str| st.ci.queue.lock().unwrap().waiting.push((entry(id, project), tokio::sync::oneshot::channel().0));
+        let waiting = |id: &str, project: &str| st.ci.queue.lock().unwrap().ask(entry(id, project), tokio::sync::oneshot::channel().0, None);
         let queued = run("queued", "demo", "queued");
         save(&st, &queued).unwrap();
         waiting("queued", "demo");
@@ -2644,8 +2653,7 @@ pub(crate) mod tests {
         assert_eq!(waiting_for(&st, "queued").map(|w| w.why), None, "it starts now");
         assert_eq!(waiting_for(&st, "mine").map(|w| (w.why, w.before)), Some((crate::ci_queue::Wait::Project, Some("running".to_string()))));
         // Two running: a run waiting for a slot names neither.
-        st.ci.queue.lock().unwrap().running.push(entry("queued", "demo"));
-        st.ci.queue.lock().unwrap().waiting.retain(|(e, _)| e.id != "queued");
+        st.ci.queue.lock().unwrap().start("queued");
         waiting("third", "pond");
         assert_eq!(waiting_for(&st, "third").map(|w| (w.why, w.before, w.ahead)), Some((crate::ci_queue::Wait::Slot, None, 3)));
     }
@@ -2933,12 +2941,12 @@ pub(crate) mod tests {
         repo.commit(&[(RECIPE_FILE, &base)], "Recipe");
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let same = repo.commit(&[("a.txt", "a\n")], "Work");
-        let (_, _, changed) = request_in(&st, "demo", &same, None, &[], None, None).await.unwrap();
+        let (_, _, changed) = request_in(&st, "demo", &same, None, &[], None, None, None).await.unwrap();
         assert_eq!(changed, None, "the base branch's recipe: nothing changed");
 
         let mine = recipe(&[], &[("mine", "true", "1m")]);
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "My recipe");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, None).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.base.as_str(), changed.branch.as_str(), changed.problem.as_deref()), (mine.as_str(), base.as_str(), "main", None));
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "not approved: the base branch's");
@@ -2946,12 +2954,12 @@ pub(crate) mod tests {
         assert_eq!(run["state"], "passed");
 
         // Approved, the same commit runs its own recipe: other content, so a run of its own.
-        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None).await.unwrap();
+        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, None).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved, reused), ("mine", true, false));
         assert_eq!(finished(&st, &run.id).await["approved"], true);
         // Another version isn't the one approved.
         let other = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("other", "true", "1m")]))], "Another recipe");
-        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()], None, None).await.unwrap();
+        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()], None, None, None).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false));
         assert_ne!(again.unwrap().version(), changed.version());
 
@@ -2966,13 +2974,13 @@ pub(crate) mod tests {
             ("[[check]]\nname = \"t\\u0065st\"\nrun = \"true\"\ntimeout = \"1m\"\n", "the `name` of the command `test` isn't written"),
         ] {
             let sha = repo.commit(&[(RECIPE_FILE, text)], "Bad recipe");
-            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None, None).await.unwrap();
+            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None, None, None).await.unwrap();
             assert!(changed.unwrap().problem.unwrap().starts_with(why), "{text}");
             assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "never its own, even with its version listed");
         }
         std::fs::remove_file(repo.work.join(RECIPE_FILE)).unwrap();
         let gone = repo.commit(&[], "No recipe");
-        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")], None, None).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")], None, None, None).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), ("", Some("the branch removes loft-ci.toml, and a Delivery's branch can't turn Loft CI off")));
         assert_eq!(run.commands[0].name, "base");
@@ -3018,12 +3026,12 @@ pub(crate) mod tests {
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let mine = base.replace("\"1m\"", "\"2m\"");
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "A longer timeout");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, None).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), (mine.as_str(), None), "asked about");
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("1m", false));
         finished(&st, &run.id).await;
-        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None).await.unwrap();
+        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, None).await.unwrap();
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("2m", true), "approved, it runs");
     }
 
@@ -4938,7 +4946,7 @@ pub(crate) mod tests {
     }
 
     /// A project of `st` whose recipe's one check waits for the file `gate` in Loft's checkout of it: the commit.
-    fn gated_project(st: &AppState, project: &str) -> String {
+    pub(crate) fn gated_project(st: &AppState, project: &str) -> String {
         Repo::new(st, project).commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &gated("gate"), "1m")]))], "Recipe")
     }
 
@@ -4952,7 +4960,7 @@ pub(crate) mod tests {
     }
 
     /// Opens the gate of `project`'s check ([`gated_project`]).
-    fn open_gate(st: &AppState, project: &str) {
+    pub(crate) fn open_gate(st: &AppState, project: &str) {
         std::fs::write(checkout_dir(st, project).join("gate"), "").unwrap();
     }
 
