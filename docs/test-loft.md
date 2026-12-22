@@ -80,7 +80,9 @@ come from its remote in `remotes/` first, so a file pushed there is what GitHub 
 ```
 
 Each repo needs a sample project of the same name (below). Issues and pull requests share their numbers, as on
-GitHub; what Loft creates gets the next one.
+GitHub; what Loft creates gets the next one. As on GitHub, the comments, labels and assignees calls of an issue
+(`/repos/<owner>/<name>/issues/<n>/comments`, `/labels`, `/assignees`) take a pull request's number too, and what they
+change is kept on the pull request.
 
 To change what GitHub says while the test Loft runs, edit `github/state.json` (the fake reads it on every request
 and writes it back on every change): close an issue, add a label, merge a pull request (`"state": "closed",
@@ -147,5 +149,6 @@ git never gets the token for it: the token only goes to github.com.
 ## Checking it
 
 The kit's own test, `backend/tests/test_loft_kit.rs`, brings a test Loft up, checks it answers, keeps its files
-in its folder and talks only to the fakes, runs Loft CI on a sample project from its local remote, and brings it
-down with no process left (`cargo test --test test_loft_kit` in `backend/`).
+in its folder and talks only to the fakes, runs Loft CI on a sample project from its local remote, delivers a ticket of
+the sample spec up to its QA verdict on the spec PR, and brings it down with no process left
+(`cargo test --test test_loft_kit` in `backend/`).

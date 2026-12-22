@@ -682,7 +682,7 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 - Before you submit a ticket, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, re-run the tests, then push. Loft refuses a submission whose branch is behind its base.
 - If your clone's `origin` isn't the project's GitHub remote (`git remote get-url origin`), `git remote set-url origin <the project's GitHub URL>` before fetching.
 - Leave the project's `pr-assets` branch (images for PRs) out of every clone: clone with `git clone --single-branch <url> <clone>` (a plain clone would download it all), then, in the next command, `git -C <clone> config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`, `git -C <clone> config --add remote.origin.fetch '^refs/heads/pr-assets'` and `git -C <clone> fetch origin`. In a clone you already have whose `git -C <clone> config --get-all remote.origin.fetch` lacks `^refs/heads/pr-assets`, add it the same way, then `git -C <clone> update-ref -d refs/remotes/origin/pr-assets`. Never fetch, check out or push `pr-assets` from a clone.
-- Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone: one new file each, in a folder per PR (`pr<N>/`), with `base64 < <image> | tr -d '\n' > <image>.b64` and `gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`, then link `https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`. If the branch doesn't exist yet, create it first: `gh api repos/<owner>/<repo>/git/refs -f ref=refs/heads/pr-assets -f sha=<the default branch's tip>`.
+- Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone: one new file each, in a folder per PR (`pr<N>/`), with `base64 < <image> | tr -d '\n' > <image>.b64` and `gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`, then link `https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`. Loft creates that branch when a Delivery starts; never create it, or any other ref through GitHub's API, yourself. If it isn't there, post no image and don't ask for one: describe in your verdict or your submit (or in your reply, outside a Delivery) what the user should check by hand, and carry on: a missing image never holds a ticket.
 - When your PR is merged: `git fetch --prune origin`, `git switch --detach origin/<base>`, then `git branch -d <branch>` (never `-D`: git refuses if it isn't merged, and then you leave it and say so). If you used a worktree for it, `git worktree remove <path>` without `--force`.
 {team}- Keep a tidy workspace. Knowledge (decisions, how things work, gotchas worth keeping) goes in your memory, or in the repo's docs or ADRs when the team needs it, not in files. Reports (QA or security write-ups, plans, audits) go in `notes/`, kept small: text with a few images. Debug and test output (logs, `.xcresult` bundles, recordings, screenshots for a PR, fixtures) goes in `scratch/<ticket number>/` (for example `scratch/412/`, or `scratch/` when there is no ticket; Loft clears that after a week); Loft deletes a ticket's folder once the ticket is done, and test output left in `notes/` after a week, so never keep anything you need later in either.
 - When a repo you work on has `GLOSSARY.md` or `docs/adr/`, read them before you start and use the glossary's terms in code, docs and chat; respect the decisions the ADRs record.
@@ -3276,9 +3276,13 @@ pub(crate) mod tests {
             "- Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone",
             "`gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`",
             "`https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`",
+            "Loft creates that branch when a Delivery starts; never create it, or any other ref through GitHub's API, yourself.",
+            "If it isn't there, post no image and don't ask for one: describe in your verdict or your submit (or in your reply, outside a Delivery) what the user should check by hand, and carry on: a missing image never holds a ticket.",
         ] {
             assert!(p.contains(key), "{key}");
         }
+        // Claude Code's auto mode refuses an agent a new ref: Loft makes the branch (`delivery::start`).
+        assert!(!p.contains("git/refs") && !p.contains("create it first"));
         // Both sit in the Workspace section.
         let ws = &p[p.find("# Workspace").unwrap()..p.find("# Runs").unwrap()];
         assert!(ws.contains("out of every clone") && ws.contains("through GitHub's contents API"));
@@ -3921,12 +3925,9 @@ esac
         let mut st = crate::tasks::tests::state();
         let dir = st.cfg.root.as_path().to_path_buf();
         let script = dir.join("fake-claude");
-        std::fs::write(&script, FAKE_CLAUDE).unwrap();
+        crate::fake_program::write(&script, FAKE_CLAUDE);
         #[cfg(unix)]
-        let bin = {
-            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-            script
-        };
+        let bin = script;
         // Windows runs no `#!` script: a batch file next to it hands it to Git Bash, the way `claude.cmd` hands
         // the real one to node.
         #[cfg(windows)]
@@ -6547,11 +6548,15 @@ esac
         assert!(prompts(&st, &a.id).contains("hello"));
     }
 
-    /// The agent's `n`th run has started and its first event (the session) has come in, so the quiet
-    /// clock it sets can be moved back.
+    /// The agent's `n`th run has started and all it says before it hangs has come in (the session, and "On it." for a
+    /// "chatty" one), so the quiet clock each event sets can be moved back and stays there. A run after the first must
+    /// be chatty: the session is the same in every run, so it can't tell whether a later run's has come in.
     async fn started(st: &AppState, id: &str, n: usize) {
         until("the run to start", 60, || prompts(st, id).matches("\n---\n").count() == n && st.rt.lock().unwrap().runs.contains_key(id)).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let chatty = prompts(st, id).matches("chatty").count();
+        assert!(chatty + 1 >= n, "run {n} says nothing to wait for");
+        let said = || st.db.list_messages(id, 400, None).unwrap().iter().filter(|m| m.role == "assistant" && m.content == "On it.").count();
+        until("the run's output", 60, || st.db.get_agent(id).unwrap().unwrap().session_id.is_some() && said() == chatty).await;
     }
 
     #[cfg(unix)]
@@ -6722,7 +6727,8 @@ esac
         // request_permission only trims the name: the agent can make it any length.
         let long = "x".repeat(5000);
         let asks = [ask(&st, &a.id, &long).await, ask(&st, &a.id, "Bash").await];
-        decide(&st, &pending(&st, &a.id)[0], "allow", None, None, None).unwrap();
+        let bash = st.db.list_permissions(Some(&a.id)).unwrap().into_iter().find(|p| p.tool_name == "Bash").unwrap().id;
+        decide(&st, &bash, "allow", None, None, None).unwrap();
         until("the Bash ask to end", 60, || st.rt.lock().unwrap().asks.get(&a.id).map(|a| a.0) == Some(1)).await;
         let text = saved(&st, &a.id).1;
         assert!(text.starts_with("Waiting for permission: xxx") && text.chars().count() == 160, "{}", text.len());
@@ -6784,11 +6790,14 @@ esac
         // A third quiet spell: not restarted; Needs you says why.
         go_quiet(&st, &a.id, 21);
         restart_quiet(&st).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // A restart is counted and marked before `restart_quiet` returns, so a third one shows here at once.
+        assert_eq!(st.rt.lock().unwrap().auto_restarts.get(&a.id), Some(&2), "no third restart");
+        assert!(!st.rt.lock().unwrap().restarting.contains_key(&a.id), "no third restart");
+        let stuck = || crate::needs_you::snapshot(&st).unwrap()["items"].as_array().unwrap().iter().find(|i| i["type"] == "stuck").cloned();
+        until("the stuck item in Needs you", 60, || stuck().is_some()).await;
         assert_eq!(runs(&st), 3);
         assert!(is_running(&st, &a.id));
-        let snap = crate::needs_you::snapshot(&st).unwrap();
-        let stuck = snap["items"].as_array().unwrap().iter().find(|i| i["type"] == "stuck").unwrap();
+        let stuck = stuck().unwrap();
         assert!(stuck["reason"].as_str().unwrap().contains("after 2 automatic restarts"), "{stuck}");
         let _ = crate::api::stop_agent(axum::extract::State(st.clone()), axum::extract::Path(a.id.clone())).await;
     }
@@ -7013,8 +7022,7 @@ esac
         s.codex_bin = script.to_string_lossy().into();
         st.settings.save(s).unwrap();
         let body = format!("#!/bin/sh\ncat >> '{}'\necho '---' >> '{}'\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}}'\necho '{{\"type\":\"turn.completed\",\"usage\":{{}}}}'\n", log.display(), log.display());
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&script, body);
         set(&st, &a.id, |a| (a.role, a.group, a.harness, a.model) = ("lead".into(), "team".into(), "codex".into(), String::new()));
         set(&st, &dev.id, |d| (d.role, d.group) = ("dev".into(), "team".into()));
 

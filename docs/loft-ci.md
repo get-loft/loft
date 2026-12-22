@@ -174,10 +174,37 @@ Nothing a run left running outlives it, on macOS, Linux and Windows. Each comman
 (a job object on Windows). What a command leaves running once it ends (`server &`, a watcher) keeps running while the
 run goes on, so a server a prepare command starts serves the checks after it. When the run ends (passed, failed,
 failed for the machine, or cancelled, and a recipe the Lead tries too), Loft ends every group its commands left,
-before the next run gets the checkout; before a run from scratch too. On macOS and Linux a placeholder process Loft
+before the next run gets the checkout; before a run from scratch too: on macOS and Linux with SIGTERM, then SIGKILL
+once they all stopped or 10 seconds passed. On macOS and Linux a placeholder process Loft
 starts leads each command's group until then, so the group stays the command's once the command ended: a group whose
 first process is no longer that placeholder (a command ended it) is left alone, since its number may be another
 program's by then.
+
+**A recipe that starts services stops them.** On macOS and Linux a cancel or a timeout sends the command's process group
+SIGTERM, then SIGKILL once the command and everything in its group ended or 10 seconds passed, so a `trap … EXIT` in the
+command runs, and so does one in a script it calls directly (`bash scripts/ci.sh`). A service in a session of its own is
+out of the group's reach (`pg_ctl start` leaves postgres in one), so only that trap stops it:
+
+```toml
+[[check]]
+name = "test"
+run = """
+db=$(mktemp -d)
+initdb -D "$db"
+trap 'pg_ctl -D "$db" stop -m fast || true; rm -rf "$db"' EXIT
+pg_ctl -D "$db" -w start
+npm test
+"""
+timeout = "20m"
+```
+
+Put that trap in the recipe's own command (its `run`), as here, not in a script that `make` or `npm` calls. Both pass the
+SIGTERM on to the process they started, which already got it with its group: it gets SIGTERM twice, and the second can cut
+the trap short, so the service runs on with no owner.
+
+The trap runs when its command ends too, so a service a prepare command starts for the checks after it runs in the
+background instead (`server &`), never as a daemon. On Windows the command's job ends every process it started, those
+in a session of their own too, with no trap run.
 
 A run Loft was in the middle of when it stopped is recorded as an `error` ("Loft stopped before this CI run ended."),
 and its commands' processes never run on beside the next run in the checkout:
@@ -193,7 +220,7 @@ and its commands' processes never run on beside the next run in the checkout:
 
 A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket (or, in the final Code
 Review, a newer round's commit of the spec PR) replaced it, or its Delivery was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on
-macOS and Linux, its job object on Windows), as on a timeout, the commands after it are skipped, and its log ends with
+macOS and Linux, SIGTERM first; its job object on Windows), as on a timeout, the commands after it are skipped, and its log ends with
 why. A cancel that comes after its last command ended leaves its result as it was. A cancelled run is no result: its
 content runs again when asked for. You can cancel a run yourself with `POST /api/loft-ci/runs/<id>/cancel`.
 
@@ -323,16 +350,38 @@ for no one to read. So, in a Delivery whose tickets wait for no CI on GitHub, th
   Loft writes the list every minute and as a Delivery starts. The commits Loft makes itself on the branch during the
   Delivery (a standalone ticket's "Start ticket" commit, a DESIGN.md from a UI grill) end the same way. The trailer,
   not `[skip ci]`: that anywhere in a squash's message would skip the base's CI after the merge.
-- **As the PR goes ready**, GitHub ran no CI on its commits: Loft marks the PR ready, then adds an empty commit without
-  the mark on top through GitHub's API ("Run the CI on the ready PR"), whatever the head's message (one without the
-  mark had its runs cancelled), and follows the CI of that commit before the Delivery is done. It does so too whenever
-  the PR's head ends with the mark, though the project no longer marks commits (Loft CI went, GitHub CI with Loft CI
-  went on after that commit). Last on the branch, it's also what a merge commit, a squash (its message ends with
-  that commit's) or a rebase leaves at the end of the base's push, so the base's CI runs after the merge.
+- **As the PR goes ready**, GitHub ran no CI on its commits: Loft adds an empty commit without the mark on top through
+  GitHub's API ("Run the CI on the ready PR"), whatever the head's message (one without the mark had its runs
+  cancelled), and follows the CI of that commit before the Delivery is done. It does so too whenever the PR's head
+  ends with the mark, though the project no longer marks commits (Loft CI went, GitHub CI with Loft CI went on after
+  that commit). Last on the branch, it's also what a merge commit, a squash (its message ends with that commit's) or a
+  rebase leaves at the end of the base's push, so the base's CI runs after the merge. When it pushes that commit
+  depends on the workflows, which Loft reads at the tip of the spec branch, in a public repo as in a private one:
+  - **A workflow runs on the PR's `ready_for_review`**: one whose `pull_request` (for the PR's base branch) lists
+    `ready_for_review` in its `types`, and no other workflow the push starts has a job that skips drafts without
+    listing it too. Loft pushes the empty commit with the PR still a draft, waits up to about 10 seconds for GitHub
+    to take the push into the PR (its head is the empty commit, and the run the push starts is listed), then marks it
+    ready: sooner, the `ready_for_review` run could start on the old head, or be cancelled by the push's own run,
+    started after it. If the PR's head hasn't moved by then, Loft tries again on its next poll; if only the run doesn't
+    show up (a `paths` filter), it marks the PR ready all the same. The push runs only the jobs that don't skip drafts, and marking the PR ready starts the `ready_for_review` run on the
+    empty commit: one run. The other order would start that run on the old head (GitHub starts it though the head
+    carries the mark), and the empty commit's run would cancel it a moment later, cancelled jobs still billed a minute
+    each. The checks the push left on the draft (`skipped`, for the jobs that skip drafts) aren't the ready PR's CI:
+    Loft waits for the run that marking it ready starts, until the project's CI grace. If only the draft's checks are
+    there by then, the Delivery is done as for a commit no CI ran on, and Loft says so on the PR and the card.
+  - **Otherwise** (no workflow lists `ready_for_review`, another one with jobs that skip drafts doesn't, Loft can't
+    read the workflows, or the PR is ready already): Loft marks the PR ready, then pushes the empty commit, so the jobs
+    that skip drafts run on it. Pushed on the draft, the jobs of a workflow that doesn't list `ready_for_review` would
+    be skipped and never run on the ready PR; with this order, a workflow that lists it still has the run on the old head
+    cancelled. A PR already ready never goes back to draft for it.
+
+  Either way the empty commit is recorded on the Delivery before it's pushed. If the PR isn't marked ready
+  after the empty commit is pushed (GitHub refused, or hasn't moved the PR's head yet), Loft tries again on its next poll and marks the same commit ready, with no second
+  empty commit.
 - **A workflow run GitHub still starts** on the branch for a push or a pull request (a commit without the mark: a git
   older than 2.54, a push from outside Loft) is cancelled by Loft within a minute. Runs of other events (a
-  `workflow_dispatch` someone started) are left alone, and so is the ready commit's: Loft reads the Delivery again before
-  each cancel, and records the ready commit before pushing it. So are the runs of a ticket's last commit while that
+  `workflow_dispatch` someone started) are left alone, and so are the ready commit's, pushed on the draft or on the
+  ready PR: Loft reads the Delivery again before each cancel, and records the ready commit before pushing it. So are the runs of a ticket's last commit while that
   ticket waits for its CI on GitHub: submitted before Loft CI came to the project (or before GitHub CI with Loft CI
   went off), it keeps the CI it was submitted with.
 - **A PR merged before Loft marks it ready** (by hand, while the Delivery is paused, waits for you or was ended) has no
