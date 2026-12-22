@@ -199,7 +199,10 @@ scratch or alone, only from its second attempt. A project with fewer than 3 such
 ahead of it has no usual time, or one running already ran past it, or it waits for a run that runs alone, only the
 place shows. Each command has a usual time by the same rule. The ticket's row, its open CI run and its Delivery's
 state line (which the iPhone and Mac show too) say all that and follow the queue live, the agents read it with
-`ci_run`, and GitHub shows only the place.
+`ci_run`, and GitHub shows only the place. While runs wait, Loft has the screens showing them read them again each
+minute, and as soon as a run running passes its usual time, so an estimate that no longer holds goes by itself; between
+those, the web counts down on its own (`state_line.starts_at` on the Delivery). With more than one ticket waiting, the
+state line names the one whose place it says, the first in line: "on #418, #419: #419 next in line".
 
 **A run that replaces another takes its place.** The CI run of a newer submit of a ticket, of a reviewer's commits on
 it, or of a new commit in the final Code Review replaces the run before it, and takes its place in the queue instead of

@@ -126,7 +126,7 @@ const since = (at: string | null | undefined, now: number) => (at ? now - new Da
 
 /** When a waiting CI run should start, as "about 9 min" (at least 1), or null without an estimate or once it has gone
  *  by. */
-export function startsIn(q: CiQueue | null | undefined, now = Date.now()): string | null {
+export function startsIn(q: Pick<CiQueue, "starts_at"> | null | undefined, now = Date.now()): string | null {
   const at = q?.starts_at ? Date.parse(q.starts_at) : NaN;
   if (Number.isNaN(at) || at <= now) return null;
   return `about ${Math.max(1, Math.ceil((at - now) / 60_000))} min`;

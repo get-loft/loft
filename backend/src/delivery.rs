@@ -8555,9 +8555,10 @@ pub(crate) fn closes_issue(body: &str, n: i64) -> bool {
 /// user (a ticket after too many change rounds, or the final review) wins over running. So does the design, with the
 /// same tone, when tickets waiting for it are all that holds a running Delivery ([`design_holds`]). A running Delivery
 /// with no agent at work and tickets waiting for CI says which, with the `ci` tone, and, while their CI runs wait in
-/// Loft CI's queue, the first one's place in line and when it should start.
+/// Loft CI's queue, the first one's place in line and when it should start (`starts_at` too then, RFC 3339).
 fn state_line(state: &AppState, d: &Delivery) -> Value {
     let stalled;
+    let mut starts_at = None;
     // Only a running Delivery can be held by the design alone: read once, for the guard below and its arm.
     let facts = (d.state == "running").then(|| DesignFacts::of(state, d));
     let holds = facts.as_ref().map(|f| design_holds(state, d, f)).unwrap_or_default();
@@ -8612,10 +8613,12 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
                 } else {
                     "Waiting for CI"
                 };
-                // Their CI runs waiting in Loft CI's queue: the place of the first in line, and when it should start.
+                // Their CI runs waiting in Loft CI's queue: the place of the first in line, named when it isn't the only
+                // ticket, and when it should start (`starts_at` too, so the web counts down).
                 let now = Utc::now();
-                let first = d.tickets.iter().filter(|t| loft && waiting_for_ci(t)).filter_map(|t| crate::loft_ci::in_line(state, &crate::loft_ci::get(state, &t.loft_ci)?, now)).min_by_key(|l| l.position);
-                let place = first.map(|l| format!(", {}", l.place_and_start(now))).unwrap_or_default();
+                let first = d.tickets.iter().filter(|t| loft && waiting_for_ci(t)).filter_map(|t| Some((t, crate::loft_ci::in_line(state, &crate::loft_ci::get(state, &t.loft_ci)?, now)?))).min_by_key(|(_, l)| l.position);
+                let place = first.as_ref().map(|(t, l)| format!("{} {}", if on_ci.len() > 1 { format!(": {}", tag(d, t)) } else { ",".into() }, l.place_and_start(now))).unwrap_or_default();
+                starts_at = first.and_then(|(_, l)| l.starts_at);
                 stalled = format!("{waiting} on {}{place}", on_ci.join(", "));
                 ("ci", stalled.as_str())
             } else if waits.is_empty() {
@@ -8626,7 +8629,11 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
             }
         }
     };
-    json!({ "tone": tone, "text": text })
+    let mut line = json!({ "tone": tone, "text": text });
+    if let Some(at) = starts_at {
+        line["starts_at"] = json!(at.to_rfc3339());
+    }
+    line
 }
 
 /// What an issue page shows of its Delivery: its state (with why it stalled, its state line, whether Pause and Resume apply, and

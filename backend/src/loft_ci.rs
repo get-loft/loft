@@ -289,6 +289,8 @@ pub struct Group {
 pub struct Ci {
     /// The CI runs of this Loft that are running or wait to: [`admit`] starts them as [`crate::ci_queue`] says.
     queue: Mutex<Queue>,
+    /// The queue moved, or a run of it started: [`line_teller`] works out again when to tell those showing it.
+    moved: tokio::sync::Notify,
     /// Held while a request looks for a CI run of its content and records a new one, so two requests for the same
     /// content make one.
     record: tokio::sync::Mutex<()>,
@@ -372,9 +374,7 @@ fn admit(state: &AppState) {
     drop(q);
     // Each run that waits may have a new place, reason or estimate: its Delivery's clients read it again, and its
     // GitHub status says its new place (posted only when the text changed).
-    for id in &waiting {
-        crate::delivery::ci_run_moved(state, id);
-    }
+    line_moved(state);
     if !waiting.is_empty() && tokio::runtime::Handle::try_current().is_ok() {
         let st = state.clone();
         tokio::spawn(async move {
@@ -383,6 +383,64 @@ fn admit(state: &AppState) {
             }
         });
     }
+}
+
+/// Tells the clients showing a Delivery with a CI run in line to read it again.
+fn tell_line(state: &AppState) {
+    let waiting = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting();
+    for e in &waiting {
+        crate::delivery::ci_run_moved(state, &e.id);
+    }
+}
+
+/// The queue moved, or a run of it started: those showing a run in line are told, and [`line_teller`] works out again
+/// when to tell them next.
+fn line_moved(state: &AppState) {
+    tell_line(state);
+    state.ci.moved.notify_one();
+}
+
+/// How often the clients showing a CI run in line read it again while the queue stands still: its estimate counts
+/// down in minutes, and the iPhone and Mac show the server's text as is.
+const LINE_EVERY: Duration = Duration::from_secs(60);
+
+/// How long until the clients showing a CI run in line should read it again, with the queue as it is at `now`: `every`,
+/// or sooner when a run running reaches its project's usual time, past which there is no estimate to show. None when no
+/// run waits.
+fn tell_line_in(state: &AppState, now: chrono::DateTime<chrono::Utc>, every: Duration) -> Option<Duration> {
+    let running = {
+        let q = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.waiting().is_empty() {
+            return None;
+        }
+        q.running.clone()
+    };
+    let next = running.iter().filter_map(|e| left(state, &e.id, usual_time(state, &e.project, now), now)).min();
+    Some(next.map_or(every, |ms| every.min(Duration::from_millis(ms))))
+}
+
+/// While CI runs wait in line, has the clients showing them read them again every `every`, and as a run running passes
+/// its usual time: the estimate they show never outlives what it was made of.
+async fn tell_line_every(state: AppState, every: Duration) {
+    loop {
+        let wait = tell_line_in(&state, chrono::Utc::now(), every);
+        let due = async {
+            match wait {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            // Those showing it were just told.
+            _ = state.ci.moved.notified() => {}
+            _ = due => tell_line(&state),
+        }
+    }
+}
+
+/// Keeps the estimates of the CI runs in line true on the screens showing them ([`tell_line_every`]).
+pub async fn line_teller(state: AppState) {
+    tell_line_every(state, LINE_EVERY).await
 }
 
 /// The CI slots changed: more start at once the CI runs that can; fewer let those running end, and start none until
@@ -462,6 +520,14 @@ pub fn usual_commands(state: &AppState, project: &str, now: chrono::DateTime<chr
 /// When a waiting CI run should start, as the user reads it: "about 9 min", at least 1.
 pub fn about(ms: u64) -> String {
     format!("about {} min", ms.div_ceil(60_000).max(1))
+}
+
+/// How many milliseconds CI run `id`, running, still should take at `now`, its project's usual time being `usual`: None
+/// without one, or past it, when it may end any moment or much later.
+fn left(state: &AppState, id: &str, usual: Option<u64>, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    let since = chrono::DateTime::parse_from_rfc3339(&get(state, id)?.started_at?).ok()?;
+    let ran = (now - since.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64;
+    usual?.checked_sub(ran).filter(|l| *l > 0)
 }
 
 /// Where a CI run waits in Loft CI's queue ([`in_line`]).
@@ -566,16 +632,7 @@ pub fn in_line(state: &AppState, run: &CiRun, now: chrono::DateTime<chrono::Utc>
     let starts_at = (!matches!(why, Wait::Alone)).then(|| {
         let mut usual: HashMap<String, Option<u64>> = HashMap::new();
         let mut usual_of = |p: &str| *usual.entry(p.to_string()).or_insert_with(|| usual_time(state, p, now));
-        let running: Vec<(Entry, Option<u64>)> = running
-            .iter()
-            .map(|e| {
-                let since = get(state, &e.id).and_then(|r| r.started_at).and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok());
-                let ran = since.map(|s| (now - s.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64);
-                // Past its usual time, it may end any moment or much later: nothing to tell from it.
-                let left = usual_of(&e.project).zip(ran).and_then(|(u, ran)| u.checked_sub(ran).filter(|l| *l > 0));
-                (e.clone(), left)
-            })
-            .collect();
+        let running: Vec<(Entry, Option<u64>)> = running.iter().map(|e| (e.clone(), left(state, &e.id, usual_of(&e.project), now))).collect();
         let waiting: Vec<(Entry, Option<u64>)> = waiting.iter().map(|e| (e.clone(), usual_of(&e.project))).collect();
         crate::ci_queue::starts_in(slots, &running, &waiting, &run.id).map(|ms| now + chrono::Duration::milliseconds(ms as i64))
     });
@@ -1760,6 +1817,8 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
     run.state = "running".into();
     run.started_at = Some(crate::db::now());
     let _ = save(state, &run);
+    // Those behind it in line were told as it left the line, before its start was known: their estimate counts from it.
+    line_moved(state);
     post_later(state, &run.id);
     let logs = logs_dir(state, &run.id);
     let work = if run.tried { try_dir(state, &run.id) } else { dir.clone() };
@@ -6147,25 +6206,29 @@ pub(crate) mod tests {
         let st = crate::tasks::tests::state();
         let now = chrono::Utc::now();
         let ago = |m: i64| (now - chrono::Duration::minutes(m)).to_rfc3339();
-        // Waited 40 minutes in line, then ran 9: 9.
-        let waited = CiRun { created_at: ago(60), started_at: Some(ago(20)), ended_at: Some(ago(11)), duration_ms: Some(9 * MIN), commands: vec![took_cmd("lint", "passed", 4 * MIN), took_cmd("test", "passed", 5 * MIN)], ..line_run("waited", "demo", "passed") };
-        // Ran twice, 30 minutes in all: only the second attempt's commands count.
-        let twice = CiRun {
-            duration_ms: Some(30 * MIN),
-            first: Some(vec![took_cmd("lint", "passed", 4 * MIN), took_cmd("test", "timed_out", 20 * MIN)]),
-            commands: vec![took_cmd("lint", "passed", 4 * MIN), took_cmd("test", "passed", 5 * MIN)],
-            ..line_run("twice", "demo", "passed")
+        let cmds = |lint: u64, test: u64| vec![took_cmd("lint", "passed", lint * MIN), took_cmd("test", "passed", test * MIN)];
+        // Waited 40 minutes in line, then ran 8: 8.
+        let waited = CiRun { created_at: ago(60), started_at: Some(ago(20)), ended_at: Some(ago(12)), duration_ms: Some(8 * MIN), commands: cmds(3, 5), ..line_run("waited", "demo", "passed") };
+        // Two of the three ran twice, 40 minutes in all: only the second attempt's commands count, 9 and 10. Counting
+        // the first attempt, or its commands that passed, moves every median below.
+        let twice = |id: &str, lint: u64| CiRun {
+            duration_ms: Some(40 * MIN),
+            first: Some(vec![took_cmd("lint", "passed", 11 * MIN), took_cmd("test", "failed", 20 * MIN)]),
+            commands: cmds(lint, 5),
+            ..line_run(id, "demo", "passed")
         };
-        let plain = CiRun { duration_ms: Some(9 * MIN), commands: vec![took_cmd("lint", "passed", 4 * MIN), took_cmd("test", "passed", 5 * MIN)], ..line_run("plain", "demo", "passed") };
-        for r in [&waited, &twice] {
-            save(&st, r).unwrap();
+        for r in [waited, twice("twice-1", 4)] {
+            save(&st, &r).unwrap();
         }
         assert_eq!(usual_time(&st, "demo", now), None, "only 2 runs");
-        save(&st, &plain).unwrap();
-        // Neither a failed run, nor a Lead's try, nor a run of another project counts.
-        save(&st, &CiRun { duration_ms: Some(60 * MIN), ..line_run("failed", "demo", "failed") }).unwrap();
-        save(&st, &CiRun { tried: true, duration_ms: Some(60 * MIN), ..line_run("try", "demo", "passed") }).unwrap();
-        save(&st, &CiRun { duration_ms: Some(60 * MIN), ..line_run("other", "kiln", "passed") }).unwrap();
+        save(&st, &twice("twice-2", 5)).unwrap();
+        // Neither failed runs, nor a Lead's tries, nor runs of another project count: enough of each to move the median.
+        for i in 0..4 {
+            let long = |id: &str, project: &str, state: &str| CiRun { duration_ms: Some(60 * MIN), commands: cmds(30, 30), ..line_run(&format!("{id}-{i}"), project, state) };
+            save(&st, &long("failed", "demo", "failed")).unwrap();
+            save(&st, &CiRun { tried: true, ..long("try", "demo", "passed") }).unwrap();
+            save(&st, &CiRun { commands: vec![], ..long("other", "kiln", "passed") }).unwrap();
+        }
         assert_eq!(usual_time(&st, "demo", now), Some(9 * MIN));
         // Each command's usual time, by the same rule.
         assert_eq!(usual_commands(&st, "demo", now), [("lint".to_string(), 4 * MIN), ("test".to_string(), 5 * MIN)].into());
@@ -6241,7 +6304,95 @@ pub(crate) mod tests {
         // The queue moves: the clients showing a Delivery with a run in line read it again.
         let mut events = st.events.subscribe();
         admit(&st);
-        let told: Vec<i64> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| if let crate::state::Event::Delivery { spec, .. } = e { Some(spec) } else { None }).collect();
-        assert!(told.contains(&501), "{told:?}");
+        let specs = told(&mut events);
+        assert!(specs.contains(&501), "{specs:?}");
+        // So for one whose final review's run is in line, with none of its tickets'.
+        line_up(&st, &[("atlas-88", "atlas", &[])], &[("final", "demo", &[])]);
+        let mut events = st.events.subscribe();
+        admit(&st);
+        let specs = told(&mut events);
+        assert!(specs.contains(&410) && !specs.contains(&501), "{specs:?}");
+    }
+
+    /// The specs of the Deliveries whose clients were told to read them again since the last look.
+    fn told(events: &mut tokio::sync::broadcast::Receiver<crate::state::Event>) -> Vec<i64> {
+        std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| if let crate::state::Event::Delivery { spec, .. } = e { Some(spec) } else { None }).collect()
+    }
+
+    #[tokio::test]
+    async fn with_two_tickets_in_line_the_state_line_names_the_first_and_says_its_place_and_start() {
+        let st = crate::tasks::tests::state();
+        passed_runs(&st, "atlas", 3, 9 * MIN, 1);
+        passed_runs(&st, "demo", 3, 9 * MIN, 1);
+        let mut d = ticket_on(&st, "demo", 410, 430, 418, "later");
+        d.tickets.push(crate::db::DeliveryTicket { number: 419, loft_ci: "sooner".into(), ..d.tickets[0].clone() });
+        st.db.save_delivery(&d).unwrap();
+        line_up(&st, &[("atlas-88", "atlas", &[])], &[("sooner", "demo", &[]), ("later", "demo", &[])]);
+        let line = crate::delivery::delivery_json(&st, &d)["state_line"].clone();
+        assert_eq!(line["text"], "Waiting for Loft CI on #418, #419: #419 next in line, starts in about 9 min");
+        // When, for the web to count down: the first one's, atlas's 9 minutes from now.
+        let at = chrono::DateTime::parse_from_rfc3339(line["starts_at"].as_str().unwrap()).unwrap();
+        let mins = (at.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+        assert!((8 * 60..=9 * 60).contains(&mins), "{mins}");
+    }
+
+    #[tokio::test]
+    async fn a_run_that_waits_for_one_running_alone_or_to_run_alone_itself_shows_no_estimate() {
+        let st = crate::tasks::tests::state();
+        passed_runs(&st, "atlas", 3, 9 * MIN, 1);
+        let now = chrono::Utc::now();
+        let place = |id: &str| in_line(&st, &get(&st, id).unwrap(), now).map(|l| (l.why.kind(), l.starts_at, l.place_and_start(now))).unwrap();
+        line_up(&st, &[("atlas-88", "atlas", &[])], &[("mine", "demo", &[])]);
+        assert!(place("mine").1.is_some(), "beside others, it has one");
+        // atlas's run runs alone.
+        st.ci.queue.lock().unwrap().running[0].alone = true;
+        assert_eq!(place("mine"), ("alone", None, "next in line".to_string()));
+        // demo's own run waits to run again alone, once atlas's ends.
+        line_up(&st, &[("atlas-88", "atlas", &[])], &[("mine", "demo", &[])]);
+        st.ci.queue.lock().unwrap().waiting_mut().next().unwrap().alone = true;
+        assert_eq!(place("mine"), ("alone", None, "next in line".to_string()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn while_runs_wait_their_deliveries_are_told_again_each_minute_and_as_a_run_running_passes_its_usual_time() {
+        let st = crate::tasks::tests::state();
+        let every = Duration::from_secs(60);
+        passed_runs(&st, "atlas", 3, 9 * MIN, 1);
+        let d = ticket_on(&st, "demo", 410, 430, 418, "mine");
+        // atlas's run started `ago` milliseconds before.
+        let started = |ago: u64| {
+            let at = (chrono::Utc::now() - chrono::Duration::milliseconds(ago as i64)).to_rfc3339();
+            save(&st, &CiRun { started_at: Some(at), ..get(&st, "atlas-88").unwrap() }).unwrap();
+        };
+        // No run in line: nothing to tell.
+        line_up(&st, &[("atlas-88", "atlas", &[])], &[]);
+        assert_eq!(tell_line_in(&st, chrono::Utc::now(), every), None);
+        line_up(&st, &[("atlas-88", "atlas", &[])], &[("mine", "demo", &[])]);
+        assert_eq!(tell_line_in(&st, chrono::Utc::now(), every), Some(every), "9 minutes left: each minute");
+        started(9 * MIN - 20_000);
+        assert!(tell_line_in(&st, chrono::Utc::now(), every).unwrap() <= Duration::from_secs(20), "20 seconds left");
+        started(10 * MIN);
+        assert_eq!(tell_line_in(&st, chrono::Utc::now(), every), Some(every), "past it: each minute again");
+
+        // Told as it passes, long before the minute: they read no estimate then.
+        started(9 * MIN - 2_000);
+        let text = || crate::delivery::delivery_json(&st, &d)["state_line"]["text"].as_str().unwrap().to_string();
+        assert_eq!(text(), "Waiting for Loft CI on #418, next in line, starts in about 1 min");
+        let mut events = st.events.subscribe();
+        let teller = tokio::spawn(tell_line_every(st.clone(), every));
+        let next = async |events: &mut tokio::sync::broadcast::Receiver<crate::state::Event>| {
+            let of = async { while !matches!(events.recv().await.unwrap(), crate::state::Event::Delivery { spec: 410, .. }) {} };
+            tokio::time::timeout(Duration::from_secs(30), of).await.expect("never told");
+        };
+        next(&mut events).await;
+        assert_eq!(text(), "Waiting for Loft CI on #418, next in line");
+        teller.abort();
+
+        // With the queue standing still, again and again.
+        let teller = tokio::spawn(tell_line_every(st.clone(), Duration::from_millis(50)));
+        for _ in 0..3 {
+            next(&mut events).await;
+        }
+        teller.abort();
     }
 }

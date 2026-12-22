@@ -432,6 +432,7 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(mirror::poller(state.clone()));
     tokio::spawn(delivery::ci_poller(state.clone()));
     tokio::spawn(loft_ci::status_poller(state.clone()));
+    tokio::spawn(loft_ci::line_teller(state.clone()));
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));

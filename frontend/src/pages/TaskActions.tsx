@@ -15,7 +15,7 @@ import { ActionButton } from "../components/ActionButton";
 import { useCopied } from "../lib/useCopied";
 import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
-import { ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
+import { ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, lineTick, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
 import { useNow } from "../lib/useNow";
 import { MeasuresLine } from "../components/MeasuresLine";
@@ -236,8 +236,8 @@ function ToneIcon({ tone }: { tone: DeliveryTone }) {
  *  reason under it, the button the server allows on the right (or `buttons` in its place; `below` puts them under the
  *  reason at every width, at the text's start from `sm` up), then the last action's result and the rest. */
 function StartedCard({ d, a, buttons, below, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; buttons?: ReactNode; below?: boolean; children?: ReactNode }) {
-  const line = deliveryStateLine(d);
-  const now = useNow(30_000, line?.tone === "ci");
+  const now = useNow(lineTick(d), d.state_line?.tone === "ci");
+  const line = deliveryStateLine(d, now);
   if (!line) return null;
   const { title, reason } = deliveryHeader(line);
   const since = line.tone === "ci" ? ciWait(d, now) : null;

@@ -105,8 +105,8 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
   const [toggled, setToggled] = useState<Map<number, boolean>>(new Map());
   const [shown, setShown] = useState<number[] | null>(null);
   const { run, failed, retry } = useCiRun(id, brief, shown);
-  // Running, its time runs each second; waiting in line, when it should start, each half minute.
-  const now = useNow(run?.queue ? 30_000 : 1000, run?.state === "running" || !!run?.queue?.starts_at);
+  // Running, its time runs; waiting in line, when it should start counts down, with the card's state line.
+  const now = useNow(1000, run?.state === "running" || !!run?.queue?.starts_at);
   const auto = run ? openedCommand(run) : null;
   // A command that ends in a failure opens its log as the run ends: a fresh choice of the run, over a running one's.
   const lastAuto = useRef<string>("");
