@@ -17717,6 +17717,78 @@ pub(crate) mod tests {
         assert!(line.error.is_none() && line.bytes > 0 && line.rel.starts_with("loft-ci/checkouts/lci-left-"), "{line:?}");
     }
 
+    // ---- A CI run that timed out beside another runs again alone (#835) ----
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_that_timed_out_beside_another_projects_runs_again_alone_closing_its_ticket_when_it_passes_and_stalling_as_before_when_it_times_out_again() {
+        for (name, passes) in [("lci-alone-pass", true), ("lci-alone-stall", false)] {
+            let (fake, st) = (fake_github(), state());
+            let slug = format!("octo/{name}");
+            let slug = slug.as_str();
+            let mut s = st.settings.get();
+            s.ci_slots = 2;
+            st.settings.save(s).unwrap();
+            let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+            spec_issue(&st, &fake, name, slug);
+            // `test` runs past its timeout the first time; run again, it passes, or runs past it again.
+            let calls = crate::testdir::for_this_test(name).join("calls");
+            let c = crate::sys::bash_path(&calls);
+            let then = if passes { "true" } else { "sleep 30" };
+            let test = format!("n=$(cat '{c}' 2>/dev/null || echo 0)\necho $((n+1)) > '{c}'\nif [ \"$n\" = 0 ]; then sleep 30; fi\n{then}");
+            let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", &test, "2s")])).await;
+            // Another project's CI run runs beside it, in the other CI slot.
+            let kiln = other_projects_run(&st, "kiln").await;
+            run_runs(&st, &kiln).await;
+            let sha = delivered(&fake, slug, &repo, "store.rs");
+            tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+            let id = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
+
+            // It timed out beside kiln's run: it waits for that one to end, to run again alone, and the Delivery with it.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+            while crate::loft_ci::get(&st, &id).is_none_or(|r| !(r.alone && r.state == "running")) {
+                assert!(std::time::Instant::now() < deadline, "{name}: never waited to run again alone: {:?}", crate::loft_ci::get(&st, &id));
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            crate::delivery::follow_all(&st).await;
+            let d = delivery(&st, slug);
+            assert_eq!((d.state.as_str(), d.ticket(41).unwrap().verdicts.get("loft_ci").map(String::as_str)), ("running", Some("pending")), "{name}");
+            let out = tool(&st, &dev, "ci_run", json!({ "number": 41 })).await.unwrap();
+            assert!(out.contains("It ran beside another CI run, so Loft runs it again alone once the CI runs running ended, starting none beside it."), "{name}: {out}");
+            assert_eq!(std::fs::read_to_string(&calls).unwrap().trim(), "1", "{name}: not run again beside kiln's run");
+            crate::loft_ci::tests::open_gate(&st, "kiln");
+            assert_eq!(ci_run_done(&st, &kiln).await.state, "passed");
+            tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+
+            let run = ci_run_ended(&st, slug, 41).await;
+            assert_eq!((run.id.as_str(), run.timed_out_before(), run.alone, run.beside), (id.as_str(), vec!["test"], true, true), "{name}: one run, run again alone");
+            assert_eq!(std::fs::read_to_string(&calls).unwrap().trim(), "2", "{name}: run again once");
+            let before = woken(&st, &dev).len();
+            crate::delivery::follow_all(&st).await;
+            let d = delivery(&st, slug);
+            if passes {
+                // Green: the ticket closes, and a timeout isn't a flaky check.
+                assert_eq!((run.state.as_str(), run.environment()), ("passed", None), "{name}");
+                assert_eq!(standing(&st, slug, 41).0, "closed", "{name}");
+                assert!(d.flaky.is_empty(), "{name}: {:?}", d.flaky);
+                let t = d.ticket(41).unwrap();
+                assert!(t.change_rounds.is_empty(), "{name}: no Change round");
+                continue;
+            }
+            // Past its timeout again, alone: the machine's failure, as before. The Delivery stalls, Needs you says why.
+            let why = "`test` ran past its timeout of 2s, even when Loft ran it again alone on this machine";
+            assert_eq!((run.state.as_str(), run.environment().map(|(_, w)| w)), ("failed", Some(why.to_string())), "{name}");
+            assert_eq!((d.state.as_str(), d.stall_reason.as_str(), d.stalled_on.as_slice()), ("stalled", "loft_ci", &[41][..]), "{name}");
+            let t = d.ticket(41).unwrap();
+            assert!(t.change_rounds.is_empty() && !t.asks.contains_key("loft_ci"), "{name}: no Change round");
+            assert_eq!(woken(&st, &dev).len(), before, "{name}: the Dev isn't woken");
+            let items = stalled_items(&st);
+            assert_eq!(items.len(), 1, "{name}");
+            assert_eq!(items[0]["title"], "Loft CI can't run: Rounds", "{name}");
+            assert_eq!(items[0]["reason"], format!("Loft CI couldn't run the CI run of #41: {why}. Fix it, then Resume."), "{name}");
+            assert!(items[0]["actions"].as_array().unwrap().iter().any(|a| a["kind"] == "resume"), "{name}");
+        }
+    }
+
     // ---- The "Loft CI" status on GitHub (#707) ----
 
     /// The "Loft CI" statuses Loft posted to commit `sha` of `slug`, as (state, description).

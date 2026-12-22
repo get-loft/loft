@@ -165,7 +165,19 @@ result is the second one's: green, it is `passed` with `flaky` naming the checks
 `failed`. The first attempt's commands stay in `first`, their logs in `loft-ci/logs/<run>/first/`. A content is run
 again from scratch at most once: asked for again (a resubmit with nothing changed), it runs once, and its result
 stands. A run from scratch stopped before its end (cancelled, or Loft stopped), or that failed for the machine, gave no
-result about the code, so it doesn't count. The machine's failures and a tried recipe's runs are never run again.
+result about the code, so it doesn't count. The machine's failures and a tried recipe's runs are never run again,
+but for one timeout.
+
+**Again alone, after running beside another.** With more than one CI slot, a command can run past its timeout only
+because the machine was shared. A run with a command past its timeout that ran beside another CI run at some point
+(`beside`: one ran when it started, or started while it ran) is run again once, alone: back at its exact commit, the
+ignored build output kept. Green then, it is `passed`, and `first` keeps the first attempt with the command `timed_out`;
+past its timeout again, it is the machine's failure, as before, its `environment` saying so (`` `test` ran past its
+timeout of 10m, even when Loft ran it again alone on this machine``). A timeout with no run beside it is the machine's
+failure at once, never run again. The run from scratch of a failure of the code runs alone too when its first attempt
+ran beside another run, and beside the others otherwise. A run that runs again alone (`alone`) goes back to the front
+of the queue: it stays `running`, waits for the runs running to end, and no run starts before it or beside it until it
+ended. Cancelled while it waits, it never runs again, and the runs behind it start.
 
 **CI slots.** A Loft runs as many CI runs at once as it has **CI slots**, a setting of the Loft (`ci_slots` in
 `PUT /api/settings`), not of a project: 1 until you change it, so by default one CI run runs at a time and the checks
@@ -198,7 +210,8 @@ yes, and the page shows which other projects list each name.
 A change applies at once: more slots start right away the runs that can; fewer stop nothing, and the runs running end
 first. `ci_slots` takes a whole number from 1 to 64; anything else (0, a negative number, a fraction, text) is refused
 with why. A run holds its slot from its start to its very end: its run from scratch, and the end of what its commands
-left running (a server a prepare command started), are part of it.
+left running (a server a prepare command started), are part of it, and a run that runs again alone holds its turn
+from its first attempt to its end.
 
 Nothing a run left running outlives it, on macOS, Linux and Windows. Each command runs in a process group of its own
 (a job object on Windows). What a command leaves running once it ends (`server &`, a watcher) keeps running while the
@@ -291,7 +304,8 @@ failed (`Failed: test, lint`). A run that failed for the machine is an error tha
 (`Couldn't run on this machine: install failed`, `… slow timed out`, `… too little free disk`), and one Loft couldn't run is an error that says
 only that: never a path or a log of your machine. A run that passed from scratch says so (`Passed in 2m 3s, on a
 second run from scratch`). A commit whose content already has a green CI run gets the green status at once, without
-running again.
+running again. One run again alone after a timeout says that (`Waiting to run again alone`, `Passed in 2m 3s, on a
+second run alone after a timeout`).
 
 The status is only for people to see. Loft never reads it back: a ticket closes on Loft's own record of the CI run,
 so a green "Loft CI" someone else writes on GitHub closes nothing. When Loft follows the CI on GitHub (the ready PR, or
@@ -316,12 +330,13 @@ when it is on GitHub.
   (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far. A queued
   run says why it waits (`wait`: `slot` when every CI slot holds a run, `project` when a run of its project runs or is
   queued before it, `lock` when a run of another project that lists its CI lock `lock` runs or is queued before it,
-  null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
+  `alone` when a run runs again alone or waits to, null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
   `kiln #417` in another project; null when that run isn't a ticket's, or there is no one run to name).
   `environment` is `{ "command": <index>, "why": "…" }` for a run that failed for the machine, else null; `approved` is
   true when the run used the commit's own recipe, a change you approved for its Delivery. `first`,
-  for a run Loft ran again from scratch, is its first attempt's commands, each with its `log` too; `flaky` names the
-  checks that failed first in a run that then passed. `github_statuses` lists the commits that show it on GitHub: each one's `repo`, `sha`, what GitHub was last told
+  for a run Loft ran again from scratch or alone, is its first attempt's commands, each with its `log` too; `flaky`
+  names the checks that failed first in a run that then passed. `beside` is true for a run that ran beside another CI
+  run, `alone` for one Loft runs, or ran, again alone. `github_statuses` lists the commits that show it on GitHub: each one's `repo`, `sha`, what GitHub was last told
   (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
 - `POST /api/loft-ci/runs/<id>/cancel` cancels a run that is queued or running (a 409 for one that isn't). A ticket's
   run is asked for again when its Delivery follows it.
@@ -362,6 +377,9 @@ repo's CI on GitHub, ticket by ticket:
   second time, the ticket goes on, and the Delivery records each check that failed first as flaky (`Loft CI: <name>`,
   with the commit), with the flaky jobs of the CI on GitHub: in its done summary and its API (`measures.flaky`). Red
   again, the failure joins the Change round's one list, saying Loft ran it again from scratch.
+- A check past its timeout beside another CI run was already run again once alone. Green that second time, the ticket
+  goes on (a timeout isn't flaky), and the reply says the first attempt timed out; past its timeout again, the Delivery
+  stalls as on any failure of the machine, Needs you saying it timed out even alone.
 - A new submit of a ticket cancels the CI run of the one before when it hasn't ended, and so do a Change round (the
   fix gets a run of its own) and a reviewer's commits that get a CI run of their own. A reviewer's commits that the
   ticket's CI run already has (another reviewer's commit on top of them) keep that run. Pausing the Delivery cancels its tickets' CI runs, and Resume asks for them again;

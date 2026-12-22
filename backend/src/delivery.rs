@@ -6661,7 +6661,9 @@ async fn loft_ci_passed(state: &AppState, d: &Delivery, n: i64, run: &crate::lof
     let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?;
     let name = tag(&d, t);
     let flaky = list_of(&run.flaky().iter().map(|c| format!("`{c}`")).collect::<Vec<_>>());
+    let timed_out = list_of(&run.timed_out_before().iter().map(|c| format!("`{c}`")).collect::<Vec<_>>());
     let why = match flaky.is_empty() {
+        true if !timed_out.is_empty() => format!("its CI run passed on `{}` when Loft ran it again alone: {timed_out} ran past its timeout the first time, beside another CI run", short(&run.sha)),
         true => format!("its CI run passed on `{}`", short(&run.sha)),
         false => format!("its CI run passed on `{}` only when Loft ran it again from scratch: {flaky} failed first, so the Delivery marks it flaky", short(&run.sha)),
     };
@@ -6696,7 +6698,12 @@ async fn loft_ci_failed(state: &AppState, d: &Delivery, n: i64, run: &crate::lof
             format!("### `{}` ({how})\n\n```sh\n{}\n```\n\nThe end of its log:\n\n```\n{tail}\n```", c.name, c.run.trim_end())
         })
         .collect();
-    let again = if run.first.is_some() { " Loft ran it again from scratch, with the build removed, and it failed again." } else { "" };
+    let timed_out = list_of(&run.timed_out_before().iter().map(|c| format!("`{c}`")).collect::<Vec<_>>());
+    let again = match run.first.is_some() {
+        true if !timed_out.is_empty() => format!(" {timed_out} ran past its timeout the first time, beside another CI run: Loft ran it again alone, and it failed."),
+        true => " Loft ran it again from scratch, with the build removed, and it failed again.".to_string(),
+        false => String::new(),
+    };
     let notes = format!(
         "Loft CI failed on `{}`, the ticket's commit: {checks}.{again} Run the command in your clone to see it fail, fix it, and submit again.\n\n{}",
         short(&run.sha),

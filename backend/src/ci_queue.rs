@@ -13,6 +13,10 @@
 //! commit of the final review) takes its place in line: the place it waited at, or, when it ran, the first. A run a
 //! Change round cancelled keeps its place for the run that replaces it ([`Queue::keep`]) while a run that waited behind
 //! it then still waits; one cancelled because its Delivery paused or ended, or by the user, keeps none.
+//!
+//! A CI run that ran beside another and must run again alone ([`Queue::alone`]: a command timed out, or a check failed
+//! and runs again from scratch) goes back to the front of the line: it starts once no CI run runs, and none starts
+//! before it nor beside it until it ended.
 
 use std::collections::HashSet;
 
@@ -24,6 +28,8 @@ pub struct Entry {
     pub project: String,
     /// Its project's CI locks: those it started with while it runs, its project's now while it waits.
     pub locks: Vec<String>,
+    /// It runs again alone ([`Queue::alone`]): it starts once no CI run runs, and none starts while it waits or runs.
+    pub alone: bool,
 }
 
 /// Why a CI run waits.
@@ -35,6 +41,9 @@ pub enum Wait {
     Project,
     /// This CI lock, one of its project's: a CI run of another project that lists it runs, or waits before it.
     Lock(String),
+    /// A CI run runs again alone, or waits to: none starts beside it. Or it is that run, waiting for those running to
+    /// end.
+    Alone,
 }
 
 impl Wait {
@@ -44,6 +53,7 @@ impl Wait {
             Wait::Slot => "slot",
             Wait::Project => "project",
             Wait::Lock(_) => "lock",
+            Wait::Alone => "alone",
         }
     }
 
@@ -66,9 +76,13 @@ pub struct Plan {
 
 /// Which of `waiting` (in the order they were asked for) start, with `slots` CI slots and `running` the CI runs
 /// already running, and why each of the others waits. With fewer slots than runs running (the user lowered the number)
-/// none starts: those running end first. There is always at least one slot, so Loft CI never stalls on a 0.
+/// none starts: those running end first. There is always at least one slot, so Loft CI never stalls on a 0. A run that
+/// runs again alone starts only when none runs; while it waits or runs, none starts.
 pub fn schedule(slots: usize, running: &[Entry], waiting: &[Entry]) -> Plan {
     let mut free = slots.max(1).saturating_sub(running.len());
+    // A run running alone, or one waiting to before the run looked at: no other starts.
+    let mut alone = running.iter().any(|e| e.alone);
+    let mut started = running.len();
     // The projects with a run running or starting, and those with one waiting before the run looked at.
     let mut busy: HashSet<&str> = running.iter().map(|e| e.project.as_str()).collect();
     let mut before: HashSet<&str> = HashSet::new();
@@ -80,12 +94,24 @@ pub fn schedule(slots: usize, running: &[Entry], waiting: &[Entry]) -> Plan {
         let project = e.project.as_str();
         // A lock held by a run running names what it really waits for, ahead of one a waiting run keeps.
         let lock = e.locks.iter().find(|l| held.contains(l.as_str())).or_else(|| e.locks.iter().find(|l| kept.contains(l.as_str())));
-        if busy.contains(project) || before.contains(project) {
+        if e.alone && !alone && started == 0 {
+            // Alone: nothing runs, so it starts, and nothing after it does.
+            alone = true;
+            started += 1;
+            busy.insert(project);
+            held.extend(e.locks.iter().map(String::as_str));
+            plan.start.push(e.id.clone());
+            continue;
+        } else if e.alone || alone {
+            plan.waits.push((e.id.clone(), Wait::Alone));
+            alone = true;
+        } else if busy.contains(project) || before.contains(project) {
             plan.waits.push((e.id.clone(), Wait::Project));
         } else if let Some(lock) = lock {
             plan.waits.push((e.id.clone(), Wait::Lock(lock.clone())));
         } else if free > 0 {
             free -= 1;
+            started += 1;
             busy.insert(project);
             held.extend(e.locks.iter().map(String::as_str));
             plan.start.push(e.id.clone());
@@ -108,6 +134,8 @@ pub struct Queue<T> {
     keep: HashSet<String>,
     /// How many runs were asked for: each place's number in that order.
     asked: u64,
+    /// The runs that ran beside another CI run at some point, until they leave.
+    beside: HashSet<String>,
 }
 
 /// A place in line.
@@ -136,7 +164,7 @@ impl<T> Place<T> {
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
-        Queue { running: vec![], line: vec![], keep: HashSet::new(), asked: 0 }
+        Queue { running: vec![], line: vec![], keep: HashSet::new(), asked: 0, beside: HashSet::new() }
     }
 }
 
@@ -151,9 +179,15 @@ impl<T> Queue<T> {
         self.line.iter_mut().filter_map(|p| if let Place::Run { entry, .. } = p { Some(entry) } else { None })
     }
 
+    /// The first place a run can take: after the runs waiting to run again alone, which no run passes.
+    fn front(&self) -> usize {
+        self.line.iter().take_while(|p| matches!(p, Place::Run { entry, .. } if entry.alone)).count()
+    }
+
     /// Queues CI run `entry`, with `with`: at the end of the line, or, when it replaces run `replaces`, in its place.
     /// That is where that run waits or its place is kept, or, when it runs, the first place. A run that replaces none
-    /// in line, or isn't named, goes at the end: another ticket's run never takes a place.
+    /// in line, or isn't named, goes at the end: another ticket's run never takes a place. None goes before a run
+    /// waiting to run again alone.
     pub fn ask(&mut self, entry: Entry, with: T, replaces: Option<&str>) {
         self.asked += 1;
         let (mut at, mut asked) = (self.line.len(), self.asked);
@@ -169,7 +203,23 @@ impl<T> Queue<T> {
                 at = 0;
             }
         }
+        let at = at.max(self.front());
         self.line.insert(at, Place::Run { entry, with, asked });
+    }
+
+    /// Running CI run `id` runs again alone, with `with` telling it when: it leaves the runs running for the front of
+    /// the line, behind only the runs already waiting to run alone, and starts once no CI run runs. Whether it ran.
+    pub fn alone(&mut self, id: &str, with: T) -> bool {
+        let Some(at) = self.running.iter().position(|e| e.id == id) else { return false };
+        let entry = Entry { alone: true, ..self.running.remove(at) };
+        let at = self.front();
+        self.line.insert(at, Place::Run { entry, with, asked: 0 });
+        true
+    }
+
+    /// Whether run `id` ran beside another CI run since it started: one ran when it started, or started while it ran.
+    pub fn beside(&self, id: &str) -> bool {
+        self.beside.contains(id)
     }
 
     /// Run `id`, waiting or running, was cancelled by a Change round: its place is kept for the run that replaces it
@@ -193,26 +243,33 @@ impl<T> Queue<T> {
         let at = self.line.iter().position(|p| matches!(p, Place::Run { entry, .. } if entry.id == id))?;
         let Place::Run { entry, with, .. } = self.line.remove(at) else { return None };
         self.running.push(entry);
+        if self.running.len() > 1 {
+            self.beside.extend(self.running.iter().map(|e| e.id.clone()));
+        }
         self.prune();
         Some(with)
     }
 
     /// Run `id` leaves the queue: it ended, or was cancelled. A place [`Queue::keep`] kept for it stays where it waited,
-    /// or first when it ran.
+    /// or first when it ran: behind the runs waiting to run again alone either way.
     pub fn leave(&mut self, id: &str) {
         let keep = self.keep.remove(id);
+        self.beside.remove(id);
         let made = self.asked;
         let kept = |asked| Place::Kept { id: id.to_string(), asked, made };
         if let Some(at) = self.line.iter().position(|p| matches!(p, Place::Run { entry, .. } if entry.id == id)) {
             let asked = self.line[at].asked();
-            match keep {
-                true => self.line[at] = kept(asked),
-                false => _ = self.line.remove(at),
+            self.line.remove(at);
+            if keep {
+                // Where it waited, or, when it waited to run alone, behind the others that still do.
+                let at = at.max(self.front());
+                self.line.insert(at, kept(asked));
             }
         } else if let Some(at) = self.running.iter().position(|e| e.id == id) {
             self.running.remove(at);
             if keep {
-                self.line.insert(0, kept(self.asked));
+                let front = self.front();
+                self.line.insert(front, kept(self.asked));
             }
         }
         self.prune();
@@ -241,7 +298,7 @@ mod tests {
 
     /// Entries `"<project><n>"`: the project is the id without its digits (`a1` and `a2` are both of `a`).
     fn entries(ids: &[&str]) -> Vec<Entry> {
-        ids.iter().map(|id| Entry { id: id.to_string(), project: id.trim_end_matches(|c: char| c.is_ascii_digit()).to_string(), locks: vec![] }).collect()
+        ids.iter().map(|id| Entry { id: id.to_string(), project: id.trim_end_matches(|c: char| c.is_ascii_digit()).to_string(), locks: vec![], alone: false }).collect()
     }
 
     /// Entries like [`entries`], each `"<id>:<lock>,<lock>"` listing its CI locks (`"a1:pg"`, or `"b1"` with none).
@@ -526,5 +583,69 @@ mod tests {
         ask(&mut q, "a4", Some("a3"));
         q.leave("a3");
         assert_eq!(line(&q), ids(&["a4", "c1", "d1", "e1"]));
+    }
+
+    // ---- A run runs again alone (#835) ----
+
+    #[test]
+    fn a_run_that_runs_again_alone_waits_for_those_running_and_none_starts_before_or_beside_it() {
+        let mut q = queue(&["a1", "b1"], &["c1"]);
+        assert!(q.beside("a1") && q.beside("b1"), "each ran beside the other");
+        assert!(q.alone("a1", ()));
+        assert_eq!(line(&q), ids(&["a1", "c1"]));
+        // b1 still runs: a1 waits for it, and c1, with CI slots free, waits behind a1.
+        assert_eq!(schedule(4, &q.running, &q.waiting()), Plan { start: ids(&[]), waits: waits(&[("a1", Wait::Alone), ("c1", Wait::Alone)]) });
+        // A run asked for now goes behind it, even one that replaces the run running.
+        ask(&mut q, "b2", Some("b1"));
+        ask(&mut q, "d1", None);
+        assert_eq!(line(&q), ids(&["a1", "b2", "c1", "d1"]));
+        q.leave("b1");
+        // Nothing runs: it starts, and nothing beside it.
+        assert_eq!(schedule(4, &q.running, &q.waiting()), Plan { start: ids(&["a1"]), waits: waits(&[("b2", Wait::Alone), ("c1", Wait::Alone), ("d1", Wait::Alone)]) });
+        q.start("a1");
+        assert_eq!(schedule(4, &q.running, &q.waiting()), Plan { start: ids(&[]), waits: waits(&[("b2", Wait::Alone), ("c1", Wait::Alone), ("d1", Wait::Alone)]) });
+        // It ended: the others start as before.
+        q.leave("a1");
+        assert_eq!(schedule(4, &q.running, &q.waiting()).start, ids(&["b2", "c1", "d1"]));
+    }
+
+    #[test]
+    fn a_run_runs_beside_another_only_when_one_ran_with_it_and_two_that_run_again_alone_take_turns() {
+        let mut q = queue(&["a1"], &["b1"]);
+        assert!(!q.beside("a1"), "it ran alone so far");
+        q.start("b1");
+        assert!(q.beside("a1") && q.beside("b1"));
+        // Both run again alone: the first to ask starts first, the other once it ended, never together.
+        assert!(q.alone("b1", ()));
+        assert!(q.alone("a1", ()));
+        assert!(!q.alone("x9", ()), "a run that isn't running");
+        assert_eq!(line(&q), ids(&["b1", "a1"]));
+        assert_eq!(schedule(4, &q.running, &q.waiting()), Plan { start: ids(&["b1"]), waits: waits(&[("a1", Wait::Alone)]) });
+        q.start("b1");
+        assert_eq!(schedule(4, &q.running, &q.waiting()), Plan { start: ids(&[]), waits: waits(&[("a1", Wait::Alone)]) });
+        q.leave("b1");
+        assert!(!q.beside("b1"), "it left");
+        assert_eq!(schedule(4, &q.running, &q.waiting()).start, ids(&["a1"]));
+    }
+
+    #[test]
+    fn a_run_cancelled_while_it_waits_to_run_alone_frees_the_line_and_a_kept_place_never_passes_one_still_waiting() {
+        let mut q = queue(&["a1", "b1", "c1"], &["d1"]);
+        q.alone("a1", ());
+        assert_eq!(schedule(4, &q.running, &q.waiting()).start, ids(&[]));
+        // Cancelled while it waits (its Delivery paused): it leaves, and d1 starts beside those running.
+        q.forget("a1");
+        q.leave("a1");
+        assert_eq!(schedule(4, &q.running, &q.waiting()), Plan { start: ids(&["d1"]), waits: waits(&[]) });
+
+        // b1 waits to run alone and c1 too, behind it; a Change round cancels b1: its place is kept behind c1, and the
+        // run that replaces it waits there.
+        q.alone("b1", ());
+        q.alone("c1", ());
+        assert!(q.keep("b1"));
+        q.leave("b1");
+        ask(&mut q, "b2", Some("b1"));
+        assert_eq!(line(&q), ids(&["c1", "b2", "d1"]));
+        assert_eq!(schedule(4, &[], &q.waiting()), Plan { start: ids(&["c1"]), waits: waits(&[("b2", Wait::Alone), ("d1", Wait::Alone)]) });
     }
 }

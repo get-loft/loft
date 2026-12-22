@@ -60,6 +60,19 @@ test("the note under an open CI run: why it waits, that it ran twice, why the ma
   assert.equal(runNote(run({ state: "failed", environment: { command: 1, why: "`test` ran past its timeout of 5m" } }), null, NOW)?.kind, "machine");
 });
 
+test("the note under an open CI run run again alone: waiting for the runs running, then how its second run ended (#835)", () => {
+  assert.equal(runNote(run({ state: "queued", wait: "alone", waits_for: "kiln #417" }), null, NOW)?.text, "Waits for kiln #417's CI run to finish: it runs again alone, with no CI run beside it.");
+  assert.equal(runNote(run({ state: "queued", wait: "alone", waits_for: null }), null, NOW)?.text, "Waits for a CI run to finish: it runs again alone, with no CI run beside it.");
+  assert.deepEqual(runNote(run({ state: "running", alone: true, beside: true }), null, NOW), { kind: "wait", text: "Ran beside another CI run: waits for the CI runs running to finish, to run again alone." });
+  assert.equal(runNote(run({ state: "running", alone: true, first: [cmd("test", "timed_out")] }), null, NOW), null, "running again: the run says so");
+  const first = [cmd("lint", "passed"), cmd("test", "timed_out")];
+  assert.deepEqual(runNote(run({ state: "passed", alone: true, first }), null, NOW), { kind: "twice", text: "Ran twice: test timed out beside another CI run, then passed run again alone." });
+  assert.equal(runNote(run({ state: "failed", alone: true, first }), null, NOW)?.text, "Ran twice: test timed out beside another CI run, then failed run again alone.");
+  assert.equal(runNote(run({ state: "failed", alone: true, first: [cmd("test", "failed")] }), null, NOW)?.text, "Ran twice: the retry from scratch, alone, failed too.");
+  // Timed out again, alone: the machine's failure, as before.
+  assert.equal(runNote(run({ state: "failed", alone: true, first, environment: { command: 1, why: "`test` ran past its timeout of 5m, even when Loft ran it again alone on this machine" } }), null, NOW)?.kind, "machine");
+});
+
 test("the command that failed, or the one running, opens its log with the run", () => {
   const cmds = [cmd("install", "passed", { phase: "prepare" }), cmd("lint", "passed"), cmd("test", "failed"), cmd("types", "failed")];
   assert.equal(openedCommand(run({ state: "failed", commands: cmds })), 2);

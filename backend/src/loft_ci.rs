@@ -191,9 +191,18 @@ pub struct CiRun {
     pub duration_ms: Option<u64>,
     pub commands: Vec<CommandRun>,
     /// A run whose check failed on code Loft hadn't run again yet: its commands as they ended the first time, before
-    /// Loft ran the recipe again from scratch, the build removed ([`retries`]). Their logs are under `first/`.
+    /// Loft ran the recipe again from scratch, the build removed ([`retries`]). Or a run with a command past its
+    /// timeout beside another CI run: its commands before Loft ran it again alone ([`times_out_beside`]). Their logs
+    /// are under `first/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<Vec<CommandRun>>,
+    /// It ran beside another CI run of this Loft at some point: one ran when it started, or started while it ran.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub beside: bool,
+    /// Loft runs it again alone, or did: once no other CI run ran, with none starting until it ended. While `first` is
+    /// still None, it waits for those running to end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alone: bool,
     /// A run that never started for lack of disk ([`room_for`]): the bytes free on the disk of Loft CI's checkouts once
     /// Loft deleted those nothing uses. It is an `error`, the machine's failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -214,6 +223,9 @@ impl CiRun {
         self.commands.iter().enumerate().find_map(|(i, c)| {
             let what = if c.phase == "prepare" { format!("the prepare command `{}`", c.name) } else { format!("`{}`", c.name) };
             let why = match (c.state.as_str(), c.exit_code) {
+                // Run again alone, it says so: the machine was all its, so it wasn't the other CI runs.
+                ("timed_out", _) if self.alone && self.timed_out_first() => format!("{what} ran past its timeout of {}, even when Loft ran it again alone on this machine", c.timeout),
+                ("timed_out", _) if self.alone => format!("{what} ran past its timeout of {} when Loft ran it again alone on this machine", c.timeout),
                 ("timed_out", _) => format!("{what} ran past its timeout of {}", c.timeout),
                 ("failed", Some(NOT_FOUND)) => format!("{what} ran a command this machine doesn't have"),
                 ("failed", None) => format!("{what} couldn't start"),
@@ -222,6 +234,17 @@ impl CiRun {
             };
             Some((i, why))
         })
+    }
+
+    /// Whether a command of the run's first attempt ran past its timeout: Loft ran it again alone for that
+    /// ([`times_out_beside`]), not from scratch for the code.
+    pub fn timed_out_first(&self) -> bool {
+        self.first.as_deref().is_some_and(|f| f.iter().any(|c| c.state == "timed_out"))
+    }
+
+    /// The commands of the first attempt that ran past their timeout.
+    pub fn timed_out_before(&self) -> Vec<&str> {
+        self.first.as_deref().unwrap_or_default().iter().filter(|c| c.state == "timed_out").map(|c| c.name.as_str()).collect()
     }
 
     /// The check commands of a run that passed only when Loft ran it again from scratch: those that failed first.
@@ -308,11 +331,25 @@ impl Drop for Seat {
 /// its seat, and what tells it to start, which may be at once.
 fn queue(state: &AppState, id: &str, project: &str, replaces: Option<&str>) -> (Seat, tokio::sync::oneshot::Receiver<()>) {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let entry = crate::ci_queue::Entry { id: id.to_string(), project: project.to_string(), locks: vec![] };
+    let entry = crate::ci_queue::Entry { id: id.to_string(), project: project.to_string(), locks: vec![], alone: false };
     state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).ask(entry, tx, replaces);
     let seat = Seat { state: state.clone(), id: id.to_string() };
     admit(state);
     (seat, rx)
+}
+
+/// Running CI run `id` runs again alone ([`crate::ci_queue::Queue::alone`]): what tells it to, once no other CI run runs.
+/// None when it isn't running in this Loft's queue.
+fn again_alone(state: &AppState, id: &str) -> Option<tokio::sync::oneshot::Receiver<()>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let queued = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).alone(id, tx);
+    admit(state);
+    queued.then_some(rx)
+}
+
+/// Whether CI run `id` ran beside another CI run of this Loft since it started.
+fn ran_beside(state: &AppState, id: &str) -> bool {
+    state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).beside(id)
 }
 
 /// Starts the queued CI runs that can start now, with the Loft's CI slots as they are now ([`crate::ci_queue::schedule`]).
@@ -367,6 +404,8 @@ fn waiting_for(state: &AppState, id: &str) -> Option<Waiting> {
         crate::ci_queue::Wait::Project => q.running.iter().chain(&waiting[..at]).find(|e| e.project == waiting[at].project),
         crate::ci_queue::Wait::Lock(lock) => q.running.iter().chain(&waiting[..at]).find(|e| e.locks.contains(lock)),
         crate::ci_queue::Wait::Slot => q.running.first().filter(|_| q.running.len() == 1),
+        // The run that runs again alone, or waits to before it; none to name for that run itself.
+        crate::ci_queue::Wait::Alone => q.running.iter().chain(&waiting[..at]).find(|e| e.alone),
     };
     Some(Waiting { why, before: before.map(|e| e.id.clone()), ahead: q.running.len() + at })
 }
@@ -1077,6 +1116,8 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
         duration_ms: None,
         commands,
         first: None,
+        beside: false,
+        alone: false,
         low_disk: None,
     };
     save(state, &run).map_err(|e| Refusal::Failed(e.to_string()))?;
@@ -1513,7 +1554,9 @@ pub fn get(state: &AppState, id: &str) -> Option<CiRun> {
 /// Runs `run` in Loft's checkout `dir`, saving it as each command starts and ends. A tried recipe runs in a clone of
 /// `dir` of its own instead, removed once the run ends. Cancelled (`cancel`), the command running is stopped with
 /// every process it started, and the rest are skipped. A check that failed for the code is run again once from
-/// scratch ([`retries`]): the run's result is then the second one's.
+/// scratch ([`retries`]), and a run with a command past its timeout beside another CI run is run again once
+/// ([`times_out_beside`]): the run's result is then the second one's. Run again after it ran beside another CI run, it
+/// runs alone: once those running ended, with none starting until it ended.
 async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote, cancel: &mut tokio::sync::watch::Receiver<Option<String>>) {
     let started = Instant::now();
     run.state = "running".into();
@@ -1554,16 +1597,43 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
         }
         Ok(Ok(())) => {
             attempt(state, &mut run, &work, &logs, cancel).await;
-            if retries(state, &run) {
-                let again = unless_cancelled(cancel, from_scratch(state, &mut run, &dir, &work, &remote, &logs)).await;
+            run.beside = ran_beside(state, &run.id);
+            let timed_out = times_out_beside(&run);
+            if timed_out || retries(state, &run) {
+                // Beside another CI run the first time: alone this time, so the machine is all its. It runs on while it
+                // waits: its result is the second attempt's.
+                if run.beside {
+                    run.alone = true;
+                    run.state = "running".into();
+                    let _ = save(state, &run);
+                    post_later(state, &run.id);
+                }
+                let id = run.id.clone();
+                let alone = run.alone;
+                let again = unless_cancelled(cancel, async {
+                    if alone && let Some(turn) = again_alone(state, &id) {
+                        // Its seat stays: the sender goes only when it starts, or with the seat.
+                        let _ = turn.await;
+                    }
+                    // A timeout says nothing against the build: only a failure of the code removes it.
+                    from_scratch(state, &mut run, &dir, &work, &remote, &logs, !timed_out).await
+                })
+                .await;
                 match again {
                     Ok(Ok(())) => attempt(state, &mut run, &work, &logs, cancel).await,
-                    Ok(Err(e)) => tracing::warn!("CI run {}: couldn't run it again from scratch, so its failure stands: {e}", run.id),
-                    Err(why) => stop_unrun(&mut run, why),
+                    Ok(Err(e)) => tracing::warn!("CI run {}: couldn't run it again, so its failure stands: {e}", run.id),
+                    Err(why) => {
+                        // Cancelled before it ran again: it never ran alone.
+                        if run.first.is_none() {
+                            run.alone = false;
+                        }
+                        stop_unrun(&mut run, why)
+                    }
                 }
             }
         }
     }
+    run.beside |= ran_beside(state, &run.id);
     if run.tried {
         remove_checkout(&work);
     }
@@ -1670,18 +1740,25 @@ fn retries(state: &AppState, run: &CiRun) -> bool {
         return false;
     }
     let runs = state.db.ci_runs_for(&run.project, &run.content).unwrap_or_default();
-    !runs.iter().filter_map(|r| serde_json::from_str::<CiRun>(r).ok()).any(|r| r.first.is_some() && matches!(r.state.as_str(), "passed" | "failed") && r.environment().is_none())
+    // A run again alone for a timeout wasn't run again from scratch.
+    !runs.iter().filter_map(|r| serde_json::from_str::<CiRun>(r).ok()).any(|r| r.first.is_some() && !r.timed_out_first() && matches!(r.state.as_str(), "passed" | "failed") && r.environment().is_none())
 }
 
-/// Makes `run` start over from scratch: its first commands kept in `first` (their logs moved to `first/`), the
-/// checkout `work` back at its exact commit with every file the commit doesn't have removed, the ignored build
-/// output too.
-async fn from_scratch(state: &AppState, run: &mut CiRun, dir: &Path, work: &Path, remote: &Remote, logs: &Path) -> Result<(), String> {
+/// Whether Loft runs the failed `run` once more, alone, for a command past its timeout: it ran beside another CI run,
+/// so the machine wasn't all its. Once only: run again, its result stands. A tried recipe's run isn't run again.
+fn times_out_beside(run: &CiRun) -> bool {
+    !run.tried && run.state == "failed" && run.first.is_none() && run.beside && run.commands.iter().any(|c| c.state == "timed_out")
+}
+
+/// Makes `run` start over: its first commands kept in `first` (their logs moved to `first/`), the checkout `work` back
+/// at its exact commit with every file the commit doesn't have removed, and the ignored build output too when `build`
+/// (from scratch).
+async fn from_scratch(state: &AppState, run: &mut CiRun, dir: &Path, work: &Path, remote: &Remote, logs: &Path, build: bool) -> Result<(), String> {
     {
         let lock = state.ci.checkout_lock(dir);
         let _git = lock.lock().await;
         git(work, remote, &["checkout", "-q", "--force", "--detach", &run.sha]).await?;
-        git(work, remote, &["clean", "-q", "-ffdx"]).await?;
+        git(work, remote, &["clean", "-q", if build { "-ffdx" } else { "-ffd" }]).await?;
     }
     let first = logs.join("first");
     crate::owner_only::create_dir(&first, true).map_err(|e| format!("Couldn't make {}: {e}", first.display()))?;
@@ -2346,9 +2423,12 @@ pub async fn post_statuses(state: &AppState, run: Option<&str>) {
 fn status_of(run: &CiRun, sha: &str) -> (&'static str, String) {
     let (state, text) = match run.state.as_str() {
         "queued" => ("pending", "Waiting for its turn".to_string()),
-        "running" if run.first.is_some() => ("pending", "Running again from scratch".to_string()),
+        "running" if run.alone && run.first.is_none() => ("pending", "Waiting to run again alone".to_string()),
+        "running" if run.timed_out_first() => ("pending", "Running again alone after a timeout".to_string()),
+        "running" if run.first.is_some() => ("pending", format!("Running again from scratch{}", if run.alone { ", alone" } else { "" })),
         "running" => ("pending", "Running".to_string()),
-        "passed" if run.first.is_some() => ("success", format!("Passed in {}, on a second run from scratch", took(run.duration_ms.unwrap_or(0)))),
+        "passed" if run.timed_out_first() => ("success", format!("Passed in {}, on a second run alone after a timeout", took(run.duration_ms.unwrap_or(0)))),
+        "passed" if run.first.is_some() => ("success", format!("Passed in {}, on a second run from scratch{}", took(run.duration_ms.unwrap_or(0)), if run.alone { ", alone" } else { "" })),
         "passed" => ("success", format!("Passed in {}", took(run.duration_ms.unwrap_or(0)))),
         "failed" => match run.environment() {
             // The machine's failure, not the code's: which command, never its log.
@@ -2502,6 +2582,7 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
                 Some(Waiting { why: crate::ci_queue::Wait::Lock(lock), .. }) => {
                     format!("it waits for the CI lock `{lock}`: a CI run of another project that lists it too runs or is ahead of it, and CI runs of projects that share a CI lock never run together")
                 }
+                Some(Waiting { why: crate::ci_queue::Wait::Alone, .. }) => "a CI run that ran beside another runs again alone, or waits to, and no CI run starts beside it".to_string(),
                 Some(Waiting { ahead, .. }) => {
                     let at_once = match state.settings.get().ci_slots {
                         1 => "one CI run at a time".to_string(),
@@ -2519,18 +2600,29 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
         "running" => {
             let since = run.started_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|s| (chrono::Utc::now() - s.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64);
             let since = since.map(|ms| format!(" for {}", took(ms))).unwrap_or_default();
-            format!("The CI run of {at} is running{since}:\n{}\n\n{call}", command_lines(state, run, READ_LOG_LINES).join("\n"))
+            let again = match (run.alone, run.first.is_some()) {
+                (true, false) => " It ran beside another CI run, so Loft runs it again alone once the CI runs running ended, starting none beside it. Its first attempt:",
+                (true, true) if run.timed_out_first() => " Loft runs it again alone: a command ran past its timeout the first time, beside another CI run. Its commands:",
+                (true, true) => " Loft runs it again from scratch, alone: it ran beside another CI run the first time. Its commands:",
+                _ => "",
+            };
+            let again = if again.is_empty() { ":".to_string() } else { format!(".{again}") };
+            format!("The CI run of {at} is running{since}{again}\n{}\n\n{call}", command_lines(state, run, READ_LOG_LINES).join("\n"))
         }
         "error" => format!("Loft couldn't run the CI run of {at}: {}. That isn't the code's failure: the Delivery waits for the user to fix it and Resume, and Loft runs it again.", run.error.as_deref().unwrap_or("its CI run ended in an error").trim_end_matches('.')),
         "cancelled" => format!("The CI run of {at} was cancelled: {}. A newer one replaces it once Loft asks for it.", run.error.as_deref().unwrap_or("it was stopped before it ended").trim_end_matches('.')),
         state_ => {
             let mut text = format!("The CI run of {at} {state_} in {}:\n{}", took(run.duration_ms.unwrap_or(0)), command_lines(state, run, READ_LOG_LINES).join("\n"));
             let flaky = run.flaky();
+            let timed_out = run.timed_out_before().iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
             if let Some((_, why)) = run.environment() {
                 text += &format!("\n\nIt failed for the machine, not the code: {why}. The Delivery waits for the user to fix that and Resume.");
             } else if !flaky.is_empty() {
                 let names = flaky.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
                 text += &format!("\n\nIt passed only when Loft ran the recipe again from scratch, the build removed: {names} failed the first time (flaky).");
+            } else if run.timed_out_first() {
+                let end = if state_ == "passed" { "and it passed" } else { "and it failed for the code" };
+                text += &format!("\n\n{timed_out} ran past its timeout the first time, beside another CI run: Loft ran the recipe again alone on this machine, {end}.");
             } else if state_ == "failed" && run.first.is_some() {
                 text += "\n\nIt failed again when Loft ran the recipe again from scratch, the build removed.";
             }
@@ -2616,10 +2708,12 @@ pub(crate) mod tests {
             duration_ms: None,
             commands: vec![],
             first: None,
+            beside: false,
+            alone: false,
             low_disk: None,
         };
         // The queue as Loft keeps it, with nothing to start the runs: what waits_for reads.
-        let entry = |id: &str, project: &str| crate::ci_queue::Entry { id: id.into(), project: project.into(), locks: vec![] };
+        let entry = |id: &str, project: &str| crate::ci_queue::Entry { id: id.into(), project: project.into(), locks: vec![], alone: false };
         let waiting = |id: &str, project: &str| st.ci.queue.lock().unwrap().ask(entry(id, project), tokio::sync::oneshot::channel().0, None);
         let queued = run("queued", "demo", "queued");
         save(&st, &queued).unwrap();
@@ -3528,6 +3622,8 @@ pub(crate) mod tests {
                 group: Some(group.clone()),
             }],
             first: None,
+            beside: false,
+            alone: false,
             low_disk: None,
         };
         for (id, g) in [("gone", &gone), ("reused", &reused), ("not-leading", &not_leading)] {
@@ -5420,5 +5516,192 @@ pub(crate) mod tests {
         disk(&st, || None);
         let run = run_on(sha.clone()).await;
         assert_eq!((run["state"].as_str(), &run["low_disk"]), (Some("passed"), &Value::Null), "{run}");
+    }
+
+    // ---- A run that timed out beside another runs again alone (#835) -------------------------------------------
+
+    /// A command that counts its calls in `m`'s file `calls` and runs `first` the first time, `then` after.
+    fn by_call(m: &str, first: &str, then: &str) -> String {
+        format!("n=$(cat '{m}/calls' 2>/dev/null || echo 0)\necho $((n+1)) > '{m}/calls'\nif [ \"$n\" = 0 ]; then\n{first}\nelse\n{then}\nfi")
+    }
+
+    fn calls(marks: &Path) -> u32 {
+        std::fs::read_to_string(marks.join("calls")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+    }
+
+    /// CI run `id` once it ran its first attempt beside another CI run and waits to run again alone.
+    async fn waits_to_run_alone(st: &AppState, id: &str) -> CiRun {
+        until(st, id, "waited to run again alone", |r| r.alone && r.first.is_none() && r.state == "running").await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_timed_out_beside_another_runs_again_alone_once_those_running_ended_and_none_starts_before_or_beside_it() {
+        let st = crate::tasks::tests::state();
+        set_slots(&st, json!(2)).await.unwrap();
+        let marks = crate::testdir::for_this_test("ci-alone");
+        let m = crate::sys::bash_path(&marks);
+        let kiln = gated_project(&st, "kiln");
+        let k = asked(&st, "kiln", &kiln).await;
+        running(&st, &k).await;
+        // `slow` runs past its timeout the first time, and passes at once after; `hold` waits, the second time only, for
+        // the test's `again`.
+        let hold = format!("[ \"$(cat '{m}/calls')\" = 1 ] || {}", gated(&format!("'{m}/again'")));
+        let r = recipe(&[], &[("slow", &by_call(&m, &looping("true", "sleep 0.05"), "true"), "3s"), ("hold", &hold, "1m")]);
+        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &r)], "Recipe");
+        let a = asked(&st, "demo", &sha).await;
+
+        // `slow` timed out beside kiln's run: Loft runs the recipe again alone, once kiln's run ended.
+        let waiting = waits_to_run_alone(&st, &a).await;
+        assert_eq!((waiting.beside, waiting.commands[0].state.as_str(), waiting.commands[1].state.as_str()), (true, "timed_out", "passed"), "{waiting:?}");
+        assert_eq!(status_of(&waiting, &sha), ("pending", "Waiting to run again alone".to_string()));
+        let tool = read_text(&st, &waiting, "ticket #3");
+        assert!(tool.contains(" is running for ") && tool.contains(". It ran beside another CI run, so Loft runs it again alone once the CI runs running ended, starting none beside it. Its first attempt:\n"), "{tool}");
+        // A project asked for now, with a CI slot free, waits behind it.
+        let pond = gated_project(&st, "pond");
+        let p = asked(&st, "pond", &pond).await;
+        still_queued(&st, &p, "alone").await;
+        let tool = read_text(&st, &get(&st, &p).unwrap(), "ticket #4");
+        assert!(tool.contains(" is queued: a CI run that ran beside another runs again alone, or waits to, and no CI run starts beside it."), "{tool}");
+        assert_eq!(calls(&marks), 1, "not run again while kiln's run runs");
+
+        // kiln's run ends: it runs again, alone, and pond still waits.
+        open_gate(&st, "kiln");
+        until(&st, &k, "passed", |r| r.state == "passed").await;
+        let again = until(&st, &a, "ran again", |r| r.first.is_some() && r.commands[1].state == "running").await;
+        assert_eq!(status_of(&again, &sha), ("pending", "Running again alone after a timeout".to_string()));
+        still_queued(&st, &p, "alone").await;
+        std::fs::write(marks.join("again"), "").unwrap();
+
+        // Green, and its record shows the first attempt timed out.
+        let done = until(&st, &a, "passed", |r| r.state == "passed").await;
+        let first: Vec<&str> = done.first.as_deref().unwrap().iter().map(|c| c.state.as_str()).collect();
+        assert_eq!((first, done.alone, done.beside, done.environment(), done.flaky().len()), (vec!["timed_out", "passed"], true, true, None, 0));
+        assert_eq!(done.timed_out_before(), ["slow"]);
+        let (state, text) = status_of(&done, &sha);
+        assert!(state == "success" && text.starts_with("Passed in ") && text.ends_with(", on a second run alone after a timeout"), "{text}");
+        let tool = read_text(&st, &done, "ticket #3");
+        assert!(tool.contains("\n\n`slow` ran past its timeout the first time, beside another CI run: Loft ran the recipe again alone on this machine, and it passed."), "{tool}");
+        let v = finished(&st, &a).await;
+        assert_eq!((&v["first"][0]["state"], &v["alone"], &v["beside"]), (&json!("timed_out"), &json!(true), &json!(true)), "{v}");
+        assert_eq!(calls(&marks), 2, "run again once");
+        // pond starts only once it ended.
+        let next = running(&st, &p).await;
+        assert!(next.started_at.as_deref().unwrap() >= done.ended_at.as_deref().unwrap(), "{done:?} {next:?}");
+        open_gate(&st, "pond");
+        assert_eq!(finished(&st, &p).await["state"], "passed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_timed_out_alone_is_never_run_again_and_one_that_times_out_again_alone_fails_for_the_machine() {
+        let st = crate::tasks::tests::state();
+        set_slots(&st, json!(2)).await.unwrap();
+        let marks = crate::testdir::for_this_test("ci-alone-again");
+        let m = crate::sys::bash_path(&marks);
+        let repo = Repo::new(&st, "demo");
+        let slow = format!("echo ran >> '{m}/ran'\n{}", looping("true", "sleep 0.05"));
+        let r = recipe(&[], &[("slow", &slow, "1s")]);
+        let ran = || std::fs::read_to_string(marks.join("ran")).map(|s| s.lines().count()).unwrap_or(0);
+
+        // Nothing ran beside it: the timeout is the machine's failure at once, as before, never run again.
+        let sha = repo.commit(&[(RECIPE_FILE, &r)], "Recipe");
+        let a = asked(&st, "demo", &sha).await;
+        let run = finished(&st, &a).await;
+        assert_eq!((run["state"].as_str(), run["environment"]["why"].as_str(), &run["first"]), (Some("failed"), Some("`slow` ran past its timeout of 1s"), &Value::Null), "{run}");
+        assert_eq!((&run["alone"], &run["beside"]), (&Value::Null, &Value::Null), "{run}");
+        assert_eq!(ran(), 1);
+
+        // Beside kiln's run: run again alone once it ended, and past its timeout again: the machine's failure.
+        let kiln = gated_project(&st, "kiln");
+        let k = asked(&st, "kiln", &kiln).await;
+        running(&st, &k).await;
+        let sha = repo.commit(&[("a.txt", "a\n")], "Again");
+        let b = asked(&st, "demo", &sha).await;
+        waits_to_run_alone(&st, &b).await;
+        assert_eq!(ran(), 2);
+        open_gate(&st, "kiln");
+        let run = finished(&st, &b).await;
+        let why = "`slow` ran past its timeout of 1s, even when Loft ran it again alone on this machine";
+        assert_eq!((run["state"].as_str(), run["environment"]["why"].as_str(), run["first"][0]["state"].as_str()), (Some("failed"), Some(why), Some("timed_out")), "{run}");
+        assert_eq!(ran(), 3, "run again once only");
+        assert_eq!(status_of(&get(&st, &b).unwrap(), &sha), ("error", "Couldn't run on this machine: slow timed out".to_string()));
+        assert!(!retries(&st, &get(&st, &b).unwrap()), "nor from scratch");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_runs_again_from_scratch_alone_only_when_its_first_attempt_ran_beside_another_run() {
+        let st = crate::tasks::tests::state();
+        set_slots(&st, json!(2)).await.unwrap();
+        let marks = crate::testdir::for_this_test("ci-scratch-alone");
+        let m = crate::sys::bash_path(&marks);
+        let repo = Repo::new(&st, "demo");
+        // `test` fails the first time; run again from scratch, it waits for the test's `again`, then passes.
+        let test = by_call(&m, "exit 1", &gated(&format!("'{m}/again'")));
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &test, "1m")]))], "Recipe");
+
+        // Alone the first time: run again from scratch at once, and another project's run starts beside it.
+        let a = asked(&st, "demo", &sha).await;
+        let again = until(&st, &a, "ran again from scratch", |r| r.first.is_some() && r.commands[0].state == "running").await;
+        assert_eq!((again.alone, again.beside), (false, false));
+        assert_eq!(status_of(&again, &sha).1, "Running again from scratch");
+        let kiln = gated_project(&st, "kiln");
+        let k = asked(&st, "kiln", &kiln).await;
+        running(&st, &k).await;
+        std::fs::write(marks.join("again"), "").unwrap();
+        let done = until(&st, &a, "passed", |r| r.state == "passed").await;
+        assert_eq!((done.flaky(), done.alone, done.beside), (vec!["test"], false, true), "kiln's run started beside its run from scratch");
+        assert!(status_of(&done, &sha).1.ends_with(", on a second run from scratch"));
+
+        // Beside kiln's run the first time: run again from scratch alone, once kiln's ended.
+        std::fs::remove_file(marks.join("calls")).unwrap();
+        std::fs::remove_file(marks.join("again")).unwrap();
+        let sha = repo.commit(&[("b.txt", "b\n")], "Other content");
+        let b = asked(&st, "demo", &sha).await;
+        let waiting = waits_to_run_alone(&st, &b).await;
+        assert_eq!((waiting.beside, waiting.commands[0].state.as_str()), (true, "failed"));
+        assert_eq!(status_of(&waiting, &sha).1, "Waiting to run again alone");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(calls(&marks), 1, "not run again while kiln's run runs");
+        open_gate(&st, "kiln");
+        until(&st, &k, "passed", |r| r.state == "passed").await;
+        let again = until(&st, &b, "ran again from scratch", |r| r.first.is_some() && r.commands[0].state == "running").await;
+        assert_eq!(status_of(&again, &sha).1, "Running again from scratch, alone");
+        std::fs::write(marks.join("again"), "").unwrap();
+        let done = until(&st, &b, "passed", |r| r.state == "passed").await;
+        assert_eq!((done.flaky(), done.alone), (vec!["test"], true));
+        assert!(status_of(&done, &sha).1.ends_with(", on a second run from scratch, alone"), "{}", status_of(&done, &sha).1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_cancelled_while_it_waits_to_run_alone_never_runs_again_and_frees_the_line() {
+        let st = crate::tasks::tests::state();
+        set_slots(&st, json!(2)).await.unwrap();
+        let marks = crate::testdir::for_this_test("ci-alone-cancel");
+        let m = crate::sys::bash_path(&marks);
+        let kiln = gated_project(&st, "kiln");
+        let k = asked(&st, "kiln", &kiln).await;
+        running(&st, &k).await;
+        let r = recipe(&[], &[("slow", &by_call(&m, &looping("true", "sleep 0.05"), "true"), "1s")]);
+        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &r)], "Recipe");
+        let a = asked(&st, "demo", &sha).await;
+        waits_to_run_alone(&st, &a).await;
+        let pond = gated_project(&st, "pond");
+        let p = asked(&st, "pond", &pond).await;
+        still_queued(&st, &p, "alone").await;
+
+        // Its Delivery pauses while it waits: cancelled, never run again, and pond starts beside kiln's run.
+        assert!(cancel(&st, &a, "its Delivery paused"));
+        let run = finished(&st, &a).await;
+        assert_eq!((run["state"].as_str(), run["error"].as_str(), &run["first"], &run["alone"]), (Some("cancelled"), Some("its Delivery paused"), &Value::Null, &Value::Null), "{run}");
+        assert_eq!(run["commands"][0]["state"], "timed_out", "its one attempt stays as it ended: {run}");
+        running(&st, &p).await;
+        assert_eq!(get(&st, &k).unwrap().state, "running");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(calls(&marks), 1, "never run again");
+        for project in ["kiln", "pond"] {
+            open_gate(&st, project);
+        }
+        for id in [&k, &p] {
+            assert_eq!(finished(&st, id).await["state"], "passed");
+        }
     }
 }
