@@ -252,9 +252,10 @@ Loft CI's checkout and logs are Disposable (ADR 0013): they hold no work, and Lo
   git or command, Loft first deletes the checkouts of projects with no Delivery under way and no CI run queued or
   running (nothing else: not a log, not another project's checkout), and looks again. Still under 5 GB, no command
   runs: the run is an `error` with `low_disk` (the bytes free) and an error that says how much is free, how much is
-  needed and to free the rest with Clean all in Settings → Disk. It is the machine's failure: its Delivery stalls for
-  you, as on another one, with no Change round and no flaky check, and Resume asks for the CI run again. A disk Loft
-  can't read doesn't stop a run.
+  needed and to free the rest with Clean. Its Needs you item opens Clean with Open Clean, and its text gives the way
+  there too (Settings → This Mac → Disk → Check space). It is the machine's failure: its Delivery stalls for you, as
+  on another one, with no Change round and no flaky check, and Resume asks for the CI run again. A disk Loft can't
+  read doesn't stop a run.
 
 **The same content never runs twice.** A CI run is recorded for its content, a hash of the commit's tree and the
 recipe's text, not for the commit. Asking for a commit whose content already has a green CI run returns that run

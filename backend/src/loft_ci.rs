@@ -1299,7 +1299,7 @@ async fn room_for(state: &AppState) -> Result<(), u64> {
 pub fn low_disk_text(free: u64) -> String {
     // Free rounded down and what's missing up, so the two never read as enough.
     let (free, missing) = ((free / 100_000_000) as f64 / 10.0, MIN_FREE.saturating_sub(free).div_ceil(100_000_000) as f64 / 10.0);
-    format!("{free:.1} GB free on its disk, {} GB needed: free {missing:.1} GB more with Clean all in Settings → Disk", MIN_FREE / 1_000_000_000)
+    format!("{free:.1} GB free on its disk, {} GB needed: free {missing:.1} GB more with Clean", MIN_FREE / 1_000_000_000)
 }
 
 /// The daily Sweep's part for Loft CI: each checkout left with no Delivery of its project under way and no CI run using
@@ -5253,7 +5253,7 @@ pub(crate) mod tests {
         disk(&st, || Some(3_250_000_000));
         let sha = repo.commit(&[("b.txt", "b\n")], "B");
         let run = run_on(sha.clone()).await;
-        let why = "3.2 GB free on its disk, 5 GB needed: free 1.8 GB more with Clean all in Settings → Disk";
+        let why = "3.2 GB free on its disk, 5 GB needed: free 1.8 GB more with Clean";
         assert_eq!((run["state"].as_str(), run["error"].as_str(), run["low_disk"].as_u64()), (Some("error"), Some(why), Some(3_250_000_000)), "{run}");
         assert!(run["commands"].as_array().unwrap().iter().all(|c| c["state"] == "waiting" && c["exit_code"].is_null()), "no command ran: {run}");
         assert!(!logs_dir(&st, run["id"].as_str().unwrap()).exists(), "no log: nothing ran");
@@ -5263,7 +5263,7 @@ pub(crate) mod tests {
         assert_eq!((r.environment(), r.flaky().len()), (None, 0));
         assert!(!retries(&st, &r), "never run again from scratch");
         assert!(read_text(&st, &r, "the commit").contains(why), "{}", read_text(&st, &r, "the commit"));
-        assert_eq!(low_disk_text(4_990_000_000), "4.9 GB free on its disk, 5 GB needed: free 0.1 GB more with Clean all in Settings → Disk", "the two never read as enough");
+        assert_eq!(low_disk_text(4_990_000_000), "4.9 GB free on its disk, 5 GB needed: free 0.1 GB more with Clean", "the two never read as enough");
 
         // A disk Loft couldn't read doesn't stop it.
         disk(&st, || None);

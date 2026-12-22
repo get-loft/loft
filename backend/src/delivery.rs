@@ -2038,7 +2038,7 @@ pub(crate) fn loft_ci_cant_run(state: &AppState, d: &Delivery) -> (String, Strin
         .collect();
     let text = match (logs.is_empty(), loft_ci_low_disk(state, d)) {
         (true, false) => stalled_reason(state, d),
-        (true, true) => format!("{reason}\n\nLoft already deleted the Loft CI checkouts of projects with no Delivery under way. Clean all, in Settings → Disk, previews what else it can delete; Resume then asks for the CI run again."),
+        (true, true) => format!("{reason}\n\nLoft already deleted the Loft CI checkouts of projects with no Delivery under way. Open Clean (Settings → This Mac → Disk → Check space) lists what else can be deleted: tick it, then Resume asks for the CI run again."),
         (false, _) => format!("{reason}\n\n{}", logs.join("\n\n")),
     };
     (reason, text)

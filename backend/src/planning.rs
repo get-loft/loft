@@ -17093,17 +17093,21 @@ pub(crate) mod tests {
         let items = stalled_items(&st);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["title"], "Loft CI can't run: Rounds");
-        let why = "1.2 GB free on its disk, 5 GB needed: free 3.8 GB more with Clean all in Settings → Disk";
+        let why = "1.2 GB free on its disk, 5 GB needed: free 3.8 GB more with Clean";
         assert_eq!(items[0]["reason"], format!("Loft CI couldn't run the CI run of #41: {why}. Fix it, then Resume."));
         let text = items[0]["text"].as_str().unwrap();
-        assert!(text.contains(why) && text.contains("Loft already deleted the Loft CI checkouts of projects with no Delivery under way. Clean all, in Settings → Disk, previews what else it can delete"), "{text}");
+        assert!(text.contains(why) && text.contains("Loft already deleted the Loft CI checkouts of projects with no Delivery under way. Open Clean (Settings → This Mac → Disk → Check space) lists what else can be deleted: tick it, then Resume asks for the CI run again."), "{text}");
         let actions = items[0]["actions"].as_array().unwrap();
         assert!(actions.iter().any(|a| a["kind"] == "resume"));
-        let settings = actions.iter().find(|a| a["label"] == "Open Settings");
+        // Open Clean, on Loft's web address when it has one, else on the path alone: never Settings, never missing.
+        let clean = actions.iter().find(|a| a["label"] == "Open Clean").expect("Open Clean");
+        assert_eq!(clean["kind"], "open");
+        let url = clean["target"]["url"].as_str().unwrap();
         match crate::tailnet::web_url(st.cfg.port) {
-            Some(web) => assert_eq!(settings.map(|a| a["target"]["url"].clone()), Some(json!(format!("{web}/settings#workspaces")))),
-            None => assert!(settings.is_none()),
+            Some(web) => assert_eq!(url, format!("{web}/settings/mac/clean")),
+            None => assert_eq!(url, "/settings/mac/clean"),
         }
+        assert!(!actions.iter().any(|a| a["label"] == "Open Settings"), "{actions:?}");
 
         // Resumed with the disk still full, it stalls again; once the user freed space, Resume asks for the run again
         // and the ticket closes on it.
