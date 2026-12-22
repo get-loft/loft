@@ -46,6 +46,8 @@ use windows as os;
 pub use unix::record;
 #[cfg(unix)]
 pub use unix::session_owners;
+#[cfg(unix)]
+pub(crate) use unix::cwd_of;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};

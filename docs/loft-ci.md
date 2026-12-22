@@ -147,8 +147,8 @@ A **CI run** runs the recipe on one commit:
 3. It runs the prepare commands one after the other. When one fails, the rest of the run is skipped.
 4. It runs every check command, one after the other, even after one failed, so the run shows all of them.
 
-Each command runs with `CI=true` and `LOFT_CI=1`, and none of Loft's own `LOFT_*` variables. Its output and errors go
-to one log file, `loft-ci/logs/<run>/<n>.log`. A log over 32 MB keeps only its last 1 MB, after a line saying how much
+Each command runs with `CI=true`, `LOFT_CI=1` and `LOFT_CI_RUN=<run>`, which marks the run's processes (below), and none
+of Loft's own `LOFT_*` variables. Its output and errors go to one log file, `loft-ci/logs/<run>/<n>.log`. A log over 32 MB keeps only its last 1 MB, after a line saying how much
 was cut, so a command that writes without end doesn't fill the disk.
 
 Loft's own git commands for a run (fetching, checking out) give up on a transfer that stalls for a minute, and stop
@@ -285,6 +285,28 @@ macOS and Linux, SIGTERM first; its job object on Windows), as on a timeout, the
 why. Only that run's processes end: another run running beside it goes on. A cancel that comes after its last command ended leaves its result as it was. A cancelled run is no result: its
 content runs again when asked for. You can cancel a run yourself with `POST /api/loft-ci/runs/<id>/cancel`.
 
+**What a run uses, and how long it waited.** Loft measures each run on its own machine (`backend/src/ci_usage.rs`), on
+macOS, Linux and Windows. The measures are in the run's record and its API, and stay in the Loft that took them: never
+on GitHub, in the repo or in another Loft.
+
+- `usage`, once the run ended, over all its attempts: the CPU its processes used as a share of the whole machine, from 0
+  to 1 (`cpu_p95`, and `cpu_avg` on average), the most memory they used at once (`peak_mem_bytes`) and the least memory
+  the machine had free meanwhile (`min_free_mem_bytes`). Loft reads them every second, sooner at the start of the run.
+  Memory is what each process has to itself as far as the system tells, so what several share (a database's buffers)
+  counts little or not at all.
+- `waited`: how long it waited in the queue for each reason (`slot_ms`, `project_ms`, `lock_ms`, and `alone_ms` for a run
+  that runs again alone), and how busy the machine's CPU was, from 0 to 1, while it waited for a CI slot (`slot_cpu`).
+- `beside`: whether it ran beside another CI run.
+
+All the run's processes count, a service that left its command's process group too, like the postgres `pg_ctl start`
+leaves in a session of its own, and never another run's. On Windows they are those in its commands' jobs. On macOS and
+Linux they are those in its commands' process groups, what those started, and any process with the run's `LOFT_CI_RUN`
+in its environment; macOS hides the environment of its own programs, so there a daemon that works in the run's checkout
+counts too. One of those programs that becomes a daemon at once and works in another folder isn't seen.
+
+Measuring never fails a run: what Loft can't read is absent, as it is for a run too short to be read and for those
+recorded before Loft measured them. Absent isn't zero.
+
 ## On disk
 
 Loft CI's checkout and logs are Disposable (ADR 0013): they hold no work, and Loft deletes them without asking.
@@ -360,7 +382,8 @@ when it is on GitHub.
   true when the run used the commit's own recipe, a change you approved for its Delivery. `first`,
   for a run Loft ran again from scratch or alone, is its first attempt's commands, each with its `log` too; `flaky`
   names the checks that failed first in a run that then passed. `beside` is true for a run that ran beside another CI
-  run, `alone` for one Loft runs, or ran, again alone. `github_statuses` lists the commits that show it on GitHub: each one's `repo`, `sha`, what GitHub was last told
+  run, `alone` for one Loft runs, or ran, again alone. `usage` and `waited` are what it used of the machine and how long it
+  waited for each reason (above), each absent when Loft didn't measure it. `github_statuses` lists the commits that show it on GitHub: each one's `repo`, `sha`, what GitHub was last told
   (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
 - `POST /api/loft-ci/runs/<id>/cancel` cancels a run that is queued or running (a 409 for one that isn't). A ticket's
   run is asked for again when its Delivery follows it.

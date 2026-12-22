@@ -43,6 +43,7 @@ mod lead_delivery;
 mod loftflow;
 mod loft_ci;
 mod ci_queue;
+mod ci_usage;
 mod chat_commands;
 mod codex;
 mod harness;

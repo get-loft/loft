@@ -28,6 +28,8 @@
 //! - **A tried recipe** (the Lead's, before it proposes it: [`try_recipe`]) runs only once the user allowed its exact
 //!   text, and in a clone of the checkout of its own (`loft-ci/tries/<run>/`), removed when the run ends: nothing it
 //!   leaves (an ignored file among them) reaches the checkout the project's CI runs use.
+//! - **Measures** ([`crate::ci_usage`]): what a run used of the machine and how long it waited for each reason, in its
+//!   record, for this Loft only.
 //! - **The "Loft CI" status** (ADR 0012): each commit Loft CI is asked about shows its CI run on GitHub as a commit
 //!   status, pending while it waits or runs, then green or red with what failed: a commit whose content already has a
 //!   green run gets it at once. A status GitHub refuses is tried again ([`status_poller`]). It is only for people to
@@ -45,7 +47,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, ApiResult};
+use crate::ci_usage::{Commands, MARK, Meter, Owned, Probe, Tally, Usage, Waited};
 use crate::state::AppState;
+use crate::sys::Canonical;
 
 /// The CI recipe's file, at the root of the project's repo.
 pub const RECIPE_FILE: &str = "loft-ci.toml";
@@ -207,6 +211,14 @@ pub struct CiRun {
     /// Loft deleted those nothing uses. It is an `error`, the machine's failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub low_disk: Option<u64>,
+    /// What it used of the machine, over all its attempts, once it ended. None when Loft couldn't measure it, and for a
+    /// run before Loft did. This Loft's own: GitHub and the repo never get it, nor `waited`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    /// How long it waited in the queue for each reason, once it started or was cancelled, and again once it ended. None
+    /// for a run before Loft measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waited: Option<Waited>,
 }
 
 /// The exit code bash gives a command it can't find.
@@ -309,6 +321,11 @@ pub struct Ci {
     /// What a test says is free on the disk of Loft CI's checkouts ([`free_space`]), read each time Loft looks.
     #[cfg(test)]
     pub(crate) fake_free: Mutex<Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>>,
+    /// How long each run in the queue waited, for each reason: changed only with the queue locked.
+    waits: Mutex<crate::ci_usage::Waits>,
+    /// The machine a test measures its CI runs on ([`probe`]).
+    #[cfg(test)]
+    pub(crate) fake_probe: Mutex<Option<Arc<dyn Probe>>>,
 }
 
 /// The CI runs running in this Loft, and those that wait to, in the order they start, each with what tells it to
@@ -324,7 +341,11 @@ struct Seat {
 
 impl Drop for Seat {
     fn drop(&mut self) {
-        self.state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).leave(&self.id);
+        {
+            let mut q = self.state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.leave(&self.id);
+            self.state.ci.waits.lock().unwrap_or_else(|e| e.into_inner()).forget(&self.id);
+        }
         admit(&self.state);
     }
 }
@@ -364,7 +385,10 @@ fn admit(state: &AppState) {
     for e in q.waiting_mut() {
         e.locks = locks.entry(e.project.clone()).or_insert_with(|| crate::project_settings::ci_locks(state, &e.project)).clone();
     }
-    for id in crate::ci_queue::schedule(slots, &q.running, &q.waiting()).start {
+    let plan = crate::ci_queue::schedule(slots, &q.running, &q.waiting());
+    let probe = probe(state);
+    state.ci.waits.lock().unwrap_or_else(|e| e.into_inner()).moved(&plan.start, &plan.waits, probe.now(), probe.cpu());
+    for id in plan.start {
         // Its run was cancelled meanwhile: its seat, dropped next, frees the slot again.
         if let Some(tx) = q.start(&id) {
             let _ = tx.send(());
@@ -383,6 +407,23 @@ fn admit(state: &AppState) {
             }
         });
     }
+}
+
+/// What reads the machine to measure CI runs. In a test, what it says, else nothing but the time.
+fn probe(state: &AppState) -> Arc<dyn Probe> {
+    #[cfg(test)]
+    return state.ci.fake_probe.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| Arc::new(crate::ci_usage::Blind));
+    #[cfg(not(test))]
+    {
+        let _ = state;
+        Arc::new(crate::ci_usage::Machine)
+    }
+}
+
+/// How long CI run `id`, in this Loft's queue, waited until now.
+fn waited(state: &AppState, id: &str) -> Option<Waited> {
+    let probe = probe(state);
+    state.ci.waits.lock().unwrap_or_else(|e| e.into_inner()).of(id, probe.now(), probe.cpu())
 }
 
 /// Tells the clients showing a Delivery with a CI run in line to read it again.
@@ -1374,6 +1415,8 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
         beside: false,
         alone: false,
         low_disk: None,
+        usage: None,
+        waited: None,
     };
     save(state, &run).map_err(|e| Refusal::Failed(e.to_string()))?;
     let (st, queued) = (state.clone(), run.clone());
@@ -1454,6 +1497,7 @@ fn end_cancelled(state: &AppState, mut run: CiRun, why: &str) {
         c.state = "skipped".into();
     }
     run.ended_at = Some(crate::db::now());
+    run.waited = waited(state, &run.id);
     let _ = save(state, &run);
     post_later(state, &run.id);
 }
@@ -1816,12 +1860,14 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
     let started = Instant::now();
     run.state = "running".into();
     run.started_at = Some(crate::db::now());
+    run.waited = waited(state, &run.id);
     let _ = save(state, &run);
     // Those behind it in line were told as it left the line, before its start was known: their estimate counts from it.
     line_moved(state);
     post_later(state, &run.id);
     let logs = logs_dir(state, &run.id);
     let work = if run.tried { try_dir(state, &run.id) } else { dir.clone() };
+    let tally = Arc::new(Mutex::new(Tally::default()));
     let ready = async {
         // Not with a disk this full: the machine's failure, before any git or command fills it.
         if let Err(free) = room_for(state).await {
@@ -1853,7 +1899,7 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
             run.error = Some(e);
         }
         Ok(Ok(())) => {
-            attempt(state, &mut run, &work, &logs, cancel).await;
+            attempt(state, &mut run, &work, &logs, cancel, &tally).await;
             run.beside = ran_beside(state, &run.id);
             let timed_out = times_out_beside(&run);
             if timed_out || retries(state, &run) {
@@ -1877,7 +1923,7 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
                 })
                 .await;
                 match again {
-                    Ok(Ok(())) => attempt(state, &mut run, &work, &logs, cancel).await,
+                    Ok(Ok(())) => attempt(state, &mut run, &work, &logs, cancel, &tally).await,
                     Ok(Err(e)) => tracing::warn!("CI run {}: couldn't run it again, so its failure stands: {e}", run.id),
                     Err(why) => {
                         // Cancelled before it ran again: it never ran alone.
@@ -1891,6 +1937,8 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
         }
     }
     run.beside |= ran_beside(state, &run.id);
+    run.usage = tally.lock().unwrap_or_else(|e| e.into_inner()).usage();
+    run.waited = waited(state, &run.id);
     if run.tried {
         remove_checkout(&work);
     }
@@ -1926,11 +1974,13 @@ fn stop_unrun(run: &mut CiRun, why: String) {
 /// cancelled only when its cancel stopped or skipped a command, so one that came after the last command ended leaves
 /// the result as it was. What its commands left running (a server a prepare command started) runs on for the commands
 /// after them, and is ended once the last one ended, so nothing of it runs beside the next CI run or the run from
-/// scratch.
-async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, cancel: &mut tokio::sync::watch::Receiver<Option<String>>) {
+/// scratch. What they use of the machine goes in `tally`.
+async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, cancel: &mut tokio::sync::watch::Receiver<Option<String>>, tally: &Arc<Mutex<Tally>>) {
     let mut prepared = true;
     let mut cut = None;
-    let mut left = Left::default();
+    let mut left = Left { run: run.id.clone(), ..Default::default() };
+    let owned = Owned::new(&run.id, work.canonical().unwrap_or_else(|_| work.to_path_buf()), left.commands.clone());
+    let meter = Meter::start(probe(state), tally.clone(), owned).await;
     for i in 0..run.commands.len() {
         // Prepare commands come first: once one failed, nothing after it runs; once the run is cancelled, nothing.
         let stopped = cancel.borrow().clone();
@@ -1971,7 +2021,9 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
             prepared = false;
         }
     }
-    left.end(&run.id).await;
+    // Before what they left running ends: it is the run's too.
+    meter.stop().await;
+    left.end().await;
     state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).remove(&run.id);
     for c in &mut run.commands {
         c.group = None;
@@ -2091,6 +2143,10 @@ async fn still_running(pgids: &[i32]) -> bool {
 /// the commands after it, then [`Left::end`] ends all of it as the attempt ends.
 #[derive(Default)]
 struct Left {
+    /// The CI run's id, which marks its processes ([`crate::ci_usage::MARK`]).
+    run: String,
+    /// The commands whose processes its measures count.
+    commands: Commands,
     /// The placeholder process that leads each command's process group ([`run_command`]).
     #[cfg(unix)]
     leaders: Vec<tokio::process::Child>,
@@ -2100,10 +2156,10 @@ struct Left {
 }
 
 impl Left {
-    /// Ends every process the commands of CI run `run` left running: on Unix each command's process group, even once a
+    /// Ends every process the commands of the CI run left running: on Unix each command's process group, even once a
     /// command ended its placeholder (`kill 0`, `pkill sleep`), as its number stays the group's until Loft reaps it.
     /// Each group gets SIGTERM, and SIGKILL once they all stopped or [`STOP_GRACE`] passed.
-    async fn end(self, run: &str) {
+    async fn end(self) {
         #[cfg(unix)]
         {
             let mut groups = vec![];
@@ -2112,7 +2168,7 @@ impl Left {
                 // or dying, the placeholder keeps it, and so does the group while anything in it runs.
                 match leader.id() {
                     Some(pid) => groups.push(pid as i32),
-                    None => tracing::info!("CI run {run}: left a command's process group alone, its first process was reaped"),
+                    None => tracing::info!("CI run {}: left a command's process group alone, its first process was reaped", self.run),
                 }
             }
             for g in &groups {
@@ -2133,7 +2189,6 @@ impl Left {
         }
         #[cfg(windows)]
         {
-            let _ = run;
             for job in self.jobs {
                 job.end().await;
             }
@@ -2201,6 +2256,7 @@ async fn run_command(
             cmd.env_remove(k);
         }
     }
+    cmd.env(MARK, &left.run);
     // Its processes in a group (a job on Windows) of their own, so a timeout ends all of them, and so does its
     // attempt's end what it left running. On Unix a placeholder that only waits leads the group until then: the group
     // stays the command's once its bash ended, and a Loft that started again tells it by its first process. It ignores
@@ -2256,6 +2312,10 @@ async fn run_command(
         }
     };
     #[cfg(unix)]
+    left.commands.lock().unwrap_or_else(|e| e.into_inner()).push(pgid);
+    #[cfg(windows)]
+    left.commands.lock().unwrap_or_else(|e| e.into_inner()).push(tree.gauge());
+    #[cfg(unix)]
     running(group_of(pgid));
     #[cfg(windows)]
     running(None);
@@ -2298,6 +2358,8 @@ async fn run_command(
         };
         let _ = tokio::time::timeout(STOP_GRACE, stopped).await;
         signal_group(pgid, libc::SIGKILL);
+        // Reaped, its number may be another program's.
+        left.commands.lock().unwrap_or_else(|e| e.into_inner()).retain(|g| *g != pgid);
         let _ = leader.wait().await;
     }
     #[cfg(windows)]
@@ -2565,7 +2627,8 @@ pub async fn cancel_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
 /// that run isn't a ticket's, or there is no one run to name). A run that waits in Loft CI's queue, queued or waiting to
 /// run again alone, says where (`queue`: its `position` from 1, `in_line` as the user reads it, `wait`, `lock`, `text`
 /// saying why and who is ahead, and `starts_at`, when it should start, null when that can't be told); null otherwise.
-/// Each command has its usual time in the project (`usual_ms`, [`usual_commands`]), null without one.
+/// Each command has its usual time in the project (`usual_ms`, [`usual_commands`]), null without one. What it used of the
+/// machine and how long it waited for each reason (`usage`, `waited`) are absent when Loft didn't measure them.
 pub async fn get_route(State(state): State<AppState>, headers: HeaderMap, UrlPath(id): UrlPath<String>, Query(q): Query<RunQuery>) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let run = get(&state, &id).ok_or_else(crate::api::not_found)?;
@@ -2982,6 +3045,8 @@ pub(crate) mod tests {
             beside: false,
             alone: false,
             low_disk: None,
+            usage: None,
+            waited: None,
         };
         // The queue as Loft keeps it, with nothing to start the runs: what waits_for reads.
         let entry = |id: &str, project: &str| crate::ci_queue::Entry { id: id.into(), project: project.into(), locks: vec![], alone: false };
@@ -3896,6 +3961,8 @@ pub(crate) mod tests {
             beside: false,
             alone: false,
             low_disk: None,
+            usage: None,
+            waited: None,
         };
         for (id, g) in [("gone", &gone), ("reused", &reused), ("not-leading", &not_leading)] {
             save(&st, &run(id, g)).unwrap();
@@ -4874,7 +4941,7 @@ pub(crate) mod tests {
         let (_tx, mut rx) = tokio::sync::watch::channel(None);
         let mut left = Left::default();
         let (outcome, code, _) = run_command(&logs, &logs, 0, "echo linted\necho 'not ok' >&2\nexit 7", Duration::from_secs(60), &mut rx, &mut left, |_| {}).await;
-        left.end("writes").await;
+        left.end().await;
         assert_eq!((outcome, code), ("failed", Some(7)));
         assert_eq!(std::fs::read_to_string(log_file(&logs, 0)).unwrap(), "linted\nnot ok\n");
     }
@@ -4887,7 +4954,7 @@ pub(crate) mod tests {
         let run = "head -c 41943040 /dev/zero | tr '\\0' 'x'\necho\necho done";
         let mut left = Left::default();
         let (outcome, _, _) = run_command(&logs, &logs, 0, run, Duration::from_secs(60), &mut rx, &mut left, |_| {}).await;
-        left.end("loud").await;
+        left.end().await;
         assert_eq!(outcome, "passed");
         let len = std::fs::metadata(log_file(&logs, 0)).unwrap().len();
         assert!(len <= LOG_MAX, "{len}");
@@ -6058,6 +6125,8 @@ pub(crate) mod tests {
             beside: false,
             alone: false,
             low_disk: None,
+            usage: None,
+            waited: None,
         }
     }
 
@@ -6394,5 +6463,169 @@ pub(crate) mod tests {
             next(&mut events).await;
         }
         teller.abort();
+    }
+
+    // ---- What a CI run used, and how long it waited (#836) ----
+
+    /// A machine of 4 cores as a test says it is, whose clock stands still between two calls to `at`.
+    #[derive(Default)]
+    struct Says(Mutex<Machine4>);
+
+    #[derive(Default, Clone)]
+    struct Machine4 {
+        now: Duration,
+        /// The machine's CPU: seconds busy.
+        busy: u64,
+        free: u64,
+        /// Each run's CPU time so far and memory now, by its id.
+        runs: HashMap<String, (Duration, u64)>,
+    }
+
+    impl Probe for Says {
+        fn now(&self) -> Duration {
+            self.0.lock().unwrap().now
+        }
+        fn cores(&self) -> usize {
+            4
+        }
+        fn cpu(&self) -> Option<crate::ci_usage::Ticks> {
+            let m = self.0.lock().unwrap();
+            Some(crate::ci_usage::Ticks { busy: m.busy, total: m.now.as_secs() * 4 })
+        }
+        fn free_memory(&self) -> Option<u64> {
+            Some(self.0.lock().unwrap().free)
+        }
+        fn usage(&self, run: &mut Owned) -> Option<crate::ci_usage::Reading> {
+            let (cpu, memory) = *self.0.lock().unwrap().runs.get(&run.run)?;
+            Some(crate::ci_usage::Reading { cpu, memory })
+        }
+    }
+
+    impl Says {
+        fn at(&self, secs: u64, change: impl FnOnce(&mut Machine4)) {
+            let mut m = self.0.lock().unwrap();
+            m.now = Duration::from_secs(secs);
+            change(&mut m);
+        }
+    }
+
+    fn measured_by(st: &AppState, probe: Arc<dyn Probe>) {
+        *st.ci.fake_probe.lock().unwrap() = Some(probe);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_that_ended_keeps_what_it_used_and_how_long_it_waited_for_each_reason_in_the_api_and_never_on_github() {
+        const GB: u64 = 1 << 30;
+        let st = crate::tasks::tests::state();
+        let fake = crate::github::tests::own_fake(&st);
+        let slug = "octo/lci-usage";
+        let says = Arc::new(Says::default());
+        measured_by(&st, says.clone());
+        says.at(0, |m| m.free = 9 * GB);
+        let kiln = Repo::new(&st, "kiln");
+        let first = kiln.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &gated("gate"), "1m")]))], "Recipe");
+        let second = kiln.commit(&[("a.txt", "a\n")], "Work");
+        let atlas = gated_project(&st, "atlas");
+        fake.route("POST", &format!("/repos/{slug}/statuses/{atlas}"), 201, json!({}));
+
+        // One CI slot: kiln's run runs, atlas's waits for the slot, kiln's other for its project.
+        let a = asked(&st, "kiln", &first).await;
+        running(&st, &a).await;
+        let (b, _) = request(&st, "atlas", &atlas, Some(slug)).await.unwrap();
+        let c = asked(&st, "kiln", &second).await;
+        // 60 seconds, the machine's CPU a quarter busy. Then atlas runs and kiln's other waits for the slot.
+        says.at(60, |m| m.busy = 60);
+        open_gate(&st, "kiln");
+        running(&st, &b.id).await;
+        // atlas's run uses two of the four cores for 10 seconds, all of them busy, and little memory is left.
+        says.at(70, |m| {
+            m.busy = 100;
+            m.free = 2 * GB;
+            m.runs.insert(b.id.clone(), (Duration::from_secs(20), 3 * GB));
+        });
+        open_gate(&st, "atlas");
+        running(&st, &c).await;
+        open_gate(&st, "kiln");
+
+        let (a, b, c) = (finished(&st, &a).await, finished(&st, &b.id).await, finished(&st, &c).await);
+        assert_eq!(a["waited"], json!({ "slot_ms": 0, "project_ms": 0, "lock_ms": 0, "alone_ms": 0 }), "{a}");
+        assert_eq!(b["waited"], json!({ "slot_ms": 60_000, "project_ms": 0, "lock_ms": 0, "alone_ms": 0, "slot_cpu": 0.25 }), "{b}");
+        assert_eq!(c["waited"], json!({ "slot_ms": 10_000, "project_ms": 60_000, "lock_ms": 0, "alone_ms": 0, "slot_cpu": 1.0 }), "{c}");
+        assert_eq!(b["usage"], json!({ "cpu_p95": 0.5, "cpu_avg": 0.5, "peak_mem_bytes": 3 * GB, "min_free_mem_bytes": 2 * GB }), "{b}");
+        assert_eq!((&b["state"], &b["beside"]), (&json!("passed"), &Value::Null), "it ran beside no other");
+
+        // GitHub hears only the result.
+        let all = status_reaches(&fake, slug, &atlas, "success").await;
+        for (_, description) in &all {
+            assert!(description.starts_with("Waiting for its turn") || description == "Running" || description.starts_with("Passed in "), "{all:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_loft_cant_measure_passes_without_its_measures_and_one_recorded_before_them_still_reads() {
+        let st = crate::tasks::tests::state();
+        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &recipe(&[], &[("test", "true", "1m")]))], "Recipe");
+        // Nothing of this machine can be read.
+        let id = asked(&st, "demo", &sha).await;
+        let run = finished(&st, &id).await;
+        assert_eq!((&run["state"], &run["usage"]), (&json!("passed"), &Value::Null), "{run}");
+        assert!(run["waited"].is_object() && run["waited"]["slot_cpu"].is_null(), "{run}");
+
+        let mut old = serde_json::to_value(get(&st, &id).unwrap()).unwrap();
+        for key in ["usage", "waited", "beside", "alone"] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        st.db.save_ci_run(&id, "demo", old["content"].as_str().unwrap(), "passed", old["created_at"].as_str().unwrap(), &old.to_string()).unwrap();
+        let read = read(&st, &id).await;
+        assert_eq!((&read["state"], &read["usage"], &read["waited"]), (&json!("passed"), &Value::Null, &Value::Null), "{read}");
+    }
+
+    /// Perl that uses 2 seconds of CPU time, however long the machine takes to give them.
+    const TWO_SECONDS: &str = "my @t = (0, 0); while ($t[0] + $t[1] < 2) { 1 for 1..100000; @t = times; }";
+
+    /// The CPU time `run` was measured to use, in seconds.
+    fn cpu_used(run: &Value) -> f64 {
+        let took: u64 = run["commands"].as_array().unwrap().iter().map(|c| c["duration_ms"].as_u64().unwrap()).sum();
+        let avg = run["usage"]["cpu_avg"].as_f64().unwrap_or_else(|| panic!("no cpu_avg: {run}"));
+        avg * crate::ci_usage::Machine.cores() as f64 * took as f64 / 1000.0
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn this_machine_measures_a_ci_run_plausibly_and_not_another_runs_processes_with_it() {
+        let st = crate::tasks::tests::state();
+        measured_by(&st, Arc::new(crate::ci_usage::Machine));
+        set_slots(&st, json!(2)).await.unwrap();
+        let project = |name: &str, run: &str| Repo::new(&st, name).commit(&[(RECIPE_FILE, &recipe(&[], &[("test", run, "1m")]))], "Recipe");
+        // The sleep has Loft read what its shell's perl used.
+        let (works, sleeps) = (project("works", &format!("perl -e '{TWO_SECONDS}'\nsleep 2")), project("sleeps", "sleep 4"));
+        let (works, sleeps) = (asked(&st, "works", &works).await, asked(&st, "sleeps", &sleeps).await);
+        let (works, sleeps) = (finished(&st, &works).await, finished(&st, &sleeps).await);
+        for run in [&works, &sleeps] {
+            assert_eq!((&run["state"], &run["beside"]), (&json!("passed"), &json!(true)), "{run}");
+            let n = |k: &str| run["usage"][k].as_f64().unwrap_or_else(|| panic!("no {k}: {run}"));
+            assert!((0.0..=1.0).contains(&n("cpu_avg")) && (0.0..=1.0).contains(&n("cpu_p95")), "{run}");
+            // A shell and what it runs: over 50 KB, and far under 2 GB.
+            assert!((5e4..2e9).contains(&n("peak_mem_bytes")), "{run}");
+            assert!((1e6..1e14).contains(&n("min_free_mem_bytes")), "{run}");
+        }
+        assert!((1.5..3.0).contains(&cpu_used(&works)), "{} s: {works}", cpu_used(&works));
+        assert!(cpu_used(&sleeps) < 1.0, "{} s: {sleeps}", cpu_used(&sleeps));
+    }
+
+    /// A service that left its command's process group, session and parent, as `pg_ctl start` leaves postgres, is the
+    /// run's too: known by its environment, or, where macOS hides that, by its folder.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_service_that_left_its_commands_process_group_counts_in_its_ci_run() {
+        let st = crate::tasks::tests::state();
+        measured_by(&st, Arc::new(crate::ci_usage::Machine));
+        // It works, says so, and ends by itself a little later.
+        let service = format!(r#"perl -MPOSIX -e 'fork && exit; POSIX::setsid(); fork && exit; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; {TWO_SECONDS} open F, ">worked"; close F; sleep 5;'"#);
+        let wait = format!("{}\nsleep 2", looping("[ ! -f worked ]", "sleep 0.1"));
+        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &recipe(&[("db", &service)], &[("test", &wait, "1m")]))], "Recipe");
+        let id = asked(&st, "demo", &sha).await;
+        let run = finished(&st, &id).await;
+        assert_eq!(run["state"], "passed", "{run}");
+        assert!((1.5..3.0).contains(&cpu_used(&run)), "{} s: {run}", cpu_used(&run));
     }
 }
