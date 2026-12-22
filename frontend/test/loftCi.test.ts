@@ -48,8 +48,11 @@ test("a CI run reused from another commit with the same content says so, and lea
 });
 
 test("the note under an open CI run: why it waits, that it ran twice, why the machine failed", () => {
-  assert.equal(runNote(run({ state: "queued", waits_for: "#417" }), null, NOW)?.text, "Waits for #417's CI run to finish: Loft CI runs one at a time.");
-  assert.equal(runNote(run({ state: "queued", waits_for: null }), null, NOW)?.text, "Waits for another CI run to finish: Loft CI runs one at a time.");
+  assert.equal(runNote(run({ state: "queued", wait: "slot", waits_for: "#417" }), null, NOW)?.text, "Waits for #417's CI run to finish: it holds the only CI slot.");
+  assert.equal(runNote(run({ state: "queued", wait: "slot", waits_for: null }), null, NOW)?.text, "Waits for a free CI slot: each one holds a CI run.");
+  assert.equal(runNote(run({ state: "queued", wait: "project", waits_for: "kiln #417" }), null, NOW)?.text, "Waits for kiln #417's CI run to finish: Loft CI runs one CI run of a project at a time.");
+  assert.equal(runNote(run({ state: "queued", wait: "project", waits_for: null }), null, NOW)?.text, "Waits for another CI run of its project to finish: Loft CI runs one CI run of a project at a time.");
+  assert.equal(runNote(run({ state: "queued", wait: null }), null, NOW)?.text, "Starts next.");
   assert.equal(runNote(run({ state: "failed", first: [] }), null, NOW)?.text, "Ran twice: the retry from scratch failed too.");
   assert.equal(runNote(run({ state: "failed" }), null, NOW), null, "a failure not run again says nothing");
   assert.equal(runNote(run({ state: "failed", environment: { command: 1, why: "`test` ran past its timeout of 5m" } }), null, NOW)?.kind, "machine");

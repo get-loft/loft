@@ -72,6 +72,9 @@ pub struct Settings {
     /// Gigabytes Loft and its agents write in 24 h past which Needs you warns ([`crate::disk_writes`]); 0 turns the
     /// warning off. Within [`DISK_WRITES_WARN_GB`].
     pub disk_writes_warn_gb: u32,
+    /// How many CI runs Loft CI runs at once on this machine, its CI slots (ADR 0012, [`crate::ci_queue`]): runs of
+    /// different projects run together, each project one at a time. Within [`CI_SLOTS`]; a change applies at once.
+    pub ci_slots: u32,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -131,6 +134,7 @@ impl Default for Settings {
             notes_warn_mb: 500,
             loft_warn_gb: 30,
             disk_writes_warn_gb: 50,
+            ci_slots: 1,
             handoff_auto_approve: "low".into(),
             voice: false,
             upload_types: crate::uploads::DEFAULT_FILE_TYPES.map(String::from).to_vec(),
@@ -197,6 +201,15 @@ pub fn disk_writes_warn_gb_refused(v: &serde_json::Value) -> Option<String> {
     (!ok).then(|| format!("The disk writes warning must be a whole number of GB from {} (off) to {}", DISK_WRITES_WARN_GB.start(), DISK_WRITES_WARN_GB.end()))
 }
 
+/// The CI slots Settings accepts for `ci_slots`: at least 1.
+pub const CI_SLOTS: std::ops::RangeInclusive<u32> = 1..=64;
+
+/// Why a value for `ci_slots` is refused: anything but a whole number in [`CI_SLOTS`].
+pub fn ci_slots_refused(v: &serde_json::Value) -> Option<String> {
+    let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| CI_SLOTS.contains(&n));
+    (!ok).then(|| format!("CI slots must be a whole number from {} to {}: how many CI runs run at once on this machine", CI_SLOTS.start(), CI_SLOTS.end()))
+}
+
 fn days_refused(what: &str, v: &serde_json::Value) -> Option<String> {
     let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| BUILD_OUTPUT_DAYS.contains(&n));
     (!ok).then(|| format!("{what} must be a whole number from {} to {}", BUILD_OUTPUT_DAYS.start(), BUILD_OUTPUT_DAYS.end()))
@@ -260,7 +273,7 @@ impl Store {
         if s.idle_timeout_hours == 0 {
             bail!("Idle timeout must be at least 1 hour");
         }
-        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())).or_else(|| loft_warn_gb_refused(&s.loft_warn_gb.into())) {
+        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())).or_else(|| loft_warn_gb_refused(&s.loft_warn_gb.into())).or_else(|| ci_slots_refused(&s.ci_slots.into())) {
             bail!(why);
         }
         let tmp = self.path.with_extension("json.tmp");
@@ -558,6 +571,25 @@ mod tests {
         assert_eq!(s.get().loft_warn_gb, 45);
         assert!(loft_warn_gb_refused(&serde_json::json!(1.5)).is_some());
         assert!(loft_warn_gb_refused(&serde_json::json!("30")).is_some());
+    }
+
+    /// #831: Loft CI's CI slots.
+    #[test]
+    fn ci_slots_default_to_1_and_take_only_whole_numbers_from_1_to_64() {
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().ci_slots, 1, "settings saved before it");
+        for bad in [0, 65] {
+            let mut b = s.get();
+            b.ci_slots = bad;
+            assert_eq!(s.save(b).unwrap_err().to_string(), "CI slots must be a whole number from 1 to 64: how many CI runs run at once on this machine", "{bad}");
+        }
+        let mut two = s.get();
+        two.ci_slots = 2;
+        s.save(two).unwrap();
+        assert_eq!(s.get().ci_slots, 2);
+        for bad in [serde_json::json!(-1), serde_json::json!(1.5), serde_json::json!("2")] {
+            assert!(ci_slots_refused(&bad).is_some(), "{bad}");
+        }
     }
 
     #[test]

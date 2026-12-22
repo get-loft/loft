@@ -14790,7 +14790,7 @@ pub(crate) mod tests {
         let out = tool(&st, &dev, "ci_run", json!({ "number": 41 })).await.unwrap();
         assert_eq!(out, "ticket #41 has no CI run yet: Loft CI runs one on its last commit each time the Dev submits it.");
 
-        // Another CI run runs first: the ticket's waits its turn, and the tool says so.
+        // Another CI run of the project runs first: the ticket's waits for it, and the tool says so.
         let base = crate::loft_ci::tests::sh(&repo.work, &["rev-parse", "main"]).trim().to_string();
         let (before, _) = crate::loft_ci::request(&st, name, &base, None).await.unwrap();
         runs_a_command(&st, &before.id).await;
@@ -14798,7 +14798,7 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
         let out = tool(&st, &qa, "ci_run", json!({ "number": 41 })).await.unwrap();
         let at = format!("The CI run of ticket #41 on `{}`, with the CI recipe on `main`", &sha[..7]);
-        assert_eq!(out, format!("{at} is queued: Loft CI runs one CI run at a time, and 1 CI run is ahead of it. Call `mcp__loft__ci_run` again for its result (`wait` true waits up to 10 minutes for it)."));
+        assert_eq!(out, format!("{at} is queued: a CI run of its project runs or is ahead of it, and Loft CI runs one CI run of a project at a time. Call `mcp__loft__ci_run` again for its result (`wait` true waits up to 10 minutes for it)."));
 
         // Running: each command so far.
         std::fs::write(crate::loft_ci::checkout_dir(&st, name).join("gate"), "").unwrap();

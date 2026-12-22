@@ -42,6 +42,7 @@ mod kill_guard;
 mod lead_delivery;
 mod loftflow;
 mod loft_ci;
+mod ci_queue;
 mod chat_commands;
 mod codex;
 mod harness;

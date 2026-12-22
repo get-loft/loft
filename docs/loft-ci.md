@@ -152,7 +152,7 @@ to one log file, `loft-ci/logs/<run>/<n>.log`. A log over 32 MB keeps only its l
 was cut, so a command that writes without end doesn't fill the disk.
 
 Loft's own git commands for a run (fetching, checking out) give up on a transfer that stalls for a minute, and stop
-after 30 minutes, so a hung git never holds the CI turn or the checkout; a cancel stops them too.
+after 30 minutes, so a hung git never holds a CI slot or the checkout; a cancel stops them too.
 
 **The machine's failure or the code's.** A run fails for the machine, not the code, when a prepare command fails, a
 command isn't on the machine (bash's exit code 127, `command not found`), Loft couldn't start a command, or a command
@@ -167,8 +167,18 @@ again from scratch at most once: asked for again (a resubmit with nothing change
 stands. A run from scratch stopped before its end (cancelled, or Loft stopped), or that failed for the machine, gave no
 result about the code, so it doesn't count. The machine's failures and a tried recipe's runs are never run again.
 
-One CI run runs at a time in a Loft, so the checks don't fight the agents for the machine; the others wait their turn
-(`queued`) and start, oldest first, when the one running ends.
+**CI slots.** A Loft runs as many CI runs at once as it has **CI slots**, a setting of the Loft (`ci_slots` in
+`PUT /api/settings`), not of a project: 1 until you change it, so by default one CI run runs at a time and the checks
+don't fight the agents for the machine. With 2 or more, runs of different projects run together, each in its project's
+checkout. A project still runs one CI run at a time, whatever the free slots, since its runs share that checkout; a
+recipe the Lead tries counts as one of its project's runs. The others wait (`queued`), and one pass over them, oldest
+first, starts each that has a free slot and no run of its project running or queued before it. A run that waits for its
+own project takes no slot, so it never holds back a run of another project asked for after it.
+
+A change applies at once: more slots start right away the runs that can; fewer stop nothing, and the runs running end
+first. `ci_slots` takes a whole number from 1 to 64; anything else (0, a negative number, a fraction, text) is refused
+with why. A run holds its slot from its start to its very end: its run from scratch, and the end of what its commands
+left running (a server a prepare command started), are part of it.
 
 Nothing a run left running outlives it, on macOS, Linux and Windows. Each command runs in a process group of its own
 (a job object on Windows). What a command leaves running once it ends (`server &`, a watcher) keeps running while the
@@ -209,8 +219,8 @@ in a session of their own too, with no trap run.
 A run Loft was in the middle of when it stopped is recorded as an `error` ("Loft stopped before this CI run ended."),
 and its commands' processes never run on beside the next run in the checkout:
 
-- Stopped on purpose (a Restart, an update, SIGTERM, SIGINT or SIGHUP), Loft ends the CI command running, with every
-  process it started and what the commands before it left running, before it exits. A restart that fails leaves Loft
+- Stopped on purpose (a Restart, an update, SIGTERM, SIGINT or SIGHUP), Loft ends the CI command of each run running,
+  with every process it started and what the commands before it left running, before it exits. A restart that fails leaves Loft
   up with the run `cancelled`.
 - Stopped any other way (a crash, a kill), on macOS and Linux the run records each command's process group until the
   run ends, and the next Loft ends those groups as it starts, before any CI run, only when a group's first process
@@ -221,7 +231,7 @@ and its commands' processes never run on beside the next run in the checkout:
 A run can be **cancelled** (`cancelled`, with why in `error`): a newer submit of its ticket (or, in the final Code
 Review, a newer round's commit of the spec PR) replaced it, or its Delivery was paused or ended. Queued, it never runs. Running, every process its command started is ended (its process group on
 macOS and Linux, SIGTERM first; its job object on Windows), as on a timeout, the commands after it are skipped, and its log ends with
-why. A cancel that comes after its last command ended leaves its result as it was. A cancelled run is no result: its
+why. Only that run's processes end: another run running beside it goes on. A cancel that comes after its last command ended leaves its result as it was. A cancelled run is no result: its
 content runs again when asked for. You can cancel a run yourself with `POST /api/loft-ci/runs/<id>/cancel`.
 
 ## On disk
@@ -274,7 +284,10 @@ when it is on GitHub.
   `error` saying why Loft couldn't run it), the commit (`sha`, `tree`), the `branch` the recipe came from, when it
   started and ended, `duration_ms`, and each command: its `phase` (`prepare` or `check`), `name`, `run`, `timeout`,
   `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms` and `log`
-  (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far.
+  (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far. A queued
+  run says why it waits (`wait`: `slot` when every CI slot holds a run, `project` when a run of its project runs or is
+  queued before it, null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
+  `kiln #417` in another project; null when that run isn't a ticket's, or there is no one run to name).
   `environment` is `{ "command": <index>, "why": "…" }` for a run that failed for the machine, else null; `approved` is
   true when the run used the commit's own recipe, a change you approved for its Delivery. `first`,
   for a run Loft ran again from scratch, is its first attempt's commands, each with its `log` too; `flaky` names the

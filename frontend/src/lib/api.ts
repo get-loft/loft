@@ -851,6 +851,8 @@ export type Settings = {
   loft_warn_gb: number;
   /** GB Loft and its agents write in 24 h past which Needs you warns; 0 turns the warning off: 50 by default. Missing from older servers. */
   disk_writes_warn_gb?: number;
+  /** How many CI runs Loft CI runs at once on this machine, one of each project: a whole number from 1 to 64, 1 by default. Missing from older servers. */
+  ci_slots?: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
