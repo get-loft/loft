@@ -21,7 +21,7 @@ export function CiQueueRows({ runs, own }: { runs: CiQueueRun[]; own?: boolean }
         const starts = startsIn(q, now);
         const why = !own && q?.text;
         const to = queueHref(r);
-        const cls = "group grid grid-cols-[20px_minmax(0,1fr)_auto] items-baseline gap-x-2.5 gap-y-px py-[9px] text-[13.5px] max-sm:py-3";
+        const cls = "group -mx-2 grid grid-cols-[20px_minmax(0,1fr)_auto] items-baseline gap-x-2.5 gap-y-px rounded-md px-2 py-[9px] text-[13.5px] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-sm:py-3";
         const row = (
           <>
             <span className="flex items-center self-center justify-self-center font-mono text-[11px] text-fg-3 tabular-nums">

@@ -1444,11 +1444,11 @@ export const api = {
    *  (every one's when null). */
   loftCiRun: (id: string, logs: number[] | null = null) =>
     req<{ run: import("./loftCi").CiRun }>("GET", `/loft-ci/runs/${encodeURIComponent(id)}${logs ? `?logs=${logs.join(",")}` : ""}`),
-  /** Whether a project has Loft CI, and the CI recipe on its base branch. */
   /** Loft CI's whole queue: the CI slots, the runs running and those that wait, of every project. */
   loftCiQueue: () => req<import("./loftCi").CiQueueView>("GET", "/loft-ci/queue"),
   /** The CI slots alone, saved at once. */
   saveCiSlots: (ci_slots: number) => req<SettingsView>("PUT", "/settings", { ci_slots }),
+  /** Whether a project has Loft CI, and the CI recipe on its base branch. */
   loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. `group`: the
    *  group picked to deliver it, when the Delivery's read lists `groups`. */

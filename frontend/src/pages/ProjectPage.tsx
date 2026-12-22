@@ -471,7 +471,7 @@ function LoftCiPanel({ index, project, read }: { index: number; project: string;
   const { queue, failed, retry } = useCiQueue();
   const mine = queue && queueOf(queue, project);
   const runs = mine ? [...mine.running, ...mine.waiting] : [];
-  const whole = <Link to={LOFT_CI_CARD} className="hit-44 inline-block text-[12.5px] text-accent hover:underline" data-loft-ci-whole>See the whole line →</Link>;
+  const whole = <Link to={LOFT_CI_CARD} className="hit-44 inline-block rounded-sm text-[12.5px] text-accent hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" data-loft-ci-whole>See the whole line →</Link>;
   return (
     <Panel index={index} eyebrow="Loft CI" aside={chip} className="pb-5">
       {(runs.length > 0 || failed) && (
