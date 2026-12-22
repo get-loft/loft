@@ -1,6 +1,6 @@
 // The Project page in jsdom, with `api` stubbed: the Overview shows what the repo drawer did, a panel that fails says so
 // with Try again while the others keep working, and the header's Settings button opens the Project settings.
-import { after, before, test } from "node:test";
+import { after, afterEach, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
@@ -16,6 +16,11 @@ before(async () => {
   vite = await createServer({ logLevel: "silent", appType: "custom", server: { middlewareMode: true, hmr: false } });
 });
 after(() => vite.close());
+// Also after a test that failed: a queue row left mounted ticks each second, and the run would never end.
+const mounted: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const unmount of mounted.splice(0)) await unmount();
+});
 
 const repo = {
   name: "harbor", path: "~/projects/harbor", branch: "main", remote: "git@github.com:octo/harbor.git", github: "octo/harbor",
@@ -46,7 +51,9 @@ async function render(path: string, stub: (api: any) => void, go?: (to: (path: s
     await act(async () => router.navigate(to));
     await act(async () => new Promise((r) => setTimeout(r, 20)));
   });
-  await act(async () => createRoot(div).render(h(RouterProvider, { router })));
+  const root = createRoot(div);
+  mounted.push(() => act(() => root.unmount()));
+  await act(async () => root.render(h(RouterProvider, { router })));
   await act(async () => new Promise((r) => setTimeout(r, 20)));
   return div;
 }
@@ -231,7 +238,7 @@ test("the Loft CI panel starts with the project's own runs in the queue and lead
   const { announce } = await vite.ssrLoadModule("/src/lib/events.ts");
   await act(async () => announce({ type: "loft_ci" }));
   await act(async () => new Promise((r) => setTimeout(r, 20)));
-  assert.equal(now(), null);
+  assert.equal(now() === null, true, "that part goes");
   assert.equal(link().length, 1);
   assert.ok(mode.compareDocumentPosition(link()[0]) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "at the panel's foot");
 });

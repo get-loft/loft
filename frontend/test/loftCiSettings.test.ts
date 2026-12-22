@@ -1,6 +1,6 @@
 // Settings › This Mac's Loft CI card (#837), in jsdom with `api` stubbed: the CI slots saved on their own, a refused
 // number put back with why, and the whole queue, live.
-import { after, before, test } from "node:test";
+import { after, afterEach, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
@@ -30,6 +30,11 @@ before(async () => {
   api.settings = async () => settings();
 });
 after(() => vite.close());
+// Also after a test that failed: a queue row left mounted ticks each second, and the run would never end.
+const mounted: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const unmount of mounted.splice(0)) await unmount();
+});
 
 const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
 const inMin = (m: number) => new Date(Date.now() + m * 60_000 - 5000).toISOString();
@@ -58,6 +63,7 @@ async function render() {
   const { default: SettingsPage } = await vite.ssrLoadModule("/src/pages/Settings.tsx");
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
+  mounted.push(() => act(() => root.unmount()));
   await act(async () => root.render(h(MemoryRouter, { initialEntries: ["/settings/mac"] }, h(Routes, null, h(Route, { path: "/settings/:page", element: h(SettingsPage) })))));
   await flush();
   const card = () => div.querySelector<HTMLElement>("#loft-ci")!;
