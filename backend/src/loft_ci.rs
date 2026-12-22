@@ -47,7 +47,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, ApiResult};
-use crate::ci_usage::{Commands, MARK, Meter, Owned, Probe, Tally, Usage, Waited};
+#[cfg(unix)]
+use crate::ci_usage::MARK_FD;
+use crate::ci_usage::{Commands, MARK, Meter, Owned, Probe, Usage, Waited};
 use crate::state::AppState;
 use crate::sys::Canonical;
 
@@ -1867,7 +1869,6 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
     post_later(state, &run.id);
     let logs = logs_dir(state, &run.id);
     let work = if run.tried { try_dir(state, &run.id) } else { dir.clone() };
-    let tally = Arc::new(Mutex::new(Tally::default()));
     let ready = async {
         // Not with a disk this full: the machine's failure, before any git or command fills it.
         if let Err(free) = room_for(state).await {
@@ -1899,7 +1900,9 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
             run.error = Some(e);
         }
         Ok(Ok(())) => {
-            attempt(state, &mut run, &work, &logs, cancel, &tally).await;
+            let owned = Owned::new(&run.id, work.canonical().unwrap_or_else(|_| work.clone()), logs.clone());
+            let mut meter = Meter::new(probe(state), owned);
+            attempt(state, &mut run, &work, &logs, cancel, &mut meter).await;
             run.beside = ran_beside(state, &run.id);
             let timed_out = times_out_beside(&run);
             if timed_out || retries(state, &run) {
@@ -1923,7 +1926,7 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
                 })
                 .await;
                 match again {
-                    Ok(Ok(())) => attempt(state, &mut run, &work, &logs, cancel, &tally).await,
+                    Ok(Ok(())) => attempt(state, &mut run, &work, &logs, cancel, &mut meter).await,
                     Ok(Err(e)) => tracing::warn!("CI run {}: couldn't run it again, so its failure stands: {e}", run.id),
                     Err(why) => {
                         // Cancelled before it ran again: it never ran alone.
@@ -1934,10 +1937,10 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
                     }
                 }
             }
+            run.usage = meter.usage();
         }
     }
     run.beside |= ran_beside(state, &run.id);
-    run.usage = tally.lock().unwrap_or_else(|e| e.into_inner()).usage();
     run.waited = waited(state, &run.id);
     if run.tried {
         remove_checkout(&work);
@@ -1974,13 +1977,11 @@ fn stop_unrun(run: &mut CiRun, why: String) {
 /// cancelled only when its cancel stopped or skipped a command, so one that came after the last command ended leaves
 /// the result as it was. What its commands left running (a server a prepare command started) runs on for the commands
 /// after them, and is ended once the last one ended, so nothing of it runs beside the next CI run or the run from
-/// scratch. What they use of the machine goes in `tally`.
-async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, cancel: &mut tokio::sync::watch::Receiver<Option<String>>, tally: &Arc<Mutex<Tally>>) {
+/// scratch. `meter` reads what they use of the machine.
+async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, cancel: &mut tokio::sync::watch::Receiver<Option<String>>, meter: &mut Meter) {
     let mut prepared = true;
     let mut cut = None;
-    let mut left = Left { run: run.id.clone(), ..Default::default() };
-    let owned = Owned::new(&run.id, work.canonical().unwrap_or_else(|_| work.to_path_buf()), left.commands.clone());
-    let meter = Meter::start(probe(state), tally.clone(), owned).await;
+    let mut left = Left { run: run.id.clone(), commands: meter.start().await, ..Default::default() };
     for i in 0..run.commands.len() {
         // Prepare commands come first: once one failed, nothing after it runs; once the run is cancelled, nothing.
         let stopped = cancel.borrow().clone();
@@ -2257,6 +2258,21 @@ async fn run_command(
         }
     }
     cmd.env(MARK, &left.run);
+    // The other mark of the run's processes, one a service can't write over: its logs folder, open. Not marked (`logs`
+    // can't be opened, or its processes may open too few files), the command still runs.
+    #[cfg(unix)]
+    let mark = std::fs::File::open(logs).ok();
+    #[cfg(unix)]
+    if let Some(fd) = mark.as_ref().map(std::os::fd::AsRawFd::as_raw_fd) {
+        // SAFETY: between fork and exec it only calls `dup2` and `fcntl`, which are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                // Loft's own closes as bash starts; a copy stays open.
+                if fd == MARK_FD { libc::fcntl(fd, libc::F_SETFD, 0) } else { libc::dup2(fd, MARK_FD) };
+                Ok(())
+            })
+        };
+    }
     // Its processes in a group (a job on Windows) of their own, so a timeout ends all of them, and so does its
     // attempt's end what it left running. On Unix a placeholder that only waits leads the group until then: the group
     // stays the command's once its bash ended, and a Loft that started again tells it by its first process. It ignores
@@ -6633,9 +6649,10 @@ pub(crate) mod tests {
     /// Perl that uses 2 seconds of CPU time, however long the machine takes to give them.
     const TWO_SECONDS: &str = "my @t = (0, 0); while ($t[0] + $t[1] < 2) { 1 for 1..100000; @t = times; }";
 
-    /// The CPU time `run` was measured to use, in seconds.
+    /// The CPU time `run` was measured to use, in seconds, over its attempts.
     fn cpu_used(run: &Value) -> f64 {
-        let took: u64 = run["commands"].as_array().unwrap().iter().map(|c| c["duration_ms"].as_u64().unwrap()).sum();
+        let commands = ["first", "commands"].iter().filter_map(|k| run[k].as_array()).flatten();
+        let took: u64 = commands.map(|c| c["duration_ms"].as_u64().unwrap()).sum();
         let avg = run["usage"]["cpu_avg"].as_f64().unwrap_or_else(|| panic!("no cpu_avg: {run}"));
         avg * crate::ci_usage::Machine.cores() as f64 * took as f64 / 1000.0
     }
@@ -6662,20 +6679,68 @@ pub(crate) mod tests {
         assert!(cpu_used(&sleeps) < 1.0, "{} s: {sleeps}", cpu_used(&sleeps));
     }
 
-    /// A service that left its command's process group, session and parent, as `pg_ctl start` leaves postgres, is the
-    /// run's too: known by its environment, or, where macOS hides that, by its folder.
+    /// Perl that leaves its command's process group, session and parent, as `pg_ctl start` leaves postgres, then runs
+    /// `then`.
+    #[cfg(unix)]
+    fn service(then: &str) -> String {
+        format!(r#"perl -MPOSIX -e 'fork && exit; POSIX::setsid(); fork && exit; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; {then}'"#)
+    }
+
+    /// A service that closed the files it inherited is the run's: known by its environment, or, where macOS hides that,
+    /// by its folder.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_service_that_left_its_commands_process_group_counts_in_its_ci_run() {
+        // It works, says so, and ends by itself a little later.
+        let service = service(&format!(r#"POSIX::close({MARK_FD}); {TWO_SECONDS} open F, ">worked"; close F; sleep 5;"#));
+        let used = used_beside_a_service(&service).await;
+        assert!((1.5..3.0).contains(&used), "{used} s");
+    }
+
+    /// One whose environment lost the mark, as redis writes its title over it, and that works outside the checkout.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_service_with_no_mark_in_its_environment_that_works_elsewhere_counts_in_its_ci_run() {
+        let service = service(&format!(r#"use Cwd; my $at = getcwd; chdir "/"; {TWO_SECONDS} open F, ">$at/worked"; close F; sleep 5;"#));
+        let used = used_beside_a_service(&format!("env -i {service}")).await;
+        assert!((1.5..3.0).contains(&used), "{used} s");
+    }
+
+    /// The CPU time, in seconds, a CI run was measured to use whose prepare command starts `service`, and whose check
+    /// waits until it worked.
+    #[cfg(unix)]
+    async fn used_beside_a_service(service: &str) -> f64 {
         let st = crate::tasks::tests::state();
         measured_by(&st, Arc::new(crate::ci_usage::Machine));
-        // It works, says so, and ends by itself a little later.
-        let service = format!(r#"perl -MPOSIX -e 'fork && exit; POSIX::setsid(); fork && exit; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; {TWO_SECONDS} open F, ">worked"; close F; sleep 5;'"#);
         let wait = format!("{}\nsleep 2", looping("[ ! -f worked ]", "sleep 0.1"));
-        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &recipe(&[("db", &service)], &[("test", &wait, "1m")]))], "Recipe");
+        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &recipe(&[("db", service)], &[("test", &wait, "1m")]))], "Recipe");
         let id = asked(&st, "demo", &sha).await;
         let run = finished(&st, &id).await;
         assert_eq!(run["state"], "passed", "{run}");
-        assert!((1.5..3.0).contains(&cpu_used(&run)), "{} s: {run}", cpu_used(&run));
+        cpu_used(&run)
+    }
+
+    /// A service the first attempt left running works for the second too: what it used in each counts, once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_service_that_outlives_the_first_attempt_counts_in_the_second_too_and_only_once() {
+        let st = crate::tasks::tests::state();
+        measured_by(&st, Arc::new(crate::ci_usage::Machine));
+        // Outside the checkout, which is cleaned between the attempts.
+        let dir = crate::testdir::for_this_test("ci-outlives");
+        let file = |n: &str| crate::sys::bash_path(&dir.join(n));
+        let (one, go, two) = (file("one"), file("go"), file("two"));
+        let service = service(&format!(
+            r#"{TWO_SECONDS} open F, ">{one}"; close F; for (1..1200) {{ last if -e "{go}"; select undef, undef, undef, 0.05; }} {} open F, ">{two}"; close F; sleep 5;"#,
+            TWO_SECONDS.replace("< 2", "< 4").replace("my @t", "@t")
+        ));
+        let test = format!("if [ ! -f '{one}' ]; then {}; exit 1; fi\ntouch '{go}'\n{}", looping(&format!("[ ! -f '{one}' ]"), "sleep 0.1"), looping(&format!("[ ! -f '{two}' ]"), "sleep 0.1"));
+        let start = format!("[ -f '{one}' ] || {service}");
+        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &recipe(&[("db", &start)], &[("test", &test, "1m")]))], "Recipe");
+        let id = asked(&st, "demo", &sha).await;
+        let run = finished(&st, &id).await;
+        assert_eq!((&run["state"], &run["first"][1]["state"]), (&json!("passed"), &json!("failed")), "{run}");
+        let used = cpu_used(&run);
+        assert!((3.5..5.0).contains(&used), "{used} s: {run}");
     }
 }

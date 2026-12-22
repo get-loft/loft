@@ -3,9 +3,11 @@
 //!
 //! While a run's commands run, a [`Meter`] reads every second the CPU time and the memory of all the run's processes,
 //! and the machine's free memory. On macOS and Linux those processes are the ones in its commands' process groups, what
-//! they started, and what left both: a service in a session of its own (`pg_ctl start`), told by the [`MARK`] it
-//! inherited in its environment, or by its working folder, the run's checkout, where the system hides the environment
-//! (macOS does for its own programs). On Windows they are the ones in its commands' jobs, which nothing leaves.
+//! they started, and what left both: a service in a session of its own (`pg_ctl start`), told by what it inherited, the
+//! run's logs folder open as [`MARK_FD`] or the [`MARK`] in its environment, or by its working folder, the run's
+//! checkout. One of them isn't enough: a service that sets its process title (redis) writes over its environment, macOS
+//! hides that of its own programs, and some close every file they inherit. On Windows they are the ones in its commands'
+//! jobs, which nothing leaves.
 //!
 //! [`Waits`] adds up how long each run waited for each reason, as the queue moves, and how busy the machine's CPU was
 //! while it waited for a CI slot.
@@ -24,6 +26,11 @@ use crate::ci_queue::Wait;
 
 /// The environment variable that marks a CI run's processes: the run's id.
 pub const MARK: &str = "LOFT_CI_RUN";
+
+/// The file descriptor that marks a CI run's processes too: the run's logs folder, open to read. A number no shell gives
+/// by itself nor scripts use by habit, under the 256 files macOS lets a process open.
+#[cfg(unix)]
+pub const MARK_FD: i32 = 187;
 
 /// How often a run's processes are read, once it ran for a moment: sooner at first ([`FIRST`], then twice as long each
 /// time), so a short run is measured too.
@@ -128,7 +135,7 @@ pub type Command = crate::job::Gauge;
 /// The commands of a CI run's attempt whose processes count, as they start.
 pub type Commands = Arc<Mutex<Vec<Command>>>;
 
-/// The processes of one attempt of a CI run.
+/// The processes of a CI run, over all its attempts: a service one attempt left running is still the run's in the next.
 pub struct Owned {
     /// The run's id.
     #[cfg_attr(windows, allow(dead_code))]
@@ -136,13 +143,16 @@ pub struct Owned {
     /// The checkout it runs in.
     #[cfg_attr(windows, allow(dead_code))]
     dir: PathBuf,
+    /// Its logs folder, which [`MARK_FD`] is.
+    #[cfg_attr(windows, allow(dead_code))]
+    logs: PathBuf,
     commands: Commands,
     seen: os::Seen,
 }
 
 impl Owned {
-    pub fn new(run: &str, dir: PathBuf, commands: Commands) -> Self {
-        Owned { run: run.to_string(), dir, commands, seen: Default::default() }
+    pub fn new(run: &str, dir: PathBuf, logs: PathBuf) -> Self {
+        Owned { run: run.to_string(), dir, logs, commands: Default::default(), seen: Default::default() }
     }
 }
 
@@ -158,7 +168,7 @@ fn share(x: f64) -> f64 {
 /// What a run's readings add up to, over its attempts.
 #[derive(Default)]
 pub struct Tally {
-    /// The last reading of this attempt that worked: when, and the CPU time used until then.
+    /// The last reading that worked, or this attempt's start: when, and the CPU time the run had used until then.
     last: Option<(Duration, Duration)>,
     /// How much of the machine's CPU the run used between two readings, and how long that was.
     shares: Vec<(Duration, f64)>,
@@ -170,9 +180,12 @@ pub struct Tally {
 }
 
 impl Tally {
-    /// An attempt starts at `now`, having used nothing.
-    fn begin(&mut self, now: Duration) {
-        self.last = Some((now, Duration::ZERO));
+    /// An attempt starts at `now`, its processes read just before its first command: what a service the attempt before
+    /// left running used until then isn't this one's.
+    fn begin(&mut self, now: Duration, reading: Option<Reading>, free: Option<u64>) {
+        let used = reading.map(|r| r.cpu).or(self.last.map(|(_, cpu)| cpu));
+        self.last = Some((now, used.unwrap_or_default()));
+        self.free = [self.free, free].into_iter().flatten().min();
     }
 
     fn add(&mut self, now: Duration, cores: usize, reading: Option<Reading>, free: Option<u64>) {
@@ -212,37 +225,57 @@ impl Tally {
     }
 }
 
-/// Reads what one attempt of a CI run uses while its commands run, into the run's [`Tally`]. Dropped, it stops.
+/// Reads what a CI run uses while the commands of each of its attempts run, into its [`Tally`]. Dropped, it stops.
 pub struct Meter {
-    stop: tokio::sync::oneshot::Sender<()>,
-    task: tokio::task::JoinHandle<()>,
+    probe: Arc<dyn Probe>,
+    tally: Arc<Mutex<Tally>>,
+    commands: Commands,
+    /// The run's processes, while no attempt is read. None once a reading panicked or hung: which are the run's is lost
+    /// with it, so its next attempt isn't measured.
+    run: Option<Owned>,
+    reading: Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<Option<Owned>>)>,
 }
 
 impl Meter {
-    /// Starts reading, the first time before it returns: the processes running then aren't the run's.
-    pub async fn start(probe: Arc<dyn Probe>, tally: Arc<Mutex<Tally>>, mut run: Owned) -> Meter {
+    pub fn new(probe: Arc<dyn Probe>, run: Owned) -> Meter {
+        Meter { probe, tally: Default::default(), commands: run.commands.clone(), run: Some(run), reading: None }
+    }
+
+    /// Starts reading an attempt, the first time before it returns: a process running then isn't the run's, but for
+    /// what its attempt before left. The attempt's commands go in what it returns, as they start.
+    pub async fn start(&mut self) -> Commands {
+        // The attempt before ended its commands' groups: their numbers may be another program's by now.
+        lock(&self.commands).clear();
+        let Some(mut run) = self.run.take() else { return self.commands.clone() };
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let (ready, first) = tokio::sync::oneshot::channel();
-        lock(&tally).begin(probe.now());
+        let (probe, tally) = (self.probe.clone(), self.tally.clone());
         let task = tokio::spawn(async move {
             let (mut ready, mut last, mut every) = (Some(ready), false, FIRST);
             loop {
-                let (p, t) = (probe.clone(), tally.clone());
+                let (p, t, begins) = (probe.clone(), tally.clone(), ready.is_some());
                 let read = tokio::task::spawn_blocking(move || {
                     let reading = p.usage(&mut run);
                     let (now, free) = (p.now(), p.free_memory());
-                    lock(&t).add(now, p.cores(), reading, free);
+                    if begins {
+                        lock(&t).begin(now, reading, free);
+                    } else {
+                        lock(&t).add(now, p.cores(), reading, free);
+                    }
                     run
                 });
                 run = match read.await {
                     Ok(run) => run,
-                    Err(e) => return tracing::warn!("stopped measuring a CI run: {e}"),
+                    Err(e) => {
+                        tracing::warn!("stopped measuring a CI run: {e}");
+                        return None;
+                    }
                 };
                 if let Some(ready) = ready.take() {
                     let _ = ready.send(());
                 }
                 if last {
-                    return;
+                    return Some(run);
                 }
                 tokio::select! {
                     _ = &mut stopped => last = true,
@@ -251,13 +284,20 @@ impl Meter {
             }
         });
         let _ = tokio::time::timeout(PATIENCE, first).await;
-        Meter { stop, task }
+        self.reading = Some((stop, task));
+        self.commands.clone()
     }
 
-    /// Reads one last time, and stops.
-    pub async fn stop(self) {
-        let _ = self.stop.send(());
-        let _ = tokio::time::timeout(PATIENCE, self.task).await;
+    /// Reads the attempt one last time, and stops.
+    pub async fn stop(&mut self) {
+        let Some((stop, task)) = self.reading.take() else { return };
+        let _ = stop.send(());
+        self.run = tokio::time::timeout(PATIENCE, task).await.ok().and_then(Result::ok).flatten();
+    }
+
+    /// What the run used so far.
+    pub fn usage(&self) -> Option<Usage> {
+        lock(&self.tally).usage()
     }
 }
 
@@ -335,9 +375,10 @@ impl Waits {
 #[cfg(unix)]
 mod os {
     use std::collections::{HashMap, HashSet};
+    use std::os::unix::fs::MetadataExt;
     use std::time::Duration;
 
-    use super::{MARK, Owned, Reading, lock};
+    use super::{MARK, MARK_FD, Owned, Reading, lock};
 
     pub use sys::{cpu, free_memory};
 
@@ -368,10 +409,12 @@ mod os {
         let groups = lock(&run.commands).clone();
         let table = sys::table()?;
         let mark = format!("{MARK}={}", run.run);
+        let logs = std::fs::metadata(&run.logs).ok().map(|m| (m.dev(), m.ino()));
         // Loft's own git works in the checkout too, but under Loft: by its folder, only a daemon is the run's.
         let marked = |p: &Proc| {
-            sys::environ(p.pid).is_some_and(|e| e.windows(mark.len()).any(|w| w == mark.as_bytes()))
-                || (p.ppid == 1 && crate::processes::cwd_of(p.pid).is_some_and(|d| d.starts_with(&run.dir)))
+            (logs.is_some() && sys::open_as(p.pid, MARK_FD) == logs)
+                || sys::environ(p.pid).is_some_and(|e| e.windows(mark.len()).any(|w| w == mark.as_bytes()))
+                || (sys::adopts(p.ppid) && crate::processes::cwd_of(p.pid).is_some_and(|d| d.starts_with(&run.dir)))
         };
         Some(count(&mut run.seen, &groups, &table, marked, |p| sys::used(p.pid)))
     }
@@ -541,6 +584,30 @@ mod os {
             Some((Duration::from_nanos((steps as u128 * numer as u128 / denom as u128) as u64), info.ri_phys_footprint))
         }
 
+        /// The file or folder `pid` has open as `fd`: its device and inode.
+        pub fn open_as(pid: i32, fd: i32) -> Option<(u64, u64)> {
+            /// `vnode_fdinfo`: how it is open (`proc_fileinfo`), and what.
+            #[repr(C)]
+            struct Open {
+                how: [u64; 3],
+                what: libc::vnode_info,
+            }
+            const PROC_PIDFDVNODEINFO: c_int = 1;
+            // SAFETY: zeroes are a valid Open.
+            let mut info: Open = unsafe { std::mem::zeroed() };
+            let size = size_of::<Open>() as c_int;
+            // SAFETY: a buffer of `size` bytes for the call to fill.
+            let got = unsafe { libc::proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEINFO, (&raw mut info).cast(), size) };
+            let stat = &info.what.vi_stat;
+            // The device as std gives it.
+            (got == size).then(|| (stat.vst_dev as i32 as u64, stat.vst_ino))
+        }
+
+        /// Whether `pid` is the one that takes in the processes whose parent ended.
+        pub fn adopts(pid: i32) -> bool {
+            pid == 1
+        }
+
         /// The arguments and the environment `pid` started with. macOS leaves the environment out for its own programs.
         pub fn environ(pid: i32) -> Option<Vec<u8>> {
             let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
@@ -563,6 +630,7 @@ mod os {
     #[cfg(any(target_os = "linux", test))]
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     mod proc_fs {
+        use std::os::unix::fs::MetadataExt;
         use std::time::Duration;
 
         use super::super::Ticks;
@@ -619,6 +687,16 @@ mod os {
             Some(f.next()?.saturating_sub(f.next()?))
         }
 
+        /// The file or folder `pid` has open as `fd`, when it is the user's: its device and inode.
+        pub fn open_as(pid: i32, fd: i32) -> Option<(u64, u64)> {
+            std::fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok().map(|m| (m.dev(), m.ino()))
+        }
+
+        /// Whether `pid` is one that takes in the processes whose parent ended: the first, or the user's own systemd.
+        pub fn adopts(pid: i32) -> bool {
+            pid == 1 || std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end() == "systemd")
+        }
+
         /// The environment `pid` started with, when it is the user's.
         pub fn environ(pid: i32) -> Option<Vec<u8>> {
             std::fs::read(format!("/proc/{pid}/environ")).ok()
@@ -651,6 +729,14 @@ mod os {
 
         pub fn environ(_: i32) -> Option<Vec<u8>> {
             None
+        }
+
+        pub fn open_as(_: i32, _: i32) -> Option<(u64, u64)> {
+            None
+        }
+
+        pub fn adopts(pid: i32) -> bool {
+            pid == 1
         }
     }
 
@@ -811,7 +897,7 @@ mod tests {
     #[test]
     fn a_runs_usage_is_its_cpu_share_p95_and_average_peak_memory_and_the_least_free() {
         let mut t = Tally::default();
-        t.begin(S * 100);
+        t.begin(S * 100, reading(Duration::ZERO, 0), None);
         // 4 cores: 95 seconds with one core busy, then 5 with all four.
         let mut cpu = Duration::ZERO;
         for i in 1..=100u32 {
@@ -820,18 +906,23 @@ mod tests {
         }
         let u = t.usage().unwrap();
         assert_eq!(u, Usage { cpu_p95: Some(0.25), cpu_avg: Some(0.288), peak_mem_bytes: Some(3 * GB), min_free_mem_bytes: Some(2 * GB) });
-        // Its second attempt, whose processes start from no CPU time again: one more second in twenty with all four.
-        t.begin(S * 1000);
-        t.add(S * 1001, 4, reading(S * 4, GB), Some(GB));
+        // Its second attempt, one more second with all four. The 60 seconds of CPU time a service of the first used
+        // between them are neither's.
+        t.begin(S * 1000, reading(cpu + S * 60, GB), None);
+        t.add(S * 1001, 4, reading(cpu + S * 64, GB), Some(GB));
         let u = t.usage().unwrap();
-        assert_eq!((u.cpu_p95, u.min_free_mem_bytes), (Some(1.0), Some(GB)));
+        assert_eq!((u.cpu_p95, u.cpu_avg, u.min_free_mem_bytes), (Some(1.0), Some(0.295), Some(GB)));
+        // A third whose first look fails goes on from the last one.
+        t.begin(S * 2000, None, None);
+        t.add(S * 2001, 4, reading(cpu + S * 64, GB), None);
+        assert_eq!(t.usage().unwrap().cpu_avg, Some(0.292));
     }
 
     #[test]
     fn what_cant_be_read_is_absent_and_a_reading_that_failed_is_made_up_for_by_the_next() {
         assert_eq!(Tally::default().usage(), None);
         let mut t = Tally::default();
-        t.begin(S);
+        t.begin(S, None, None);
         t.add(S * 2, 2, None, None);
         assert_eq!(t.usage(), None);
         t.add(S * 3, 2, None, Some(GB));
@@ -896,13 +987,16 @@ mod tests {
             }
         }
         for panics in [true, false] {
-            let tally = Arc::new(Mutex::new(Tally::default()));
-            let run = Owned::new("run", PathBuf::new(), Commands::default());
+            let mut meter = Meter::new(Arc::new(Broken(panics)), Owned::new("run", PathBuf::new(), PathBuf::new()));
+            // The second attempt goes on too.
             let took = async {
-                Meter::start(Arc::new(Broken(panics)), tally.clone(), run).await.stop().await;
+                for _ in 0..2 {
+                    meter.start().await;
+                    meter.stop().await;
+                }
             };
             tokio::time::timeout(PATIENCE * 4, took).await.expect("the run went on");
-            assert_eq!(lock(&tally).usage(), None);
+            assert_eq!(meter.usage(), None);
         }
     }
 

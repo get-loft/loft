@@ -148,7 +148,8 @@ A **CI run** runs the recipe on one commit:
 4. It runs every check command, one after the other, even after one failed, so the run shows all of them.
 
 Each command runs with `CI=true`, `LOFT_CI=1` and `LOFT_CI_RUN=<run>`, which marks the run's processes (below), and none
-of Loft's own `LOFT_*` variables. Its output and errors go to one log file, `loft-ci/logs/<run>/<n>.log`. A log over 32 MB keeps only its last 1 MB, after a line saying how much
+of Loft's own `LOFT_*` variables. On macOS and Linux it also has the run's logs folder open as file descriptor 187, the
+other mark of its processes. Its output and errors go to one log file, `loft-ci/logs/<run>/<n>.log`. A log over 32 MB keeps only its last 1 MB, after a line saying how much
 was cut, so a command that writes without end doesn't fill the disk.
 
 Loft's own git commands for a run (fetching, checking out) give up on a transfer that stalls for a minute, and stop
@@ -300,9 +301,12 @@ on GitHub, in the repo or in another Loft.
 
 All the run's processes count, a service that left its command's process group too, like the postgres `pg_ctl start`
 leaves in a session of its own, and never another run's. On Windows they are those in its commands' jobs. On macOS and
-Linux they are those in its commands' process groups, what those started, and any process with the run's `LOFT_CI_RUN`
-in its environment; macOS hides the environment of its own programs, so there a daemon that works in the run's checkout
-counts too. One of those programs that becomes a daemon at once and works in another folder isn't seen.
+Linux they are those in its commands' process groups, what those started, and any process with one of the run's marks:
+file descriptor 187 open on the run's logs folder, or the run's `LOFT_CI_RUN` in its environment. A daemon that works in
+the run's checkout counts too. So a service is missed only when it becomes a daemon at once, works in another folder,
+closed the files it inherited, and its environment can't be read: it wrote over it (as one that sets its process title
+does), or it is one of macOS's own programs, whose environment macOS hides. A service the run's first attempt left running
+counts in the second too, with what it uses from then on.
 
 Measuring never fails a run: what Loft can't read is absent, as it is for a run too short to be read and for those
 recorded before Loft measured them. Absent isn't zero.
