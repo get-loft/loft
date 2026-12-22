@@ -17694,7 +17694,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_loft_ci_checkout_left_with_no_delivery_under_way_is_ticked_in_clean_and_the_daily_sweep_removes_it() {
         let (fake, st) = (fake_github(), state());
-        let (name, slug) = ("lci-left", "octo/lci-left");
+        let (name, slug) = ("lci-left-clean", "octo/lci-left-clean");
         let (dev, _team) = building(&st, &fake, name, &["qa"]).await;
         let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
         let sha = delivered(&fake, slug, &repo, "store.rs");
