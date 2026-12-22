@@ -363,11 +363,11 @@ Loft's read-only git check of a clone or worktree: it is safe to delete only whe
 _Avoid_: Git scan, lock check
 
 **Disk writes**:
-How much the machine's disk had written in the last 24 hours, counted for the whole disk, whatever program wrote it, with the share of Loft, its agents and Loft CI shown apart and the rest as not attributed. Loft warns in Needs you when the whole-disk total passes the user's line.
+How much the machine's disk had written in the last 24 hours, counted for the whole disk, whatever program wrote it, with the share of Loft, its agents and each project's Loft CI shown apart and the rest as not attributed. Loft never holds work because of it: it only warns in Needs you, by the SSD wear's projection where it can read the drive, and elsewhere when a day's total passes the user's line. A dismissed warning comes back on the next day over the line.
 _Avoid_: Disk usage (that is space taken), I/O, write load
 
 **SSD wear**:
-What the drive itself reports about its life: the percentage of its rated endurance used and the total written since it was new. Loft reads it from the drive, shows it in Settings → Disk and tells the user when it moves.
+What the drive itself reports about its life: the percentage of its rated endurance used and the total written since it was new. Loft reads it from the drive (on macOS for now), shows it in Settings → Disk with the years the drive would last at the last 7 days' rate of Disk writes, and warns in Needs you when that falls under 5 years.
 _Avoid_: Disk health, SMART status (alone)
 
 **Test Loft**:
