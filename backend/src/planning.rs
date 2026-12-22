@@ -17721,7 +17721,8 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_ci_run_that_timed_out_beside_another_projects_runs_again_alone_closing_its_ticket_when_it_passes_and_stalling_as_before_when_it_times_out_again() {
-        for (name, passes) in [("lci-alone-pass", true), ("lci-alone-stall", false)] {
+        // A `lint` that fails the first time too, in `lci-alone-flaky`: flaky, but the run wasn't run from scratch.
+        for (name, passes, flaky) in [("lci-alone-pass", true, false), ("lci-alone-flaky", true, true), ("lci-alone-stall", false, false)] {
             let (fake, st) = (fake_github(), state());
             let slug = format!("octo/{name}");
             let slug = slug.as_str();
@@ -17735,7 +17736,8 @@ pub(crate) mod tests {
             let c = crate::sys::bash_path(&calls);
             let then = if passes { "true" } else { "sleep 30" };
             let test = format!("n=$(cat '{c}' 2>/dev/null || echo 0)\necho $((n+1)) > '{c}'\nif [ \"$n\" = 0 ]; then sleep 30; fi\n{then}");
-            let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", &test, "2s")])).await;
+            let lint = if flaky { format!("[ -e '{c}' ] && [ \"$(cat '{c}')\" != 1 ]") } else { "true".to_string() };
+            let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", &test, "2s"), ("lint", &lint, "1m")])).await;
             // Another project's CI run runs beside it, in the other CI slot.
             let kiln = other_projects_run(&st, "kiln").await;
             run_runs(&st, &kiln).await;
@@ -17757,23 +17759,32 @@ pub(crate) mod tests {
             assert_eq!(std::fs::read_to_string(&calls).unwrap().trim(), "1", "{name}: not run again beside kiln's run");
             crate::loft_ci::tests::open_gate(&st, "kiln");
             assert_eq!(ci_run_done(&st, &kiln).await.state, "passed");
-            tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+            if !passes {
+                tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+            }
 
             let run = ci_run_ended(&st, slug, 41).await;
             assert_eq!((run.id.as_str(), run.timed_out_before(), run.alone, run.beside), (id.as_str(), vec!["test"], true, true), "{name}: one run, run again alone");
             assert_eq!(std::fs::read_to_string(&calls).unwrap().trim(), "2", "{name}: run again once");
-            let before = woken(&st, &dev).len();
-            crate::delivery::follow_all(&st).await;
-            let d = delivery(&st, slug);
             if passes {
-                // Green: the ticket closes, and a timeout isn't a flaky check.
+                // Green: the reply says it passed when run again alone after the timeout, and the ticket closes. A
+                // timeout isn't a flaky check; a check that failed beside it is.
                 assert_eq!((run.state.as_str(), run.environment()), ("passed", None), "{name}");
+                let out = tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+                let why = format!("\n#41: its CI run passed on `{}` when Loft ran it again alone: `test` ran past its timeout the first time, beside another CI run", &run.sha[..7]);
+                let why = if flaky { format!("{why}, and `lint` failed first, so the Delivery marks it flaky.") } else { format!("{why}.") };
+                assert!(out.contains(&why) && !out.contains("from scratch"), "{name}: {out}");
+                let d = delivery(&st, slug);
                 assert_eq!(standing(&st, slug, 41).0, "closed", "{name}");
-                assert!(d.flaky.is_empty(), "{name}: {:?}", d.flaky);
+                let jobs: Vec<&str> = d.flaky.iter().map(|f| f.job.as_str()).collect();
+                assert_eq!(jobs, if flaky { vec!["Loft CI: lint"] } else { vec![] }, "{name}");
                 let t = d.ticket(41).unwrap();
                 assert!(t.change_rounds.is_empty(), "{name}: no Change round");
                 continue;
             }
+            let before = woken(&st, &dev).len();
+            crate::delivery::follow_all(&st).await;
+            let d = delivery(&st, slug);
             // Past its timeout again, alone: the machine's failure, as before. The Delivery stalls, Needs you says why.
             let why = "`test` ran past its timeout of 2s, even when Loft ran it again alone on this machine";
             assert_eq!((run.state.as_str(), run.environment().map(|(_, w)| w)), ("failed", Some(why.to_string())), "{name}");

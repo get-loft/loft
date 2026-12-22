@@ -173,8 +173,10 @@ because the machine was shared. A run with a command past its timeout that ran b
 (`beside`: one ran when it started, or started while it ran) is run again once, alone: back at its exact commit, the
 ignored build output kept. Green then, it is `passed`, and `first` keeps the first attempt with the command `timed_out`;
 past its timeout again, it is the machine's failure, as before, its `environment` saying so (`` `test` ran past its
-timeout of 10m, even when Loft ran it again alone on this machine``). A timeout with no run beside it is the machine's
-failure at once, never run again. The run from scratch of a failure of the code runs alone too when its first attempt
+timeout of 10m, even when Loft ran it again alone on this machine``). A check that failed for the code in that first
+attempt too and passes then is flaky, but that run wasn't one from scratch: a later run of the same content that fails a
+check is still run again from scratch. A timeout with no run beside it is the machine's failure at once, never run
+again. The run from scratch of a failure of the code runs alone too when its first attempt
 ran beside another run, and beside the others otherwise. A run that runs again alone (`alone`) goes back to the front
 of the queue: it stays `running`, waits for the runs running to end, and no run starts before it or beside it until it
 ended. Cancelled while it waits, it never runs again, and the runs behind it start.
@@ -397,7 +399,7 @@ repo's CI on GitHub, ticket by ticket:
   with the commit), with the flaky jobs of the CI on GitHub: in its done summary and its API (`measures.flaky`). Red
   again, the failure joins the Change round's one list, saying Loft ran it again from scratch.
 - A check past its timeout beside another CI run was already run again once alone. Green that second time, the ticket
-  goes on (a timeout isn't flaky), and the reply says the first attempt timed out; past its timeout again, the Delivery
+  goes on (a timeout isn't flaky, a check that failed beside it is), and the reply says the first attempt timed out; past its timeout again, the Delivery
   stalls as on any failure of the machine, Needs you saying it timed out even alone.
 - A new submit of a ticket cancels the CI run of the one before when it hasn't ended, and so do a Change round (the
   fix gets a run of its own) and a reviewer's commits that get a CI run of their own. A reviewer's commits that the

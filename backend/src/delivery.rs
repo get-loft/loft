@@ -6662,10 +6662,12 @@ async fn loft_ci_passed(state: &AppState, d: &Delivery, n: i64, run: &crate::lof
     let name = tag(&d, t);
     let flaky = list_of(&run.flaky().iter().map(|c| format!("`{c}`")).collect::<Vec<_>>());
     let timed_out = list_of(&run.timed_out_before().iter().map(|c| format!("`{c}`")).collect::<Vec<_>>());
-    let why = match flaky.is_empty() {
-        true if !timed_out.is_empty() => format!("its CI run passed on `{}` when Loft ran it again alone: {timed_out} ran past its timeout the first time, beside another CI run", short(&run.sha)),
-        true => format!("its CI run passed on `{}`", short(&run.sha)),
-        false => format!("its CI run passed on `{}` only when Loft ran it again from scratch: {flaky} failed first, so the Delivery marks it flaky", short(&run.sha)),
+    let why = match (flaky.is_empty(), timed_out.is_empty()) {
+        (true, false) => format!("its CI run passed on `{}` when Loft ran it again alone: {timed_out} ran past its timeout the first time, beside another CI run", short(&run.sha)),
+        // Run again alone for the timeout, the build kept: not from scratch.
+        (false, false) => format!("its CI run passed on `{}` when Loft ran it again alone: {timed_out} ran past its timeout the first time, beside another CI run, and {flaky} failed first, so the Delivery marks it flaky", short(&run.sha)),
+        (true, true) => format!("its CI run passed on `{}`", short(&run.sha)),
+        (false, true) => format!("its CI run passed on `{}` only when Loft ran it again from scratch: {flaky} failed first, so the Delivery marks it flaky", short(&run.sha)),
     };
     if t.verdicts.values().any(|v| v != "pass") {
         return Ok(format!("\n{name}: {why}. It waits for {}.", still_waits(t)));
