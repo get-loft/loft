@@ -33,6 +33,8 @@ pub enum Event {
     Issues { project: String },
     /// A Delivery changed: its state, its tickets or who has them.
     Delivery { repo: String, spec: i64 },
+    /// Loft CI's queue moved, or its estimates did: `GET /api/loft-ci/queue` has it as it is now (loft_ci.rs).
+    LoftCi,
     /// The "needs you" list changed: its size, how many are urgent, how many of each the user hasn't seen
     /// (`new`, `new_urgent`: the counter), and the item ids.
     NeedsYou { count: u64, urgent: u64, new: u64, new_urgent: u64, ids: Vec<serde_json::Value> },

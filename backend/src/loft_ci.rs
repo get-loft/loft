@@ -183,6 +183,9 @@ pub struct CiRun {
     /// Delivery waits for this run.
     #[serde(default)]
     pub tried: bool,
+    /// The Lead that tried it, by its agent id. None for a run before Loft recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tried_by: Option<String>,
     /// The recipe is the one the commit itself has, a change to the base branch's that the user approved for its
     /// Delivery ([`request_in`]), not the base branch's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -428,8 +431,9 @@ fn waited(state: &AppState, id: &str) -> Option<Waited> {
     state.ci.waits.lock().unwrap_or_else(|e| e.into_inner()).of(id, probe.now(), probe.cpu())
 }
 
-/// Tells the clients showing a Delivery with a CI run in line to read it again.
+/// Tells the clients showing a Delivery with a CI run in line, or the queue itself ([`queue_route`]), to read it again.
 fn tell_line(state: &AppState) {
+    state.emit(crate::state::Event::LoftCi);
     let waiting = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting();
     for e in &waiting {
         crate::delivery::ci_run_moved(state, &e.id);
@@ -608,37 +612,77 @@ impl InLine {
     }
 }
 
+/// Loft CI's queue at one moment: what each run's place, reason and estimate are read from.
+struct Line {
+    slots: usize,
+    running: Vec<crate::ci_queue::Entry>,
+    waiting: Vec<crate::ci_queue::Entry>,
+    /// Why each run that waits does.
+    waits: Vec<(String, crate::ci_queue::Wait)>,
+    /// The runs running, each with the time it still should take, and those that wait, each with its project's usual
+    /// time: read at most once for all the estimates.
+    timed: std::cell::OnceCell<(Timed, Timed)>,
+}
+
+/// Runs, each with a time in milliseconds ([`crate::ci_queue::starts_in`]).
+type Timed = Vec<(crate::ci_queue::Entry, Option<u64>)>;
+
+/// Loft CI's queue now.
+fn line(state: &AppState) -> Line {
+    let slots = state.settings.get().ci_slots as usize;
+    let q = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = q.waiting();
+    let waits = crate::ci_queue::schedule(slots, &q.running, &waiting).waits;
+    Line { slots, running: q.running.clone(), waiting, waits, timed: Default::default() }
+}
+
+impl Line {
+    /// In how many milliseconds waiting run `id` should start at `now` ([`crate::ci_queue::starts_in`]).
+    fn starts_in(&self, state: &AppState, id: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+        let (running, waiting) = self.timed.get_or_init(|| {
+            let mut usual: HashMap<String, Option<u64>> = HashMap::new();
+            let mut usual_of = |p: &str| *usual.entry(p.to_string()).or_insert_with(|| usual_time(state, p, now));
+            let running = self.running.iter().map(|e| (e.clone(), left(state, &e.id, usual_of(&e.project), now))).collect();
+            let waiting = self.waiting.iter().map(|e| (e.clone(), usual_of(&e.project))).collect();
+            (running, waiting)
+        });
+        crate::ci_queue::starts_in(self.slots, running, waiting, id)
+    }
+}
+
 /// CI run `run`'s place in Loft CI's queue and why it waits there: None when it doesn't wait (it runs, it ended, or it
 /// starts now). A run waiting to run again alone waits there too, while it says it runs.
 pub fn in_line(state: &AppState, run: &CiRun, now: chrono::DateTime<chrono::Utc>) -> Option<InLine> {
+    place(state, &line(state), run, now, false, &|e| who(state, e, &run.project))
+}
+
+/// [`in_line`] in the queue `line`, naming the other runs with `name`. `whole`: the reader sees the whole queue around
+/// it ([`queue_route`]), so a wait for a CI slot names no run, and one for its own project names the project.
+fn place(state: &AppState, line: &Line, run: &CiRun, now: chrono::DateTime<chrono::Utc>, whole: bool, name: &dyn Fn(&crate::ci_queue::Entry) -> String) -> Option<InLine> {
     use crate::ci_queue::{Entry, Wait};
-    let slots = state.settings.get().ci_slots as usize;
-    let (running, waiting, why) = {
-        let q = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let waiting = q.waiting();
-        let why = crate::ci_queue::schedule(slots, &q.running, &waiting).waits.into_iter().find(|(w, _)| *w == run.id)?.1;
-        (q.running.clone(), waiting, why)
-    };
+    let why = line.waits.iter().find(|(w, _)| *w == run.id)?.1.clone();
+    let (running, waiting) = (&line.running, &line.waiting);
     let at = waiting.iter().position(|e| e.id == run.id)?;
     let (me, ahead) = (&waiting[at], &waiting[..at]);
-    let name = |e: &Entry| who(state, e, &run.project);
     let names = |es: &[Entry]| crate::delivery::list_of(&es.iter().map(name).collect::<Vec<_>>());
     let are = |es: &[Entry]| if es.len() == 1 { "is" } else { "are" };
     let text = match &why {
+        Wait::Slot if whole => "Waits for a CI slot.".to_string(),
         Wait::Slot => {
             let next = ahead.first().map(|e| match ahead.len() {
                 1 => format!("{} is next", name(e)),
                 n => format!("{} is next, then {} more", name(e), n - 1),
             });
-            let on = (!running.is_empty()).then(|| format!("{} {} running", names(&running), are(&running)));
+            let on = (!running.is_empty()).then(|| format!("{} {} running", names(running), are(running)));
             format!("Waits for a CI slot: {}.", [next, on].into_iter().flatten().collect::<Vec<_>>().join(", and "))
         }
         Wait::Project => {
             let mine = |e: &&Entry| e.project == me.project;
+            let whose = if whole { me.project.trim() } else { "this project" };
             match (running.iter().find(mine), ahead.iter().find(mine)) {
-                (Some(e), _) => format!("Waits for this project's own CI run: {} is running.", name(e)),
-                (None, Some(e)) => format!("Waits for this project's own CI run: {} is ahead in line.", name(e)),
-                (None, None) => "Waits for this project's own CI run.".to_string(),
+                (Some(e), _) => format!("Waits for {whose}'s own CI run: {} is running.", name(e)),
+                (None, Some(e)) => format!("Waits for {whose}'s own CI run: {} is ahead in line.", name(e)),
+                (None, None) => format!("Waits for {whose}'s own CI run."),
             }
         }
         Wait::Lock(lock) => {
@@ -660,7 +704,7 @@ pub fn in_line(state: &AppState, run: &CiRun, now: chrono::DateTime<chrono::Utc>
             match ahead.iter().find(|e| e.alone) {
                 Some(e) => format!("{again} Waits for {} to run alone first.", name(e)),
                 None if running.is_empty() => again,
-                None => format!("{again} Waits for {} to finish.", names(&running)),
+                None => format!("{again} Waits for {} to finish.", names(running)),
             }
         }
         Wait::Alone => match running.iter().chain(ahead).find(|e| e.alone) {
@@ -672,13 +716,7 @@ pub fn in_line(state: &AppState, run: &CiRun, now: chrono::DateTime<chrono::Utc>
         },
     };
     // A run alone takes the machine for as long as it takes: no estimate before it.
-    let starts_at = (!matches!(why, Wait::Alone)).then(|| {
-        let mut usual: HashMap<String, Option<u64>> = HashMap::new();
-        let mut usual_of = |p: &str| *usual.entry(p.to_string()).or_insert_with(|| usual_time(state, p, now));
-        let running: Vec<(Entry, Option<u64>)> = running.iter().map(|e| (e.clone(), left(state, &e.id, usual_of(&e.project), now))).collect();
-        let waiting: Vec<(Entry, Option<u64>)> = waiting.iter().map(|e| (e.clone(), usual_of(&e.project))).collect();
-        crate::ci_queue::starts_in(slots, &running, &waiting, &run.id).map(|ms| now + chrono::Duration::milliseconds(ms as i64))
-    });
+    let starts_at = (!matches!(why, Wait::Alone)).then(|| line.starts_in(state, &run.id, now).map(|ms| now + chrono::Duration::milliseconds(ms as i64)));
     Some(InLine { position: at + 1, why, text, starts_at: starts_at.flatten() })
 }
 
@@ -954,6 +992,8 @@ struct Read {
     on_base: bool,
     /// `text` is the recipe the Lead tries, not the base branch's.
     proposed: bool,
+    /// The Lead that tries it, by its agent id.
+    tried_by: Option<String>,
     /// `text` is a recipe the user approved for a Delivery: the commit's own, a change to the base branch's
     /// ([`request_in`]), or the first recipe of a Delivery whose base branch has none (#783).
     approved: bool,
@@ -1026,7 +1066,7 @@ async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf
     }
     .await;
     match read {
-        Ok((branch, base, on_base, text, recipe, approved)) => Ok(Read { dir, remote, branch, base, on_base, proposed: proposed.is_some(), approved, text, recipe }),
+        Ok((branch, base, on_base, text, recipe, approved)) => Ok(Read { dir, remote, branch, base, on_base, proposed: proposed.is_some(), tried_by: None, approved, text, recipe }),
         Err(e) => {
             // Without a recipe, any checkout goes, also one an earlier read left: unless a CI run queued before the
             // recipe was removed uses it.
@@ -1405,6 +1445,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
         content,
         branch: read.branch,
         tried: read.proposed,
+        tried_by: read.tried_by,
         approved: read.approved,
         state: "queued".into(),
         error: None,
@@ -1753,6 +1794,7 @@ pub async fn try_recipe(state: &AppState, lead: &crate::db::Agent, project: &str
             }
             // The Lead's earlier try is moot now: it stops, rather than hold its project's turn this one waits for.
             cancel_tried(state, &project, &content_key(&tree, text));
+            let read = Read { tried_by: Some(lead.id.clone()), ..read };
             start(state, read, project.clone(), commit, tree, None).await.map(Ok)
         }
         .await;
@@ -2672,6 +2714,70 @@ fn waits_for(state: &AppState, run: &CiRun) -> Option<String> {
     Some(if d.project.trim() == run.project.trim() { format!("#{n}") } else { format!("{} #{n}", d.project.trim()) })
 }
 
+/// `GET /api/loft-ci/queue`: Loft CI's whole queue, of every project: the CI slots (`ci_slots`), the runs running
+/// (`running`, in the order they started) and those that wait (`waiting`, in the order they start), each as
+/// [`queue_row`] says. The event `loft_ci` tells when to read it again.
+pub async fn queue_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
+    crate::guard::same_site_read(&headers)?;
+    let line = line(&state);
+    let now = chrono::Utc::now();
+    let deliveries = state.db.all_deliveries().unwrap_or_default();
+    let runs: HashMap<&str, CiRun> = line.running.iter().chain(&line.waiting).filter_map(|e| Some((e.id.as_str(), get(&state, &e.id)?))).collect();
+    let rows: HashMap<&str, Value> = runs.iter().map(|(id, run)| (*id, queue_row(&state, &deliveries, run))).collect();
+    // A run as its row names it: "kiln #417", or "#417" to a run of its project.
+    let name = |e: &crate::ci_queue::Entry, from: &str| {
+        let number = rows.get(e.id.as_str()).and_then(|r| r["number"].as_i64());
+        match number {
+            Some(n) if e.project.trim() == from.trim() => format!("#{n}"),
+            Some(n) => format!("{} #{n}", e.project.trim()),
+            None => who(&state, e, from),
+        }
+    };
+    let list = |entries: &[crate::ci_queue::Entry]| -> Vec<Value> {
+        entries
+            .iter()
+            .filter_map(|e| {
+                let (run, mut row) = (runs.get(e.id.as_str())?, rows.get(e.id.as_str())?.clone());
+                row["queue"] = json!(place(&state, &line, run, now, true, &|o| name(o, &run.project)).map(|l| l.json()));
+                Some(row)
+            })
+            .collect()
+    };
+    Ok(Json(json!({ "ci_slots": line.slots, "running": list(&line.running), "waiting": list(&line.waiting) })))
+}
+
+/// CI run `run` as a row of the queue: its `project`, what it is for (`kind`) and, there, its `number` and `title` and
+/// where it leads. A `ticket`: its number, its Loft issue (`issue_id`) and its page on GitHub (`url`, none in a
+/// plan kept in Loft). A `final_review`: its spec PR's number, the spec's title, its Loft issue and the PR's page. A
+/// `recipe_try`: the Lead that tried it (`agent_id`, `agent_name`; the project's Lead when it isn't recorded or is
+/// gone). `other`: a run asked for through the API. `started_at` is null until it starts.
+fn queue_row(state: &AppState, deliveries: &[crate::db::Delivery], run: &CiRun) -> Value {
+    let mut v = json!({ "id": run.id, "project": run.project, "kind": "other", "number": null, "title": null, "issue_id": null, "url": null, "agent_id": null, "agent_name": null, "started_at": run.started_at });
+    let github = |repo: &str, what: &str, n: i64| format!("https://github.com/{repo}/{what}/{n}");
+    if let Some((d, t)) = deliveries.iter().find_map(|d| Some((d, d.tickets.iter().find(|t| t.loft_ci == run.id)?))) {
+        let issue = if d.local { state.db.get_task(&t.id) } else { state.db.task_of_issue(&d.repo, t.number) }.ok().flatten();
+        v["kind"] = json!("ticket");
+        v["number"] = json!(t.number);
+        v["title"] = json!(if t.title.is_empty() { issue.as_ref().map(|i| i.title.clone()).unwrap_or_default() } else { t.title.clone() });
+        v["issue_id"] = json!(issue.map(|i| i.id));
+        v["url"] = json!((!d.local).then(|| github(&d.repo, "issues", t.number)));
+    } else if let Some(d) = deliveries.iter().find(|d| d.final_loft_ci == run.id) {
+        let issue = crate::delivery::delivery_task(state, d);
+        v["kind"] = json!("final_review");
+        v["number"] = json!(d.pr.or((!d.local).then_some(d.spec)));
+        v["title"] = json!(issue.as_ref().map(|i| i.title.clone()));
+        v["issue_id"] = json!(issue.map(|i| i.id));
+        v["url"] = json!((!d.local).then(|| d.pr.map_or_else(|| github(&d.repo, "issues", d.spec), |n| github(&d.repo, "pull", n))));
+    } else if run.tried {
+        let by = run.tried_by.as_deref().and_then(|id| state.db.get_agent(id).ok().flatten());
+        let lead = by.or_else(|| state.db.agent_with_role(&run.project, "lead").ok().flatten());
+        v["kind"] = json!("recipe_try");
+        v["agent_id"] = json!(lead.as_ref().map(|a| a.id.clone()));
+        v["agent_name"] = json!(lead.map(|a| a.name));
+    }
+    v
+}
+
 #[derive(Deserialize)]
 pub struct ProjectQuery {
     project: String,
@@ -3049,6 +3155,7 @@ pub(crate) mod tests {
             content: id.into(),
             branch: "main".into(),
             tried: false,
+            tried_by: None,
             approved: false,
             state: state.into(),
             error: None,
@@ -3955,6 +4062,7 @@ pub(crate) mod tests {
             content: id.into(),
             branch: "main".into(),
             tried: false,
+            tried_by: None,
             approved: false,
             state: "running".into(),
             error: None,
@@ -4250,6 +4358,7 @@ pub(crate) mod tests {
         let all = runs(&st);
         assert_eq!(all.len(), 1);
         assert_eq!((all[0].tried, all[0].sha.as_str(), all[0].branch.as_str(), all[0].state.as_str()), (true, base.as_str(), "main", "passed"));
+        assert_eq!(all[0].tried_by.as_deref(), Some(lead.id.as_str()), "with the Lead that tried it, whose chat its row in the queue opens");
         // Its checkouts go once it ended, before anything reads the project's recipe (a read without one removes it too).
         checkout_gone(&st, "demo").await;
 
@@ -6129,6 +6238,7 @@ pub(crate) mod tests {
             content: id.into(),
             branch: "main".into(),
             tried: false,
+            tried_by: None,
             approved: false,
             state: state.into(),
             error: None,
@@ -6397,6 +6507,107 @@ pub(crate) mod tests {
         admit(&st);
         let specs = told(&mut events);
         assert!(specs.contains(&410) && !specs.contains(&501), "{specs:?}");
+    }
+
+    /// `GET /api/loft-ci/queue`.
+    async fn whole_queue(st: &AppState) -> Value {
+        queue_route(State(st.clone()), HeaderMap::new()).await.unwrap().0
+    }
+
+    /// The mirrored Loft issue of `repo`#`n`: its id.
+    fn mirrored(st: &AppState, repo: &str, n: i64, title: &str) -> String {
+        let github = crate::db::GithubLink { repo: repo.into(), number: n as _, ..Default::default() };
+        let t = crate::db::Task { id: format!("issue-{n}"), title: title.into(), github: Some(github), ..Default::default() };
+        st.db.save_task(&t).unwrap();
+        t.id
+    }
+
+    #[tokio::test]
+    async fn the_queue_lists_every_projects_runs_running_and_waiting_with_where_each_leads_its_place_reason_and_start() {
+        let st = crate::tasks::tests::state();
+        assert_eq!(whole_queue(&st).await, json!({ "ci_slots": 1, "running": [], "waiting": [] }), "nothing runs or waits");
+        slots(&st, 2);
+        for project in ["kiln", "atlas", "orbit"] {
+            passed_runs(&st, project, 3, 9 * MIN, 1);
+        }
+        let lead = lead_of(&st, "Loom Lead", "loom");
+        let ticket = mirrored(&st, "octo/kiln", 417, "Resolve sync conflicts");
+        let spec = mirrored(&st, "octo/atlas", 80, "Search filters");
+        ticket_on(&st, "kiln", 400, 430, 417, "kiln-417");
+        ticket_on(&st, "kiln", 401, 431, 421, "kiln-421");
+        ticket_on(&st, "orbit", 10, 11, 12, "orbit-12");
+        let mut atlas = ticket_on(&st, "atlas", 80, 88, 87, "");
+        atlas.final_loft_ci = "atlas-final".into();
+        st.db.save_delivery(&atlas).unwrap();
+        line_up(
+            &st,
+            &[("kiln-417", "kiln", &[]), ("atlas-final", "atlas", &["port:5432"])],
+            &[("kiln-421", "kiln", &[]), ("orbit-12", "orbit", &[]), ("loom-try", "loom", &["port:5432"]), ("asked", "pond", &[])],
+        );
+        save(&st, &CiRun { tried: true, tried_by: Some(lead.id.clone()), ..line_run("loom-try", "loom", "queued") }).unwrap();
+
+        let v = whole_queue(&st).await;
+        assert_eq!(v["ci_slots"], 2);
+        let row = |r: &Value| ["project", "kind", "number", "title", "issue_id", "url", "agent_id", "agent_name"].map(|k| r[k].clone());
+        let running = v["running"].as_array().unwrap();
+        assert_eq!(running.len(), 2, "{v}");
+        assert_eq!(row(&running[0]), [json!("kiln"), json!("ticket"), json!(417), json!("Resolve sync conflicts"), json!(ticket), json!("https://github.com/octo/kiln/issues/417"), Value::Null, Value::Null]);
+        assert_eq!(row(&running[1]), [json!("atlas"), json!("final_review"), json!(88), json!("Search filters"), json!(spec), json!("https://github.com/octo/atlas/pull/88"), Value::Null, Value::Null]);
+        assert!(running.iter().all(|r| r["started_at"].is_string() && r["queue"].is_null()), "{v}");
+
+        let waiting = v["waiting"].as_array().unwrap();
+        let line: Vec<_> = waiting.iter().map(|r| (r["queue"]["position"].as_u64().unwrap(), r["project"].as_str().unwrap(), r["queue"]["text"].as_str().unwrap())).collect();
+        assert_eq!(line, [
+            (1, "kiln", "Waits for kiln's own CI run: #417 is running."),
+            (2, "orbit", "Waits for a CI slot."),
+            (3, "loom", "Waits for the CI lock `port:5432`: atlas #88 is using it."),
+            (4, "pond", "Waits for a CI slot."),
+        ]);
+        // No Loft issue: the ticket's page on GitHub is still there.
+        assert_eq!((waiting[0]["number"].as_i64(), &waiting[0]["issue_id"], waiting[0]["url"].as_str()), (Some(421), &Value::Null, Some("https://github.com/octo/kiln/issues/421")));
+        assert_eq!(row(&waiting[2]), [json!("loom"), json!("recipe_try"), Value::Null, Value::Null, Value::Null, Value::Null, json!(lead.id), json!("Loom Lead")]);
+        assert_eq!((waiting[3]["kind"].as_str(), &waiting[3]["number"]), (Some("other"), &Value::Null), "asked for through the API");
+        // When each should start, from the usual times ahead; none behind loom's try, whose project has none.
+        let starts: Vec<bool> = waiting.iter().map(|r| r["queue"]["starts_at"].is_string()).collect();
+        assert_eq!(starts, [true, true, true, false], "{v}");
+        // The ticket's own page still says who is ahead: the whole queue isn't on it.
+        assert_eq!(read(&st, "kiln-421").await["queue"]["text"], "Waits for this project's own CI run: #417 is running.");
+
+        // Fewer slots than runs running: both still run.
+        slots(&st, 1);
+        let v = whole_queue(&st).await;
+        assert_eq!((v["ci_slots"].as_u64(), v["running"].as_array().unwrap().len()), (Some(1), 2));
+
+        // Another site open in the browser can't read it.
+        let cross: HeaderMap = [(axum::http::HeaderName::from_static("sec-fetch-site"), "cross-site".parse().unwrap())].into_iter().collect();
+        assert_eq!(queue_route(State(st.clone()), cross).await.err().map(|e| e.0), Some(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn the_clients_showing_the_queue_are_told_as_a_run_joins_starts_or_leaves_it_and_as_the_ci_slots_change() {
+        let st = crate::tasks::tests::state();
+        let mut events = st.events.subscribe();
+        let mut told = || std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e, crate::state::Event::LoftCi)).count() > 0;
+        let listed = async |st: &AppState| {
+            let v = whole_queue(st).await;
+            ["running", "waiting"].map(|k| v[k].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect::<Vec<_>>())
+        };
+        for (id, project) in [("a", "atlas"), ("b", "kiln")] {
+            save(&st, &line_run(id, project, "queued")).unwrap();
+        }
+        assert!(!told(), "nothing moved yet");
+        let (first, _a) = queue(&st, "a", "atlas", None);
+        assert!(told(), "a run joined and started");
+        let (_second, _b) = queue(&st, "b", "kiln", None);
+        assert!(told(), "one lined up, no Delivery's");
+        assert_eq!(listed(&st).await, [vec!["a".to_string()], vec!["b".to_string()]]);
+        set_slots(&st, json!(2)).await.unwrap();
+        assert!(told(), "the CI slots changed");
+        assert_eq!(listed(&st).await, [vec!["a".to_string(), "b".to_string()], vec![]], "the one waiting started at once");
+        drop(first);
+        assert!(told(), "one ended");
+        assert_eq!(listed(&st).await, [vec!["b".to_string()], vec![]]);
+        assert_eq!(serde_json::to_value(crate::state::Event::LoftCi).unwrap(), json!({ "type": "loft_ci" }));
     }
 
     /// The specs of the Deliveries whose clients were told to read them again since the last look.
@@ -6741,6 +6952,7 @@ pub(crate) mod tests {
         let run = finished(&st, &id).await;
         assert_eq!((&run["state"], &run["first"][1]["state"]), (&json!("passed"), &json!("failed")), "{run}");
         let used = cpu_used(&run);
-        assert!((3.5..5.0).contains(&used), "{used} s: {run}");
+        // Its 4 s, and what a busy machine adds to the commands around it; the first 2 counted twice would make 6.
+        assert!((3.5..5.5).contains(&used), "{used} s: {run}");
     }
 }

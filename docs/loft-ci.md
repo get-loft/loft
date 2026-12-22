@@ -182,8 +182,8 @@ ran beside another run, and beside the others otherwise. A run that runs again a
 of the queue: it stays `running`, waits for the runs running to end, and no run starts before it or beside it until it
 ended. Cancelled while it waits, it never runs again, and the runs behind it start.
 
-**CI slots.** A Loft runs as many CI runs at once as it has **CI slots**, a setting of the Loft (`ci_slots` in
-`PUT /api/settings`), not of a project: 1 until you change it, so by default one CI run runs at a time and the checks
+**CI slots.** A Loft runs as many CI runs at once as it has **CI slots**, a setting of the Loft (the Loft CI card on
+Settings › This Mac, `ci_slots` in `PUT /api/settings`), not of a project: 1 until you change it, so by default one CI run runs at a time and the checks
 don't fight the agents for the machine. With 2 or more, runs of different projects run together, each in its project's
 checkout. A project still runs one CI run at a time, whatever the free slots, since its runs share that checkout; a
 recipe the Lead tries counts as one of its project's runs. The others wait (`queued`), and one pass over them, oldest
@@ -204,6 +204,12 @@ state line (which the iPhone and Mac show too) say all that and follow the queue
 minute, and as soon as a run running passes its usual time, so an estimate that no longer holds goes by itself; between
 those, the web counts down on its own (`state_line.starts_at` on the Delivery). With more than one ticket waiting, the
 state line names the one whose place it says, the first in line: "on #418, #419: #419 next in line".
+
+**The whole queue.** The Loft CI card on Settings › This Mac has the CI slots, saved on Enter or on leaving the field,
+and under them the queue of every project, live: the runs running, with for how long, and those that wait, with their
+place, why and when each should start. A run opens its ticket, the final review its spec's page, and a recipe try the
+chat of the Lead that tried it. A Project page's Loft CI panel starts with that project's own runs, each at its place in
+the whole queue, and leads to the card.
 
 **A run that replaces another takes its place.** The CI run of a newer submit of a ticket, of a reviewer's commits on
 it, or of a new commit in the final Code Review replaces the run before it, and takes its place in the queue instead of
@@ -391,6 +397,11 @@ when it is on GitHub.
   (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
 - `POST /api/loft-ci/runs/<id>/cancel` cancels a run that is queued or running (a 409 for one that isn't). A ticket's
   run is asked for again when its Delivery follows it.
+- `GET /api/loft-ci/queue` is the whole queue, of every project: `ci_slots`, the runs `running` and those `waiting`, in
+  the order they start. Each has its `id`, `project`, what it is for (`kind`: `ticket`, `final_review`, `recipe_try` or
+  `other`, one asked for through the API), the ticket's or the spec PR's `number`, the ticket's or the spec's `title`,
+  where it leads (`issue_id`, its Loft issue; `url`, its page on GitHub; `agent_id` and `agent_name`, the Lead of a recipe
+  try), `started_at`, and `queue` while it waits, as in a run. The event `loft_ci` says when to read it again.
 - `GET /api/loft-ci/recipe?project=<project>` says whether the base branch has a recipe (`has_recipe`), with the base
   branch and the recipe's commands, or `why` not; whether Loft CI is on (`loft_ci`) and the CI mode (`mode`), for the
   Project page's Loft CI panel; and, on without a recipe, the Lead to ask for one (`ask_lead`).

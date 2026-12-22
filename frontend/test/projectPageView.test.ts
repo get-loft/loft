@@ -36,6 +36,7 @@ async function render(path: string, stub: (api: any) => void, go?: (to: (path: s
     pulls: [{ number: 212, title: "Voice notes in chat", author: "dev-agent", url: "https://github.com/octo/harbor/pull/212", draft: false, labels: [], comments: 0, created_at: "", updated_at: new Date().toISOString() }], issues: [] } });
   api.projectActions = () => Promise.resolve({ project: "harbor", repo: null, why: "Not on GitHub." });
   api.loftCiRecipe = () => Promise.resolve({ on: false, file: "loft-ci.toml", why: "harbor has no Loft CI: there's no loft-ci.toml on `main`.", ask_lead: null });
+  api.loftCiQueue = () => Promise.resolve({ ci_slots: 1, running: [], waiting: [] });
   stub(api);
   const { createMemoryRouter, RouterProvider } = await vite.ssrLoadModule("/test/withRouter.ts");
   const { default: ProjectPage } = await vite.ssrLoadModule("/src/pages/ProjectPage.tsx");
@@ -202,4 +203,35 @@ test("what was sent to one project's Lead never shows on another project's page 
   const panel = loftCiPanel(div);
   assert.doesNotMatch(panel.textContent ?? "", /Sent to/);
   assert.equal(panel.querySelector("[data-ask-lead-recipe]")?.textContent, "Ask Kiln Lead now");
+});
+
+test("the Loft CI panel starts with the project's own runs in the queue and leads to the whole queue in Settings", async () => {
+  const run = (o: object) => ({ kind: "ticket", number: 417, title: "Retry queue for offline edits", issue_id: "i-417", started_at: null, queue: null, ...o });
+  const place = (position: number, m: number) => ({ position, in_line: "", wait: "slot", text: "Waits for a CI slot.", starts_at: new Date(Date.now() + m * 60_000 - 5000).toISOString() });
+  let queue: object = {
+    ci_slots: 1,
+    running: [run({ id: "a", project: "harbor", started_at: new Date(Date.now() - 372_000).toISOString() })],
+    waiting: [run({ id: "b", project: "kiln", number: 9, title: "Another project's", queue: place(1, 2) }), run({ id: "c", project: "harbor", number: 421, title: "Show the sync state", issue_id: "i-421", queue: place(2, 3) })],
+  };
+  const div = await render("/projects/harbor", (api) => (api.loftCiQueue = () => Promise.resolve(queue)));
+  const panel = loftCiPanel(div);
+  const now = () => panel.querySelector("[data-loft-ci-now]");
+  const rows = [...now()!.querySelectorAll("li a")].map((a) => [...[...a.children].map((c) => c.textContent!.replace(/ \d+s$/, "")), a.getAttribute("href")]);
+  assert.deepEqual(rows, [
+    ["Running", "#417 Retry queue for offline edits", "6m", "/issues/i-417"],
+    ["Place 2", "#421 Show the sync state", "in about 3 min", "/issues/i-421"],
+  ], "only its own, without its name, each at its place in the whole line");
+  const link = () => [...panel.querySelectorAll("a")].filter((a) => a.textContent === "See the whole line →");
+  assert.deepEqual(link().map((a) => [a.getAttribute("href"), !!a.closest("[data-loft-ci-now]")]), [["/settings/mac#loft-ci", true]]);
+  const mode = panel.querySelector("[data-ci-mode-line]")!;
+  assert.ok(now()!.compareDocumentPosition(mode) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "above the rest of the panel");
+
+  // Its runs end: that part goes, and the link moves to the foot.
+  queue = { ci_slots: 1, running: [run({ id: "b", project: "orbit" })], waiting: [] };
+  const { announce } = await vite.ssrLoadModule("/src/lib/events.ts");
+  await act(async () => announce({ type: "loft_ci" }));
+  await act(async () => new Promise((r) => setTimeout(r, 20)));
+  assert.equal(now(), null);
+  assert.equal(link().length, 1);
+  assert.ok(mode.compareDocumentPosition(link()[0]) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "at the panel's foot");
 });

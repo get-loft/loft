@@ -1,6 +1,7 @@
 /** Loft CI on the web: a ticket's CI run (its `loft-ci` mark and the run under its row) and the Project page's Loft CI
  *  panel. Pure, so the marks and lines the tests check are the ones the page shows. */
 import { fmtDuration, relTime } from "./time.ts";
+import { projectHref } from "./projectPage.ts";
 
 /** Where a CI run waits in Loft CI's queue: its place from 1 (`in_line`, "2nd in line"), why (`wait`, with the CI
  *  lock's name), the reason and who is ahead as the user reads it (`text`, a CI lock's name in backticks), and when it
@@ -236,4 +237,62 @@ export function logTail(log: string, n = TAIL_LINES): { lines: string[]; more: b
 /** A log line that reads as an error: shown in the bad tone. */
 export function isErrorLine(line: string): boolean {
   return /\b(error|errors|failed|failure|fail|panicked|panic|exception)\b|✗|✘|×\s|AssertionError|FAILED|ERR!/i.test(line) && !/\b0 (failed|errors?)\b/i.test(line);
+}
+
+/** A CI run in Loft CI's queue (`GET /api/loft-ci/queue`), running or waiting: what it is for and where it leads. */
+export type CiQueueRun = {
+  id: string;
+  project: string;
+  kind: "ticket" | "final_review" | "recipe_try" | "other" | string;
+  /** The ticket's number, or the final review's spec PR's. */
+  number?: number | null;
+  /** The ticket's title, or the spec's. */
+  title?: string | null;
+  /** The ticket's Loft issue, or the spec's; null without one. */
+  issue_id?: string | null;
+  /** The ticket's page on GitHub, or the spec PR's. */
+  url?: string | null;
+  /** A recipe try: the Lead that tried it. */
+  agent_id?: string | null;
+  agent_name?: string | null;
+  started_at?: string | null;
+  /** While it waits: its place, why (the whole queue being around it) and when it should start. */
+  queue?: CiQueue | null;
+};
+
+/** Loft CI's whole queue, of every project: the runs running and those that wait, in the order they start. */
+export type CiQueueView = { ci_slots: number; running: CiQueueRun[]; waiting: CiQueueRun[] };
+
+/** How a run of the queue is named: its project and number in mono (`ref`), and what follows. `own`: on its project's
+ *  page, without the project's name. */
+export function queueName(r: CiQueueRun, own = false): { ref: string; rest: string } {
+  const ref = (what: string) => [own ? "" : r.project, what].filter(Boolean).join(" ");
+  const number = r.number != null ? `#${r.number}` : "";
+  if (r.kind === "ticket") return { ref: ref(number), rest: r.title ?? "" };
+  if (r.kind === "final_review") return { ref: ref(number), rest: "Final review" };
+  if (r.kind === "recipe_try") return { ref: ref("recipe try"), rest: r.agent_name ? `by ${r.agent_name}` : "" };
+  return { ref: ref(""), rest: "CI run" };
+}
+
+/** Where a run of the queue leads: a ticket to its Loft issue, the final review to its spec's, a recipe try to its
+ *  Lead's chat. Without that, the page on GitHub, or the project's page. */
+export function queueHref(r: CiQueueRun): string {
+  if (r.issue_id) return `/issues/${r.issue_id}`;
+  if (r.agent_id) return `/agents/${r.agent_id}`;
+  return r.url ?? projectHref(r.project);
+}
+
+/** The runs of `project` in the queue. */
+export const queueOf = (q: CiQueueView, project: string): Pick<CiQueueView, "running" | "waiting"> => ({
+  running: q.running.filter((r) => r.project === project),
+  waiting: q.waiting.filter((r) => r.project === project),
+});
+
+/** Why a number of CI slots that isn't one is refused, before it's sent. */
+export const CI_SLOTS_REFUSED = "CI slots is a whole number, 1 or more.";
+
+/** The CI slots typed, or null when they aren't a whole number of at least 1. */
+export function parseSlots(typed: string): number | null {
+  const n = Number(typed);
+  return typed.trim() !== "" && Number.isInteger(n) && n >= 1 ? n : null;
 }

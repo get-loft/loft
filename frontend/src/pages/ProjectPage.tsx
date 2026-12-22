@@ -18,9 +18,12 @@ import { byContributor, initial, monthOnly, projectDeliveries, projectSettingsHr
 import { percentText, usagePercent, usageTone } from "../lib/includedUsage";
 import { ThumbScroll } from "../components/ScrollThumb";
 import { OPEN } from "../lib/openLabels";
-import { type CiRecipe } from "../lib/loftCi";
+import { queueOf, type CiRecipe } from "../lib/loftCi";
 import { modeLine, PANEL_CHIP, panelOff, panelState, panelWaiting } from "../lib/ciMode";
 import { AskLead } from "../components/AskLead";
+import { CiQueueRows, LOFT_CI_CARD } from "../components/LoftCiQueue";
+import { ErrorLine } from "../components/Callout";
+import { useCiQueue } from "../hooks/useCiQueue";
 
 /** A read a panel waits on: null while loading, then its value or why it failed. */
 type Read<T> = { value: T | null; failed: string | null };
@@ -407,7 +410,8 @@ function InvalidRecipe({ why }: { why: string }) {
   );
 }
 
-/** The project's Loft CI, in one of three states. On: the CI recipe on its base branch, its commands under PREPARE and
+/** The project's Loft CI: first its CI runs in Loft CI's queue, live, with a link to the whole queue on Settings › This
+ *  Mac (at the panel's foot when it has none there). Then one of three states. On: the CI recipe on its base branch, its commands under PREPARE and
  *  CHECK with their timeouts (what's wrong with it, in their place, when it isn't valid). Waiting for a recipe: what that
  *  means, and the button that asks the Lead for one. Off: that Loft runs no recipe, turned on in the CI mode. Each ends
  *  on the project's CI mode and what it does, with Change to Project settings › Delivery. */
@@ -464,8 +468,18 @@ function LoftCiPanel({ index, project, read }: { index: number; project: string;
     ));
   }
   const line = c && modeLine(c.mode);
+  const { queue, failed, retry } = useCiQueue();
+  const mine = queue && queueOf(queue, project);
+  const runs = mine ? [...mine.running, ...mine.waiting] : [];
+  const whole = <Link to={LOFT_CI_CARD} className="hit-44 inline-block text-[12.5px] text-accent hover:underline" data-loft-ci-whole>See the whole line →</Link>;
   return (
     <Panel index={index} eyebrow="Loft CI" aside={chip} className="pb-5">
+      {(runs.length > 0 || failed) && (
+        <div className="mb-3 border-b border-line px-5 pb-3" data-loft-ci-now>
+          {failed ? <ErrorLine error={`Couldn't read Loft CI's queue: ${failed}`} onRetry={retry} /> : <CiQueueRows runs={runs} own />}
+          {runs.length > 0 && <div className="mt-1">{whole}</div>}
+        </div>
+      )}
       {read.failed || !c ? (
         <Body busy="Loading Loft CI" loading={!c && !read.failed} failed={read.failed && `Couldn't read the CI recipe: ${read.failed}`} onRetry={read.retry} empty={false}>{null}</Body>
       ) : (
@@ -477,6 +491,7 @@ function LoftCiPanel({ index, project, read }: { index: number; project: string;
           </div>
         </div>
       )}
+      {runs.length === 0 && <div className="mt-1.5 px-5">{whole}</div>}
     </Panel>
   );
 }

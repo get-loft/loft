@@ -23,7 +23,7 @@ export function LoftCiWaitLine({ run, className }: { run: CiRunBrief | null | un
 }
 
 /** The live dot: `{colors.accent}`, 6px, pulsing. */
-const LiveDot = () => <span className="size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_3px_rgb(200_242_109/0.18)] motion-safe:animate-[pulse-soft_1.8s_ease-in-out_infinite]" aria-hidden />;
+export const LiveDot = () => <span className="size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_3px_rgb(200_242_109/0.18)] motion-safe:animate-[pulse-soft_1.8s_ease-in-out_infinite]" aria-hidden />;
 
 /** A ticket's `loft-ci` verdict in its row: its CI run's state in a word or a mark, a button that opens the run under
  *  the row. Above the title's whole-row link (`relative z-10`); running, its time runs. */

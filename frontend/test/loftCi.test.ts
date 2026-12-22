@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciMark, commandMark, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief } from "../src/lib/loftCi.ts";
+import { ciMark, commandMark, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief, parseSlots, queueHref, queueName, queueOf, type CiQueueRun } from "../src/lib/loftCi.ts";
 import { finalReviewRow, ticketsOf, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 
@@ -140,4 +140,35 @@ test("the Delivery card's Final review row shows only once the final review has 
   assert.equal(finalReviewRow({ state: "final_fixes", final_loft_ci_run: q })?.text, "fixing");
   assert.equal(finalReviewRow({ state: "ready", final_loft_ci_run: brief({ state: "passed" }) })?.text, "done");
   assert.equal(ciMark(finalReviewRow({ state: "final_review", final_loft_ci_run: q })?.run, null, NOW)?.text, "loft-ci next in line");
+});
+
+const queued = (over: Partial<CiQueueRun> = {}): CiQueueRun => ({ id: "r", project: "kiln", kind: "ticket", number: 417, title: "Retry queue for offline edits", issue_id: "i-417", url: "https://github.com/octo/kiln/issues/417", ...over });
+
+test("a run in the queue is named by its project and ticket, its final review or its Lead's recipe try, without the project on its own page", () => {
+  assert.deepEqual(queueName(queued()), { ref: "kiln #417", rest: "Retry queue for offline edits" });
+  assert.deepEqual(queueName(queued(), true), { ref: "#417", rest: "Retry queue for offline edits" });
+  assert.deepEqual(queueName(queued({ project: "atlas", kind: "final_review", number: 88, title: "Search filters" })), { ref: "atlas #88", rest: "Final review" });
+  assert.deepEqual(queueName(queued({ project: "loom", kind: "recipe_try", number: null, title: null, agent_name: "Loom Lead" })), { ref: "loom recipe try", rest: "by Loom Lead" });
+  assert.deepEqual(queueName(queued({ kind: "recipe_try", number: null, agent_name: null }), true), { ref: "recipe try", rest: "" }, "its Lead is gone");
+  assert.deepEqual(queueName(queued({ kind: "other", number: null, title: null })), { ref: "kiln", rest: "CI run" });
+  assert.deepEqual(queueName(queued({ kind: "other", number: null, title: null }), true), { ref: "", rest: "CI run" });
+});
+
+test("a run in the queue leads to its ticket, its spec or its Lead's chat, or to GitHub or the project's page without one", () => {
+  assert.equal(queueHref(queued()), "/issues/i-417");
+  assert.equal(queueHref(queued({ kind: "final_review", issue_id: "spec-80" })), "/issues/spec-80");
+  assert.equal(queueHref(queued({ issue_id: null })), "https://github.com/octo/kiln/issues/417");
+  assert.equal(queueHref(queued({ kind: "recipe_try", issue_id: null, url: null, agent_id: "lead-1" })), "/agents/lead-1");
+  assert.equal(queueHref(queued({ kind: "other", issue_id: null, url: null, project: "work/isa" })), "/projects/work%2Fisa");
+});
+
+test("a project's part of the queue keeps each run's place in the whole line", () => {
+  const q = { ci_slots: 1, running: [queued({ id: "a", project: "atlas" })], waiting: [queued({ id: "b", project: "orbit", queue: inLine({ position: 1 }) }), queued({ id: "c", queue: inLine({ position: 2 }) })] };
+  const mine = queueOf(q, "kiln");
+  assert.deepEqual([mine.running.length, mine.waiting.map((r) => [r.id, r.queue?.position])], [0, [["c", 2]]]);
+});
+
+test("the CI slots typed are a whole number of at least 1", () => {
+  assert.deepEqual(["1", " 3 ", "64"].map(parseSlots), [1, 3, 64]);
+  assert.deepEqual(["0", "-1", "1.5", "", "  ", "two"].map(parseSlots), [null, null, null, null, null, null]);
 });
