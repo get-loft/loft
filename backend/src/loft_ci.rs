@@ -6897,14 +6897,14 @@ pub(crate) mod tests {
         format!(r#"perl -MPOSIX -e 'fork && exit; POSIX::setsid(); fork && exit; open STDOUT, ">/dev/null"; open STDERR, ">/dev/null"; {then}'"#)
     }
 
-    /// A service that closed the files it inherited is the run's: known by its environment, or, where macOS hides that,
-    /// by its folder.
+    /// A service that closed the files it inherited and whose environment has no mark is the run's: known by its folder
+    /// alone, the checkout.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_service_that_left_its_commands_process_group_counts_in_its_ci_run() {
         // It works, says so, and ends by itself a little later.
         let service = service(&format!(r#"POSIX::close({MARK_FD}); {TWO_SECONDS} open F, ">worked"; close F; sleep 5;"#));
-        let used = used_beside_a_service(&service).await;
+        let used = used_beside_a_service(&format!("env -i {service}")).await;
         assert!((1.5..3.0).contains(&used), "{used} s");
     }
 
@@ -6914,6 +6914,16 @@ pub(crate) mod tests {
     async fn a_service_with_no_mark_in_its_environment_that_works_elsewhere_counts_in_its_ci_run() {
         let service = service(&format!(r#"use Cwd; my $at = getcwd; chdir "/"; {TWO_SECONDS} open F, ">$at/worked"; close F; sleep 5;"#));
         let used = used_beside_a_service(&format!("env -i {service}")).await;
+        assert!((1.5..3.0).contains(&used), "{used} s");
+    }
+
+    /// One that closed the files it inherited and works outside the checkout: known by its environment alone. A copy of
+    /// perl, whose environment macOS doesn't hide.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_service_known_only_by_its_environment_counts_in_its_ci_run() {
+        let service = service(&format!(r#"use Cwd; my $at = getcwd; chdir "/"; POSIX::close({MARK_FD}); {TWO_SECONDS} open F, ">$at/worked"; close F; sleep 5;"#));
+        let used = used_beside_a_service(&format!("cp \"$(command -v perl)\" own-perl\n{}", service.replacen("perl", "./own-perl", 1))).await;
         assert!((1.5..3.0).contains(&used), "{used} s");
     }
 
