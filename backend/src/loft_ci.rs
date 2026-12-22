@@ -6449,20 +6449,70 @@ pub(crate) mod tests {
         assert_eq!(text(), "Waiting for Loft CI on #418, next in line, starts in about 1 min");
         let mut events = st.events.subscribe();
         let teller = tokio::spawn(tell_line_every(st.clone(), every));
-        let next = async |events: &mut tokio::sync::broadcast::Receiver<crate::state::Event>| {
-            let of = async { while !matches!(events.recv().await.unwrap(), crate::state::Event::Delivery { spec: 410, .. }) {} };
-            tokio::time::timeout(Duration::from_secs(30), of).await.expect("never told");
-        };
-        next(&mut events).await;
+        next_told(&mut events, 410).await;
         assert_eq!(text(), "Waiting for Loft CI on #418, next in line");
         teller.abort();
 
         // With the queue standing still, again and again.
         let teller = tokio::spawn(tell_line_every(st.clone(), Duration::from_millis(50)));
         for _ in 0..3 {
-            next(&mut events).await;
+            next_told(&mut events, 410).await;
         }
         teller.abort();
+    }
+
+    /// Waits until the clients showing the Delivery of spec #`of` are told to read it again.
+    async fn next_told(events: &mut tokio::sync::broadcast::Receiver<crate::state::Event>, of: i64) {
+        let told = async { while !matches!(events.recv().await.unwrap(), crate::state::Event::Delivery { spec, .. } if spec == of) {} };
+        tokio::time::timeout(Duration::from_secs(30), told).await.unwrap_or_else(|_| panic!("#{of} was never told"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_line_teller_started_with_nothing_in_line_wakes_when_a_run_lines_up() {
+        let st = crate::tasks::tests::state();
+        passed_runs(&st, "atlas", 3, 9 * MIN, 1);
+        ticket_on(&st, "demo", 410, 430, 418, "mine");
+        // As Loft starts: no run in line, so it has no time to wake at by itself.
+        let teller = tokio::spawn(tell_line_every(st.clone(), Duration::from_secs(60)));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        line_up(&st, &[("atlas-88", "atlas", &[])], &[("mine", "demo", &[])]);
+        let at = (chrono::Utc::now() - chrono::Duration::milliseconds((9 * MIN - 2_000) as i64)).to_rfc3339();
+        save(&st, &CiRun { started_at: Some(at), ..get(&st, "atlas-88").unwrap() }).unwrap();
+        line_moved(&st);
+        // Told by the teller, as atlas's run passes its usual time: the queue's own move was before.
+        let mut events = st.events.subscribe();
+        next_told(&mut events, 410).await;
+        teller.abort();
+    }
+
+    // On one thread, so the queue's own move is told whole before the run it starts saves its start.
+    #[tokio::test]
+    async fn those_behind_a_run_are_told_again_once_its_start_is_saved_and_read_their_estimate_then() {
+        let st = crate::tasks::tests::state();
+        let (demo, kiln) = (gated_project(&st, "demo"), gated_project(&st, "kiln"));
+        passed_runs(&st, "demo", 3, 9 * MIN, 1);
+        // Both wait behind atlas's run.
+        line_up(&st, &[("atlas-88", "atlas", &[])], &[]);
+        let first = asked(&st, "demo", &demo).await;
+        let behind = asked(&st, "kiln", &kiln).await;
+        ticket_on(&st, "demo", 410, 430, 418, &first);
+        let d = ticket_on(&st, "kiln", 500, 520, 501, &behind);
+        still_queued(&st, &first, "slot").await;
+        still_queued(&st, &behind, "slot").await;
+
+        // atlas's run ends, so demo's starts.
+        let mut events = st.events.subscribe();
+        drop(Seat { state: st.clone(), id: "atlas-88".into() });
+        next_told(&mut events, 410).await;
+        assert!(get(&st, &first).unwrap().started_at.is_some(), "told as its start was saved");
+        next_told(&mut events, 500).await;
+        assert_eq!(crate::delivery::delivery_json(&st, &d)["state_line"]["text"], "Waiting for Loft CI on #501, next in line, starts in about 9 min");
+
+        for (project, id) in [("demo", &first), ("kiln", &behind)] {
+            running(&st, id).await;
+            open_gate(&st, project);
+            assert_eq!(finished(&st, id).await["state"], "passed");
+        }
     }
 
     // ---- What a CI run used, and how long it waited (#836) ----
