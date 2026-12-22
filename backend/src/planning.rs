@@ -17061,6 +17061,70 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_with_too_little_disk_stalls_the_delivery_saying_whats_free_and_needed_and_resume_asks_for_it_again() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-disk", "octo/lci-disk");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        spec_issue(&st, &fake, name, slug);
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
+        // 1.2 GB free until the user frees some.
+        let freed = crate::testdir::for_this_test(name).join("freed");
+        let f = freed.clone();
+        crate::loft_ci::tests::disk(&st, move || Some(if f.exists() { 40_000_000_000 } else { 1_200_000_000 }));
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let run = ci_run_ended(&st, slug, 41).await;
+        assert_eq!((run.state.as_str(), run.low_disk), ("error", Some(1_200_000_000)), "{run:?}");
+        assert!(run.commands.iter().all(|c| c.state == "waiting"), "no command ran: {run:?}");
+
+        // The Delivery stalls as on another failure of the machine: no Change round, nothing flaky, the Dev isn't woken.
+        let before = woken(&st, &dev).len();
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.stall_reason.as_str(), d.stalled_on.as_slice()), ("stalled", "loft_ci", &[41][..]));
+        let t = d.ticket(41).unwrap();
+        assert_eq!((t.state.as_str(), t.verdicts.get("loft_ci").map(String::as_str), t.rounds), ("review", Some("pending"), 0));
+        assert!(t.change_rounds.is_empty() && !t.asks.contains_key("loft_ci"), "no Change round");
+        assert!(d.flaky.is_empty(), "no flaky check: {:?}", d.flaky);
+        assert_eq!(woken(&st, &dev).len(), before, "the Dev isn't woken");
+        assert!(posts(&fake, slug, "issues/500/comments").is_empty(), "nothing for the code on the PR");
+
+        // Needs you says how much is free, how much is needed, and points to Clean.
+        let items = stalled_items(&st);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["title"], "Loft CI can't run: Rounds");
+        let why = "1.2 GB free on its disk, 5 GB needed: free 3.8 GB more with Clean all in Settings → Disk";
+        assert_eq!(items[0]["reason"], format!("Loft CI couldn't run the CI run of #41: {why}. Fix it, then Resume."));
+        let text = items[0]["text"].as_str().unwrap();
+        assert!(text.contains(why) && text.contains("Loft already deleted the Loft CI checkouts of projects with no Delivery under way. Clean all, in Settings → Disk, previews what else it can delete"), "{text}");
+        let actions = items[0]["actions"].as_array().unwrap();
+        assert!(actions.iter().any(|a| a["kind"] == "resume"));
+        let settings = actions.iter().find(|a| a["label"] == "Open Settings");
+        match crate::tailnet::web_url(st.cfg.port) {
+            Some(web) => assert_eq!(settings.map(|a| a["target"]["url"].clone()), Some(json!(format!("{web}/settings#workspaces")))),
+            None => assert!(settings.is_none()),
+        }
+
+        // Resumed with the disk still full, it stalls again; once the user freed space, Resume asks for the run again
+        // and the ticket closes on it.
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        crate::delivery::resume(&st, slug, 40).await.unwrap();
+        let full = ci_run_ended(&st, slug, 41).await;
+        assert_eq!((full.state.as_str(), full.low_disk.is_some()), ("error", true));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!((delivery(&st, slug).state.as_str(), delivery(&st, slug).ticket(41).unwrap().change_rounds.len()), ("stalled", 0));
+        std::fs::write(&freed, "").unwrap();
+        let line = crate::delivery::resume(&st, slug, 40).await.unwrap();
+        assert!(line.contains(&format!("Loft CI runs the checks of #41 again, on `{}`.", &sha[..7])), "{line}");
+        let again = ci_run_ended(&st, slug, 41).await;
+        assert!(again.id != run.id && again.id != full.id, "a new CI run");
+        assert_eq!((again.state.as_str(), again.low_disk), ("passed", None));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+        assert_eq!(woken(&st, &dev).iter().filter(|w| w.contains("asked for changes")).count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_ci_run_that_passes_only_from_scratch_closes_the_ticket_and_marks_the_check_flaky_beside_githubs() {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("lci-flaky", "octo/lci-flaky");

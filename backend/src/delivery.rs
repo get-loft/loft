@@ -2036,8 +2036,17 @@ pub(crate) fn loft_ci_cant_run(state: &AppState, d: &Delivery) -> (String, Strin
             Some(format!("{}, {what}:\n{}\nThe end of its log:\n{}", tag(d, t), indent(c.run.trim_end()), indent(&tail)))
         })
         .collect();
-    let text = if logs.is_empty() { stalled_reason(state, d) } else { format!("{reason}\n\n{}", logs.join("\n\n")) };
+    let text = match (logs.is_empty(), loft_ci_low_disk(state, d)) {
+        (true, false) => stalled_reason(state, d),
+        (true, true) => format!("{reason}\n\nLoft already deleted the Loft CI checkouts of projects with no Delivery under way. Clean all, in Settings → Disk, previews what else it can delete; Resume then asks for the CI run again."),
+        (false, _) => format!("{reason}\n\n{}", logs.join("\n\n")),
+    };
     (reason, text)
+}
+
+/// Whether a CI run `d` stalled on (`stall_reason` "loft_ci") didn't start for lack of disk.
+pub(crate) fn loft_ci_low_disk(state: &AppState, d: &Delivery) -> bool {
+    d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| waits_for_loft_ci(t)).filter_map(|t| crate::loft_ci::get(state, &t.loft_ci)).any(|r| r.low_disk.is_some())
 }
 
 /// "spec PR", or "PR" for a standalone ticket.

@@ -21,7 +21,9 @@
 //! - **On disk** (ADR 0013, Disposable): a project's checkout stays while one of its Deliveries is under way, and goes
 //!   when the last one ends ([`delivery_ended`]), once no CI run uses it. A CI run's logs go 7 days after it ended, its
 //!   record stays ([`sweep`]); the daily Sweep also removes a checkout left with no Delivery under way, never one during
-//!   a Delivery. Clean all lists each checkout with its size ([`clean_items`]).
+//!   a Delivery. Clean all lists each checkout with its size ([`clean_items`]). A CI run doesn't start with under 5 GB
+//!   free on that disk ([`room_for`]): Loft first deletes the checkouts of projects with no Delivery under way and no CI
+//!   run queued or running, and if that isn't enough, the run is an error, the machine's failure (`low_disk`).
 //! - **A tried recipe** (the Lead's, before it proposes it: [`try_recipe`]) runs only once the user allowed its exact
 //!   text, and in a clone of the checkout of its own (`loft-ci/tries/<run>/`), removed when the run ends: nothing it
 //!   leaves (an ignored file among them) reaches the checkout the project's CI runs use.
@@ -191,6 +193,10 @@ pub struct CiRun {
     /// Loft ran the recipe again from scratch, the build removed ([`retries`]). Their logs are under `first/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<Vec<CommandRun>>,
+    /// A run that never started for lack of disk ([`room_for`]): the bytes free on the disk of Loft CI's checkouts once
+    /// Loft deleted those nothing uses. It is an `error`, the machine's failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub low_disk: Option<u64>,
 }
 
 /// The exit code bash gives a command it can't find.
@@ -274,6 +280,9 @@ pub struct Ci {
     ending: Mutex<std::collections::HashSet<String>>,
     /// Whether each project had a CI recipe when [`has_recipe`] last could tell: its answer while GitHub can't.
     known: Mutex<HashMap<String, bool>>,
+    /// What a test says is free on the disk of Loft CI's checkouts ([`free_space`]), read each time Loft looks.
+    #[cfg(test)]
+    pub(crate) fake_free: Mutex<Option<Arc<dyn Fn() -> Option<u64> + Send + Sync>>>,
 }
 
 /// The CI runs running in this Loft, and those that wait to, oldest first, each with what tells it to start.
@@ -1059,6 +1068,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
         duration_ms: None,
         commands,
         first: None,
+        low_disk: None,
     };
     save(state, &run).map_err(|e| Refusal::Failed(e.to_string()))?;
     let (st, queued) = (state.clone(), run.clone());
@@ -1252,6 +1262,44 @@ pub async fn remove_listed(state: &AppState, path: &Path, sweeping: bool) -> Res
     }
     remove_checkout(&dir);
     if dir.exists() { Err("couldn't remove all of it".into()) } else { Ok(()) }
+}
+
+/// A CI run doesn't start with less than this free on the disk of Loft CI's checkouts.
+pub const MIN_FREE: u64 = 5_000_000_000;
+
+/// Bytes free on the disk of Loft CI's checkouts: None when Loft can't read it. A test says what is free, and with
+/// nothing said, Loft can't read it.
+fn free_space(state: &AppState) -> Option<u64> {
+    #[cfg(test)]
+    return state.ci.fake_free.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|f| f());
+    #[cfg(not(test))]
+    crate::sweep::free_bytes(&root(state))
+}
+
+/// Whether the disk of Loft CI's checkouts has room for a CI run, [`MIN_FREE`]. Under that, Loft first deletes the Loft
+/// CI checkouts of projects with no Delivery under way and no CI run queued or running, nothing else, and looks again.
+/// Err with what is free then. A disk Loft can't read has room.
+async fn room_for(state: &AppState) -> Result<(), u64> {
+    match free_space(state) {
+        Some(free) if free < MIN_FREE => {}
+        _ => return Ok(()),
+    }
+    for (dir, _) in checkouts(state) {
+        if remove_listed(state, &dir, true).await.is_ok() {
+            tracing::info!("deleted the Loft CI checkout {} to free disk for a CI run", dir.display());
+        }
+    }
+    match free_space(state) {
+        Some(free) if free < MIN_FREE => Err(free),
+        _ => Ok(()),
+    }
+}
+
+/// Why a CI run didn't start, with `free` bytes on the disk: what is free, what a run needs and where to free more.
+pub fn low_disk_text(free: u64) -> String {
+    // Free rounded down and what's missing up, so the two never read as enough.
+    let (free, missing) = ((free / 100_000_000) as f64 / 10.0, MIN_FREE.saturating_sub(free).div_ceil(100_000_000) as f64 / 10.0);
+    format!("{free:.1} GB free on its disk, {} GB needed: free {missing:.1} GB more with Clean all in Settings → Disk", MIN_FREE / 1_000_000_000)
 }
 
 /// The daily Sweep's part for Loft CI: each checkout left with no Delivery of its project under way and no CI run using
@@ -1452,6 +1500,11 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
     let logs = logs_dir(state, &run.id);
     let work = if run.tried { try_dir(state, &run.id) } else { dir.clone() };
     let ready = async {
+        // Not with a disk this full: the machine's failure, before any git or command fills it.
+        if let Err(free) = room_for(state).await {
+            run.low_disk = Some(free);
+            return Err(low_disk_text(free));
+        }
         let lock = state.ci.checkout_lock(&dir);
         let _git = lock.lock().await;
         if let Some(p) = place_problem(state, &dir) {
@@ -2284,6 +2337,8 @@ fn status_of(run: &CiRun, sha: &str) -> (&'static str, String) {
         },
         "cancelled" => ("error", format!("Cancelled: {}", run.error.as_deref().unwrap_or("stopped before it ended").trim_end_matches('.'))),
         _ if run.error.as_deref() == Some(INTERRUPTED) => ("error", INTERRUPTED.trim_end_matches('.').to_string()),
+        // How much is free stays in Loft: it is this machine's.
+        _ if run.low_disk.is_some() => ("error", "Couldn't run on this machine: too little free disk".to_string()),
         _ => ("error", "Loft couldn't run the CI recipe: the Delivery in Loft says why".to_string()),
     };
     // A commit whose content another one's run already had.
@@ -2532,6 +2587,7 @@ pub(crate) mod tests {
             duration_ms: None,
             commands: vec![],
             first: None,
+            low_disk: None,
         };
         // The queue as Loft keeps it, with nothing to start the runs: what waits_for reads.
         let entry = |id: &str, project: &str| crate::ci_queue::Entry { id: id.into(), project: project.into() };
@@ -3444,6 +3500,7 @@ pub(crate) mod tests {
                 group: Some(group.clone()),
             }],
             first: None,
+            low_disk: None,
         };
         for (id, g) in [("gone", &gone), ("reused", &reused), ("not-leading", &not_leading)] {
             save(&st, &run(id, g)).unwrap();
@@ -5111,5 +5168,85 @@ pub(crate) mod tests {
             assert_eq!((r.state.as_str(), r.error.as_deref()), ("error", Some(INTERRUPTED)));
         }
         assert!(beats_stopped(&one) && beats_stopped(&two), "no process of either run still runs");
+    }
+
+    // ---- Free disk before a CI run (#839) ----
+
+    /// Says what is free on the disk of Loft CI's checkouts, as Loft reads it each time it looks.
+    pub(crate) fn disk(st: &AppState, free: impl Fn() -> Option<u64> + Send + Sync + 'static) {
+        *st.ci.fake_free.lock().unwrap() = Some(Arc::new(free));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_needs_5_gb_free_and_loft_deletes_only_the_checkouts_nothing_uses_before_it_gives_up() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[("install", "echo installed > prepared.txt")], &[("test", "true", "1m")]))], "Recipe");
+        let run_on = |sha: String| {
+            let st = st.clone();
+            async move {
+                let v = post(&st, "demo", &sha).await.unwrap();
+                finished(&st, v["run"]["id"].as_str().unwrap()).await
+            }
+        };
+
+        // 5 GB free or more: it runs, and Loft deletes nothing.
+        let idle = checkout_dir(&st, "idle");
+        std::fs::create_dir_all(st.settings.boot().projects_dir.join("idle")).unwrap();
+        std::fs::create_dir_all(idle.join(".git")).unwrap();
+        disk(&st, || Some(MIN_FREE));
+        let run = run_on(sha.clone()).await;
+        assert_eq!(run["state"], "passed", "{run}");
+        assert!(idle.exists(), "nothing deleted with 5 GB free");
+
+        // Under 5 GB: Loft deletes the checkouts of projects with no Delivery under way and no CI run queued or running,
+        // and looks again. The project with a Delivery under way, the one with a queued CI run, the run's own, a tried
+        // recipe's checkout and the logs stay.
+        let under_way = checkout_dir(&st, "under-way");
+        let queued = checkout_dir(&st, "queued");
+        let tried = try_dir(&st, "a-try");
+        let logs = logs_dir(&st, run["id"].as_str().unwrap());
+        for d in [&under_way, &queued, &tried] {
+            std::fs::create_dir_all(d.join(".git")).unwrap();
+        }
+        let unknown = root(&st).join("checkouts").join("gone-project-0a1b2c3d");
+        std::fs::create_dir_all(&unknown).unwrap();
+        let d: crate::db::Delivery = serde_json::from_value(json!({ "repo": "octo/under-way", "project": "under-way", "spec": 400, "state": "running", "created_at": "" })).unwrap();
+        st.db.save_delivery(&d).unwrap();
+        let mut waiting = get(&st, run["id"].as_str().unwrap()).unwrap();
+        (waiting.id, waiting.project, waiting.content, waiting.state) = ("waiting".into(), "queued".into(), "other".into(), "queued".into());
+        save(&st, &waiting).unwrap();
+        // Enough once the idle checkout is gone.
+        let gone = idle.clone();
+        disk(&st, move || Some(if gone.exists() { MIN_FREE - 1 } else { MIN_FREE + 1 }));
+        let sha = repo.commit(&[("a.txt", "a\n")], "A");
+        let run = run_on(sha.clone()).await;
+        assert_eq!(run["state"], "passed", "it runs once there is room: {run}");
+        assert!(!idle.exists() && !unknown.exists(), "the checkouts nothing uses are deleted");
+        for kept in [&under_way, &queued, &tried, &logs, &checkout_dir(&st, "demo")] {
+            assert!(kept.exists(), "{} stays", kept.display());
+        }
+        assert!(st.settings.boot().projects_dir.join("idle").exists(), "never a project's folder");
+
+        // Still too little: no command runs, and the run is the machine's error, saying what is free and needed.
+        disk(&st, || Some(3_250_000_000));
+        let sha = repo.commit(&[("b.txt", "b\n")], "B");
+        let run = run_on(sha.clone()).await;
+        let why = "3.2 GB free on its disk, 5 GB needed: free 1.8 GB more with Clean all in Settings → Disk";
+        assert_eq!((run["state"].as_str(), run["error"].as_str(), run["low_disk"].as_u64()), (Some("error"), Some(why), Some(3_250_000_000)), "{run}");
+        assert!(run["commands"].as_array().unwrap().iter().all(|c| c["state"] == "waiting" && c["exit_code"].is_null()), "no command ran: {run}");
+        assert!(!logs_dir(&st, run["id"].as_str().unwrap()).exists(), "no log: nothing ran");
+        assert_ne!(sh(&checkout_dir(&st, "demo"), &["rev-parse", "HEAD"]), sha, "not even checked out");
+        let r = get(&st, run["id"].as_str().unwrap()).unwrap();
+        assert_eq!(status_of(&r, &sha), ("error", "Couldn't run on this machine: too little free disk".to_string()), "never this machine's numbers on GitHub");
+        assert_eq!((r.environment(), r.flaky().len()), (None, 0));
+        assert!(!retries(&st, &r), "never run again from scratch");
+        assert!(read_text(&st, &r, "the commit").contains(why), "{}", read_text(&st, &r, "the commit"));
+        assert_eq!(low_disk_text(4_990_000_000), "4.9 GB free on its disk, 5 GB needed: free 0.1 GB more with Clean all in Settings → Disk", "the two never read as enough");
+
+        // A disk Loft couldn't read doesn't stop it.
+        disk(&st, || None);
+        let run = run_on(sha.clone()).await;
+        assert_eq!((run["state"].as_str(), &run["low_disk"]), (Some("passed"), &Value::Null), "{run}");
     }
 }

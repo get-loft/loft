@@ -894,6 +894,13 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         if let Some(url) = crate::delivery::checks_url(&d).filter(|_| infra || queued) {
             links.push(json!({ "label": "Checks on GitHub", "url": url }));
         }
+        // A CI run that didn't start for lack of disk: Settings → Disk, where Clean all frees it.
+        if loft_ci
+            && crate::delivery::loft_ci_low_disk(state, &d)
+            && let Some(web) = crate::tailnet::web_url(state.cfg.port)
+        {
+            actions.push(json!({ "kind": "open", "label": "Open Settings", "target": { "url": format!("{web}/settings#workspaces") } }));
+        }
         actions.extend([open, dismiss(&id)]);
         let (title, push) = match billing {
             Some(_) => (format!("GitHub Actions blocked by billing: {title}"), ("GitHub Actions blocked by billing".to_string(), title)),
