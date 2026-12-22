@@ -362,6 +362,14 @@ _Avoid_: Cleanup page, disk manager
 Loft's read-only git check of a clone or worktree: it is safe to delete only when nothing in it (uncommitted, unpushed or stashed work, tags) exists outside GitHub or another remote. A worktree's Check looks only at what deleting the worktree would lose: its uncommitted, untracked and ignored files (not build output), and a detached HEAD's commits no ref of the clone holds. Branches, tags and the stash live in the clone, whose Check answers for them, the worktree's own branch included. A worktree whose clone isn't at the top of the same workspace, or can't be read, gets the whole Check.
 _Avoid_: Git scan, lock check
 
+**Disk writes**:
+How much the machine's disk had written in the last 24 hours, counted for the whole disk, whatever program wrote it, with the share of Loft, its agents and Loft CI shown apart and the rest as not attributed. Loft warns in Needs you when the whole-disk total passes the user's line.
+_Avoid_: Disk usage (that is space taken), I/O, write load
+
+**SSD wear**:
+What the drive itself reports about its life: the percentage of its rated endurance used and the total written since it was new. Loft reads it from the drive, shows it in Settings → Disk and tells the user when it moves.
+_Avoid_: Disk health, SMART status (alone)
+
 **Test Loft**:
 A second Loft an agent starts from its clone with `scripts/test-loft.sh` to try a change: its own folder, port, fake GitHub, fake Claude and sample projects, isolated from the user's Loft. `down` stops only what `up` started in that folder.
 _Avoid_: Test instance, dev Loft, sandbox Loft
