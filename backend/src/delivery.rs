@@ -2931,7 +2931,7 @@ async fn send_back(state: &AppState, d: &Delivery, n: i64, by: &[String], rounds
 }
 
 /// The CI run ticket #n of `d` waits for, which its Change round makes moot: the Dev's fix gets a new one, and until then
-/// it would hold the one CI turn of this Loft for nothing.
+/// it would hold a CI slot and its project's turn for nothing.
 fn moot_loft_ci(d: &Delivery, n: i64) -> Option<String> {
     d.ticket(n).filter(|t| t.verdicts.get(LOFT_CI).is_some_and(|v| v == "pending")).map(|t| t.loft_ci.clone())
 }

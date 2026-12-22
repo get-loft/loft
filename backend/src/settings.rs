@@ -229,11 +229,14 @@ impl Store {
     pub fn load(data_dir: &Path) -> Result<Self> {
         let path = data_dir.join("settings.json");
         owner_only(&path)?;
-        let s: Settings = match std::fs::read_to_string(&path) {
+        let mut s: Settings = match std::fs::read_to_string(&path) {
             Ok(text) => serde_json::from_str(&text)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => return Err(e.into()),
         };
+        // A hand-edited `ci_slots` out of range: with 0 Loft CI would never start a run, and every Settings save would
+        // be refused for it.
+        s.ci_slots = s.ci_slots.clamp(*CI_SLOTS.start(), *CI_SLOTS.end());
         Ok(Self { path, current: RwLock::new(s.clone()), boot: s })
     }
 
@@ -589,6 +592,19 @@ mod tests {
         assert_eq!(s.get().ci_slots, 2);
         for bad in [serde_json::json!(-1), serde_json::json!(1.5), serde_json::json!("2")] {
             assert!(ci_slots_refused(&bad).is_some(), "{bad}");
+        }
+    }
+
+    /// #831 QA r1: a settings.json edited by hand to a number of CI slots Settings refuses.
+    #[test]
+    fn ci_slots_read_out_of_range_are_brought_back_from_1_to_64_and_other_settings_still_save() {
+        for (read, kept) in [(0, 1), (65, 64), (1000, 64)] {
+            let s = store(&format!(r#"{{ "projects_dir": "PROJECTS", "ci_slots": {read} }}"#));
+            assert_eq!(s.get().ci_slots, kept, "{read}");
+            let mut other = s.get();
+            other.idle_timeout_hours = 5;
+            s.save(other).unwrap();
+            assert_eq!((s.get().idle_timeout_hours, s.get().ci_slots), (5, kept), "{read}");
         }
     }
 

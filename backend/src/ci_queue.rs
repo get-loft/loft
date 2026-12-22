@@ -38,9 +38,9 @@ pub struct Plan {
 
 /// Which of `waiting` (in the order they were asked for) start, with `slots` CI slots and `running` the CI runs
 /// already running, and why each of the others waits. With fewer slots than runs running (the user lowered the number)
-/// none starts: those running end first.
+/// none starts: those running end first. There is always at least one slot, so Loft CI never stalls on a 0.
 pub fn schedule(slots: usize, running: &[Entry], waiting: &[Entry]) -> Plan {
-    let mut free = slots.saturating_sub(running.len());
+    let mut free = slots.max(1).saturating_sub(running.len());
     // The projects with a run running or starting, and those with one waiting before the run looked at.
     let mut busy: HashSet<&str> = running.iter().map(|e| e.project.as_str()).collect();
     let mut before: HashSet<&str> = HashSet::new();
@@ -123,7 +123,8 @@ mod tests {
         assert_eq!(plan(1, &running, &["c1"]), (ids(&[]), waits(&[("c1", Wait::Slot)])));
         assert_eq!(plan(1, &["a1"], &["c1"]), (ids(&[]), waits(&[("c1", Wait::Slot)])));
         assert_eq!(plan(1, &[], &["c1"]), (ids(&["c1"]), waits(&[])));
-        // No slot at all (never saved, but read): nothing starts rather than everything.
-        assert_eq!(plan(0, &[], &["c1"]), (ids(&[]), waits(&[("c1", Wait::Slot)])));
+        // No slot at all (never saved, and brought back to 1 when read): still one slot, never a stall.
+        assert_eq!(plan(0, &[], &["c1", "d1"]), (ids(&["c1"]), waits(&[("d1", Wait::Slot)])));
+        assert_eq!(plan(0, &["a1"], &["c1"]), (ids(&[]), waits(&[("c1", Wait::Slot)])));
     }
 }

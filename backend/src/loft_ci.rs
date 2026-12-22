@@ -4959,6 +4959,27 @@ pub(crate) mod tests {
         assert_eq!(st.settings.save(s).unwrap_err().to_string(), why);
     }
 
+    /// #831 QA r1: a settings.json edited by hand to `"ci_slots": 0` neither stalls Loft CI nor blocks other settings.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ci_slots_read_as_0_from_settings_json_still_run_a_ci_run_and_other_settings_still_save() {
+        let st = crate::tasks::tests::state();
+        let file = st.settings.dir().join("settings.json");
+        let mut on_disk: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        on_disk["ci_slots"] = json!(0);
+        std::fs::write(&file, on_disk.to_string()).unwrap();
+        let st = AppState { settings: Arc::new(crate::settings::Store::load(st.settings.dir()).unwrap()), ..st };
+        assert_eq!(st.settings.get().ci_slots, 1);
+
+        let demo = gated_project(&st, "demo");
+        let a = asked(&st, "demo", &demo).await;
+        running(&st, &a).await;
+        open_gate(&st, "demo");
+        assert_eq!(finished(&st, &a).await["state"], "passed");
+        let saved = crate::api::put_settings(State(st.clone()), Json(json!({ "idle_timeout_hours": 5 }))).await.unwrap().0;
+        assert_eq!(saved["settings"]["idle_timeout_hours"], 5, "{saved}");
+        assert_eq!((st.settings.get().idle_timeout_hours, st.settings.get().ci_slots), (5, 1));
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn without_changing_ci_slots_runs_of_two_projects_run_one_at_a_time() {
         let st = crate::tasks::tests::state();
