@@ -53,6 +53,8 @@ test("the note under an open CI run: why it waits, that it ran twice, why the ma
   assert.equal(runNote(run({ state: "queued", wait: "project", waits_for: "kiln #417" }), null, NOW)?.text, "Waits for kiln #417's CI run to finish: Loft CI runs one CI run of a project at a time.");
   assert.equal(runNote(run({ state: "queued", wait: "project", waits_for: null }), null, NOW)?.text, "Waits for another CI run of its project to finish: Loft CI runs one CI run of a project at a time.");
   assert.equal(runNote(run({ state: "queued", wait: null }), null, NOW)?.text, "Starts next.");
+  assert.equal(runNote(run({ state: "queued", wait: "lock", lock: "port:5432", waits_for: "atlas #12" }), null, NOW)?.text, "Waits for atlas #12's CI run: both projects list the CI lock port:5432.");
+  assert.equal(runNote(run({ state: "queued", wait: "lock", lock: "port:5432", waits_for: null }), null, NOW)?.text, "Waits for another project's CI run: both projects list the CI lock port:5432.");
   assert.equal(runNote(run({ state: "failed", first: [] }), null, NOW)?.text, "Ran twice: the retry from scratch failed too.");
   assert.equal(runNote(run({ state: "failed" }), null, NOW), null, "a failure not run again says nothing");
   assert.equal(runNote(run({ state: "failed", environment: { command: 1, why: "`test` ran past its timeout of 5m" } }), null, NOW)?.kind, "machine");

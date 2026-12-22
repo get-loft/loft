@@ -44,9 +44,11 @@ export type CiRun = Omit<CiRunBrief, "flaky" | "environment" | "reused" | "commi
   first?: CiCommand[] | null;
   flaky?: string[];
   environment?: { command: number; why: string } | null;
-  /** Queued: why it waits, every CI slot holding a run (`slot`) or a run of its project running or queued before it
-   *  (`project`); null when it starts now. */
-  wait?: "slot" | "project" | null;
+  /** Queued: why it waits, every CI slot holding a run (`slot`), a run of its project running or queued before it
+   *  (`project`), or a run of another project that lists its CI lock `lock` too (`lock`); null when it starts now. */
+  wait?: "slot" | "project" | "lock" | null;
+  /** Waiting for a CI lock: its name. */
+  lock?: string | null;
   /** Queued: the ticket whose CI run it waits for ("#417", "kiln #417"), null when there's no one run to name. */
   waits_for?: string | null;
 };
@@ -135,10 +137,11 @@ export function runNote(run: CiRun, brief: CiRunBrief | null | undefined, now = 
   return null;
 }
 
-/** Why a queued CI run waits: for a run of its own project, Loft CI running one of each project at a time, or for a
- *  free CI slot. */
+/** Why a queued CI run waits: for a run of its own project, Loft CI running one of each project at a time, for a run
+ *  of another project that lists the same CI lock, or for a free CI slot. */
 function waitText(run: CiRun): string {
   if (run.wait === "project") return `Waits for ${run.waits_for ? `${run.waits_for}'s CI run` : "another CI run of its project"} to finish: Loft CI runs one CI run of a project at a time.`;
+  if (run.wait === "lock") return `Waits for ${run.waits_for ? `${run.waits_for}'s CI run` : "another project's CI run"}: both projects list the CI lock ${run.lock}.`;
   if (run.wait === "slot") return run.waits_for ? `Waits for ${run.waits_for}'s CI run to finish: it holds the only CI slot.` : "Waits for a free CI slot: each one holds a CI run.";
   return "Starts next.";
 }

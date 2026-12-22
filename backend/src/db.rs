@@ -3090,6 +3090,14 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
+    /// Every project's saved `key`, by project.
+    pub fn setting_of_projects(&self, key: &str) -> Result<Vec<(String, Value)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT project, value FROM project_settings WHERE key = ?1 ORDER BY project")?;
+        let rows = st.query_map([key], |r| Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or(Value::Null))))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn set_project_setting(&self, project: &str, key: &str, s: &ProjectSetting) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(

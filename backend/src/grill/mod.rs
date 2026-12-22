@@ -2465,6 +2465,12 @@ When a Delivery starts in a project on GitHub that turned Loft CI on (its `loft_
 3. When you can't make one that passes, commit nothing and call `mcp__loft__propose_ci_recipe` with the spec and `none`, saying why: the Delivery goes on with the CI on GitHub.
 4. Either way, hand out the ready tickets right after: they don't wait for the user's approval.
 
+## CI locks
+With more than one CI slot, Loft runs CI runs of different projects at once, so a check that uses something the whole machine shares (a fixed port, a database or a server already running, a simulator) can meet another project's CI run using it.
+1. Prefer a service each CI run isolates: a port the command picks free (port `0`) or reads from its environment, a database it creates in a folder or under a name of its own, started and stopped in its own command (with its `trap`). Then the runs share nothing and still run together.
+2. Only when that isn't possible, propose a **CI lock** to the user: a name for what the runs share, like `port:5432` or `db:test`, the same name every project that uses it lists (`mcp__loft__project_settings` shows the project's CI locks and which other projects list each one). CI runs of two projects that list the same name never run together. A name has 1 to 64 characters, letters, numbers and `. _ - : / @ +`, starting with a letter or a number, and a project lists at most 16.
+3. With the user's yes, save the whole list with `set_project_setting` (`ci_locks`, like `["port:5432"]`). CI locks aren't in the recipe: a change needs no approval, applies at once to the CI runs waiting, and keeps the green CI runs.
+
 ## The PR that has the heavy jobs skip the draft
 Where each ticket waits for GitHub's CI (the CI mode GitHub per ticket, or Loft CI and GitHub), Loft's warning that the workflows run heavy jobs on the draft spec PR offers the user to ask you for this PR (Ask <Lead> for the PR), or the user asks in chat:
 1. Change only when the heavy jobs run, never what they check: each named job skips a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types so it runs once the PR is ready), and a `push` trigger that runs on every branch is limited to the base branch (a draft filter doesn't skip a `push` run). Never remove, rename or change a step, a command, a matrix entry or a job, and never let a job continue on an error.

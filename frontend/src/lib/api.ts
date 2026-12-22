@@ -1135,7 +1135,8 @@ export type ReviewerRow = { role: string; label: string; note: string; agent: Re
 export type ProjectSetting =
   | (ProjectSettingBase & { kind: "choice" | "branch" | "merge_method"; default: string; value: string })
   | (ProjectSettingBase & { kind: "reviewers"; default: string[]; value: string[]; reviewers: ReviewerRow[] })
-  | (ProjectSettingBase & { kind: "number"; default: number; value: number; min: number; max: number; unit: string });
+  | (ProjectSettingBase & { kind: "number"; default: number; value: number; min: number; max: number; unit: string })
+  | (ProjectSettingBase & { kind: "locks"; default: string[]; value: string[]; shared: import("./ciLocks").SharedLock[]; max: number; max_length: number });
 /** One entry of the Component registry: what an agent can `show` (`agents`), or a card only Loft places. Its
  * fields are its data's, in words, required ones first. */
 export type RegistryComponent = {

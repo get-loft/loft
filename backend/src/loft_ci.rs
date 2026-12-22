@@ -313,7 +313,7 @@ impl Drop for Seat {
 /// Queues CI run `id` of `project`: its seat, and what tells it to start, which may be at once.
 fn queue(state: &AppState, id: &str, project: &str) -> (Seat, tokio::sync::oneshot::Receiver<()>) {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let entry = crate::ci_queue::Entry { id: id.to_string(), project: project.to_string() };
+    let entry = crate::ci_queue::Entry { id: id.to_string(), project: project.to_string(), locks: vec![] };
     state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.push((entry, tx));
     let seat = Seat { state: state.clone(), id: id.to_string() };
     admit(state);
@@ -321,9 +321,14 @@ fn queue(state: &AppState, id: &str, project: &str) -> (Seat, tokio::sync::onesh
 }
 
 /// Starts the queued CI runs that can start now, with the Loft's CI slots as they are now ([`crate::ci_queue::schedule`]).
+/// Each waiting run takes its project's CI locks as they are now; one that starts keeps those until it ends.
 fn admit(state: &AppState) {
     let slots = state.settings.get().ci_slots as usize;
+    let locks = waiting_locks(state);
     let mut q = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
+    for (e, _) in q.waiting.iter_mut() {
+        e.locks = locks.get(&e.project).cloned().unwrap_or_else(|| crate::project_settings::ci_locks(state, &e.project));
+    }
     let waiting: Vec<_> = q.waiting.iter().map(|(e, _)| e.clone()).collect();
     for id in crate::ci_queue::schedule(slots, &q.running, &waiting).start {
         let Some(at) = q.waiting.iter().position(|(e, _)| e.id == id) else { continue };
@@ -340,11 +345,24 @@ pub fn slots_changed(state: &AppState) {
     admit(state);
 }
 
+/// A project's CI locks changed: the CI runs waiting take the new list, and those it no longer holds back start. The
+/// runs running keep the CI locks they started with until they end.
+pub fn locks_changed(state: &AppState) {
+    admit(state);
+}
+
+/// The CI locks of each project with a CI run waiting, read before the queue is locked (they are Project settings).
+fn waiting_locks(state: &AppState) -> HashMap<String, Vec<String>> {
+    let projects: std::collections::HashSet<String> = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting.iter().map(|(e, _)| e.project.clone()).collect();
+    projects.into_iter().map(|p| (crate::project_settings::ci_locks(state, &p), p)).map(|(locks, p)| (p, locks)).collect()
+}
+
 /// Why a queued CI run waits ([`waiting_for`]).
 struct Waiting {
     why: crate::ci_queue::Wait,
-    /// The CI run it waits for, when there is one to name: the run of its project running or queued before it, or,
-    /// for a CI slot, the one run holding the only one.
+    /// The CI run it waits for, when there is one to name: the run of its project running or queued before it, the
+    /// run that holds its CI lock (running) or keeps it (queued before it), or, for a CI slot, the one run holding the
+    /// only one.
     before: Option<String>,
     /// The CI runs running and those queued before it.
     ahead: usize,
@@ -357,8 +375,9 @@ fn waiting_for(state: &AppState, id: &str) -> Option<Waiting> {
     let waiting: Vec<_> = q.waiting.iter().map(|(e, _)| e.clone()).collect();
     let why = crate::ci_queue::schedule(slots, &q.running, &waiting).waits.into_iter().find(|(w, _)| w == id)?.1;
     let at = waiting.iter().position(|e| e.id == id)?;
-    let before = match why {
+    let before = match &why {
         crate::ci_queue::Wait::Project => q.running.iter().chain(&waiting[..at]).find(|e| e.project == waiting[at].project),
+        crate::ci_queue::Wait::Lock(lock) => q.running.iter().chain(&waiting[..at]).find(|e| e.locks.contains(lock)),
         crate::ci_queue::Wait::Slot => q.running.first().filter(|_| q.running.len() == 1),
     };
     Some(Waiting { why, before: before.map(|e| e.id.clone()), ahead: q.running.len() + at })
@@ -2202,15 +2221,18 @@ pub async fn cancel_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
 }
 
 /// `GET /api/loft-ci/runs/{id}`: the CI run, with each command's result, duration and log ([`RunQuery`] says which logs). A queued one says why it
-/// waits (`wait`: `slot`, every CI slot holds a run, or `project`, a run of its project runs or is queued before it;
-/// null when it starts now) and which ticket's CI run it waits for (`waits_for`, like "#417", or "kiln #417" in
-/// another project): null when that run isn't a ticket's, or there is no one run to name.
+/// waits (`wait`: `slot`, every CI slot holds a run, `project`, a run of its project runs or is queued before it, or
+/// `lock`, a run of another project that lists its CI lock `lock` runs or is queued before it; null when it starts
+/// now) and which ticket's CI run it waits for (`waits_for`, like "#417", or "kiln #417" in another project): null when
+/// that run isn't a ticket's, or there is no one run to name.
 pub async fn get_route(State(state): State<AppState>, headers: HeaderMap, UrlPath(id): UrlPath<String>, Query(q): Query<RunQuery>) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let run = get(&state, &id).ok_or_else(crate::api::not_found)?;
     let mut v = run_json(&state, &run, Some(&q));
     if run.state == "queued" {
-        v["wait"] = json!(waiting_for(&state, &run.id).map(|w| w.why));
+        let why = waiting_for(&state, &run.id).map(|w| w.why);
+        v["wait"] = json!(why.as_ref().map(|w| w.kind()));
+        v["lock"] = json!(why.as_ref().and_then(|w| w.lock()));
         v["waits_for"] = json!(waits_for(&state, &run));
     }
     Ok(Json(json!({ "run": v })))
@@ -2473,6 +2495,9 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
             let why = match waiting_for(state, &run.id) {
                 None => "it starts next".to_string(),
                 Some(Waiting { why: crate::ci_queue::Wait::Project, .. }) => "a CI run of its project runs or is ahead of it, and Loft CI runs one CI run of a project at a time".to_string(),
+                Some(Waiting { why: crate::ci_queue::Wait::Lock(lock), .. }) => {
+                    format!("it waits for the CI lock `{lock}`: a CI run of another project that lists it too runs or is ahead of it, and CI runs of projects that share a CI lock never run together")
+                }
                 Some(Waiting { ahead, .. }) => {
                     let at_once = match state.settings.get().ci_slots {
                         1 => "one CI run at a time".to_string(),
@@ -2590,7 +2615,7 @@ pub(crate) mod tests {
             low_disk: None,
         };
         // The queue as Loft keeps it, with nothing to start the runs: what waits_for reads.
-        let entry = |id: &str, project: &str| crate::ci_queue::Entry { id: id.into(), project: project.into() };
+        let entry = |id: &str, project: &str| crate::ci_queue::Entry { id: id.into(), project: project.into(), locks: vec![] };
         let waiting = |id: &str, project: &str| st.ci.queue.lock().unwrap().waiting.push((entry(id, project), tokio::sync::oneshot::channel().0));
         let queued = run("queued", "demo", "queued");
         save(&st, &queued).unwrap();
@@ -5130,6 +5155,129 @@ pub(crate) mod tests {
         nothing_left(&marks);
         open_gate(&st, "kiln");
         assert_eq!(finished(&st, &k).await["state"], "passed");
+    }
+
+    // ---- CI locks (#832) -----------------------------------------------------------------------------------------
+
+    /// The user sets `project`'s CI locks through `PUT /api/project-settings`: its settings, or why it refused them.
+    async fn set_locks(st: &AppState, project: &str, locks: Value) -> Result<Value, ApiError> {
+        let change = serde_json::from_value(json!({ "project": project, "key": "ci_locks", "value": locks })).unwrap();
+        crate::project_settings::put(State(st.clone()), Json(change)).await.map(|Json(v)| v)
+    }
+
+    /// Checks CI run `id` is still queued, waiting for the CI lock `lock`, after the queue had time to start it.
+    async fn waits_for_lock(st: &AppState, id: &str, lock: &str) {
+        still_queued(st, id, "lock").await;
+        assert_eq!(read(st, id).await["lock"], lock);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_two_ci_slots_runs_of_two_projects_with_a_ci_lock_in_common_run_one_after_the_other_and_without_one_at_once() {
+        let st = crate::tasks::tests::state();
+        set_slots(&st, json!(2)).await.unwrap();
+        let shas: Vec<String> = ["demo", "kiln", "pond"].iter().map(|p| gated_project(&st, p)).collect();
+        set_locks(&st, "demo", json!(["port:5432", "db:test"])).await.unwrap();
+        set_locks(&st, "kiln", json!(["port:5432"])).await.unwrap();
+        set_locks(&st, "pond", json!(["redis"])).await.unwrap();
+        let a = asked(&st, "demo", &shas[0]).await;
+        running(&st, &a).await;
+        // A slot is free, but kiln lists port:5432 too: it waits, and says for which lock and whose run.
+        let b = asked(&st, "kiln", &shas[1]).await;
+        waits_for_lock(&st, &b, "port:5432").await;
+        let tool = read_text(&st, &get(&st, &b).unwrap(), "ticket #3");
+        assert!(tool.contains(" is queued: it waits for the CI lock `port:5432`: a CI run of another project that lists it too runs or is ahead of it, and CI runs of projects that share a CI lock never run together."), "{tool}");
+        assert_eq!(waiting_for(&st, &b).and_then(|w| w.before), Some(a.clone()), "the run holding the lock");
+
+        // No name in common: pond takes the free slot beside demo.
+        let c = asked(&st, "pond", &shas[2]).await;
+        running(&st, &c).await;
+        open_gate(&st, "pond");
+        assert_eq!(finished(&st, &c).await["state"], "passed");
+        waits_for_lock(&st, &b, "port:5432").await;
+
+        // demo ends: kiln starts after it.
+        open_gate(&st, "demo");
+        let first = until(&st, &a, "passed", |r| r.state == "passed").await;
+        let second = running(&st, &b).await;
+        assert!(second.started_at.as_deref().unwrap() >= first.ended_at.as_deref().unwrap(), "{first:?} {second:?}");
+        open_gate(&st, "kiln");
+        assert_eq!(finished(&st, &b).await["state"], "passed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_waiting_for_a_ci_lock_takes_no_slot_and_keeps_it_from_a_later_run_that_lists_it_too() {
+        let st = crate::tasks::tests::state();
+        set_slots(&st, json!(3)).await.unwrap();
+        let shas: Vec<String> = ["demo", "kiln", "pond", "rill"].iter().map(|p| gated_project(&st, p)).collect();
+        set_locks(&st, "demo", json!(["pg"])).await.unwrap();
+        set_locks(&st, "kiln", json!(["pg", "redis"])).await.unwrap();
+        set_locks(&st, "rill", json!(["redis"])).await.unwrap();
+        let a = asked(&st, "demo", &shas[0]).await;
+        running(&st, &a).await;
+        let k = asked(&st, "kiln", &shas[1]).await;
+        waits_for_lock(&st, &k, "pg").await;
+        // pond, asked for after kiln, lists no name of kiln's: it starts, kiln holding no slot.
+        let p = asked(&st, "pond", &shas[2]).await;
+        running(&st, &p).await;
+        // rill lists redis, which kiln waits with: a slot is free, and still it doesn't pass kiln.
+        let r = asked(&st, "rill", &shas[3]).await;
+        waits_for_lock(&st, &r, "redis").await;
+        assert_eq!(waiting_for(&st, &r).and_then(|w| w.before), Some(k.clone()), "the waiting run that keeps redis");
+
+        // demo ends: kiln starts, and rill waits on, now for kiln's run.
+        open_gate(&st, "demo");
+        until(&st, &a, "passed", |r| r.state == "passed").await;
+        running(&st, &k).await;
+        waits_for_lock(&st, &r, "redis").await;
+        open_gate(&st, "kiln");
+        let kiln_ended = until(&st, &k, "passed", |r| r.state == "passed").await;
+        let rill = running(&st, &r).await;
+        assert!(rill.started_at.as_deref().unwrap() >= kiln_ended.ended_at.as_deref().unwrap());
+        for project in ["pond", "rill"] {
+            open_gate(&st, project);
+        }
+        for id in [&p, &r] {
+            assert_eq!(finished(&st, id).await["state"], "passed");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_keeps_the_ci_locks_it_started_with_and_a_change_counts_for_the_runs_waiting_at_once() {
+        let st = crate::tasks::tests::state();
+        set_slots(&st, json!(2)).await.unwrap();
+        let (demo, kiln) = (gated_project(&st, "demo"), gated_project(&st, "kiln"));
+        set_locks(&st, "demo", json!(["pg"])).await.unwrap();
+        set_locks(&st, "kiln", json!(["pg"])).await.unwrap();
+        let a = asked(&st, "demo", &demo).await;
+        running(&st, &a).await;
+        let k = asked(&st, "kiln", &kiln).await;
+        waits_for_lock(&st, &k, "pg").await;
+        // demo drops pg while its run runs: that run still holds it.
+        set_locks(&st, "demo", json!([])).await.unwrap();
+        waits_for_lock(&st, &k, "pg").await;
+        // kiln drops it while its run waits: the run takes the new list, and starts at once.
+        set_locks(&st, "kiln", json!(["redis"])).await.unwrap();
+        running(&st, &k).await;
+        assert_eq!(get(&st, &a).unwrap().state, "running");
+        for project in ["demo", "kiln"] {
+            open_gate(&st, project);
+        }
+        for id in [&a, &k] {
+            assert_eq!(finished(&st, id).await["state"], "passed");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn changing_the_ci_locks_keeps_the_green_ci_run_of_the_same_code() {
+        let st = crate::tasks::tests::state();
+        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &recipe(&[], &[("test", "true", "1m")]))], "Recipe");
+        let id = asked(&st, "demo", &sha).await;
+        assert_eq!(finished(&st, &id).await["state"], "passed");
+        set_locks(&st, "demo", json!(["port:5432"])).await.unwrap();
+        // The same code: the green run stands, nothing runs again and nothing asks for the recipe.
+        let v = post(&st, "demo", &sha).await.unwrap();
+        assert_eq!((v["reused"].as_bool(), v["run"]["id"].as_str(), v["run"]["state"].as_str()), (Some(true), Some(id.as_str()), Some("passed")), "{v}");
+        assert_eq!(runs(&st).len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

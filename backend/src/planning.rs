@@ -3121,6 +3121,23 @@ pub(crate) mod tests {
         assert!(crate::mcp::tools(&st).as_array().unwrap().iter().any(|t| t["name"] == "try_ci_recipe"));
     }
 
+    #[tokio::test]
+    async fn the_leads_loft_ci_guide_prefers_a_service_each_ci_run_isolates_and_a_ci_lock_only_when_that_isnt_possible() {
+        let st = state();
+        let a = crate::tasks::tests::agent(&st, "guide");
+        let g = mcp_call(&st, &a, "planning_guide", &json!({})).await.unwrap().unwrap();
+        for want in [
+            "## CI locks",
+            "Prefer a service each CI run isolates",
+            "Only when that isn't possible, propose a **CI lock** to the user",
+            "the same name every project that uses it lists",
+            "With the user's yes, save the whole list with `set_project_setting` (`ci_locks`",
+            "a change needs no approval, applies at once to the CI runs waiting, and keeps the green CI runs",
+        ] {
+            assert!(g.contains(want), "the guide misses {want:?}");
+        }
+    }
+
     /// The CI mode's four values, each with what it does and its cost in Actions minutes, as the Settings page words them (#803).
     const FOUR_CI_MODES: [&str; 4] = [
         "- **Loft CI**: The CI recipe runs on your machine for each ticket. GitHub runs once, on the ready PR. Actions: 1 run per Delivery.",

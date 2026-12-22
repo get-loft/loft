@@ -175,6 +175,18 @@ recipe the Lead tries counts as one of its project's runs. The others wait (`que
 first, starts each that has a free slot and no run of its project running or queued before it. A run that waits for its
 own project takes no slot, so it never holds back a run of another project asked for after it.
 
+**CI locks.** Two projects whose checks need the same thing on the machine (a fixed port, a shared database, a
+simulator) list the same name among their **CI locks** (Project settings › Delivery, `ci_locks`, like `port:5432`):
+their CI runs never run together, whatever the free slots. Prefer a service each run has to itself (a port it picks
+free, a database of its own in a temporary folder), so the runs still run together; a CI lock is for what can't be
+isolated. A name has 1 to 64 characters, letters, numbers and `. _ - : / @ +`, starting with a letter or a number, and
+a project lists at most 16; anything else is refused with why. None by default. A run that waits for a CI lock takes no
+slot and never holds back a run asked for after it that doesn't list that name, but it keeps its CI locks: a run asked
+for after it that lists one of them waits behind it. A run holds the CI locks its project listed when it started until
+it ends; a change counts at once for the runs that wait. The locks aren't in the recipe, so a change needs no approval
+and keeps the green CI runs. You change them on the page; the Lead changes them with `set_project_setting` after your
+yes, and the page shows which other projects list each name.
+
 A change applies at once: more slots start right away the runs that can; fewer stop nothing, and the runs running end
 first. `ci_slots` takes a whole number from 1 to 64; anything else (0, a negative number, a fraction, text) is refused
 with why. A run holds its slot from its start to its very end: its run from scratch, and the end of what its commands
@@ -294,7 +306,8 @@ when it is on GitHub.
   `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms` and `log`
   (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far. A queued
   run says why it waits (`wait`: `slot` when every CI slot holds a run, `project` when a run of its project runs or is
-  queued before it, null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
+  queued before it, `lock` when a run of another project that lists its CI lock `lock` runs or is queued before it,
+  null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
   `kiln #417` in another project; null when that run isn't a ticket's, or there is no one run to name).
   `environment` is `{ "command": <index>, "why": "…" }` for a run that failed for the machine, else null; `approved` is
   true when the run used the commit's own recipe, a change you approved for its Delivery. `first`,
