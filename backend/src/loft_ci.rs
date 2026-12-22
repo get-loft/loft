@@ -316,13 +316,14 @@ fn queue(state: &AppState, id: &str, project: &str, replaces: Option<&str>) -> (
 }
 
 /// Starts the queued CI runs that can start now, with the Loft's CI slots as they are now ([`crate::ci_queue::schedule`]).
-/// Each waiting run takes its project's CI locks as they are now; one that starts keeps those until it ends.
+/// Each waiting run takes its project's CI locks as they are now; one that starts keeps those until it ends. They are
+/// read with the queue locked, so an admit that comes after a save of the CI locks never schedules with the old list.
 fn admit(state: &AppState) {
     let slots = state.settings.get().ci_slots as usize;
-    let locks = waiting_locks(state);
     let mut q = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let mut locks: HashMap<String, Vec<String>> = HashMap::new();
     for e in q.waiting_mut() {
-        e.locks = locks.get(&e.project).cloned().unwrap_or_else(|| crate::project_settings::ci_locks(state, &e.project));
+        e.locks = locks.entry(e.project.clone()).or_insert_with(|| crate::project_settings::ci_locks(state, &e.project)).clone();
     }
     for id in crate::ci_queue::schedule(slots, &q.running, &q.waiting()).start {
         // Its run was cancelled meanwhile: its seat, dropped next, frees the slot again.
@@ -342,12 +343,6 @@ pub fn slots_changed(state: &AppState) {
 /// runs running keep the CI locks they started with until they end.
 pub fn locks_changed(state: &AppState) {
     admit(state);
-}
-
-/// The CI locks of each project with a CI run waiting, read before the queue is locked (they are Project settings).
-fn waiting_locks(state: &AppState) -> HashMap<String, Vec<String>> {
-    let projects: std::collections::HashSet<String> = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).waiting().into_iter().map(|e| e.project).collect();
-    projects.into_iter().map(|p| (crate::project_settings::ci_locks(state, &p), p)).map(|(locks, p)| (p, locks)).collect()
 }
 
 /// Why a queued CI run waits ([`waiting_for`]).
