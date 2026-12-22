@@ -125,6 +125,72 @@ pub fn schedule(slots: usize, running: &[Entry], waiting: &[Entry]) -> Plan {
     plan
 }
 
+/// The fewest CI runs that passed in the window a usual time is read from ([`usual`]): with fewer, there is none.
+pub const USUAL_RUNS: usize = 3;
+
+/// A usual time: the median of `times` (each a CI run's, or a command's, that passed in the last 30 days), None with
+/// fewer than [`USUAL_RUNS`] of them.
+pub fn usual(mut times: Vec<u64>) -> Option<u64> {
+    if times.len() < USUAL_RUNS {
+        return None;
+    }
+    times.sort_unstable();
+    let mid = times.len() / 2;
+    Some(if times.len() % 2 == 1 { times[mid] } else { (times[mid - 1] + times[mid]) / 2 })
+}
+
+/// In how many milliseconds CI run `id`, waiting, should start: the queue played forward with [`schedule`], each run
+/// taking its project's usual time. `running` are the runs running, each with the time it still should take (None
+/// when its project has no usual time, or it ran past it); `waiting` the runs that wait in order, each with its
+/// project's usual time. None when a run running or one ahead of it in line has no time to go by: who is ahead is
+/// what the estimate is made of. A run behind it with none never ends once started.
+pub fn starts_in(slots: usize, running: &[(Entry, Option<u64>)], waiting: &[(Entry, Option<u64>)], id: &str) -> Option<u64> {
+    let at = waiting.iter().position(|(e, _)| e.id == id)?;
+    if running.iter().chain(&waiting[..at]).any(|(_, t)| t.is_none()) {
+        return None;
+    }
+    let mut now = 0u64;
+    // Each run running, with when it ends.
+    let mut on: Vec<(Entry, Option<u64>)> = running.to_vec();
+    let mut line: Vec<(Entry, Option<u64>)> = waiting.to_vec();
+    // Each pass either starts runs or ends one, so it ends within twice the runs.
+    for _ in 0..=2 * (running.len() + waiting.len()) {
+        let entries = |v: &[(Entry, Option<u64>)]| v.iter().map(|(e, _)| e.clone()).collect::<Vec<_>>();
+        let plan = schedule(slots, &entries(&on), &entries(&line));
+        if plan.start.iter().any(|s| s == id) {
+            return Some(now);
+        }
+        for s in &plan.start {
+            let at = line.iter().position(|(e, _)| &e.id == s)?;
+            let (e, took) = line.remove(at);
+            on.push((e, took.map(|t| now + t)));
+        }
+        if !plan.start.is_empty() {
+            continue;
+        }
+        // Nothing starts: the first run running to end frees what it held.
+        let first = on.iter().filter_map(|(_, end)| *end).min()?;
+        now = now.max(first);
+        on.retain(|(_, end)| *end != Some(first));
+    }
+    None
+}
+
+/// A place in line as the user reads it: "next in line", "2nd in line", "23rd in line".
+pub fn in_line(position: usize) -> String {
+    if position <= 1 {
+        return "next in line".into();
+    }
+    let th = match (position % 10, position % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{position}{th} in line")
+}
+
 /// The CI runs running and those that wait, in the order they start, each waiting one with `T` (what tells it to
 /// start), among the places kept for runs a Change round cancelled.
 pub struct Queue<T> {
@@ -647,5 +713,53 @@ mod tests {
         ask(&mut q, "b2", Some("b1"));
         assert_eq!(line(&q), ids(&["c1", "b2", "d1"]));
         assert_eq!(schedule(4, &[], &q.waiting()), Plan { start: ids(&["c1"]), waits: waits(&[("b2", Wait::Alone), ("d1", Wait::Alone)]) });
+    }
+
+    fn timed(ids: &[(&str, Option<u64>)]) -> Vec<(Entry, Option<u64>)> {
+        ids.iter().map(|(id, t)| (locked(&[id]).remove(0), *t)).collect()
+    }
+
+    const MIN: u64 = 60_000;
+
+    #[test]
+    fn a_usual_time_is_the_median_of_at_least_3_runs() {
+        assert_eq!(usual(vec![]), None);
+        assert_eq!(usual(vec![9 * MIN, 10 * MIN]), None);
+        assert_eq!(usual(vec![12 * MIN, 9 * MIN, 10 * MIN]), Some(10 * MIN));
+        // An even number: halfway between the middle two.
+        assert_eq!(usual(vec![8 * MIN, 9 * MIN, 11 * MIN, 30 * MIN]), Some(10 * MIN));
+    }
+
+    #[test]
+    fn the_start_is_estimated_by_playing_the_queue_forward_with_each_projects_usual_time() {
+        // One slot: a1 has 4 min left, b1 takes 5: c1 starts in 9.
+        assert_eq!(starts_in(1, &timed(&[("a1", Some(4 * MIN))]), &timed(&[("b1", Some(5 * MIN)), ("c1", Some(MIN))]), "c1"), Some(9 * MIN));
+        // Next in line: when the run running ends.
+        assert_eq!(starts_in(1, &timed(&[("a1", Some(4 * MIN))]), &timed(&[("b1", Some(5 * MIN))]), "b1"), Some(4 * MIN));
+        // Two slots: b1 starts beside a1 at once, c1 takes the first slot to free.
+        assert_eq!(starts_in(2, &timed(&[("a1", Some(4 * MIN))]), &timed(&[("b1", Some(2 * MIN)), ("c1", Some(MIN))]), "c1"), Some(2 * MIN));
+        // Its own project: it waits for that run, not for the slot another project holds longer.
+        assert_eq!(starts_in(2, &timed(&[("a1", Some(3 * MIN)), ("b1", Some(20 * MIN))]), &timed(&[("a2", Some(MIN))]), "a2"), Some(3 * MIN));
+        // A CI lock: it waits for the run that holds it.
+        let held = [(locked(&["a1:pg"]).remove(0), Some(6 * MIN))];
+        let wants = [(locked(&["b1:pg"]).remove(0), Some(MIN))];
+        assert_eq!(starts_in(4, &held, &wants, "b1"), Some(6 * MIN));
+    }
+
+    #[test]
+    fn with_no_usual_time_for_a_run_before_it_or_one_past_its_own_there_is_no_estimate() {
+        // a1 has no usual time, or ran past it.
+        assert_eq!(starts_in(1, &timed(&[("a1", None)]), &timed(&[("b1", Some(MIN))]), "b1"), None);
+        // b1, before it, has none.
+        assert_eq!(starts_in(1, &timed(&[("a1", Some(MIN))]), &timed(&[("b1", None), ("c1", Some(MIN))]), "c1"), None);
+        // Any run ahead: who is ahead is what the estimate is made of.
+        assert_eq!(starts_in(2, &timed(&[("a1", Some(2 * MIN)), ("b1", None)]), &timed(&[("a2", Some(MIN))]), "a2"), None);
+        // One behind it has none: it takes the slot b1 frees, and a2 still starts when a1 ends.
+        assert_eq!(starts_in(2, &timed(&[("a1", Some(2 * MIN)), ("b1", Some(MIN))]), &timed(&[("a2", Some(MIN)), ("c1", None)]), "a2"), Some(2 * MIN));
+    }
+
+    #[test]
+    fn a_place_in_line_reads_next_then_2nd_3rd_and_on() {
+        assert_eq!([1, 2, 3, 4, 11, 12, 13, 21, 22, 23, 101, 111].map(in_line), ["next in line", "2nd in line", "3rd in line", "4th in line", "11th in line", "12th in line", "13th in line", "21st in line", "22nd in line", "23rd in line", "101st in line", "111th in line"]);
     }
 }

@@ -16,6 +16,8 @@ export type DeliverySummary = Omit<IssueDelivery, "tickets" | "spec"> & {
   /** The spec's Loft issue (a standalone ticket's own), when Loft has it. An older server sends none. */
   issue_id?: string | null;
   tickets: { number: number; id?: string; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; loft_ci_run?: CiRunBrief | null; loft_ci_error?: string | null; ci_since?: string | null; verdicts?: Record<string, string>; step?: string | null; change_rounds?: ChangeRound[] }[];
+  /** The final review's CI run, once it asked for one. An older server sends none. */
+  final_loft_ci_run?: CiRunBrief | null;
 };
 
 export type Stage = "planned" | "delivery" | "ready" | "shipped" | "dropped";
@@ -163,6 +165,19 @@ function stateOnly(t: Parameters<typeof ticketState>[0]): ReturnType<typeof tick
     case "needs_human": return { text: NEEDS_YOU_LABEL, tone: "warn" };
     case "elsewhere": return { text: "elsewhere", tone: "muted" };
     default: return { text: "open", tone: "muted" };
+  }
+}
+
+/** The Delivery card's Final review row, under its tickets: shown only once the final review asked for its CI run.
+ *  Its state in a word and a tone, like a ticket's: reviewing or fixing while it runs, done after. */
+export function finalReviewRow(d: Pick<DeliverySummary, "state" | "final_loft_ci_run"> | null | undefined): { run: CiRunBrief; text: string; tone: "good" | "accent" | "warn" } | null {
+  const run = d?.final_loft_ci_run;
+  if (!run) return null;
+  switch (d.state) {
+    case "final_review": return { run, text: "reviewing", tone: "accent" };
+    case "final_fixes": return { run, text: "fixing", tone: "accent" };
+    case "needs_human": return { run, text: NEEDS_YOU_LABEL, tone: "warn" };
+    default: return { run, text: "done", tone: "good" };
   }
 }
 

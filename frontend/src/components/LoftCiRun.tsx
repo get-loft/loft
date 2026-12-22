@@ -5,9 +5,22 @@ import { cx } from "../lib/format";
 import { errorText } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
 import { fmtDuration } from "../lib/time";
-import { ciMark, commandMark, isErrorLine, logTail, openedCommand, runHead, runNote, type CiCommand, type CiRun, type CiRunBrief, type Tone } from "../lib/loftCi";
+import { ciMark, commandMark, isErrorLine, logTail, openedCommand, runHead, runNote, waitLine, type CiCommand, type CiRun, type CiRunBrief, type Tone } from "../lib/loftCi";
 
 const TONE: Record<Tone, string> = { muted: "text-fg-3", good: "text-good", bad: "text-bad", warn: "text-warn" };
+
+/** A CI run's text with its names in backticks (a CI lock, a command) in the mono face. */
+export function CiText({ text }: { text: string }) {
+  return <>{text.split("`").map((t, i) => (i % 2 ? <span key={i} className="font-mono text-fg-2">{t}</span> : t))}</>;
+}
+
+/** The line under a ticket (or the final review) whose CI run waits in line, while the run is closed: why it waits and
+ *  who is ahead, in `{colors.fg-3}`. Nothing when it doesn't wait. */
+export function LoftCiWaitLine({ run, className }: { run: CiRunBrief | null | undefined; className?: string }) {
+  const text = waitLine(run);
+  if (!text) return null;
+  return <span className={cx("text-[12px] text-fg-3 [overflow-wrap:anywhere]", className)} data-loft-ci-wait><CiText text={text} /></span>;
+}
 
 /** The live dot: `{colors.accent}`, 6px, pulsing. */
 const LiveDot = () => <span className="size-1.5 shrink-0 rounded-full bg-accent shadow-[0_0_0_3px_rgb(200_242_109/0.18)] motion-safe:animate-[pulse-soft_1.8s_ease-in-out_infinite]" aria-hidden />;
@@ -40,7 +53,7 @@ export function LoftCiMark({ run, error, open, onToggle }: { run: CiRunBrief | n
   );
 }
 
-/** Keeps a CI run read while it's open: read again when the Delivery moves (`brief` changing), and every few seconds
+/** Keeps a CI run read while it's open: read again when the Delivery moves (`brief` changing, its place in line too), and every few seconds
  *  while it runs, for the log of the command running. `logs`: the commands whose logs it shows (null: every one's, the
  *  first read, before it knows which open); a command shown with no log read yet reads the run again. Only the latest
  *  read counts, so a late answer never shows an older state. */
@@ -64,7 +77,7 @@ function useCiRun(id: string, brief: CiRunBrief | null | undefined, logs: number
     return () => {
       live.current = false;
     };
-  }, [read, brief?.state, brief?.ended_at]);
+  }, [read, brief?.state, brief?.ended_at, brief?.queue?.text, brief?.queue?.position, brief?.queue?.starts_at]);
   const missing = run != null && (logs ?? []).some((i) => run.commands[i] && run.commands[i].log == null);
   useEffect(() => {
     if (missing) read();
@@ -92,7 +105,8 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
   const [toggled, setToggled] = useState<Map<number, boolean>>(new Map());
   const [shown, setShown] = useState<number[] | null>(null);
   const { run, failed, retry } = useCiRun(id, brief, shown);
-  const now = useNow(1000, run?.state === "running");
+  // Running, its time runs each second; waiting in line, when it should start, each half minute.
+  const now = useNow(run?.queue ? 30_000 : 1000, run?.state === "running" || !!run?.queue?.starts_at);
   const auto = run ? openedCommand(run) : null;
   // A command that ends in a failure opens its log as the run ends: a fresh choice of the run, over a running one's.
   const lastAuto = useRef<string>("");
@@ -136,6 +150,11 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
             <LiveDot />
             <span className="text-fg-2 tabular-nums">{head.word}</span>
           </>
+        ) : head.tone === "plain" ? (
+          <>
+            <span className="text-fg-2 tabular-nums">{head.word}</span>
+            <span className="text-fg-3" aria-hidden>·</span>
+          </>
         ) : (
           <span className={cx("inline-flex items-center gap-1", TONE[head.tone])}>
             {head.tone === "good" || head.tone === "warn" ? <Check className="size-3.5" aria-hidden /> : head.tone === "bad" ? <X className="size-3.5" aria-hidden /> : null}
@@ -147,7 +166,7 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
       {note && (
         <div className={cx("mt-1 flex items-start gap-1.5", note.kind === "wait" ? "text-[12.5px] text-fg-2" : "text-[12px] text-fg-3")} data-loft-ci-note={note.kind}>
           {(note.kind === "twice" || note.kind === "flaky" || note.kind === "reused") && <Repeat className="mt-0.5 size-3 shrink-0" aria-hidden />}
-          <span className="min-w-0 [overflow-wrap:anywhere]">{note.text.split("`").map((t, i) => (i % 2 ? <span key={i} className="font-mono text-fg-2">{t}</span> : t))}</span>
+          <span className="min-w-0 [overflow-wrap:anywhere]"><CiText text={note.text} /></span>
         </div>
       )}
       {failed && <div className="mt-1 text-[12px] text-bad">Couldn't read the CI run again: {failed}</div>}

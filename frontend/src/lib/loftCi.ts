@@ -2,6 +2,18 @@
  *  panel. Pure, so the marks and lines the tests check are the ones the page shows. */
 import { fmtDuration, relTime } from "./time.ts";
 
+/** Where a CI run waits in Loft CI's queue: its place from 1 (`in_line`, "2nd in line"), why (`wait`, with the CI
+ *  lock's name), the reason and who is ahead as the user reads it (`text`, a CI lock's name in backticks), and when it
+ *  should start (`starts_at`), null when that can't be told. */
+export type CiQueue = {
+  position: number;
+  in_line: string;
+  wait: "slot" | "project" | "lock" | "alone" | string;
+  lock?: string | null;
+  text: string;
+  starts_at?: string | null;
+};
+
 /** A ticket's CI run as its row in the Delivery has it (`loft_ci_run`). */
 export type CiRunBrief = {
   id: string;
@@ -20,6 +32,8 @@ export type CiRunBrief = {
   reused?: boolean;
   /** The ticket's own last commit. */
   commit?: string | null;
+  /** While it waits in Loft CI's queue: where, and why. */
+  queue?: CiQueue | null;
 };
 
 /** One command of a CI run (`GET /api/loft-ci/runs/{id}`). */
@@ -34,10 +48,12 @@ export type CiCommand = {
   duration_ms?: number | null;
   log?: string;
   log_truncated?: boolean;
+  /** Its usual time in the project, null without one. */
+  usual_ms?: number | null;
 };
 
 /** A CI run with its commands and their logs. */
-export type CiRun = Omit<CiRunBrief, "flaky" | "environment" | "reused" | "commit"> & {
+export type CiRun = Omit<CiRunBrief, "flaky" | "environment" | "reused" | "commit" | "queue"> & {
   project: string;
   commands: CiCommand[];
   /** A check that failed, run again from scratch, or a command past its timeout beside another CI run, run again
@@ -57,6 +73,8 @@ export type CiRun = Omit<CiRunBrief, "flaky" | "environment" | "reused" | "commi
   lock?: string | null;
   /** Queued: the ticket whose CI run it waits for ("#417", "kiln #417"), null when there's no one run to name. */
   waits_for?: string | null;
+  /** While it waits in Loft CI's queue (queued, or waiting to run again alone): where, and why. */
+  queue?: CiQueue | null;
 };
 
 /** A step of the recipe on the base branch (`GET /api/loft-ci/recipe`). */
@@ -85,6 +103,8 @@ export type Tone = "muted" | "good" | "bad" | "warn";
 export function ciMark(run: CiRunBrief | null | undefined, error: string | null | undefined, now = Date.now()): { text: string; tone: Tone; live: boolean } | null {
   if (!run) return error ? { text: "loft-ci can't run", tone: "bad", live: false } : null;
   if (error || run.environment) return { text: "loft-ci can't run", tone: "bad", live: false };
+  // Waiting in line, queued or to run again alone: its place.
+  if (run.queue) return { text: `loft-ci ${run.queue.in_line}`, tone: "muted", live: false };
   switch (run.state) {
     case "queued":
       return { text: "loft-ci queued", tone: "muted", live: false };
@@ -103,16 +123,38 @@ export function ciMark(run: CiRunBrief | null | undefined, error: string | null 
 }
 
 const since = (at: string | null | undefined, now: number) => (at ? now - new Date(at).getTime() : 0);
+
+/** When a waiting CI run should start, as "about 9 min" (at least 1), or null without an estimate or once it has gone
+ *  by. */
+export function startsIn(q: CiQueue | null | undefined, now = Date.now()): string | null {
+  const at = q?.starts_at ? Date.parse(q.starts_at) : NaN;
+  if (Number.isNaN(at) || at <= now) return null;
+  return `about ${Math.max(1, Math.ceil((at - now) / 60_000))} min`;
+}
+
+/** A waiting CI run's place and when it should start: "2nd in line · starts in about 9 min", or only the place. */
+export function placeText(q: CiQueue, now = Date.now()): string {
+  const s = startsIn(q, now);
+  return s ? `${q.in_line} · starts in ${s}` : q.in_line;
+}
+
+/** The line under a ticket (or the final review) whose CI run waits in line, while the run is closed: why it waits and
+ *  who is ahead. Null when it doesn't wait. */
+export function waitLine(run: CiRunBrief | null | undefined): string | null {
+  return run?.queue?.text ?? null;
+}
 export const short = (sha: string | null | undefined) => (sha ?? "").slice(0, 7);
 
 /** The top line of an open CI run: its state word and tone, then its commit, how long it took and when it ended
  *  (`failed · a41c9e2 · 3m 48s · 6m ago`). Running, the time runs since it started. */
-export function runHead(run: CiRun, brief: CiRunBrief | null | undefined, now = Date.now()): { word: string; tone: Tone | "live"; rest: string } {
+export function runHead(run: CiRun, brief: CiRunBrief | null | undefined, now = Date.now()): { word: string; tone: Tone | "live" | "plain"; rest: string } {
   const commit = short(run.sha);
   const ended = run.ended_at ? relTime(run.ended_at, now) : "";
   const done = (word: string, tone: Tone) => ({ word, tone, rest: [commit, run.duration_ms != null ? fmtDuration(run.duration_ms) : "", ended].filter(Boolean).join(" · ") });
   // Reused, the ticket's own commit leads, and the note says which commit ran it.
   const reusedRest = (r: { word: string; tone: Tone }) => ({ ...r, rest: [short(brief?.commit), run.duration_ms != null ? fmtDuration(run.duration_ms) : ""].filter(Boolean).join(" · ") });
+  // Waiting in line (queued, or to run again alone): its place and when it should start.
+  if (run.queue) return { word: placeText(run.queue, now), tone: "plain", rest: commit };
   switch (run.state) {
     case "queued":
       return { word: "queued", tone: "muted", rest: commit };
@@ -134,6 +176,7 @@ export function runHead(run: CiRun, brief: CiRunBrief | null | undefined, now = 
 /** The line under an open CI run's top line, null with nothing to say: why it waits, that it was reused, that it ran
  *  twice, or why it couldn't run. */
 export function runNote(run: CiRun, brief: CiRunBrief | null | undefined, now = Date.now()): { text: string; kind: "wait" | "reused" | "twice" | "flaky" | "machine" } | null {
+  if (run.queue) return { kind: "wait", text: run.queue.text };
   if (run.state === "queued") return { kind: "wait", text: waitText(run) };
   if (run.state === "running" && run.alone && !run.first) return { kind: "wait", text: "Ran beside another CI run: waits for the CI runs running to finish, to run again alone." };
   if (run.state === "passed" && brief?.reused) return { kind: "reused", text: `Reused: the same code passed on ${short(run.sha)}${run.ended_at ? `, ${relTime(run.ended_at, now)}` : ""}. Nothing ran again.` };
@@ -141,14 +184,15 @@ export function runNote(run: CiRun, brief: CiRunBrief | null | undefined, now = 
   if (run.state === "error") return { kind: "machine", text: `Loft couldn't run it: ${(run.error ?? "it ended in an error").replace(/\.$/, "")}.` };
   const timedOut = (run.first ?? []).filter((c) => c.state === "timed_out").map((c) => c.name);
   if (run.first && timedOut.length && (run.state === "passed" || run.state === "failed"))
-    return { kind: "twice", text: `Ran twice: ${timedOut.join(", ")} timed out beside another CI run, then ${run.state === "passed" ? "passed" : "failed"} run again alone.` };
+    return { kind: "twice", text: `Ran twice: ${timedOut.join(", ")} timed out beside another CI run, then ${run.state === "passed" ? "passed" : "failed"} alone.` };
   if (run.state === "failed" && run.first) return { kind: "twice", text: `Ran twice: the retry from scratch${run.alone ? ", alone," : ""} failed too.` };
   if (run.state === "passed" && run.flaky?.length) return { kind: "flaky", text: `Ran twice: ${run.flaky.join(", ")} failed, then passed on the retry from scratch.` };
   return null;
 }
 
-/** Why a queued CI run waits: for a run of its own project, Loft CI running one of each project at a time, for a run
- *  of another project that lists the same CI lock, for a run that runs again alone, or for a free CI slot. */
+/** Why a queued CI run waits, from an older Loft that doesn't say where in line (`queue`): for a run of its own
+ *  project, Loft CI running one of each project at a time, for a run of another project that lists the same CI lock,
+ *  for a run that runs again alone, or for a free CI slot. */
 function waitText(run: CiRun): string {
   if (run.wait === "alone") return `Waits for ${run.waits_for ? `${run.waits_for}'s CI run` : "a CI run"} to finish: it runs again alone, with no CI run beside it.`;
   if (run.wait === "project") return `Waits for ${run.waits_for ? `${run.waits_for}'s CI run` : "another CI run of its project"} to finish: Loft CI runs one CI run of a project at a time.`;

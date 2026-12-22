@@ -3151,6 +3151,14 @@ impl Db {
         Ok(rows)
     }
 
+    /// Every CI run of `project` in state `state` asked for at `since` (RFC 3339) or later, as JSON.
+    pub fn ci_runs_since(&self, project: &str, state: &str, since: &str) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM ci_runs WHERE project = ?1 AND state = ?2 AND created_at >= ?3 ORDER BY created_at, rowid")?;
+        let rows = st.query_map(params![project, state, since], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
     /// Every CI run in one of `states`, as JSON.
     pub fn ci_runs_in(&self, states: &[&str]) -> Result<Vec<String>> {
         let c = self.0.lock().unwrap();

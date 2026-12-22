@@ -8552,7 +8552,8 @@ pub(crate) fn closes_issue(body: &str, n: i64) -> bool {
 /// is and only map its tone (running, ci, stalled, paused, needs_you, final or done) to a colour. Waiting for the
 /// user (a ticket after too many change rounds, or the final review) wins over running. So does the design, with the
 /// same tone, when tickets waiting for it are all that holds a running Delivery ([`design_holds`]). A running Delivery
-/// with no agent at work and tickets waiting for CI says which, with the `ci` tone.
+/// with no agent at work and tickets waiting for CI says which, with the `ci` tone, and, while their CI runs wait in
+/// Loft CI's queue, the first one's place in line and when it should start.
 fn state_line(state: &AppState, d: &Delivery) -> Value {
     let stalled;
     // Only a running Delivery can be held by the design alone: read once, for the guard below and its arm.
@@ -8609,7 +8610,11 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
                 } else {
                     "Waiting for CI"
                 };
-                stalled = format!("{waiting} on {}", on_ci.join(", "));
+                // Their CI runs waiting in Loft CI's queue: the place of the first in line, and when it should start.
+                let now = Utc::now();
+                let first = d.tickets.iter().filter(|t| loft && waiting_for_ci(t)).filter_map(|t| crate::loft_ci::in_line(state, &crate::loft_ci::get(state, &t.loft_ci)?, now)).min_by_key(|l| l.position);
+                let place = first.map(|l| format!(", {}", l.place_and_start(now))).unwrap_or_default();
+                stalled = format!("{waiting} on {}{place}", on_ci.join(", "));
                 ("ci", stalled.as_str())
             } else if waits.is_empty() {
                 ("running", "Running.")
@@ -8683,6 +8688,14 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
     // The workflow check warns until the Delivery is done.
     if let Some(w) = crate::workflows::json(state, d).filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {
         v["workflows"] = w;
+    }
+    // The final review's CI run, once it asked for one: the card's Final review row.
+    v["final_loft_ci_run"] = json!(ci_run_brief(state, &d.final_loft_ci));
+    if d.standalone {
+        // Its one ticket's CI run, in its card's agent and PR line.
+        let t = d.tickets.first();
+        v["loft_ci_run"] = t.map(|t| loft_ci_run_json(state, t)).unwrap_or_default();
+        v["loft_ci_error"] = json!(t.map(|t| t.loft_ci_error.as_str()).filter(|e| !e.is_empty()));
     }
     if !d.standalone {
         v["spec"] = json!(true);
@@ -8763,20 +8776,28 @@ fn tickets_json(state: &AppState, d: &Delivery) -> Value {
     json!(d.tickets.iter().map(|t| json!({ "number": t.number, "title": t.title, "state": t.state, "skipped": t.skipped, "waiting_on": t.waiting_on, "agent_id": agent(t).map(|a| a.id), "agent_name": agent(t).map(|a| a.name), "waiting": (t.state == "started" && !t.wait_for.is_empty()).then(|| waiting_text(state, d, t)), "waiting_for_ci": waiting_for_ci(t), "waiting_for_loft_ci": waiting_for_loft_ci(t), "loft_ci": Some(t.loft_ci.as_str()).filter(|r| !r.is_empty()), "loft_ci_run": loft_ci_run_json(state, t), "loft_ci_error": Some(t.loft_ci_error.as_str()).filter(|e| !e.is_empty()), "ci_since": ci_since(t), "step": ticket_step(state, d, t, &f), "rounds": t.rounds, "change_rounds": t.change_rounds, "reviewers": reviewing_roles(state, d, t), "log": t.log })).collect::<Vec<_>>())
 }
 
-/// Ticket `t`'s CI run as its row shows it, null without one: its state and times, the check commands that passed only
-/// when Loft ran it again from scratch (`flaky`), why it failed for the machine rather than the code (`environment`),
-/// and whether it is the run of another commit with the same content, reused (`reused`), with `commit` the ticket's
-/// own last commit.
+/// Ticket `t`'s CI run as its row shows it, null without one: [`ci_run_brief`], and whether it is the run of another
+/// commit with the same content, reused (`reused`), with `commit` the ticket's own last commit.
 fn loft_ci_run_json(state: &AppState, t: &DeliveryTicket) -> Value {
-    let Some(run) = Some(t.loft_ci.as_str()).filter(|id| !id.is_empty()).and_then(|id| crate::loft_ci::get(state, id)) else { return Value::Null };
-    let same = |c: &String| c.starts_with(run.sha.as_str()) || run.sha.starts_with(c.as_str());
-    json!({
+    let Some(mut v) = ci_run_brief(state, &t.loft_ci) else { return Value::Null };
+    let sha = v["sha"].as_str().unwrap_or_default().to_string();
+    let same = |c: &String| c.starts_with(sha.as_str()) || sha.starts_with(c.as_str());
+    v["reused"] = json!(!t.commits.is_empty() && !t.commits.iter().any(same));
+    v["commit"] = json!(t.commits.last());
+    v
+}
+
+/// CI run `id` as a Delivery's row shows it, None without one: its state and times, the check commands that passed only
+/// when Loft ran it again from scratch (`flaky`), why it failed for the machine (`environment`), and while it waits in
+/// Loft CI's queue, where (`queue`, [`crate::loft_ci::InLine::json`]).
+fn ci_run_brief(state: &AppState, id: &str) -> Option<Value> {
+    let run = Some(id).filter(|id| !id.is_empty()).and_then(|id| crate::loft_ci::get(state, id))?;
+    Some(json!({
         "id": run.id, "state": run.state, "sha": run.sha, "error": run.error,
         "started_at": run.started_at, "ended_at": run.ended_at, "duration_ms": run.duration_ms,
         "flaky": run.flaky(), "environment": run.environment().map(|(_, why)| why),
-        "reused": !t.commits.is_empty() && !t.commits.iter().any(same),
-        "commit": t.commits.last(),
-    })
+        "queue": crate::loft_ci::in_line(state, &run, Utc::now()).map(|l| l.json()),
+    }))
 }
 
 /// The tickets whose CI run is `id`, each with its Delivery.
@@ -8785,11 +8806,18 @@ pub(crate) fn on_ci_run(state: &AppState, id: &str) -> Vec<(Delivery, i64)> {
     all.into_iter().flat_map(|d| d.tickets.iter().filter(|t| t.loft_ci == id).map(|t| t.number).collect::<Vec<_>>().into_iter().map(move |n| (d.clone(), n))).collect()
 }
 
-/// CI run `id` moved on (it started, a command started or ended, it ended): the clients showing a Delivery with a
-/// ticket on it are told, so the ticket's mark and its open CI run follow it live.
+/// The Delivery whose final review's CI run is `id`.
+pub(crate) fn on_final_ci_run(state: &AppState, id: &str) -> Option<Delivery> {
+    state.db.all_deliveries().unwrap_or_default().into_iter().find(|d| d.final_loft_ci == id)
+}
+
+/// CI run `id` moved on (it started, a command started or ended, it ended, or its place in Loft CI's queue changed):
+/// the clients showing a Delivery with a ticket or its final review on it are told, so the mark and the open CI run
+/// follow it live.
 pub(crate) fn ci_run_moved(state: &AppState, id: &str) {
-    for (d, _) in on_ci_run(state, id) {
-        changed(state, &d);
+    let all = state.db.all_deliveries().unwrap_or_default();
+    for d in all.iter().filter(|d| d.final_loft_ci == id || d.tickets.iter().any(|t| t.loft_ci == id)) {
+        changed(state, d);
     }
 }
 

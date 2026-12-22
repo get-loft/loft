@@ -187,6 +187,18 @@ recipe the Lead tries counts as one of its project's runs. The others wait (`que
 first, starts each that has a free slot and no run of its project running or queued before it. A run that waits for its
 own project takes no slot, so it never holds back a run of another project asked for after it.
 
+**Where a run waits, and when it starts.** A run that waits knows its place in line (`next in line`, `2nd in line`),
+why it waits (a CI slot, its own project's run, a CI lock, by name, or a run that runs again alone) and which project
+and ticket is ahead of it, or which final review or Lead's recipe try: "Waits for a CI slot: kiln #417 is next, and
+atlas #88 is running." It also says when it should start ("starts in about 9 min"): Loft plays the queue forward with
+the same pass that starts the runs, each run taking its project's **usual time**, the median of its CI runs that passed
+in the last 30 days, counted from their start (the wait in line doesn't count) and, for a run Loft ran again from
+scratch or alone, only from its second attempt. A project with fewer than 3 such runs has none. When a run running or
+ahead of it has no usual time, or one running already ran past it, or it waits for a run that runs alone, only the
+place shows. Each command has a usual time by the same rule. The ticket's row, its open CI run and its Delivery's
+state line (which the iPhone and Mac show too) say all that and follow the queue live, the agents read it with
+`ci_run`, and GitHub shows only the place.
+
 **A run that replaces another takes its place.** The CI run of a newer submit of a ticket, of a reviewer's commits on
 it, or of a new commit in the final Code Review replaces the run before it, and takes its place in the queue instead of
 going to the end: where that run waited, or, when it ran, first in line, so it starts as soon as a CI slot, its project
@@ -305,7 +317,8 @@ failed (`Failed: test, lint`). A run that failed for the machine is an error tha
 only that: never a path or a log of your machine. A run that passed from scratch says so (`Passed in 2m 3s, on a
 second run from scratch`). A commit whose content already has a green CI run gets the green status at once, without
 running again. One run again alone after a timeout says that (`Waiting to run again alone`, `Passed in 2m 3s, on a
-second run alone after a timeout`).
+second run alone after a timeout`). A run that waits in Loft CI's queue says its place (`Waiting for its turn, 2nd in
+line`), posted again each time it moves: never who is ahead, which may be another project, nor when it should start.
 
 The status is only for people to see. Loft never reads it back: a ticket closes on Loft's own record of the CI run,
 so a green "Loft CI" someone else writes on GitHub closes nothing. When Loft follows the CI on GitHub (the ready PR, or
@@ -331,7 +344,13 @@ when it is on GitHub.
   run says why it waits (`wait`: `slot` when every CI slot holds a run, `project` when a run of its project runs or is
   queued before it, `lock` when a run of another project that lists its CI lock `lock` runs or is queued before it,
   `alone` when a run runs again alone or waits to, null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
-  `kiln #417` in another project; null when that run isn't a ticket's, or there is no one run to name).
+  `kiln #417` in another project; null when that run isn't a ticket's, or there is no one run to name). A run that
+  waits in the queue (queued, or waiting to run again alone) has `queue`: its `position` (from 1), `in_line` (`next in
+  line`, `2nd in line`), `wait`, `lock`, `text` (why it waits and who is ahead, a CI lock's name in backticks) and
+  `starts_at`, when it should start (null when that can't be told); null for any other run. Each command has
+  `usual_ms`, its usual time in the project (null without one). A Delivery's ticket rows carry the same `queue` in
+  their `loft_ci_run`, as do its `final_loft_ci_run` (the final review's run, once it has one) and, for a standalone
+  ticket, its `loft_ci_run`.
   `environment` is `{ "command": <index>, "why": "…" }` for a run that failed for the machine, else null; `approved` is
   true when the run used the commit's own recipe, a change you approved for its Delivery. `first`,
   for a run Loft ran again from scratch or alone, is its first attempt's commands, each with its `log` too; `flaky`
@@ -465,8 +484,8 @@ clones on the same code. They read the CI run with `mcp__loft__ci_run`:
   ended, the spec PR's number only reads the run the final review already had on that commit: it never starts one.
 - It answers with the run's state, the commit and which recipe it used, each command's result and duration, and the
   last 100 lines (at most 8 KB) of the log of each command that failed; a run that failed for the machine, or passed
-  only from scratch (flaky), says so. A run still `queued` (with how many runs are ahead of it) or `running` (with
-  each command so far) says that; `wait: true` waits up to 10 minutes for it to end.
+  only from scratch (flaky), says so. A run still `queued` (with its place in line, why it waits, who is ahead and,
+  when it can be told, when it should start) or `running` (with each command so far) says that; `wait: true` waits up to 10 minutes for it to end.
 - Only an agent on the Delivery's team reads it: an agent of another team, or one whose projects don't have the
   Delivery, is refused.
 

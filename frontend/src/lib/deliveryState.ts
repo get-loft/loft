@@ -116,15 +116,18 @@ const LEADS = ["Done, but ", "Running. ", "Running.", "Stalled: ", "Paused: ", "
 
 /** A started Delivery card's header: the tone, its title ("CI queued, not started" keeps its own) and the reason
  *  under it, which is the state line without its leading label, sentence-cased. Waiting for CI has none: its time
- *  goes beside the title and the rows say which tickets (on the ready spec PR it says so). */
+ *  goes beside the title and the rows say which tickets (on the ready spec PR it says so, and waiting in Loft CI's
+ *  queue it says where). */
 export function deliveryHeader(line: { tone: DeliveryTone; text: string }): { title: string; reason: string } {
   // "CI queued, not started" and "Waiting for Loft CI" keep their own.
   const own = ["CI queued, not started", "Waiting for Loft CI"].find((t) => line.tone === "ci" && line.text.startsWith(t));
   const title = own ?? TONE_TITLE[line.tone];
   if (line.tone === "ci") {
-    // Waiting on the ready spec PR says so; waiting on tickets doesn't (the rows name them).
+    // Waiting on the ready spec PR says so; waiting on tickets doesn't (the rows name them), unless their CI run waits
+    // in Loft CI's queue: then its place and when it should start ("on #501, 2nd in line, starts in about 9 min").
     const ready = line.text.match(/ on the ready [^·]*/);
-    return { title, reason: ready ? `On${ready[0].slice(3).trimEnd()}` : "" };
+    const place = own === "Waiting for Loft CI" ? line.text.match(/^Waiting for Loft CI (on [^·]*?, (?:next|\d+[a-z]{2}) in line[^·]*)/) : null;
+    return { title, reason: ready ? `On${ready[0].slice(3).trimEnd()}` : place ? place[1].trimEnd() : "" };
   }
   const lead = LEADS.find((l) => line.text.startsWith(l));
   const rest = lead ? line.text.slice(lead.length).trim() : line.text;

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciMark, commandMark, isErrorLine, logTail, openedCommand, runHead, runNote, type CiCommand, type CiRun, type CiRunBrief } from "../src/lib/loftCi.ts";
-import { ticketsOf, type DeliverySummary } from "../src/lib/specViews.ts";
+import { ciMark, commandMark, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief } from "../src/lib/loftCi.ts";
+import { finalReviewRow, ticketsOf, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 
 const NOW = Date.parse("2026-12-15T12:00:00Z");
@@ -66,8 +66,8 @@ test("the note under an open CI run run again alone: waiting for the runs runnin
   assert.deepEqual(runNote(run({ state: "running", alone: true, beside: true }), null, NOW), { kind: "wait", text: "Ran beside another CI run: waits for the CI runs running to finish, to run again alone." });
   assert.equal(runNote(run({ state: "running", alone: true, first: [cmd("test", "timed_out")] }), null, NOW), null, "running again: the run says so");
   const first = [cmd("lint", "passed"), cmd("test", "timed_out")];
-  assert.deepEqual(runNote(run({ state: "passed", alone: true, first }), null, NOW), { kind: "twice", text: "Ran twice: test timed out beside another CI run, then passed run again alone." });
-  assert.equal(runNote(run({ state: "failed", alone: true, first }), null, NOW)?.text, "Ran twice: test timed out beside another CI run, then failed run again alone.");
+  assert.deepEqual(runNote(run({ state: "passed", alone: true, first }), null, NOW), { kind: "twice", text: "Ran twice: test timed out beside another CI run, then passed alone." });
+  assert.equal(runNote(run({ state: "failed", alone: true, first }), null, NOW)?.text, "Ran twice: test timed out beside another CI run, then failed alone.");
   assert.equal(runNote(run({ state: "failed", alone: true, first: [cmd("test", "failed")] }), null, NOW)?.text, "Ran twice: the retry from scratch, alone, failed too.");
   // Timed out again, alone: the machine's failure, as before.
   assert.equal(runNote(run({ state: "failed", alone: true, first, environment: { command: 1, why: "`test` ran past its timeout of 5m, even when Loft ran it again alone on this machine" } }), null, NOW)?.kind, "machine");
@@ -92,4 +92,52 @@ test("a command's log shows its last lines, with Full log when there are more, a
   assert.deepEqual(logTail(""), { lines: [], more: false });
   for (const l of [" ✗ src/retry.test.ts > backs off after a 503", "   AssertionError: expected 3 to be 4", " Test Files  1 failed | 11 passed (12)", "error[E0308]: mismatched types", "thread 'x' panicked at src/a.rs"]) assert.ok(isErrorLine(l), l);
   for (const l of [" ✓ src/queue.test.ts (12)", "test result: ok. 12 passed; 0 failed", "   Duration  2m 08s"]) assert.ok(!isErrorLine(l), l);
+});
+
+const inLine = (o: Partial<CiQueue> = {}): CiQueue => ({ position: 2, in_line: "2nd in line", wait: "slot", lock: null, text: "Waits for a CI slot: kiln #417 is next, and atlas #88 is running.", starts_at: "2026-12-15T12:09:00Z", ...o });
+
+test("a CI run waiting in line says its place on the mark, and why under its row while it's closed", () => {
+  assert.deepEqual(ciMark(brief({ state: "queued", queue: inLine() }), null, NOW), { text: "loft-ci 2nd in line", tone: "muted", live: false });
+  assert.equal(ciMark(brief({ state: "queued", queue: inLine({ position: 1, in_line: "next in line" }) }), null, NOW)?.text, "loft-ci next in line");
+  // Waiting to run again alone, it runs on the server but waits in line.
+  assert.equal(ciMark(brief({ state: "running", started_at: "2026-12-15T11:58:48Z", queue: inLine({ position: 1, in_line: "next in line", wait: "alone" }) }), null, NOW)?.text, "loft-ci next in line");
+  assert.equal(waitLine(brief({ state: "queued", queue: inLine() })), "Waits for a CI slot: kiln #417 is next, and atlas #88 is running.");
+  assert.equal(waitLine(brief({ state: "running" })), null, "nothing under a run that doesn't wait");
+  assert.equal(waitLine(null), null);
+});
+
+test("an open CI run waiting in line leads with its place, when it should start and its commit, then why", () => {
+  const waiting = run({ state: "queued", sha: "a41c9e2ffff", queue: inLine() });
+  assert.deepEqual(runHead(waiting, null, NOW), { word: "2nd in line · starts in about 9 min", tone: "plain", rest: "a41c9e2" });
+  assert.deepEqual(runNote(waiting, null, NOW), { kind: "wait", text: "Waits for a CI slot: kiln #417 is next, and atlas #88 is running." });
+  // Without an estimate (or once it has gone by), only its place.
+  assert.equal(runHead(run({ state: "queued", queue: inLine({ position: 1, in_line: "next in line", starts_at: null }) }), null, NOW).word, "next in line");
+  assert.equal(runHead(run({ state: "queued", queue: inLine({ starts_at: "2026-12-15T11:59:00Z" }) }), null, NOW).word, "2nd in line");
+  // A CI lock's name comes in backticks, for the mono face.
+  const lock = inLine({ wait: "lock", lock: "port:5432", text: "Waits for the CI lock `port:5432`: atlas's final review of #88 is using it." });
+  assert.equal(runNote(run({ state: "queued", queue: lock }), null, NOW)?.text, lock.text);
+  // Waiting to run again alone: its place, and why it runs again.
+  const alone = run({ state: "running", alone: true, beside: true, queue: inLine({ position: 1, in_line: "next in line", wait: "alone", starts_at: null, text: "Runs again alone: test timed out beside another CI run. Waits for atlas #88 to finish." }) });
+  assert.deepEqual(runHead(alone, null, NOW), { word: "next in line", tone: "plain", rest: "a41c9e2" });
+  assert.equal(runNote(alone, null, NOW)?.text, "Runs again alone: test timed out beside another CI run. Waits for atlas #88 to finish.");
+});
+
+test("when a waiting CI run should start reads in whole minutes, at least 1, and goes once it's gone by", () => {
+  assert.equal(startsIn(inLine(), NOW), "about 9 min");
+  assert.equal(startsIn(inLine({ starts_at: "2026-12-15T12:00:20Z" }), NOW), "about 1 min");
+  assert.equal(startsIn(inLine({ starts_at: "2026-12-15T12:08:01Z" }), NOW), "about 9 min");
+  assert.equal(startsIn(inLine({ starts_at: "2026-12-15T12:00:00Z" }), NOW), null);
+  assert.equal(startsIn(inLine({ starts_at: null }), NOW), null);
+  assert.equal(placeText(inLine(), NOW), "2nd in line · starts in about 9 min");
+  assert.equal(placeText(inLine({ starts_at: null }), NOW), "2nd in line");
+});
+
+test("the Delivery card's Final review row shows only once the final review has a CI run, with its state", () => {
+  const q = brief({ id: "f1", state: "queued", queue: inLine({ position: 1, in_line: "next in line" }) });
+  assert.equal(finalReviewRow({ state: "final_review", final_loft_ci_run: null }), null);
+  assert.equal(finalReviewRow({ state: "running" }), null, "an older server sends none");
+  assert.deepEqual(finalReviewRow({ state: "final_review", final_loft_ci_run: q }), { run: q, text: "reviewing", tone: "accent" });
+  assert.equal(finalReviewRow({ state: "final_fixes", final_loft_ci_run: q })?.text, "fixing");
+  assert.equal(finalReviewRow({ state: "ready", final_loft_ci_run: brief({ state: "passed" }) })?.text, "done");
+  assert.equal(ciMark(finalReviewRow({ state: "final_review", final_loft_ci_run: q })?.run, null, NOW)?.text, "loft-ci next in line");
 });

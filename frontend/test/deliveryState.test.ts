@@ -216,6 +216,10 @@ test("the card's state dot: the tone's colour, amber when Reopen delivery waits 
 
 test("a ticket that waits only for its CI run is Loft CI's: the card says Waiting for Loft CI (#706)", () => {
   assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #41 · 1m 12s" }), { title: "Waiting for Loft CI", reason: "" });
+  // Its CI run waits in Loft CI's queue (#834): the place and when it should start, under the title.
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #501, 2nd in line, starts in about 9 min · 1m 12s" }), { title: "Waiting for Loft CI", reason: "on #501, 2nd in line, starts in about 9 min" });
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #501, next in line" }), { title: "Waiting for Loft CI", reason: "on #501, next in line" });
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #41, #42" }), { title: "Waiting for Loft CI", reason: "" });
   const line = deliveryStateLine({ state: "running", started: true, stall_reason: null, needs_human: false, state_line: { tone: "ci", text: "Waiting for Loft CI on #41" }, checks_url: "https://github.com/o/r/pull/1/checks", ci_since: null, billing_url: null });
   assert.equal(line?.href, undefined, "Loft CI isn't GitHub's checks");
   const rows = ticketRows({ tickets: [ticket(41, "review", { waiting_for_ci: true, waiting_for_loft_ci: true }), ticket(42, "review", { waiting_for_ci: true, waiting_for_loft_ci: false })] });

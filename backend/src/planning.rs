@@ -9741,7 +9741,7 @@ pub(crate) mod tests {
         let m = shown.as_object_mut().unwrap().remove("measures").unwrap();
         let started = st.db.get_delivery(slug, 41).unwrap().unwrap().started_at;
         assert!(!started.is_empty() && m["started_at"] == json!(started) && m["live"] == json!(true) && m["change_rounds"] == json!(0), "{m}");
-        assert_eq!(shown, json!({ "state": "running", "stall_reason": null, "stall_resets_at": null, "billing_url": null, "state_line": { "tone": "running", "text": "Running." }, "can_pause": true, "can_resume": false, "can_reopen": false, "pr_merged": false, "needs_human": false, "started": true, "under_way": true, "agent_id": dev.id, "agent_name": "Builder", "pr": 500, "checks_url": "https://github.com/octo/solo-issue/pull/500/checks", "ci_since": null, "actions_minutes": 0, "actions_weighted": 0, "draft_again": null, "no_ci": [], "behind": null }));
+        assert_eq!(shown, json!({ "state": "running", "stall_reason": null, "stall_resets_at": null, "billing_url": null, "state_line": { "tone": "running", "text": "Running." }, "can_pause": true, "can_resume": false, "can_reopen": false, "pr_merged": false, "needs_human": false, "started": true, "under_way": true, "agent_id": dev.id, "agent_name": "Builder", "pr": 500, "checks_url": "https://github.com/octo/solo-issue/pull/500/checks", "ci_since": null, "actions_minutes": 0, "actions_weighted": 0, "draft_again": null, "no_ci": [], "behind": null, "final_loft_ci_run": null, "loft_ci_run": null, "loft_ci_error": null }));
 
         // A spec's ticket starts from the spec's card; an issue that isn't a ticket has no Delivery.
         delivery_40(&st, slug);
@@ -14815,7 +14815,7 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
         let out = tool(&st, &qa, "ci_run", json!({ "number": 41 })).await.unwrap();
         let at = format!("The CI run of ticket #41 on `{}`, with the CI recipe on `main`", &sha[..7]);
-        assert_eq!(out, format!("{at} is queued: a CI run of its project runs or is ahead of it, and Loft CI runs one CI run of a project at a time. Call `mcp__loft__ci_run` again for its result (`wait` true waits up to 10 minutes for it)."));
+        assert_eq!(out, format!("{at} is queued, next in line. Waits for this project's own CI run: another CI run of this project is running. Call `mcp__loft__ci_run` again for its result (`wait` true waits up to 10 minutes for it)."));
 
         // Running: each command so far.
         std::fs::write(crate::loft_ci::checkout_dir(&st, name).join("gate"), "").unwrap();
@@ -17548,10 +17548,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// What the agents read of CI run `id` while it's queued with one CI slot: how many CI runs are ahead of it.
+    /// What the agents read of CI run `id` while it's queued with one CI slot: its place in line ("next in line").
     fn queued_behind(st: &AppState, id: &str) -> String {
         let text = crate::loft_ci::read_text(st, &crate::loft_ci::get(st, id).unwrap(), "it");
-        text.split(" is queued: Loft CI runs one CI run at a time, and ").nth(1).and_then(|t| t.split(" ahead of it.").next()).unwrap_or(&text).to_string()
+        text.split(" is queued, ").nth(1).and_then(|t| t.split(". Waits for a CI slot").next()).unwrap_or(&text).to_string()
     }
 
     /// Opens the gates of these other projects' CI runs and waits for them to end.
@@ -17577,14 +17577,14 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [first] })).await.unwrap();
         let old = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
         let pond = other_projects_run(&st, "pond").await;
-        assert_eq!((queued_behind(&st, &old), queued_behind(&st, &pond)), ("1 CI run is".to_string(), "2 CI runs are".to_string()));
+        assert_eq!((queued_behind(&st, &old), queued_behind(&st, &pond)), ("next in line".to_string(), "2nd in line".to_string()));
 
         // The QA asks for changes while it waits: a Change round cancels it, and a project asks for a run meanwhile.
         tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "The total is off by one." })).await.unwrap();
         let cancelled = ci_run_done(&st, &old).await;
         assert_eq!((cancelled.state.as_str(), cancelled.error.as_deref()), ("cancelled", Some("a Change round of #41 made it moot")));
         let rill = other_projects_run(&st, "rill").await;
-        assert_eq!((queued_behind(&st, &pond), queued_behind(&st, &rill)), ("1 CI run is".to_string(), "2 CI runs are".to_string()));
+        assert_eq!((queued_behind(&st, &pond), queued_behind(&st, &rill)), ("next in line".to_string(), "2nd in line".to_string()));
 
         // The fix's run takes the place of the run it replaces, ahead of the runs that waited behind it, and of those
         // asked for since.
@@ -17593,8 +17593,8 @@ pub(crate) mod tests {
         let resubmitted = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
         assert_ne!(resubmitted, old);
         let out = tool(&st, &dev, "ci_run", json!({ "number": 41 })).await.unwrap();
-        assert!(out.contains(" is queued: Loft CI runs one CI run at a time, and 1 CI run is ahead of it."), "{out}");
-        assert_eq!((queued_behind(&st, &pond), queued_behind(&st, &rill)), ("2 CI runs are".to_string(), "3 CI runs are".to_string()));
+        assert!(out.contains(" is queued, next in line. Waits for a CI slot: a CI run of kiln is running."), "{out}");
+        assert_eq!((queued_behind(&st, &pond), queued_behind(&st, &rill)), ("2nd in line".to_string(), "3rd in line".to_string()));
         // It starts as the slot frees.
         crate::loft_ci::tests::open_gate(&st, "kiln");
         assert_eq!(ci_run_done(&st, &kiln).await.state, "passed");
@@ -17611,7 +17611,7 @@ pub(crate) mod tests {
         let theirs = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
         assert_eq!(crate::loft_ci::get(&st, &theirs).unwrap().sha, mine);
         run_runs(&st, &theirs).await;
-        assert_eq!((queued_behind(&st, &pond), queued_behind(&st, &rill)), ("1 CI run is".to_string(), "2 CI runs are".to_string()));
+        assert_eq!((queued_behind(&st, &pond), queued_behind(&st, &rill)), ("next in line".to_string(), "2nd in line".to_string()));
 
         open_gate(&st, slug, name, 41).await;
         assert_eq!(ci_run_done(&st, &theirs).await.state, "passed");
@@ -17632,7 +17632,7 @@ pub(crate) mod tests {
         head(&last);
         let before = crate::delivery::final_loft_ci(&st, &delivery(&st, slug)).await.unwrap();
         let pond = other_projects_run(&st, "pond").await;
-        assert_eq!((queued_behind(&st, &before.id), queued_behind(&st, &pond)), ("1 CI run is".to_string(), "2 CI runs are".to_string()));
+        assert_eq!((queued_behind(&st, &before.id), queued_behind(&st, &pond)), ("next in line".to_string(), "2nd in line".to_string()));
 
         // A final round of fixes: the run of the new last commit replaces the one before, in its place.
         let fix = repo.commit(&[("fix.rs", "work\n")], "Fix");
@@ -17641,7 +17641,7 @@ pub(crate) mod tests {
         let old = ci_run_done(&st, &before.id).await;
         assert_eq!((old.state.as_str(), old.error.as_deref()), ("cancelled", Some("a newer commit of the spec PR replaced it")));
         assert_eq!((after.sha.as_str(), delivery(&st, slug).final_loft_ci), (fix.as_str(), after.id.clone()));
-        assert_eq!((queued_behind(&st, &after.id), queued_behind(&st, &pond)), ("1 CI run is".to_string(), "2 CI runs are".to_string()));
+        assert_eq!((queued_behind(&st, &after.id), queued_behind(&st, &pond)), ("next in line".to_string(), "2nd in line".to_string()));
 
         crate::loft_ci::tests::open_gate(&st, "kiln");
         run_runs(&st, &after.id).await;
@@ -17675,7 +17675,7 @@ pub(crate) mod tests {
         let fix = delivered(&fake, slug, &repo, "fix.rs");
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [first, fix] })).await.unwrap();
         let resubmitted = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
-        assert_eq!((queued_behind(&st, &pond), queued_behind(&st, &resubmitted)), ("1 CI run is".to_string(), "2 CI runs are".to_string()));
+        assert_eq!((queued_behind(&st, &pond), queued_behind(&st, &resubmitted)), ("next in line".to_string(), "2nd in line".to_string()));
 
         // The user cancels it: Loft asks for it again, at the end of the line.
         let rill = other_projects_run(&st, "rill").await;
@@ -17684,7 +17684,7 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         let again = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
         assert_ne!(again, resubmitted);
-        assert_eq!((queued_behind(&st, &rill), queued_behind(&st, &again)), ("2 CI runs are".to_string(), "3 CI runs are".to_string()));
+        assert_eq!((queued_behind(&st, &rill), queued_behind(&st, &again)), ("2nd in line".to_string(), "3rd in line".to_string()));
 
         end_other_runs(&st, &[("kiln", &kiln), ("pond", &pond), ("rill", &rill)]).await;
         open_gate(&st, slug, name, 41).await;
@@ -17753,7 +17753,7 @@ pub(crate) mod tests {
             let d = delivery(&st, slug);
             assert_eq!((d.state.as_str(), d.ticket(41).unwrap().verdicts.get("loft_ci").map(String::as_str)), ("running", Some("pending")), "{name}");
             let out = tool(&st, &dev, "ci_run", json!({ "number": 41 })).await.unwrap();
-            assert!(out.contains("It ran beside another CI run, so Loft runs it again alone once the CI runs running ended, starting none beside it."), "{name}: {out}");
+            assert!(out.contains(" It is next in line. Runs again alone: test timed out beside another CI run. Waits for a CI run of kiln to finish."), "{name}: {out}");
             assert_eq!(std::fs::read_to_string(&calls).unwrap().trim(), "1", "{name}: not run again beside kiln's run");
             crate::loft_ci::tests::open_gate(&st, "kiln");
             assert_eq!(ci_run_done(&st, &kiln).await.state, "passed");

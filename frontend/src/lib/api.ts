@@ -205,6 +205,11 @@ export type IssueDelivery = {
    *  and `loft_ci_error` why Loft couldn't run it.
    *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
   tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; loft_ci?: string | null; loft_ci_run?: import("./loftCi").CiRunBrief | null; loft_ci_error?: string | null; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
+  /** The final review's CI run, once it asked for one (its card's Final review row). */
+  final_loft_ci_run?: import("./loftCi").CiRunBrief | null;
+  /** A standalone ticket's CI run, and why Loft couldn't run it: its card's agent and PR line. */
+  loft_ci_run?: import("./loftCi").CiRunBrief | null;
+  loft_ci_error?: string | null;
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
