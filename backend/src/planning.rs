@@ -10260,8 +10260,7 @@ pub(crate) mod tests {
         let marker = dir.parent().unwrap().join("ran-something");
         git_in(&clone, &["config", "core.fsmonitor", &format!("touch {}", marker.display())]);
         let hook = clone.join(".git/hooks/post-merge");
-        std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
-        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display()));
         git_in(&clone, &["config", "user.name", "Test"]);
         git_in(&clone, &["config", "user.email", "test@example.com"]);
 

@@ -1468,8 +1468,10 @@ CREATE TABLE IF NOT EXISTS permissions (
     created_at TEXT NOT NULL
 );
 -- The newest-first lists read these indexes instead of sorting (#1269). DESC keeps rows with equal keys in the
--- order they were added, as the sort did.
-CREATE INDEX IF NOT EXISTS permissions_created ON permissions(created_at DESC);
+-- order they were added, as the sort did. Permissions read theirs backwards instead: of two asked at the same time,
+-- the one added last comes first. It took the place of `permissions_created`, which was DESC.
+DROP INDEX IF EXISTS permissions_created;
+CREATE INDEX IF NOT EXISTS permissions_newest ON permissions(created_at);
 CREATE TABLE IF NOT EXISTS pull_requests (
     id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -3830,10 +3832,11 @@ impl Db {
         })
     }
 
+    /// Newest first; of those asked at the same time, the last one added first.
     pub fn list_permissions(&self, agent_id: Option<&str>) -> Result<Vec<PermissionRequest>> {
         let c = self.0.lock().unwrap();
         let mut st = c.prepare(
-            "SELECT data FROM permissions WHERE (?1 IS NULL OR agent_id = ?1) ORDER BY created_at DESC LIMIT 200",
+            "SELECT data FROM permissions WHERE (?1 IS NULL OR agent_id = ?1) ORDER BY created_at DESC, rowid DESC LIMIT 200",
         )?;
         let rows = st.query_map([agent_id], |r| r.get::<_, String>(0))?;
         let mut out = vec![];
@@ -4272,7 +4275,7 @@ mod tests {
             let db = Db::open(&path).unwrap();
             db.0.lock()
                 .unwrap()
-                .execute_batch("DROP INDEX IF EXISTS pull_requests_created; DROP INDEX IF EXISTS pull_requests_number; DROP INDEX IF EXISTS tasks_created; DROP INDEX IF EXISTS deliveries_spec; DROP INDEX IF EXISTS permissions_created;")
+                .execute_batch("DROP INDEX IF EXISTS pull_requests_created; DROP INDEX IF EXISTS pull_requests_number; DROP INDEX IF EXISTS tasks_created; DROP INDEX IF EXISTS deliveries_spec; DROP INDEX IF EXISTS permissions_newest; CREATE INDEX permissions_created ON permissions(created_at DESC);")
                 .unwrap();
         }
         let db = Db::open(&path).unwrap();
@@ -4287,16 +4290,49 @@ mod tests {
             "SELECT data FROM pull_requests WHERE slug = 'o/r' AND number = 1 ORDER BY created_at DESC LIMIT 1",
             "SELECT data FROM tasks ORDER BY created_at DESC",
             "SELECT data FROM deliveries ORDER BY spec DESC",
-            "SELECT data FROM permissions WHERE (NULL IS NULL OR agent_id = NULL) ORDER BY created_at DESC LIMIT 200",
+            "SELECT data FROM permissions WHERE (NULL IS NULL OR agent_id = NULL) ORDER BY created_at DESC, rowid DESC LIMIT 200",
         ] {
             let p = plan(sql);
             assert!(p.contains("USING INDEX") && !p.contains("TEMP B-TREE"), "{sql}: {p}");
         }
+        let old: i64 = c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE name = 'permissions_created'", [], |r| r.get(0)).unwrap();
+        assert_eq!(old, 0, "the index permissions_newest replaced is gone");
         // 2 = MEMORY: a sort or index too big for the page cache never goes to an etilqs_* file.
         assert_eq!(c.pragma_query_value(None, "temp_store", |r| r.get::<_, i64>(0)).unwrap(), 2);
         drop(c);
         drop(db);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn permissions_come_newest_first_even_when_asked_at_the_same_time() {
+        let db = Db::open(&crate::testdir::for_this_test("permissions-order").join("loft.db")).unwrap();
+        let ask = |id: &str, agent: &str, at: &str| PermissionRequest {
+            id: id.into(),
+            agent_id: agent.into(),
+            source: "prompt".into(),
+            tool_name: "Bash".into(),
+            input: serde_json::json!({}),
+            reason: String::new(),
+            said: String::new(),
+            rule: String::new(),
+            status: "pending".into(),
+            created_at: at.into(),
+        };
+        // Ids out of order, so only the order they were added can tell the tied ones apart.
+        for p in [
+            ask("newest", "a", "2026-12-02T00:00:00Z"),
+            ask("m-first", "a", "2026-12-01T00:00:00Z"),
+            ask("z-second", "b", "2026-12-01T00:00:00Z"),
+            ask("a-third", "a", "2026-12-01T00:00:00Z"),
+        ] {
+            db.save_permission(&p).unwrap();
+        }
+        // An answer keeps its place.
+        db.save_permission(&PermissionRequest { status: "denied".into(), ..ask("m-first", "a", "2026-12-01T00:00:00Z") }).unwrap();
+        let ids = |agent| db.list_permissions(agent).unwrap().into_iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(None), ["newest", "a-third", "z-second", "m-first"]);
+        assert_eq!(ids(Some("a")), ["newest", "a-third", "m-first"]);
     }
 
     #[test]

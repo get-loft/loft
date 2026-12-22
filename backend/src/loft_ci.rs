@@ -3365,7 +3365,8 @@ pub(crate) mod tests {
     /// that runs a [`beating`] command, for a test. Dropped (the test ended, passed or failed), it is killed, and then
     /// its command's process group, recorded as its command beat (that of the bash whose PID the command wrote in
     /// `marks`): a Loft stopped by a signal runs no guard of its own. Ended as Loft ends one, only while it's still that
-    /// group ([`end_group`]): by then that PID may be another program's, even an agent's.
+    /// group ([`end_group`]): by then that PID may be another program's, even an agent's. Nor does it remove its own temp
+    /// folders, so all of them go in `marks` ([`ChildLoft::temp`]), which the test removes.
     #[cfg(unix)]
     struct ChildLoft {
         child: std::process::Child,
@@ -3374,13 +3375,20 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     impl ChildLoft {
+        /// The child's temp folder, in its test's `marks`.
+        fn temp(marks: &Path) -> PathBuf {
+            marks.join("tmp")
+        }
+
         /// Starts it, ending its CI commands on SIGTERM and SIGINT as Loft does when `ends_commands`; returns once its
         /// command beats.
         fn start(marks: &Path, ends_commands: bool) -> ChildLoft {
             use std::os::unix::process::CommandExt;
+            std::fs::create_dir(Self::temp(marks)).unwrap();
             let mut cmd = crate::sys::command(std::env::current_exe().unwrap());
             cmd.args(["--exact", "loft_ci::tests::a_loft_stopped_by_sigterm_or_sigint_ends_its_ci_commands_before_it_exits", "--test-threads=1"])
                 .env("LOFT_TEST_CI_STOP", marks)
+                .env("TMPDIR", Self::temp(marks))
                 .stdout(std::process::Stdio::null());
             if !ends_commands {
                 cmd.env("LOFT_TEST_CI_STOP_BARE", "1");
@@ -3407,6 +3415,8 @@ pub(crate) mod tests {
             assert!(group > 1 && group != unsafe { libc::getpgid(0) }, "the command runs in a group of its own");
             loft.group = group_of(group);
             assert!(loft.group.is_some(), "its group's first process runs");
+            let state = std::fs::read_dir(Self::temp(marks)).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("loft-test-"));
+            assert!(state, "the child keeps its state in its test's folder, which goes with the test");
             loft
         }
     }

@@ -351,10 +351,7 @@ fn settings_run_this_binary_as_the_bash_hook() {
 fn during_an_update_s_build_the_hook_runs_the_set_aside_build() {
     let dir = crate::testdir::for_this_test("hook-set-aside");
     let (exe, old) = (dir.join("it's loft"), dir.join("it's loft.old"));
-    let fake = |p: &std::path::Path, name: &str| {
-        std::fs::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n")).unwrap();
-        crate::owner_only::executable(p).unwrap();
-    };
+    let fake = |p: &std::path::Path, name: &str| crate::fake_program::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n"));
     let command = hooks_on(&exe, true)["PreToolUse"][0]["hooks"][0]["command"].as_str().unwrap().to_string();
     let run = || String::from_utf8_lossy(&crate::sys::command("/bin/bash").arg("-c").arg(&command).output().unwrap().stdout).into_owned();
     fake(&old, "old");
@@ -1822,7 +1819,10 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
             assert!(!asks_all(cmd, cwd).is_empty(), "should ask in {cwd}: {cmd}");
         }
     }
-    // A known variable is followed to the folder it names (#1248).
+    // A known variable is followed to the folder it names (#1248). The folder as the guard reads it on this system: on
+    // Windows `/nowhere` lands on the current drive.
+    let user = || Some(real(PathBuf::from(USER)));
+    let asks = |cmd: &str, cwd: &str| asks(cmd, cwd).map(real);
     for cmd in [
         "D=/nowhere/dev/loft; pnpm -C $D install",
         "D=/nowhere/dev/loft; pnpm --dir=$D install",
@@ -1830,7 +1830,7 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         "D=/nowhere/dev/loft; cargo --manifest-path $D/Cargo.toml build",
         "D=/nowhere/dev/loft; env -C $D pnpm install",
     ] {
-        assert_eq!(asks(cmd, CLONE), Some(PathBuf::from(USER)), "should ask about the checkout: {cmd}");
+        assert_eq!(asks(cmd, CLONE), user(), "should ask about the checkout: {cmd}");
     }
     // A folder, an option or the command from a variable it can't follow may be any checkout: too complex (#1248).
     for cmd in [
@@ -1922,7 +1922,7 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         assert_eq!(asks(cmd, CLONE), None, "should run: {cmd}");
     }
     // `chdir` goes where `cd` goes.
-    assert_eq!(asks("chdir /nowhere/dev/loft && git pull", CLONE), Some(PathBuf::from(USER)));
+    assert_eq!(asks("chdir /nowhere/dev/loft && git pull", CLONE), user());
     assert_eq!(asks("chdir loft && git pull", CLONE), None);
     // Literal folders behave as before.
     for cmd in ["git -C loft status", "git -C loft reset --hard", "pnpm -C . install", "cargo --manifest-path Cargo.toml build", "env -C . pnpm install"] {

@@ -522,8 +522,7 @@ mod tests {
         (a.harness, a.model, a.session_id) = ("codex".into(), String::new(), Some("thread-1".into()));
         st.db.save_agent(&a).unwrap();
         let fake = |body: &str| {
-            std::fs::write(&script, format!("#!/bin/sh\ncat > /dev/null\n{body}\nexit 1\n")).unwrap();
-            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            crate::fake_program::write(&script, format!("#!/bin/sh\ncat > /dev/null\n{body}\nexit 1\n"));
         };
         let resume = || async { run_process(&st, &a.id, "hi", "user", true, false, Arc::new(Notify::new()), true, &mut false).await.unwrap() };
 
@@ -548,8 +547,7 @@ mod tests {
         st.settings.save(s).unwrap();
         (a.harness, a.model) = ("codex".into(), String::new());
         st.db.save_agent(&a).unwrap();
-        std::fs::write(&script, format!("#!/bin/sh\ncat > '{}'\nexit 1\n", got.display())).unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&script, format!("#!/bin/sh\ncat > '{}'\nexit 1\n", got.display()));
         let (img, video) = ("2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.png", "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a12.mp4");
         let prompt = crate::uploads::prompt("look", &serde_json::json!({ "images": [img, video] }));
         let _ = run_process(&st, &a.id, &prompt, "user", true, false, Arc::new(Notify::new()), false, &mut false).await;
@@ -571,8 +569,7 @@ mod tests {
         st.db.save_agent(&a).unwrap();
         // A turn that never ends until it's stopped.
         let body = format!("#!/bin/sh\ncat > /dev/null\necho '{{\"type\":\"thread.started\",\"thread_id\":\"t-1\"}}'\ntouch '{}'\nwhile :; do sleep 0.05; done\n", started.display());
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&script, body);
         let kill = Arc::new(Notify::new());
         let stop = kill.clone();
         tokio::spawn(async move {

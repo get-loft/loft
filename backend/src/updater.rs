@@ -1297,8 +1297,7 @@ mod tests {
         std::fs::create_dir_all(root.join("fakebin")).unwrap();
         std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/voice-feature.sh"), root.join("scripts/voice-feature.sh")).unwrap();
         // The script never builds voice on a Mac; pretend this is Linux.
-        std::fs::write(root.join("fakebin/uname"), "#!/bin/sh\necho Linux\n").unwrap();
-        std::fs::set_permissions(root.join("fakebin/uname"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::fake_program::write(&root.join("fakebin/uname"), "#!/bin/sh\necho Linux\n");
         // main.rs: the data folder is `<root>/.loft`.
         let data = root.join(".loft");
         std::fs::create_dir_all(&data).unwrap();
@@ -1444,7 +1443,6 @@ mod tests {
     /// `vite` and sleeps, and a `node`. Returns the PATH that finds them first.
     #[cfg(unix)]
     fn fakes(dir: &std::path::Path, build: i32, loft: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let d = dir.display();
         let run = format!("echo \"$LOFT_RESTART_BY_EXIT $*\" >> '{d}/runs'\n{loft}");
         for (file, body) in [
@@ -1455,8 +1453,7 @@ mod tests {
             ("node", String::new()),
         ] {
             std::fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
-            std::fs::write(dir.join(file), format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::fake_program::write(&dir.join(file), format!("#!/bin/sh\n{body}\n"));
         }
         format!("{d}:{}", std::env::var("PATH").unwrap_or_default())
     }
@@ -1764,10 +1761,9 @@ mod tests {
         std::fs::write(frontend.join("package.json"), r#"{"packageManager":"pnpm@9.1.0+sha512.abc"}"#).unwrap();
         let fake = |name: &str| {
             if cfg!(windows) {
-                std::fs::write(bin.join(format!("{name}.cmd")), format!("@echo off\r\n>>\"%~dp0log.txt\" echo {name} %*\r\n")).unwrap();
+                crate::fake_program::write(&bin.join(format!("{name}.cmd")), format!("@echo off\r\n>>\"%~dp0log.txt\" echo {name} %*\r\n"));
             } else {
-                std::fs::write(bin.join(name), format!("#!/bin/sh\necho \"{name} $*\" >> \"$(dirname \"$0\")/log.txt\"\n")).unwrap();
-                crate::owner_only::executable(&bin.join(name)).unwrap();
+                crate::fake_program::write(&bin.join(name), format!("#!/bin/sh\necho \"{name} $*\" >> \"$(dirname \"$0\")/log.txt\"\n"));
             }
         };
         let remove = |name: &str| std::fs::remove_file(bin.join(if cfg!(windows) { format!("{name}.cmd") } else { name.to_string() })).unwrap();
@@ -1826,12 +1822,11 @@ mod tests {
         let tmp = crate::testdir::TempDir::new("updater-stdout");
         let file = if cfg!(windows) {
             let f = tmp.join("tsc.cmd");
-            std::fs::write(&f, "@echo off\r\necho src/App.tsx(3,1): error TS2304: Cannot find name 'x'.\r\nexit /b 2\r\n").unwrap();
+            crate::fake_program::write(&f, "@echo off\r\necho src/App.tsx(3,1): error TS2304: Cannot find name 'x'.\r\nexit /b 2\r\n");
             f
         } else {
             let f = tmp.join("tsc");
-            std::fs::write(&f, "#!/bin/sh\necho \"src/App.tsx(3,1): error TS2304: Cannot find name 'x'.\"\nexit 2\n").unwrap();
-            crate::owner_only::executable(&f).unwrap();
+            crate::fake_program::write(&f, "#!/bin/sh\necho \"src/App.tsx(3,1): error TS2304: Cannot find name 'x'.\"\nexit 2\n");
             f
         };
         let err = super::run_file(&tmp, "tsc", &file, &["-b"]).await.unwrap_err().to_string();
@@ -1850,10 +1845,9 @@ mod tests {
         std::fs::create_dir_all(clone.join("ios/LoftKit")).unwrap();
         for name in ["cargo", "pnpm", "swift"] {
             if cfg!(windows) {
-                std::fs::write(bin.join(format!("{name}.cmd")), format!("@echo off\r\nif exist \"%~dp0fail\" if \"{name}\"==\"cargo\" exit /b 1\r\n>>\"%~dp0log.txt\" echo {name} %1\r\n")).unwrap();
+                crate::fake_program::write(&bin.join(format!("{name}.cmd")), format!("@echo off\r\nif exist \"%~dp0fail\" if \"{name}\"==\"cargo\" exit /b 1\r\n>>\"%~dp0log.txt\" echo {name} %1\r\n"));
             } else {
-                std::fs::write(bin.join(name), format!("#!/bin/sh\nd=\"$(dirname \"$0\")\"\n[ -e \"$d/fail\" ] && [ {name} = cargo ] && exit 1\necho \"{name} $1\" >> \"$d/log.txt\"\n")).unwrap();
-                crate::owner_only::executable(&bin.join(name)).unwrap();
+                crate::fake_program::write(&bin.join(name), format!("#!/bin/sh\nd=\"$(dirname \"$0\")\"\n[ -e \"$d/fail\" ] && [ {name} = cargo ] && exit 1\necho \"{name} $1\" >> \"$d/log.txt\"\n"));
             }
         }
         let path = std::env::join_paths([&bin]).unwrap();
