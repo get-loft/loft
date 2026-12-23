@@ -22,11 +22,6 @@ fn free_port() -> u16 {
 /// Runs the kit as a caller on a machine whose home is `machine` (no embedding model there, so the test Loft runs
 /// without one and nothing is downloaded), with the binary these tests built.
 fn kit(machine: &Path, args: &[&str]) -> String {
-    try_kit(machine, args).unwrap_or_else(|text| panic!("test-loft.sh {args:?} failed:\n{text}"))
-}
-
-/// The same, with what it printed as the error when it fails.
-fn try_kit(machine: &Path, args: &[&str]) -> Result<String, String> {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts").join("test-loft.sh");
     let out = Command::new("bash")
         .arg(script)
@@ -39,7 +34,8 @@ fn try_kit(machine: &Path, args: &[&str]) -> Result<String, String> {
         .output()
         .unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    if out.status.success() { Ok(text) } else { Err(text) }
+    assert!(out.status.success(), "test-loft.sh {args:?} failed:\n{text}");
+    text
 }
 
 /// A test Loft that is brought down when the test ends, even when it fails.
@@ -51,22 +47,8 @@ struct Up<'a> {
 
 impl<'a> Up<'a> {
     fn new(machine: &'a Path, folder: PathBuf) -> Self {
-        Self::on(machine, folder, free_port)
-    }
-
-    /// On a port from `pick`. It's free only until something else takes it (a server of another test, before the kit looks),
-    /// so when the kit says it's taken another one is picked.
-    fn on(machine: &'a Path, folder: PathBuf, mut pick: impl FnMut() -> u16) -> Self {
-        let mut tries = 0;
-        let port = loop {
-            let port = pick();
-            tries += 1;
-            match try_kit(machine, &["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"]) {
-                Ok(_) => break port,
-                Err(text) if tries < 5 && text.contains(&format!("port {port} is taken")) => {}
-                Err(text) => panic!("test-loft.sh up on port {port} failed:\n{text}"),
-            }
-        };
+        let port = free_port();
+        kit(machine, &["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"]);
         let folder = folder.canonicalize().unwrap();
         Up { machine, folder, port }
     }
@@ -474,10 +456,7 @@ fn down_stops_a_recorded_pid_only_while_its_start_time_matches() {
 fn two_test_lofts_in_their_own_folders_and_ports_run_side_by_side() {
     let machine = testdir::TempDir::new("kit-machine2");
     let scratch = testdir::TempDir::new("kit2");
-    // The first port picked for `a` is one something already listens on: it comes up on the next.
-    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut picks = vec![free_port(), taken.local_addr().unwrap().port()];
-    let a = Up::on(&machine, scratch.join("a"), || picks.pop().unwrap_or_else(free_port));
+    let a = Up::new(&machine, scratch.join("a"));
     let b = Up::new(&machine, scratch.join("b"));
     assert_ne!(a.port, b.port);
     for up in [&a, &b] {
