@@ -16693,6 +16693,7 @@ pub(crate) mod tests {
         assert!(brief.contains("can't be marked ready: its last commit `") && brief.contains("` changes `loft-ci.toml`, and the user refused it. Merged, the change would be the CI recipe of `main`."), "{brief}");
         assert!(brief.contains("Put `loft-ci.toml` back as `main` has it") && brief.contains("call `mcp__loft__submit_ticket` with 500"), "{brief}");
         assert!(brief.contains(&no_ci_wait("submit")), "{brief}");
+        assert!(brief.contains(NO_WHOLE_SUITE), "{brief}");
 
         // Back as `main` has it: the Code reviewer looks again, and its pass makes it ready.
         let back = delivered_with(&fake, slug, &repo, &[(file, &base)]);
