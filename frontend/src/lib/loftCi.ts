@@ -3,8 +3,9 @@
 import { fmtDuration, fmtSpan, relTime } from "./time.ts";
 import { projectHref } from "./projectPage.ts";
 
-/** Where a CI run waits in Loft CI's queue: its place from 1 (`in_line`, "2nd in line"), why (`wait`, with the CI
- *  lock's name), the reason and who is ahead as the user reads it (`text`, a CI lock's name in backticks), and when it
+/** Where a CI run waits in Loft CI's queue: its place from 1 (`in_line`, "2nd in line"), why (`wait`: every CI slot
+ *  holds a run, a run of its project or one that lists its CI lock `lock` is before it, a run runs again alone, or Loft
+ *  restarts into an update), the reason and who is ahead as the user reads it (`text`, a CI lock's name in backticks), and when it
  *  should start (`starts_at`), null when that can't be told. */
 export type CiQueue = {
   position: number;
@@ -77,14 +78,6 @@ export type CiRun = Omit<CiRunBrief, "flaky" | "environment" | "reused" | "commi
   alone?: boolean;
   flaky?: string[];
   environment?: { command: number; why: string } | null;
-  /** Queued: why it waits, every CI slot holding a run (`slot`), a run of its project running or queued before it
-   *  (`project`), a run of another project that lists its CI lock `lock` too (`lock`), or a run that runs again alone
-   *  (`alone`), or Loft restarting into an update once the runs under way ended (`update`); null when it starts now. */
-  wait?: "slot" | "project" | "lock" | "alone" | "update" | null;
-  /** Waiting for a CI lock: its name. */
-  lock?: string | null;
-  /** Queued: the ticket whose CI run it waits for ("#417", "kiln #417"), null when there's no one run to name. */
-  waits_for?: string | null;
   /** While it waits in Loft CI's queue (queued, or waiting to run again alone): where, and why. */
   queue?: CiQueue | null;
 };
@@ -260,7 +253,7 @@ export function runHead(run: CiRun, brief: CiRunBrief | null | undefined, now = 
  *  twice, or why it couldn't run. */
 export function runNote(run: CiRun, brief: CiRunBrief | null | undefined, now = Date.now()): { text: string; kind: "wait" | "reused" | "twice" | "flaky" | "machine" } | null {
   if (run.queue) return { kind: "wait", text: run.queue.text };
-  if (run.state === "queued") return { kind: "wait", text: waitText(run) };
+  if (run.state === "queued") return { kind: "wait", text: "Waits for its turn." };
   if (run.state === "running" && run.alone && !run.first) return { kind: "wait", text: "Ran beside another CI run: waits for the CI runs running to finish, to run again alone." };
   if (run.state === "passed" && brief?.reused) return { kind: "reused", text: `Reused: the same code passed on ${short(run.sha)}${run.ended_at ? `, ${relTime(run.ended_at, now)}` : ""}. Nothing ran again.` };
   if (run.environment) return { kind: "machine", text: `Failed for the machine, not the code: ${run.environment.why}.` };
@@ -271,17 +264,6 @@ export function runNote(run: CiRun, brief: CiRunBrief | null | undefined, now = 
   if (run.state === "failed" && run.first) return { kind: "twice", text: `Ran twice: the retry from scratch${run.alone ? ", alone," : ""} failed too.` };
   if (run.state === "passed" && run.flaky?.length) return { kind: "flaky", text: `Ran twice: ${run.flaky.join(", ")} failed, then passed on the retry from scratch.` };
   return null;
-}
-
-/** Why a queued CI run waits, from an older Loft that doesn't say where in line (`queue`): for a run of its own
- *  project, Loft CI running one of each project at a time, for a run of another project that lists the same CI lock,
- *  for a run that runs again alone, or for a free CI slot. */
-function waitText(run: CiRun): string {
-  if (run.wait === "alone") return `Waits for ${run.waits_for ? `${run.waits_for}'s CI run` : "a CI run"} to finish: it runs again alone, with no CI run beside it.`;
-  if (run.wait === "project") return `Waits for ${run.waits_for ? `${run.waits_for}'s CI run` : "another CI run of its project"} to finish: Loft CI runs one CI run of a project at a time.`;
-  if (run.wait === "lock") return `Waits for ${run.waits_for ? `${run.waits_for}'s CI run` : "another project's CI run"}: both projects list the CI lock ${run.lock}.`;
-  if (run.wait === "slot") return run.waits_for ? `Waits for ${run.waits_for}'s CI run to finish: it holds the only CI slot.` : "Waits for a free CI slot: each one holds a CI run.";
-  return "Starts next.";
 }
 
 /** The command whose log opens with the run: the one running, or the first that failed (the machine's first). */

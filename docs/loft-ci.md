@@ -549,14 +549,12 @@ when it is on GitHub.
   (only on a check skipped by its paths: those paths), `outputs` (only on a command that lists some: each `path` with the
   `files` kept, how many `more`, the `links` left out and the `error` when Loft couldn't copy it) and `log`
   (its last 1 MB; `log_truncated` when there was more, `log_deleted` when it went after its 7 days). A running command's log is what it printed so far. `output_dir`
-  is the folder of its CI output, null when it has none or it is gone. A queued
-  run says why it waits (`wait`: `slot` when every CI slot holds a run, `project` when a run of its project runs or is
+  is the folder of its CI output, null when it has none or it is gone. A run that
+  waits in the queue (queued, or waiting to run again alone) has `queue`: its `position` (from 1), `in_line` (`next in
+  line`, `2nd in line`), `wait` (`slot` when every CI slot holds a run, `project` when a run of its project runs or is
   queued before it, `lock` when a run of another project that lists its CI lock `lock` runs or is queued before it,
   `alone` when a run runs again alone or waits to, `update` when Loft restarts into an update once the runs under way
-  ended, null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
-  `kiln #417` in another project; null when that run isn't a ticket's, or there is no one run to name). A run that
-  waits in the queue (queued, or waiting to run again alone) has `queue`: its `position` (from 1), `in_line` (`next in
-  line`, `2nd in line`), `wait`, `lock`, `text` (why it waits and who is ahead, a CI lock's name in backticks) and
+  ended), `lock`, `text` (why it waits and who is ahead, a CI lock's name in backticks) and
   `starts_at`, when it should start (null when that can't be told); null for any other run. Each command has
   `usual_ms`, its usual time in the project (null without one), and `started_at` once it started. While a command with a
   usual time runs, `pace` is that command: its index (`command`), `name`, `started_at`, `usual_ms`, and `slow_at`, when it is

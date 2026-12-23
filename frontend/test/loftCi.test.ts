@@ -69,21 +69,13 @@ test("a CI run reused from another commit with the same content says so, and lea
 });
 
 test("the note under an open CI run: why it waits, that it ran twice, why the machine failed", () => {
-  assert.equal(runNote(run({ state: "queued", wait: "slot", waits_for: "#417" }), null, NOW)?.text, "Waits for #417's CI run to finish: it holds the only CI slot.");
-  assert.equal(runNote(run({ state: "queued", wait: "slot", waits_for: null }), null, NOW)?.text, "Waits for a free CI slot: each one holds a CI run.");
-  assert.equal(runNote(run({ state: "queued", wait: "project", waits_for: "kiln #417" }), null, NOW)?.text, "Waits for kiln #417's CI run to finish: Loft CI runs one CI run of a project at a time.");
-  assert.equal(runNote(run({ state: "queued", wait: "project", waits_for: null }), null, NOW)?.text, "Waits for another CI run of its project to finish: Loft CI runs one CI run of a project at a time.");
-  assert.equal(runNote(run({ state: "queued", wait: null }), null, NOW)?.text, "Starts next.");
-  assert.equal(runNote(run({ state: "queued", wait: "lock", lock: "port:5432", waits_for: "atlas #12" }), null, NOW)?.text, "Waits for atlas #12's CI run: both projects list the CI lock port:5432.");
-  assert.equal(runNote(run({ state: "queued", wait: "lock", lock: "port:5432", waits_for: null }), null, NOW)?.text, "Waits for another project's CI run: both projects list the CI lock port:5432.");
+  assert.deepEqual(runNote(run({ state: "queued", queue: null }), null, NOW), { kind: "wait", text: "Waits for its turn." }, "its place not told");
   assert.equal(runNote(run({ state: "failed", first: [] }), null, NOW)?.text, "Ran twice: the retry from scratch failed too.");
   assert.equal(runNote(run({ state: "failed" }), null, NOW), null, "a failure not run again says nothing");
   assert.equal(runNote(run({ state: "failed", environment: { command: 1, why: "`test` ran past its timeout of 5m" } }), null, NOW)?.kind, "machine");
 });
 
 test("the note under an open CI run run again alone: waiting for the runs running, then how its second run ended (#835)", () => {
-  assert.equal(runNote(run({ state: "queued", wait: "alone", waits_for: "kiln #417" }), null, NOW)?.text, "Waits for kiln #417's CI run to finish: it runs again alone, with no CI run beside it.");
-  assert.equal(runNote(run({ state: "queued", wait: "alone", waits_for: null }), null, NOW)?.text, "Waits for a CI run to finish: it runs again alone, with no CI run beside it.");
   assert.deepEqual(runNote(run({ state: "running", alone: true, beside: true }), null, NOW), { kind: "wait", text: "Ran beside another CI run: waits for the CI runs running to finish, to run again alone." });
   assert.equal(runNote(run({ state: "running", alone: true, first: [cmd("test", "timed_out")] }), null, NOW), null, "running again: the run says so");
   const first = [cmd("lint", "passed"), cmd("test", "timed_out")];

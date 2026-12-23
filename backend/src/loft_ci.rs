@@ -615,33 +615,6 @@ pub fn under_way(state: &AppState) -> usize {
     state.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).under_way()
 }
 
-/// Why a queued CI run waits ([`waiting_for`]).
-struct Waiting {
-    why: crate::ci_queue::Wait,
-    /// The CI run it waits for, when there is one to name: the run of its project running or queued before it, the
-    /// run that holds its CI lock (running) or keeps it (queued before it), or, for a CI slot, the one run holding the
-    /// only one.
-    before: Option<String>,
-}
-
-/// Why queued CI run `id` waits: None when it isn't waiting in this Loft's queue (it starts now).
-fn waiting_for(state: &AppState, id: &str) -> Option<Waiting> {
-    let slots = state.settings.get().ci_slots as usize;
-    let q = state.ci.queue.lock().unwrap_or_else(|e| e.into_inner());
-    let waiting = q.waiting();
-    let why = q.plan(slots).waits.into_iter().find(|(w, _)| w == id)?.1;
-    let at = waiting.iter().position(|e| e.id == id)?;
-    let before = match &why {
-        crate::ci_queue::Wait::Project => q.running.iter().chain(&waiting[..at]).find(|e| e.project == waiting[at].project),
-        crate::ci_queue::Wait::Lock(lock) => q.running.iter().chain(&waiting[..at]).find(|e| e.locks.contains(lock)),
-        crate::ci_queue::Wait::Slot => q.running.first().filter(|_| q.running.len() == 1),
-        // The run that runs again alone, or waits to before it; none to name for that run itself.
-        crate::ci_queue::Wait::Alone => q.running.iter().chain(&waiting[..at]).find(|e| e.alone),
-        crate::ci_queue::Wait::Update => None,
-    };
-    Some(Waiting { why, before: before.map(|e| e.id.clone()) })
-}
-
 /// How far back a usual time looks, and the Project page's history.
 const USUAL_DAYS: i64 = 30;
 
@@ -3334,12 +3307,11 @@ pub async fn run_again_route(State(state): State<AppState>, UrlPath(id): UrlPath
     Ok(Json(json!({ "ok": true, "run_id": new })))
 }
 
-/// `GET /api/loft-ci/runs/{id}`: the CI run, with each command's result, duration and log ([`RunQuery`] says which logs). A queued one says why it
-/// waits (`wait`: `slot`, every CI slot holds a run, `project`, a run of its project runs or is queued before it,
-/// `lock`, a run of another project that lists its CI lock `lock` runs or is queued before it, `alone`, a run runs
-/// again alone, or `update`, Loft restarts into an update once the runs under way ended; null when it starts now) and which ticket's CI run it waits for (`waits_for`, like "#417", or "kiln #417" in another project; null when
-/// that run isn't a ticket's, or there is no one run to name). A run that waits in Loft CI's queue, queued or waiting to
-/// run again alone, says where (`queue`: its `position` from 1, `in_line` as the user reads it, `wait`, `lock`, `text`
+/// `GET /api/loft-ci/runs/{id}`: the CI run, with each command's result, duration and log ([`RunQuery`] says which logs).
+/// A run that waits in Loft CI's queue, queued or waiting to run again alone, says where and why (`queue`: its
+/// `position` from 1, `in_line` as the user reads it, `wait`: `slot`, every CI slot holds a run, `project`, a run of its
+/// project runs or is queued before it, `lock`, a run of another project that lists its CI lock `lock` runs or is queued
+/// before it, `alone`, a run runs again alone, or `update`, Loft restarts into an update once the runs under way ended, `text`
 /// saying why and who is ahead, and `starts_at`, when it should start, null when that can't be told); null otherwise.
 /// Each command has its usual time in the project (`usual_ms`, [`usual_commands`]), null without one, and the one running
 /// is in `pace` with when it is slow ([`Pace::json`]), null without a usual time. What it used of the
@@ -3348,12 +3320,6 @@ pub async fn get_route(State(state): State<AppState>, headers: HeaderMap, UrlPat
     crate::guard::same_site_read(&headers)?;
     let run = get(&state, &id).ok_or_else(crate::api::not_found)?;
     let mut v = run_json(&state, &run, Some(&q));
-    if run.state == "queued" {
-        let why = waiting_for(&state, &run.id).map(|w| w.why);
-        v["wait"] = json!(why.as_ref().map(|w| w.kind()));
-        v["lock"] = json!(why.as_ref().and_then(|w| w.lock()));
-        v["waits_for"] = json!(waits_for(&state, &run));
-    }
     let now = chrono::Utc::now();
     v["queue"] = json!(in_line(&state, &run, now).map(|l| l.json()));
     v["pace"] = json!(pace(&state, &run, now).map(|p| p.json()));
@@ -3363,13 +3329,6 @@ pub async fn get_route(State(state): State<AppState>, headers: HeaderMap, UrlPat
         c["usual_ms"] = json!(c["name"].as_str().and_then(|n| usual.get(n)));
     }
     Ok(Json(json!({ "run": v })))
-}
-
-/// The ticket whose CI run queued `run` waits for ([`waiting_for`]): "#417", or "kiln #417" in another project.
-fn waits_for(state: &AppState, run: &CiRun) -> Option<String> {
-    let before = waiting_for(state, &run.id)?.before?;
-    let (d, n) = crate::delivery::on_ci_run(state, &before).into_iter().next()?;
-    Some(if d.project.trim() == run.project.trim() { format!("#{n}") } else { format!("{} #{n}", d.project.trim()) })
 }
 
 /// `GET /api/loft-ci/queue`: Loft CI's whole queue, of every project: the CI slots (`ci_slots`), the runs running
@@ -4125,16 +4084,18 @@ pub(crate) mod tests {
             waited: None,
             replaced: None,
         };
-        // The queue as Loft keeps it, with nothing to start the runs: what waits_for reads.
+        // The queue as Loft keeps it, with nothing to start the runs: what in_line reads.
         let entry = |id: &str, project: &str| crate::ci_queue::Entry { id: id.into(), project: project.into(), locks: vec![], alone: false };
         let waiting = |id: &str, project: &str| st.ci.queue.lock().unwrap().ask(entry(id, project), tokio::sync::oneshot::channel().0, None);
         let queued = run("queued", "demo", "queued");
         save(&st, &queued).unwrap();
         waiting("queued", "demo");
-        assert_eq!(waits_for(&st, &queued), None, "nothing runs: it starts now");
+        let why = |run: &CiRun| in_line(&st, run, chrono::Utc::now()).map(|l| (l.why, l.text));
+        let slot = |text: &str| Some((crate::ci_queue::Wait::Slot, text.to_string()));
+        assert_eq!(why(&queued), None, "nothing runs: it starts now");
         save(&st, &run("running", "kiln", "running")).unwrap();
         st.ci.queue.lock().unwrap().running.push(entry("running", "kiln"));
-        assert_eq!(waits_for(&st, &queued), None, "the one running isn't a ticket's");
+        assert_eq!(why(&queued), slot("Waits for a CI slot: a CI run of kiln is running."), "the one running isn't a ticket's");
 
         let delivery = |project: &str| {
             let mut d: crate::db::Delivery = serde_json::from_value(json!({ "repo": format!("octo/{project}"), "project": project, "spec": 400, "state": "running", "created_at": "" })).unwrap();
@@ -4144,20 +4105,21 @@ pub(crate) mod tests {
             st.db.save_delivery(&d).unwrap();
         };
         delivery("kiln");
-        assert_eq!(waits_for(&st, &queued).as_deref(), Some("kiln #417"), "a ticket of another project");
+        assert_eq!(why(&queued), slot("Waits for a CI slot: kiln #417 is running."), "a ticket of another project");
         let mine = run("mine", "kiln", "queued");
         waiting("mine", "kiln");
-        assert_eq!(waits_for(&st, &mine).as_deref(), Some("#417"), "a ticket of its own project");
+        let own = Some((crate::ci_queue::Wait::Project, "Waits for this project's own CI run: #417 is running.".to_string()));
+        assert_eq!(why(&mine), own, "a ticket of its own project");
         // With two CI slots, the one of another project has no run to wait for, and the one of its project waits for it.
         let mut s = st.settings.get();
         s.ci_slots = 2;
         st.settings.save(s).unwrap();
-        assert_eq!(waiting_for(&st, "queued").map(|w| w.why), None, "it starts now");
-        assert_eq!(waiting_for(&st, "mine").map(|w| (w.why, w.before)), Some((crate::ci_queue::Wait::Project, Some("running".to_string()))));
-        // Two running: a run waiting for a slot names neither.
+        assert_eq!(why(&queued), None, "it starts now");
+        assert_eq!(why(&mine), own);
+        // Two running: a run waiting for a slot names both, and the one next in line.
         st.ci.queue.lock().unwrap().start("queued");
         waiting("third", "pond");
-        assert_eq!(waiting_for(&st, "third").map(|w| (w.why, w.before)), Some((crate::ci_queue::Wait::Slot, None)));
+        assert_eq!(why(&run("third", "pond", "queued")), slot("Waits for a CI slot: a CI run of kiln is next, and kiln #417 and a CI run of demo are running."));
     }
 
     #[test]
@@ -7311,7 +7273,7 @@ pub(crate) mod tests {
     pub(crate) async fn still_queued(st: &AppState, id: &str, why: &str) {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let v = read(st, id).await;
-        assert_eq!((v["state"].as_str(), v["started_at"].as_str(), v["wait"].as_str()), (Some("queued"), None, Some(why)), "{v}");
+        assert_eq!((v["state"].as_str(), v["started_at"].as_str(), v["queue"]["wait"].as_str()), (Some("queued"), None, Some(why)), "{v}");
     }
 
     #[tokio::test]
@@ -7519,7 +7481,7 @@ pub(crate) mod tests {
     /// Checks CI run `id` is still queued, waiting for the CI lock `lock`, after the queue had time to start it.
     async fn waits_for_lock(st: &AppState, id: &str, lock: &str) {
         still_queued(st, id, "lock").await;
-        assert_eq!(read(st, id).await["lock"], lock);
+        assert_eq!(read(st, id).await["queue"]["lock"], lock);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -7537,7 +7499,6 @@ pub(crate) mod tests {
         waits_for_lock(&st, &b, "port:5432").await;
         let tool = read_text(&st, &get(&st, &b).unwrap(), "ticket #3");
         assert!(tool.contains(" is queued, next in line. Waits for the CI lock `port:5432`: a CI run of demo is using it."), "{tool}");
-        assert_eq!(waiting_for(&st, &b).and_then(|w| w.before), Some(a.clone()), "the run holding the lock");
 
         // No name in common: pond takes the free slot beside demo.
         let c = asked(&st, "pond", &shas[2]).await;
@@ -7573,7 +7534,7 @@ pub(crate) mod tests {
         // rill lists redis, which kiln waits with: a slot is free, and still it doesn't pass kiln.
         let r = asked(&st, "rill", &shas[3]).await;
         waits_for_lock(&st, &r, "redis").await;
-        assert_eq!(waiting_for(&st, &r).and_then(|w| w.before), Some(k.clone()), "the waiting run that keeps redis");
+        assert_eq!(read(&st, &r).await["queue"]["text"], "Waits for the CI lock `redis`: a CI run of kiln is ahead in line for it.");
 
         // demo ends: kiln starts, and rill waits on, now for kiln's run.
         open_gate(&st, "demo");
@@ -8165,7 +8126,7 @@ pub(crate) mod tests {
         assert_eq!(under_way(&st), 1);
         let v = read(&st, "mine").await;
         let q = &v["queue"];
-        assert_eq!((v["wait"].as_str(), q["wait"].as_str(), q["in_line"].as_str(), &q["starts_at"]), (Some("update"), Some("update"), Some("next in line"), &Value::Null), "{v}");
+        assert_eq!((q["wait"].as_str(), q["in_line"].as_str(), &q["starts_at"]), (Some("update"), Some("next in line"), &Value::Null), "{v}");
         assert_eq!(q["text"], "Waits for Loft to update: it restarts once atlas #88 finishes.");
         let whole = queue_route(State(st.clone()), HeaderMap::new()).await.unwrap().0;
         assert_eq!(whole["waiting"][0]["queue"]["text"], "Waits for Loft to update: it restarts once atlas #88 finishes.");
