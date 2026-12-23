@@ -59,12 +59,15 @@ pub fn on_end(end: impl FnOnce() + 'static) {
     KEPT.with(|k| k.borrow_mut().ends.push(Box::new(end)));
 }
 
+/// The open files the whole suite may need at once, with room to spare.
+#[cfg(unix)]
+const ENOUGH: libc::rlim_t = 8192;
+
 /// Raises this process's limit of open files, once: a Loft that launchd started gives its CI runs macOS's default of
 /// 256, and the suite's tests at once, each with its runtimes and pipes, go past it. As far as the hard limit lets it.
 fn enough_open_files() {
     #[cfg(unix)]
     {
-        const ENOUGH: libc::rlim_t = 8192;
         static ONCE: Once = Once::new();
         ONCE.call_once(|| unsafe {
             let mut limit = std::mem::zeroed::<libc::rlimit>();
@@ -183,5 +186,15 @@ mod tests {
         assert!(path.exists());
         drop(dir);
         assert!(!path.exists());
+    }
+
+    /// Only fails where the limit starts low, as in a CI run of a Loft that launchd started (256).
+    #[cfg(unix)]
+    #[test]
+    fn a_test_folder_raises_a_low_limit_of_open_files() {
+        let _dir = TempDir::new("open-files");
+        let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        assert!(limit.rlim_cur >= ENOUGH.min(limit.rlim_max), "{} open files at most", limit.rlim_cur);
     }
 }
