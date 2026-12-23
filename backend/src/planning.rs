@@ -18518,7 +18518,8 @@ if [ -f store.rs ]; then exit 1; fi";
         assert_eq!((&run["id"], &run["state"], &run["sha"], &run["commit"], &run["reused"], &run["environment"]), (&json!(id), &json!("queued"), &json!(sha), &json!(sha), &json!(false), &json!(null)));
         let open = async |id: &str| crate::loft_ci::get_route(axum::extract::State(st.clone()), axum::http::HeaderMap::new(), axum::extract::Path(id.to_string()), axum::extract::Query(Default::default())).await.unwrap().0["run"].clone();
         let v = open(&id).await;
-        assert_eq!((&v["state"], &v["waits_for"]), (&json!("queued"), &json!(null)));
+        let why = "Waits for this project's own CI run: another CI run of this project is running.";
+        assert_eq!((&v["state"], &v["queue"]["wait"], &v["queue"]["text"]), (&json!("queued"), &json!("project"), &json!(why)), "{v}");
         assert!(v["commands"].as_array().unwrap().iter().all(|c| c["state"] == "waiting"), "{v}");
 
         // Running, live: each move of the CI run tells the clients showing the Delivery, with no other change to it.
