@@ -4151,13 +4151,16 @@ pub(crate) mod tests {
             assert_eq!(finished(&st, &id).await["state"], "passed");
             ids.push(id);
         }
-        // The first ended 8 days ago, the second 6.
+        // The first ended 8 days ago, the second 6, each with a command that never ran.
         let now = chrono::Utc::now();
         for (id, days) in ids.iter().zip([8, 6]) {
             let mut run = get(&st, id).unwrap();
             run.ended_at = Some((now - chrono::Duration::days(days)).to_rfc3339());
+            run.commands.push(CommandRun { name: "after".into(), state: "skipped".into(), ..run.commands[0].clone() });
             save(&st, &run).unwrap();
         }
+        let v = finished(&st, &ids[0]).await;
+        assert!(v["commands"][0]["log"].as_str().unwrap().contains("checked") && v["commands"][0]["log_deleted"].is_null(), "still there until the sweep: {v}");
         // A log folder no record names goes by its last change: it changed just now.
         std::fs::create_dir_all(logs_dir(&st, "stray")).unwrap();
 
@@ -4170,6 +4173,9 @@ pub(crate) mod tests {
         let v = finished(&st, &ids[0]).await;
         assert_eq!((v["state"].as_str(), v["commands"][0]["state"].as_str(), v["commands"][0]["log"].as_str()), (Some("passed"), Some("passed"), Some("")));
         assert_eq!(v["commands"][0]["log_deleted"], true, "and says why");
+        assert!(v["commands"][1]["log_deleted"].is_null(), "a command that never ran had no log: {v}");
+        // Within the 7 days, a log that isn't there wasn't deleted for its age.
+        std::fs::remove_file(log_file(&logs_dir(&st, &ids[1]), 0)).unwrap();
         assert!(finished(&st, &ids[1]).await["commands"][0]["log_deleted"].is_null());
         // Its content still counts as green.
         assert_eq!(post(&st, "demo", &one).await.unwrap()["reused"], true);
@@ -6898,12 +6904,16 @@ pub(crate) mod tests {
         save(&st, &flaky("old", "kiln", 31)).unwrap();
         save(&st, &flaky("other", "atlas", 2)).unwrap();
         save(&st, &CiRun { tried: true, ..flaky("try", "kiln", 2) }).unwrap();
+        // One that failed and one cancelled count too.
+        save(&st, &CiRun { created_at: ago(3), ended_at: Some(ago(3)), ..line_run("failed", "kiln", "failed") }).unwrap();
+        save(&st, &CiRun { created_at: ago(3), ended_at: Some(ago(3)), duration_ms: Some(3 * MIN), ..line_run("cancelled", "kiln", "cancelled") }).unwrap();
         // Two that passed: no usual time yet. A third, and there is one.
         passed_runs(&st, "kiln", 1, 4 * MIN, 1);
         let rows = |st: &AppState| (st.db.list_tasks().unwrap().len(), st.db.ci_runs_asked_since("").unwrap());
         let before = rows(&st);
         let v = history("kiln").await;
-        assert_eq!((v["runs"].as_u64(), &v["lost"]["slot_ms"], &v["lost"]["again_ms"]), (Some(2), &json!(5 * MIN), &json!(2 * MIN)), "{v}");
+        assert_eq!((v["runs"].as_u64(), &v["lost"]["slot_ms"], &v["lost"]["again_ms"]), (Some(4), &json!(5 * MIN), &json!(2 * MIN)), "{v}");
+        assert_eq!(v["lost"]["cancelled_ms"], json!(3 * MIN), "{v}");
         let runs = v["flaky"][0]["runs"].as_array().unwrap();
         assert_eq!((v["flaky"].as_array().unwrap().len(), v["flaky"][0]["name"].as_str(), runs.len()), (1, Some("test"), 1), "{v}");
         assert_eq!((runs[0]["id"].as_str(), runs[0]["kind"].as_str(), runs[0]["number"].as_i64()), (Some("flaky"), Some("ticket"), Some(417)));
