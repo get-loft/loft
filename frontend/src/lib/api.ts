@@ -861,6 +861,8 @@ export type Settings = {
   disk_writes_day_gb?: number | null;
   /** How many CI runs Loft CI runs at once on this machine, one of each project: a whole number from 1 to 64, 1 by default. Missing from older servers. */
   ci_slots?: number;
+  /** When the CI slots last changed, null if never. The server's own: what a client sends is ignored. Missing from older servers. */
+  ci_slots_changed_at?: string | null;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */

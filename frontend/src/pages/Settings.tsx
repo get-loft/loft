@@ -42,9 +42,9 @@ import { ComponentsGallery } from "./ComponentsGallery";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
-/** The settings the page's Save sends: the CI slots are saved by their own card, so a draft from before never puts an
- *  older number back, nor counts as changed. */
-const inDraft = (s: Settings): Settings => ({ ...s, ci_slots: undefined });
+/** The settings the page's Save sends: the CI slots (and when they changed, which the server says) are saved by their own
+ *  card, so a draft from before never puts an older number back, nor counts as changed. */
+const inDraft = (s: Settings): Settings => ({ ...s, ci_slots: undefined, ci_slots_changed_at: undefined });
 
 /** Window event fired after a save, with the saved Settings as detail, so the navbar can follow. */
 export const SETTINGS_SAVED = "loft:settings-saved";

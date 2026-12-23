@@ -184,6 +184,12 @@ mod tests {
         assert!(with(8, [4, 1, 30]));
         assert!(!with(7, [4, 4, 4]), "4 more would leave 3");
         assert!(!with(3, [4, 4, 4]), "less than one takes");
+        // Only runs that passed say what a run takes: one that failed or was cancelled may have stopped early.
+        for state in ["failed", "cancelled", "error"] {
+            let mut runs = waited();
+            runs[0].state = state.into();
+            assert!(!one_more(&runs), "two runs that passed and one {state} say no typical one");
+        }
     }
 
     #[test]
