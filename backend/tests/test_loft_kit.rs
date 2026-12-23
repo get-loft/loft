@@ -22,6 +22,13 @@ fn free_port() -> u16 {
 /// Runs the kit as a caller on a machine whose home is `machine` (no embedding model there, so the test Loft runs
 /// without one and nothing is downloaded), with the binary these tests built.
 fn kit(machine: &Path, args: &[&str]) -> String {
+    let (ok, text) = try_kit(machine, args);
+    assert!(ok, "test-loft.sh {args:?} failed:\n{text}");
+    text
+}
+
+/// The same, with whether it succeeded.
+fn try_kit(machine: &Path, args: &[&str]) -> (bool, String) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts").join("test-loft.sh");
     let out = Command::new("bash")
         .arg(script)
@@ -33,9 +40,7 @@ fn kit(machine: &Path, args: &[&str]) -> String {
         .env_remove("CLAUDE_CONFIG_DIR")
         .output()
         .unwrap();
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(out.status.success(), "test-loft.sh {args:?} failed:\n{text}");
-    text
+    (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
 }
 
 /// A test Loft that is brought down when the test ends, even when it fails.
@@ -47,8 +52,18 @@ struct Up<'a> {
 
 impl<'a> Up<'a> {
     fn new(machine: &'a Path, folder: PathBuf) -> Self {
-        let port = free_port();
-        kit(machine, &["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"]);
+        // Another process may take the port once `free_port` lets it go: then `up` says so, and another port is tried.
+        let mut tries = 0;
+        let port = loop {
+            let port = free_port();
+            let args = ["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"];
+            let (ok, text) = try_kit(machine, &args);
+            if ok {
+                break port;
+            }
+            tries += 1;
+            assert!(tries < 5 && text.contains(&format!("port {port} is taken")), "test-loft.sh {args:?} failed:\n{text}");
+        };
         let folder = folder.canonicalize().unwrap();
         Up { machine, folder, port }
     }
