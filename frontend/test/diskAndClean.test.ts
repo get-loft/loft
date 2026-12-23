@@ -474,6 +474,9 @@ test("while a restart waits only for CI runs, the status menu's Update row says 
     const buttons = [...div.querySelectorAll("button")].filter((b) => b.textContent === "Restart");
     assert.equal(buttons.length, 1, phase);
     assert.equal(buttons[0].disabled, false, phase);
+    // Restart is under the text, not in its row, where it would squeeze the sentence into a narrow column.
+    const row = div.querySelector("[role=status]")!.closest("[data-update] > *")!;
+    assert.ok(!row.contains(buttons[0]) && buttons[0].closest("[data-update] > *")!.classList.contains("col-start-2"), phase);
     unmount();
   }
 });

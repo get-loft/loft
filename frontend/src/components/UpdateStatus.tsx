@@ -95,7 +95,6 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
             <span role="status">{held.text}</span>
             {held.log && <> <Link to={held.log} className="text-accent hover:underline">log</Link></>}
           </span>
-          {restartOffered(s) && restartButton("Restart now: it ends the CI runs running")}
         </span>
       ) : (
         <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-fg-2">
@@ -105,6 +104,8 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
           {restarting && restartButton()}
         </span>
       )}
+      {/* Under the text, never beside it: there it would squeeze the sentence into a narrow column. */}
+      {restartOffered(s) && <span className="col-start-2">{restartButton("Restart now: it ends the CI runs running")}</span>}
       {/* Why a waiting build hasn't restarted, as the Mac's Settings says it: a failed restart in failure ink, the agents
           it waits for in the usual one. A held restart says what it waits for above. break-words: an unbroken token (a
           path, a hash) wraps too, so the clamp ends in "…". */}

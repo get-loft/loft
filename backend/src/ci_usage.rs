@@ -362,7 +362,8 @@ impl Waiting {
             Wait::Project => self.project += took,
             Wait::Lock(_) => self.lock += took,
             Wait::Alone => self.alone += took,
-            // Loft restarts, and the run is asked for again: only a restart that failed leaves one that waited so.
+            // Not measured. Loft usually restarts and the run is asked for again; one goes on after waiting so only when
+            // the restart failed, was called off (automatic updates turned off) or an agent started running first.
             Wait::Update => {}
         }
     }
