@@ -443,7 +443,8 @@ when it is on GitHub.
   (its last 1 MB; `log_truncated` when there was more, `log_deleted` when it went after its 7 days). A running command's log is what it printed so far. A queued
   run says why it waits (`wait`: `slot` when every CI slot holds a run, `project` when a run of its project runs or is
   queued before it, `lock` when a run of another project that lists its CI lock `lock` runs or is queued before it,
-  `alone` when a run runs again alone or waits to, null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
+  `alone` when a run runs again alone or waits to, `update` when Loft restarts into an update once the runs under way
+  ended, null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
   `kiln #417` in another project; null when that run isn't a ticket's, or there is no one run to name). A run that
   waits in the queue (queued, or waiting to run again alone) has `queue`: its `position` (from 1), `in_line` (`next in
   line`, `2nd in line`), `wait`, `lock`, `text` (why it waits and who is ahead, a CI lock's name in backticks) and
