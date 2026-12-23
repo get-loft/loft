@@ -18361,7 +18361,14 @@ pub(crate) mod tests {
         let old = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
         run_runs(&st, &old).await;
         let pond = other_projects_run(&st, "pond").await;
-        let needs_you = || crate::needs_you::snapshot(&st).unwrap()["items"].clone();
+        // Without their ages, which count on while the test runs.
+        let needs_you = || {
+            let mut items = crate::needs_you::snapshot(&st).unwrap()["items"].clone();
+            for i in items.as_array_mut().into_iter().flatten() {
+                i.as_object_mut().unwrap().remove("age_seconds");
+            }
+            items
+        };
         let (before, wakes) = (needs_you(), woken(&st, &dev).len());
 
         // Slow: the agents read it as the user does, and it is no item in Needs you.
