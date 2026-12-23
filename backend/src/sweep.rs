@@ -84,6 +84,7 @@
 //! while a CI run uses it. A sweep of all agents removes one with no Delivery of its project under way and no CI run
 //! using it, never one during a Delivery, and the CI runs' logs that ended over 7 days ago. Each CI run's CI output is a
 //! row too, ticked unless its ticket is open, and goes in the same sweep once it isn't.
+//! A symlink planted in Loft CI's folder is never followed: nothing it leads to is listed or deleted.
 //!
 //! Neither follows a symlink or removes anything outside the agent's own workspace in `agent-local-storage/`,
 //! so Loft's own checkout stays; on Windows a junction counts as a symlink, and a file in use is left, with the rest
@@ -3058,7 +3059,7 @@ fn remove(root: &Path, path: &Path) -> Result<(), String> {
 /// them through a symlink: a folder on the way swapped for a symlink after the checks fails the removal instead
 /// of leading it outside `root`. Symlinks inside go, not what they point at.
 #[cfg(unix)]
-fn remove_under(root: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn remove_under(root: &Path, path: &Path) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let rest = path.strip_prefix(root).map_err(|_| "outside agent-local-storage")?;
@@ -3094,7 +3095,7 @@ fn device(dir: &OwnedFd) -> Result<libc::dev_t, String> {
 /// goes, not what it points at. A file in use is left with the rest removed, and tried again on the next run; a
 /// read-only one (git's objects) goes.
 #[cfg(windows)]
-fn remove_under(root: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn remove_under(root: &Path, path: &Path) -> Result<(), String> {
     let rest = path.strip_prefix(root).map_err(|_| "outside agent-local-storage")?;
     let names = rest
         .components()
@@ -7166,11 +7167,8 @@ mod tests {
         use super::*;
         use std::os::windows::fs::OpenOptionsExt;
 
-        /// mklink reads a `/` in a path as an option, so the paths go with backslashes.
         fn junction(link: &Path, target: &Path) {
-            let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
-            let out = crate::sys::command("cmd").args(["/c", "mklink", "/J"]).arg(back(link)).arg(back(target)).output().unwrap();
-            assert!(out.status.success(), "mklink: {}", String::from_utf8_lossy(&out.stderr));
+            crate::testdir::link(target, link);
         }
 
         fn read_only(p: &Path) {
@@ -8268,6 +8266,31 @@ mod tests {
         let log = clean_paths(&st, None, vec![left.clone(), open.clone()]).await;
         assert_eq!((log.removed, log.failed, log.skipped.len()), (2, 0, 0), "{log:?}");
         assert!(log.freed_bytes >= 120_000 && !left.exists() && !open.exists());
+    }
+
+    /// #869: with a folder of `loft-ci` a symlink, Clean all lists nothing of where it leads, and refuses to delete a folder
+    /// there asked for by its path.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_neither_lists_nor_deletes_through_a_symlink_in_loft_ci() {
+        for folder in ["checkouts", "outputs"] {
+            for outside in [false, true] {
+                let st = crate::tasks::tests::state();
+                let target = if outside { crate::testdir::for_this_test("ci-clean") } else { st.settings.boot().projects_dir.clone() };
+                fs::create_dir_all(target.join("kiln/.git")).unwrap();
+                fs::write(target.join("kiln/unpushed"), "work").unwrap();
+                let root = crate::loft_ci::root(&st);
+                fs::create_dir_all(&root).unwrap();
+                crate::testdir::link(&target, &root.join(folder));
+
+                let rows = preview_of(&st, None).await;
+                assert!(rows.iter().all(|i| i.category != "loft_ci"), "{rows:?}");
+                let log = clean_paths(&st, None, vec![root.join(folder).join("kiln")]).await;
+                assert_eq!((log.removed, log.failed, log.freed_bytes), (0, 0, 0), "{log:?}");
+                let skipped: Vec<_> = log.skipped.iter().map(|s| (s.rel.clone(), s.reason.clone())).collect();
+                assert_eq!(skipped, [(format!("loft-ci/{folder}/kiln"), format!("kept: {} is a symlink", root.join(folder).display()))]);
+                assert!(target.join("kiln/unpushed").exists() && target.join("kiln/.git").exists());
+            }
+        }
     }
 
     /// #726: off the Mac, Loft's total has no Simulator devices' nor DerivedData's category, and still adds up.

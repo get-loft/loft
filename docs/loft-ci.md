@@ -234,7 +234,7 @@ A **CI run** runs the recipe on one commit:
 1. Loft fetches the commit into **its own checkout** of the project, `loft-ci/checkouts/<project>-<hash>` in Loft's
    data folder (next to `agent-local-storage`, by default under `~/.local/share/loft/`). It fetches from the project
    folder's `origin`, with Loft's GitHub token for a repo on GitHub. The checkout is never inside one of your
-   projects, an agent's workspace or Loft's own checkout, and Loft refuses one a symlink would put there.
+   projects, an agent's workspace or Loft's own checkout, and Loft refuses one behind a symlink in `loft-ci/`.
 2. It checks out the exact commit and removes any file the commit doesn't have. Files git ignores (`node_modules/`,
    `target/`) stay, so the next run reuses the dependencies and builds of the last.
 3. It runs the prepare commands one after the other. When one fails, the rest of the run is skipped.
@@ -479,8 +479,6 @@ Loft CI's checkout, CI outputs and logs are Disposable (ADR 0013): they hold no 
 - **The CI output** of a CI run stays while an open ticket of a Delivery under way has that run, or its final review does,
   and so does that of the run it replaced, which a reviewer may still have open. It is deleted, with no Check of what is
   in it, as the ticket closes or the Delivery ends. If its run is another open ticket's too, it waits for that one.
-  When `loft-ci/outputs` is a symlink, or inside your projects or an agent's workspace, Loft neither keeps nor deletes
-  anything there, and the Sweep's log says why.
 - **Logs** of a CI run are deleted 7 days after it ended. Its record stays: each command's result and duration, and
   whether its content is green.
 - **The daily Sweep** deletes a checkout left with no Delivery of its project under way (Loft stopped before it could),
@@ -491,6 +489,11 @@ Loft CI's checkout, CI outputs and logs are Disposable (ADR 0013): they hold no 
   Each CI output is a row too, "CI output of <project>": ticked when no open ticket has its run, unticked (but
   deletable) when one does, and locked while its run runs. Settings → Disk counts both as **Loft CI**.
   A file's size counts in each, also while the CI output shares its data with the checkout, so deleting it then frees less.
+- **Symlinks.** From `loft-ci/` down, Loft deletes only real folders of its own: those right in `checkouts/`, `logs/`,
+  `outputs/` and `tries/`. When one of these, `loft-ci/` itself or the folder to delete is a symlink (on Windows, a
+  junction too), Loft lists, keeps and deletes nothing there, whoever asks: the Sweep, Clean, a Delivery's end or a CI
+  run that needs disk. The Sweep's log says which folder and why, and the rest is cleaned. A CI run that needs a folder
+  there for its checkout or its logs is an `error` that says so. The data folder above `loft-ci/` may be a symlink.
 - **Free disk.** A CI run doesn't start with less than 5 GB free on the disk of `loft-ci/`. As it starts, before any
   git or command, Loft first deletes the checkouts of projects with no Delivery under way and no CI run queued or
   running (nothing else: not a log, not another project's checkout), and looks again. Still under 5 GB, no command

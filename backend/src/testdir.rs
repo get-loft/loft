@@ -53,6 +53,19 @@ pub fn for_this_test(name: &str) -> PathBuf {
     path
 }
 
+/// Makes `at` a symlink to the folder `target`: on Windows a junction, which needs no right and Loft treats as one.
+pub fn link(target: &Path, at: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, at).unwrap();
+    #[cfg(windows)]
+    {
+        // mklink reads a `/` in a path as an option, so the paths go with backslashes.
+        let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let out = crate::sys::command("cmd").args(["/c", "mklink", "/J"]).arg(back(at)).arg(back(target)).output().unwrap();
+        assert!(out.status.success(), "mklink: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 /// Runs `end` once this test's thread ends, whether the test passed or panicked, before its folders go: for helpers
 /// that start something (a process) a test may leave running. It must not panic.
 pub fn on_end(end: impl FnOnce() + 'static) {
