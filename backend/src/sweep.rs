@@ -895,7 +895,7 @@ fn loft_ci_item(l: crate::loft_ci::Listed) -> Item {
         i.kind = "ci_output";
         i.name = format!("CI output of {of}");
         let of = l.run.map(|r| format!(" of commit {}", r.sha.chars().take(7).collect::<String>())).unwrap_or_default();
-        i.note = format!("The files the CI run{of} built, kept for the reviewers. A new CI run builds them again.");
+        i.note = format!("The files the CI run{of} built, kept for the reviewers. Once deleted, they build the app themselves.");
     } else {
         i.kind = "loft_ci";
         i.name = format!("Loft CI checkout of {of}");
@@ -8256,6 +8256,8 @@ mod tests {
         let shown: Vec<_> = rows.iter().map(|i| (i.rel.as_str(), i.name.as_str(), i.category, i.ticked, i.label.as_str(), i.blocked.as_str())).collect();
         assert_eq!(shown, [("loft-ci/outputs/left", "CI output of kiln", "loft_ci", true, "", ""), ("loft-ci/outputs/open", "CI output of kiln", "loft_ci", false, "CI run of #41, still open", "")]);
         assert!(rows.iter().all(|i| i.bytes >= 60_000 && i.agent.is_empty() && i.warning.is_empty()), "{rows:?}");
+        // A green CI run is reused, so nothing builds them again.
+        assert!(rows.iter().all(|i| i.note.ends_with(" built, kept for the reviewers. Once deleted, they build the app themselves.")), "{rows:?}");
         assert!(preview_of(&st, Some(&a.id)).await.iter().all(|i| i.kind != "ci_output"), "Clean all only");
         let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
         let ci = v["loft"]["categories"].as_array().unwrap().iter().find(|c| c["key"] == "loft_ci").unwrap()["bytes"].as_u64();

@@ -19,6 +19,9 @@ use crate::sys::Canonical;
 /// The most files and folders of one path a CI run's record names: the rest are kept all the same.
 const NAMED: usize = 20;
 
+/// The most symlinks followed to tell where one leads, as the systems' own limits are.
+const MAX_HOPS: usize = 40;
+
 /// What a CI run kept for one path of a command's `outputs`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Output {
@@ -166,8 +169,9 @@ fn copy_file(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Copies the folder `from`, in the folder `top` a path named, with what's in it. A symlink stays one when it leads
-/// somewhere in `top`; one to another file of the checkout `real` becomes that file, and any other is left out, counted
-/// in `links`. What is neither a file, a folder nor a symlink (a socket) is left out.
+/// somewhere in `top` without ever leaving it ([`stays_in`]); any other to a file of the checkout `real` becomes that
+/// file, and the rest are left out, counted in `links`. What is neither a file, a folder nor a symlink (a socket) is left
+/// out.
 fn copy_dir(real: &Path, top: &Path, from: &Path, to: &Path, links: &mut usize) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
@@ -175,7 +179,7 @@ fn copy_dir(real: &Path, top: &Path, from: &Path, to: &Path, links: &mut usize) 
         let (kind, path, to) = (e.file_type()?, e.path(), to.join(e.file_name()));
         if kind.is_symlink() {
             let leads = path.canonical().ok();
-            if leads.as_deref().is_some_and(|l| crate::sys::within(l, top)) && link(&path, &to)? {
+            if leads.as_deref().is_some_and(|l| crate::sys::within(l, top)) && stays_in(top, from, &std::fs::read_link(&path)?, &mut 0).is_some() && link(&path, &to)? {
                 continue;
             }
             match leads.filter(|l| crate::sys::within(l, real) && l.is_file()) {
@@ -189,6 +193,35 @@ fn copy_dir(real: &Path, top: &Path, from: &Path, to: &Path, links: &mut usize) 
         }
     }
     Ok(())
+}
+
+/// Where the symlink text `target` in the folder `at` leads, followed name by name (through other symlinks too), when no
+/// step of it goes above `top`: one that climbs out and comes back in by name leads, from the copy, to the checkout
+/// again, which the next CI run writes over. `hops`: the symlinks followed so far.
+fn stays_in(top: &Path, at: &Path, target: &Path, hops: &mut usize) -> Option<PathBuf> {
+    use std::path::Component;
+    *hops += 1;
+    if *hops > MAX_HOPS {
+        return None;
+    }
+    let mut at = at.to_path_buf();
+    for part in target.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if at != top => {
+                at.pop();
+            }
+            Component::Normal(name) => {
+                let next = at.join(name);
+                at = match std::fs::read_link(&next) {
+                    Ok(target) => stays_in(top, &at, &target, hops)?,
+                    Err(_) => next,
+                };
+            }
+            _ => return None,
+        }
+    }
+    Some(at)
 }
 
 /// Makes `to` the same symlink as `from`, when it is a relative one: whether it did. Never on Windows, where making one
@@ -328,6 +361,47 @@ mod tests {
             assert_eq!((out.files.len(), out.error.as_deref()), (0, Some(format!("`{path}`: it leads outside the checkout").as_str())), "{path}");
         }
         assert_eq!(files(&kept).len(), 3, "nothing of it was copied");
+    }
+
+    /// A symlink whose text climbs out of the kept folder and comes back in by name would lead, from the copy, to the
+    /// checkout's file, which the next CI run writes over.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_that_climbs_out_of_the_kept_folder_and_back_in_never_leads_to_the_checkout_from_the_copy() {
+        use std::os::unix::fs::symlink;
+        let (work, kept) = checkout(&["app/bin/run", "app/lib/a/x"]);
+        // The copy is as deep as Loft's own: `../work/app` of it is the checkout's.
+        for (target, at) in [
+            ("../../work/app/bin/run", "app/climbs"),
+            ("../../work/app/lib", "app/climbs_to_a_folder"),
+            ("climbs", "app/through"),
+            ("climbs_to_a_folder/a/x", "app/through_a_folder"),
+            ("../../../work/app/bin/run", "app/bin/deeper"),
+            ("../app/bin/run", "app/by_name"),
+            ("bin/../lib/a/../../bin/run", "app/inside"),
+            ("inside", "app/through_inside"),
+            ("../../bin/run", "app/lib/a/up"),
+        ] {
+            symlink(target, work.join(at)).unwrap();
+        }
+        let out = keep(&work, &kept, "app");
+        assert_eq!((out.links, out.error), (1, None), "only the folder's is left out");
+        std::fs::write(work.join("app/bin/run"), "the next run's").unwrap();
+        std::fs::write(work.join("app/lib/a/x"), "the next run's").unwrap();
+        let link = |f: &str| kept.join("app").join(f).symlink_metadata().unwrap().file_type().is_symlink();
+        for (f, stays, holds) in [
+            ("climbs", false, "app/bin/run"),
+            ("through", false, "app/bin/run"),
+            ("through_a_folder", false, "app/lib/a/x"),
+            ("bin/deeper", false, "app/bin/run"),
+            ("by_name", false, "app/bin/run"),
+            ("inside", true, "app/bin/run"),
+            ("through_inside", true, "app/bin/run"),
+            ("lib/a/up", true, "app/bin/run"),
+        ] {
+            assert_eq!((link(f), std::fs::read_to_string(kept.join("app").join(f)).unwrap().as_str()), (stays, holds), "{f}");
+        }
+        assert!(kept.join("app/climbs_to_a_folder").symlink_metadata().is_err());
     }
 
     /// Where on the disk the first byte of `path` is.

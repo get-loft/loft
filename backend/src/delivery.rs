@@ -3258,10 +3258,11 @@ fn from_ci_run(arg: &str, changes_code: bool) -> String {
 }
 
 /// What the QA's and the Designer's brief on ticket `t` add on running the app: start it from the CI output its CI run
-/// keeps or, when it keeps none (no `outputs` in the recipe, or their commands skipped), build it.
+/// keeps or, when it keeps none (no `outputs` in the recipe, their commands skipped or failed, or the files deleted since),
+/// build it.
 fn output_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
     let run = Some(t.loft_ci.as_str()).filter(|id| !id.is_empty()).and_then(|id| crate::loft_ci::get(state, id));
-    let outputs: Vec<String> = run.iter().flat_map(|r| r.outputs()).map(|p| format!("`{p}`")).collect();
+    let outputs: Vec<String> = run.iter().flat_map(|r| crate::loft_ci::outputs_to_start_from(state, r)).map(|p| format!("`{p}`")).collect();
     if outputs.is_empty() {
         return " This ticket's CI run keeps no built app, so build the app when you need to see it run.".into();
     }

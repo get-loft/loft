@@ -15831,6 +15831,39 @@ if [ -f store.rs ]; then exit 1; fi";
         assert!(out.contains("\n- `app`: deleted since. ") && !out.contains(&app.display().to_string()), "{out}");
     }
 
+    /// Its files went as the first ticket closed, though the run is still the one of its content.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ticket_that_reuses_a_closed_tickets_run_has_no_ci_output_in_its_briefs() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-output-reused", "octo/lci-output-reused");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer", "qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe_keeping(&[("build", "cp store.rs app", &["app"])])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let id = ci_run_ended(&st, slug, 41).await.id;
+        let d = delivery(&st, slug);
+        for role in ["qa", "designer"] {
+            let brief = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), role).await;
+            assert!(brief.contains(FROM_OUTPUT), "ended, its files there, {role}: {brief}");
+        }
+        tool(&st, &team[1], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+        crate::loft_ci::tests::output_goes(&st, &id).await;
+
+        // The same file again: an empty commit.
+        let same = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": [same] })).await.unwrap();
+        let d = delivery(&st, slug);
+        assert_eq!(d.ticket(42).unwrap().loft_ci, id, "the same run");
+        for role in ["qa", "designer"] {
+            let brief = crate::delivery::review_brief(&st, &d, d.ticket(42).unwrap(), role).await;
+            assert!(!brief.contains("CI output") && brief.contains("keeps no built app, so build the app when you need to see it run"), "{role}: {brief}");
+        }
+        let woke = woken(&st, &team[1]).last().unwrap().clone();
+        assert!(woke.contains("review ticket #42") && !woke.contains("CI output"), "{woke}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_command_skipped_by_its_paths_keeps_no_ci_output_the_tool_says_why_and_the_briefs_stay_as_without_one() {
         let (fake, st) = (fake_github(), state());

@@ -966,9 +966,20 @@ fn logs_dir(state: &AppState, run: &str) -> PathBuf {
     root(state).join("logs").join(run)
 }
 
+/// The folder of the CI outputs, one folder for each CI run.
+fn outputs_dir(state: &AppState) -> PathBuf {
+    root(state).join("outputs")
+}
+
 /// The folder of CI run `run`'s CI output.
 pub(crate) fn output_dir(state: &AppState, run: &str) -> PathBuf {
-    root(state).join("outputs").join(run)
+    outputs_dir(state).join(run)
+}
+
+/// Why Loft may neither keep a CI output in the folder `dir`, in [`outputs_dir`], nor delete it, if it may not: a symlink
+/// planted for either would have it write, or delete, somewhere else ([`place_problem`]).
+fn output_problem(state: &AppState, dir: &Path) -> Option<String> {
+    place_problem(state, &outputs_dir(state)).or_else(|| place_problem(state, dir))
 }
 
 /// Why Loft CI may not use the folder `dir`, if it may not: it is a symlink, or inside the agents' workspaces, a git
@@ -1966,9 +1977,14 @@ pub fn ticket_closed(state: &AppState) {
     }
 }
 
-/// The CI runs with a CI output on disk, by id.
+/// The CI runs with a CI output on disk, by id: none when their folder is a symlink or somewhere Loft may not delete
+/// ([`output_problem`]), as what is there isn't theirs.
 fn outputs(state: &AppState) -> Vec<String> {
-    let entries = std::fs::read_dir(root(state).join("outputs")).into_iter().flatten().flatten();
+    let dir = outputs_dir(state);
+    if place_problem(state, &dir).is_some() {
+        return vec![];
+    }
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     let mut ids: Vec<String> = entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).filter_map(|e| e.file_name().into_string().ok()).collect();
     ids.sort();
     ids
@@ -2009,17 +2025,23 @@ async fn sweep_outputs(state: &AppState) -> Vec<(PathBuf, u64, Result<(), String
         } else if under_way_now(state, &id) {
             out.push((dir, 0, Err("its CI run is running".into())));
         } else {
-            let (bytes, gone) = remove_output(dir.clone()).await;
+            let (bytes, gone) = remove_output(state, dir.clone()).await;
             out.push((dir, bytes, gone));
         }
     }
     out
 }
 
-/// Removes the CI output folder `dir`: its size, and why it (or the rest of it) stays when it couldn't.
-async fn remove_output(dir: PathBuf) -> (u64, Result<(), String>) {
+/// Removes the CI output folder `dir`, unless it is somewhere Loft may not delete ([`output_problem`]): its size, and why
+/// it (or the rest of it) stays when it couldn't.
+async fn remove_output(state: &AppState, dir: PathBuf) -> (u64, Result<(), String>) {
+    let st = state.clone();
     let removed = tokio::task::spawn_blocking(move || {
         let bytes = crate::sweep::size(&dir);
+        // Right before the delete, so nothing planted while it was measured is followed.
+        if let Some(why) = output_problem(&st, &dir) {
+            return (0, Err(why));
+        }
         match std::fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => (bytes, Err(format!("couldn't remove all of it: {e}"))),
             _ => (bytes, Ok(())),
@@ -2105,7 +2127,10 @@ pub async fn remove_listed(state: &AppState, path: &Path, sweeping: bool) -> Res
         if under_way_now(state, &id) {
             return Err("its CI run is running".into());
         }
-        return remove_output(path.to_path_buf()).await.1;
+        return remove_output(state, path.to_path_buf()).await.1;
+    }
+    if path.parent() == Some(outputs_dir(state).as_path()) {
+        return Err(output_problem(state, path).unwrap_or_else(|| "gone".into()));
     }
     let Some((dir, project)) = checkouts(state).into_iter().find(|(p, _)| p == path) else { return Err("gone".into()) };
     let lock = state.ci.checkout_lock(&dir);
@@ -2172,6 +2197,10 @@ pub async fn sweep(state: &AppState, now: chrono::DateTime<chrono::Utc>) -> (Vec
             Ok(()) => lines.push(crate::sweep::Line { agent: String::new(), rel: rel(&dir), path: dir, bytes, error: None, command, done: String::new(), anyway: None }),
             Err(why) => skipped.push(crate::sweep::Skip { agent: String::new(), rel: rel(&dir), reason: why }),
         }
+    }
+    let planted = outputs_dir(state);
+    if let Some(why) = place_problem(state, &planted).filter(|_| planted.symlink_metadata().is_ok()) {
+        skipped.push(crate::sweep::Skip { agent: String::new(), rel: format!("{FOLDER}/outputs"), reason: why });
     }
     for (dir, bytes, gone) in sweep_outputs(state).await {
         match gone {
@@ -2465,9 +2494,10 @@ async fn keep_outputs(state: &AppState, run: &mut CiRun, work: &Path, i: usize) 
         return;
     }
     let (dir, from, listed) = (output_dir(state, &run.id), work.to_path_buf(), run.commands[i].outputs.clone());
-    let made = crate::owner_only::create_dir(&dir, true).map_err(|e| format!("couldn't make {}: {e}", dir.display()));
-    // Checked once the folder exists: one on the way may be a symlink.
-    let made = made.and_then(|()| place_problem(state, &dir).map_or(Ok(()), Err));
+    let allowed = || output_problem(state, &dir).map_or(Ok(()), Err);
+    let made = allowed().and_then(|()| crate::owner_only::create_dir(&dir, true).map_err(|e| format!("couldn't make {}: {e}", dir.display())));
+    // Checked again now that the folder exists: one on the way may have been a symlink.
+    let made = made.and_then(|()| allowed());
     let kept = match made {
         Err(why) => Err(why),
         Ok(()) => tokio::task::spawn_blocking(move || listed.iter().map(|o| crate::ci_output::keep(&from, &dir, &o.path)).collect::<Vec<_>>()).await.map_err(|e| e.to_string()),
@@ -2483,7 +2513,7 @@ async fn forget_outputs(state: &AppState, run: &mut CiRun) {
     if run.commands.iter().all(|c| c.outputs.is_empty()) {
         return;
     }
-    if let (_, Err(why)) = remove_output(output_dir(state, &run.id)).await {
+    if let (_, Err(why)) = remove_output(state, output_dir(state, &run.id)).await {
         tracing::warn!("CI run {}: its CI output stays: {why}", run.id);
     }
     for o in run.commands.iter_mut().flat_map(|c| &mut c.outputs) {
@@ -3660,6 +3690,20 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
             text + &output_text(state, run)
         }
     }
+}
+
+/// The paths of `run`'s CI output a reviewer can start the app from: while it is queued or running, those it will keep;
+/// once it ended, only those with a file still on disk (a CI output goes as its ticket closes, and the user can delete
+/// it in Clean, but another ticket with the same content has the same run). Each once.
+pub fn outputs_to_start_from(state: &AppState, run: &CiRun) -> Vec<String> {
+    let dir = output_dir(state, &run.id);
+    let there = |o: &&Output| o.files.iter().any(|f| dir.join(f).symlink_metadata().is_ok());
+    let paths: Vec<&str> = match run.state.as_str() {
+        "queued" | "running" => run.outputs(),
+        _ => run.commands.iter().flat_map(|c| &c.outputs).filter(there).map(|o| o.path.as_str()).collect(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    paths.into_iter().filter(|p| seen.insert(*p)).map(Into::into).collect()
 }
 
 /// What `ci_run` says of `run`'s CI output, as a paragraph of its own: where each file is, or why it isn't there. Empty
@@ -5826,6 +5870,10 @@ pub(crate) mod tests {
         assert!(output_dir(&st, &id).join("app").exists() && !output_dir(&st, &id).join("other").exists());
         let text = read_text(&st, &get(&st, &id).unwrap(), "ticket #7");
         assert!(text.contains("- `other`: none: `broken` didn't pass, so what it left may be another commit's"), "{text}");
+        // A brief names what a reviewer can start: what was kept, while it is there, each once.
+        assert_eq!(outputs_to_start_from(&st, &get(&st, &id).unwrap()), ["app"]);
+        remove_listed(&st, &output_dir(&st, &id), false).await.unwrap();
+        assert!(outputs_to_start_from(&st, &get(&st, &id).unwrap()).is_empty(), "deleted in Clean");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -5922,8 +5970,56 @@ pub(crate) mod tests {
         let id = asked(&st, "demo", &sha).await;
         let v = finished(&st, &id).await;
         assert_eq!(v["state"], "passed");
-        assert!(v["commands"][0]["outputs"][0]["error"].as_str().unwrap().contains("is inside the agents' workspaces"), "{v}");
-        assert!(!planted.join(&id).join("app").exists());
+        assert!(v["commands"][0]["outputs"][0]["error"].as_str().unwrap().ends_with("outputs is a symlink"), "{v}");
+        assert!(!planted.join(&id).exists());
+    }
+
+    /// Every folder Loft deletes a CI output from must be its own: with `outputs` a symlink, those in it are someone's.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_symlink_planted_for_the_outputs_folder_never_has_loft_delete_what_it_leads_to() {
+        for to in ["projects", "workspaces", "elsewhere", "loft-ci itself"] {
+            let st = crate::tasks::tests::state();
+            let target = match to {
+                "projects" => st.settings.boot().projects_dir.clone(),
+                "workspaces" => st.cfg.storage_dir.clone(),
+                "elsewhere" => crate::testdir::for_this_test("ci-output-elsewhere"),
+                _ => st.settings.boot().projects_dir.join("kiln/outputs"),
+            };
+            put(&target, "mine/.git/HEAD", "ref: refs/heads/main\n");
+            put(&target, "mine/unpushed", "work\n");
+            if to == "loft-ci itself" {
+                std::os::unix::fs::symlink(target.parent().unwrap(), root(&st)).unwrap();
+            } else {
+                std::fs::create_dir_all(root(&st)).unwrap();
+                std::os::unix::fs::symlink(&target, outputs_dir(&st)).unwrap();
+            }
+            let there = |when: &str| assert!(target.join("mine/unpushed").exists() && target.join("mine/.git/HEAD").exists(), "{to}: deleted by {when}");
+            let why = place_problem(&st, &outputs_dir(&st)).unwrap();
+            assert!(why.ends_with(if to == "loft-ci itself" { "is inside the projects folder" } else { "is a symlink" }), "{why}");
+
+            // A ticket closes, then its Delivery ends.
+            ticket_on(&st, "kiln", 400, 500, 41, "gone");
+            crate::delivery::update(&st, "octo/kiln", 400, |d| d.ticket_mut(41).unwrap().state = "closed".into()).unwrap();
+            assert!(sweep_outputs(&st).await.is_empty());
+            there("a ticket's close");
+            crate::delivery::update(&st, "octo/kiln", 400, |d| d.state = "settled".into()).unwrap();
+            settle_checkout(&st, "kiln").await;
+            there("a Delivery's end");
+
+            // The daily Sweep says why it leaves the folder.
+            let (lines, skipped) = sweep(&st, chrono::Utc::now()).await;
+            assert!(lines.is_empty(), "{lines:?}");
+            assert_eq!(skipped.iter().map(|s| (s.rel.as_str(), s.reason.as_str())).collect::<Vec<_>>(), [("loft-ci/outputs", why.as_str())]);
+            there("the Sweep");
+
+            // Clean lists nothing of it, and refuses a path of it all the same. So does the delete itself.
+            assert!(clean_items(&st).is_empty());
+            let path = output_dir(&st, "mine");
+            assert_eq!(remove_listed(&st, &path, false).await, Err(why.clone()));
+            assert_eq!(remove_output(&st, path).await, (0, Err(why)));
+            there("Clean");
+        }
     }
 
     /// Commits on the branch checked out what `change` did in the work folder, and pushes it.

@@ -208,7 +208,7 @@ outputs = ["target/debug/app", "web/dist"]
 - **A path** is written as one of `paths`, from the repo's root, but names what it matches: a file, or a folder with
   everything in it (`dist` and `dist/**` are the same, and `build/*.app` is each app). An empty list, a path outside the checkout,
   one Loft can't read and the whole checkout (`**`) are errors of the recipe. A symlink that leads outside the checkout is never
-  followed.
+  followed, and one in a kept folder stays a symlink only when it never leaves that folder.
 - **A file that isn't there** once the command passed is told as missing, and fails nothing. So is one Loft couldn't copy.
 - **None is kept** of a command that failed or that its `paths` skipped: what the checkout has then may be another commit's.
   A run Loft ran again keeps the second attempt's, and a cancelled one none.
@@ -472,6 +472,8 @@ Loft CI's checkout, CI outputs and logs are Disposable (ADR 0013): they hold no 
 - **The CI output** of a CI run stays while an open ticket of a Delivery under way has that run, or its final review does,
   and so does that of the run it replaced, which a reviewer may still have open. It is deleted, with no Check of what is
   in it, as the ticket closes or the Delivery ends. If its run is another open ticket's too, it waits for that one.
+  When `loft-ci/outputs` is a symlink, or inside your projects or an agent's workspace, Loft neither keeps nor deletes
+  anything there, and the Sweep's log says why.
 - **Logs** of a CI run are deleted 7 days after it ended. Its record stays: each command's result and duration, and
   whether its content is green.
 - **The daily Sweep** deletes a checkout left with no Delivery of its project under way (Loft stopped before it could),
@@ -734,9 +736,9 @@ Their briefs change in a project with Loft CI:
   fails without the change, and any whose "What this reviewer can fix" isn't nothing) is also told to put all its
   changes together in one build. It's advice: Loft neither blocks a reviewer that compiles nor asks you about it.
 - **QA**: tries the behaviour the ticket changes, with no word on running the tests on the commit as it is.
-- **QA** and **Designer**, on a ticket whose CI run keeps a CI output: start the app from it instead of building it, and
-  build only when a file they need isn't there or to run code they changed. With none, they build the app when they
-  need to see it run.
+- **QA** and **Designer**, on a ticket whose CI run keeps a CI output (or will, while it's queued or running): start the
+  app from it instead of building it, and build only when a file they need isn't there or to run code they changed.
+  With none, or once its files are deleted, they build the app when they need to see it run.
 - **Code reviewer**, in the final review: the same as on a ticket, with the CI run of the PR's last commit; a red one
   there is a finding.
 
