@@ -18439,6 +18439,34 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_and_run_again_on_a_tickets_queued_ci_run_is_refused_and_it_keeps_its_place() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-again-queued", "octo/lci-again-queued");
+        let (dev, _team) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", &gated(), "1m")])).await;
+        let kiln = other_projects_run(&st, "kiln").await;
+        run_runs(&st, &kiln).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let id = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
+        let pond = other_projects_run(&st, "pond").await;
+        let places = || (queued_behind(&st, &id), queued_behind(&st, &pond));
+        assert_eq!(places(), ("next in line".to_string(), "2nd in line".to_string()));
+
+        assert_eq!(run_again(&st, &id).await, Err((409, "The CI run is queued, so there's nothing to cancel.".to_string())));
+        let run = crate::loft_ci::get(&st, &id).unwrap();
+        assert_eq!((run.state.as_str(), delivery(&st, slug).ticket(41).unwrap().loft_ci.as_str()), ("queued", id.as_str()));
+        assert_eq!(st.db.ci_runs_for(&run.project, &run.content).unwrap().len(), 1, "no new run");
+        assert_eq!(places(), ("next in line".to_string(), "2nd in line".to_string()));
+
+        // It runs in its turn.
+        end_other_runs(&st, &[("kiln", &kiln)]).await;
+        open_gate(&st, slug, name, 41).await;
+        assert_eq!(ci_run_done(&st, &id).await.state, "passed");
+        end_other_runs(&st, &[("pond", &pond)]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn cancel_and_run_again_on_the_final_reviews_ci_run_replaces_it_and_one_no_delivery_waits_for_is_refused() {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("lci-again-final", "octo/lci-again-final");
