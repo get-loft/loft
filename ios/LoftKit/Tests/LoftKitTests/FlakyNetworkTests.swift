@@ -145,13 +145,58 @@ final class FlakyNetworkTests: XCTestCase {
         XCTAssertEqual(store.connection, .connecting)
     }
 
+    /// Review: the disk cache sets lastSync, but a cold launch with Loft unreachable isn't writable.
+    func testACachedLaunchWithLoftUnreachableIsNotWritable() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let first = LoftStore(api: FixtureAPI(), cache: SnapshotStore(url: url))
+        try await first.refresh()
+        first.deactivate()
+
+        let api = FixtureAPI()
+        api.streamFails = true
+        api.infoFailures = 100
+        let store = LoftStore(api: api, cache: SnapshotStore(url: url))
+        XCTAssertNotNil(store.lastSync, "launched from the cache")
+        XCTAssertEqual(store.connection, .connecting)
+        XCTAssertFalse(store.canWrite, "Loft hasn't answered in this session")
+        store.activate()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(store.connection, .connecting, "the first failed attempt, inside the grace")
+        XCTAssertFalse(store.canWrite)
+    }
+
+    /// Review: leaving the app and coming back while Loft is out of reach keeps Retry.
+    func testBackgroundAndForegroundKeepRetry() async throws {
+        let api = FixtureAPI()
+        api.streamFails = true
+        api.infoFailures = 100
+        let store = makeStore(api)
+        store.activate()
+        try await wait("out of reach", timeout: 10) { store.connection.isReconnecting }
+
+        store.deactivate()
+        XCTAssertTrue(store.connection.isReconnecting, "the background doesn't hide Retry")
+        XCTAssertFalse(store.canWrite)
+        store.activate()
+        let end = Date().addingTimeInterval(2)
+        while Date() < end {
+            XCTAssertTrue(store.connection.isReconnecting, "a failed attempt after coming back keeps Retry")
+            XCTAssertFalse(store.canWrite)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func testRefreshAsksInParallel() async throws {
+        let api = FixtureAPI()
+        api.requestDelay = .milliseconds(200)
+        let store = makeStore(api)
+        try await store.refresh()
+        XCTAssertGreaterThanOrEqual(api.maxInFlight, 4, "info, agents, permissions and tasks go out together")
+    }
+
     func testTimeoutsSuitALossyLink() {
         XCTAssertGreaterThan(LiveLoftAPI.requestTimeout, 15, "a slow request isn't failed at 15 s")
         XCTAssertGreaterThan(LiveLoftAPI.streamIdleTimeout, 30, "just over two 15 s keep-alives")
         XCTAssertLessThanOrEqual(LiveLoftAPI.streamIdleTimeout, 35)
     }
-}
-
-private extension ConnectionState {
-    var isReconnecting: Bool { if case .reconnecting = self { true } else { false } }
 }

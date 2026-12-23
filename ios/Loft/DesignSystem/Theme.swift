@@ -302,10 +302,6 @@ struct NotLoadedView: View {
     }
 }
 
-extension ConnectionState {
-    var isReconnecting: Bool { if case .reconnecting = self { true } else { false } }
-}
-
 /// A row that turns into a column at accessibility text sizes, so labels and buttons don't break mid-word.
 struct AdaptiveStack<Content: View>: View {
     @Environment(\.dynamicTypeSize) private var typeSize

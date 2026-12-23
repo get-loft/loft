@@ -19,6 +19,17 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     var infoFailures = 0
     /// How many times the event stream opened (tests).
     private(set) var streamsOpened = 0
+    /// info, agents, permissions and tasks each take this long, and the most of them seen at once is kept (tests).
+    var requestDelay: Duration?
+    private(set) var maxInFlight = 0
+    private var inFlight = 0
+
+    private func slow() async {
+        guard let requestDelay else { return }
+        locked { inFlight += 1; maxInFlight = max(maxInFlight, inFlight) }
+        try? await Task.sleep(for: requestDelay)
+        locked { inFlight -= 1 }
+    }
     private var taskList: [HBTask]
     private var deliveryList: [DeliverySummary] = []
     private var msgs: [String: [ChatMessage]]
@@ -766,6 +777,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     public func info() async throws -> ServerInfo {
         try check()
+        await slow()
         try locked {
             guard infoFailures > 0 else { return }
             infoFailures -= 1
@@ -775,7 +787,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                           features: ["tasks", "activity", "idempotent_messages", "voice_clean", "system", "run_watchdog", "needs_you", "push", "voice_brief", "plans", "backups", "workspaces", "clean_picker", "agent_devices", "left_processes", "reply", "saved"] + (grill ? ["grill"] : []))
     }
 
-    public func agents() async throws -> [Agent] { try check(); return locked { agentList } }
+    public func agents() async throws -> [Agent] { try check(); await slow(); return locked { agentList } }
 
     public func messages(agentId: String, limit: Int, before: Int64?) async throws -> [ChatMessage] {
         try check()
@@ -1518,7 +1530,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         agentList[i].waitingSince = nil
         agentList[i].lastOutputAt = Date()
     }
-    public func permissions() async throws -> [PermissionRequest] { try check(); return locked { perms } }
+    public func permissions() async throws -> [PermissionRequest] { try check(); await slow(); return locked { perms } }
 
     public func decidePermission(id: String, decision: String, answers: [String: String]?) async throws {
         try check()
@@ -1540,7 +1552,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                             title: "Settings endpoints", state: "open", draft: false, createdAt: Date().addingTimeInterval(-1500),
                             changesWorkflows: workflows ? true : nil)]
     }
-    public func tasks() async throws -> [HBTask] { try check(); return locked { taskList } }
+    public func tasks() async throws -> [HBTask] { try check(); await slow(); return locked { taskList } }
     public func deliverySummaries() async throws -> [DeliverySummary] { try check(); return locked { deliveryList } }
     /// A GitHub spec's Delivery card, from its Delivery in the list; nil for a spec without one.
     public func issueDelivery(taskId: String) async throws -> IssueDelivery? {

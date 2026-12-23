@@ -15,6 +15,7 @@ public enum ConnectionState: Equatable {
     case reconnecting(attempt: Int, error: APIError)
 
     public var isUsable: Bool { self == .connected || self == .polling }
+    public var isReconnecting: Bool { if case .reconnecting = self { true } else { false } }
 
     public var label: String {
         switch self {
@@ -129,8 +130,11 @@ public final class LoftStore {
 
     public var isLive: Bool { connection == .connected }
     /// Writes go out unless Loft has really been out of reach (#1310): a dropped stream that is still reconnecting
-    /// (`.connecting` after Loft answered once) doesn't block them; a write that fails says so itself.
-    public var canWrite: Bool { connection.isUsable || (connection == .connecting && lastSync != nil) }
+    /// (`.connecting` after Loft answered in this session) doesn't block them; a write that fails says so itself.
+    public var canWrite: Bool { connection.isUsable || (connection == .connecting && answered) }
+    /// Loft answered (the stream opened or a refresh worked) since this server was configured. Not `lastSync`, which
+    /// the disk cache sets: a cold launch with Loft unreachable must not look writable.
+    private var answered = false
     public var supportsTasks: Bool { info?.supports(.tasks) ?? false }
     public var supportsGrill: Bool { info?.supports(.grill) ?? false }
     public var supportsActivity: Bool { info?.supports(.activity) ?? false }
@@ -327,7 +331,8 @@ public final class LoftStore {
         isActive = false
         connectionTask?.cancel()
         connectionTask = nil
-        if api != nil { connection = .connecting }
+        // Retry stays: Loft was out of reach, and leaving the app doesn't change that.
+        if api != nil, !connection.isReconnecting { connection = .connecting }
         saveNow()
     }
 
@@ -356,6 +361,7 @@ public final class LoftStore {
                 guard let self else { return }
                 do {
                     let lines = try await api.eventLines()
+                    self.answered = true
                     // The stream is open, so nothing after this point is missed. There is no replay of
                     // what happened while disconnected, so load a fresh snapshot rather than trust the cache.
                     // Live from here (#1310): events wait in the stream until the snapshot is in. A slow or failed
@@ -379,7 +385,8 @@ public final class LoftStore {
                     // One dropped stream isn't "can't reach Loft" (#1310): the first retry shows connecting, with no
                     // Retry and writes still allowed. Requests may still work when only the stream is blocked (e.g. a
                     // proxy buffering SSE).
-                    if failures < Self.failuresBeforeOffline {
+                    // Already out of reach (a Retry tap, a return to the app): Retry stays until Loft answers.
+                    if failures < Self.failuresBeforeOffline, !self.connection.isReconnecting {
                         self.connection = .connecting
                     } else if (try? await self.refresh()) != nil {
                         self.connection = .polling
@@ -447,6 +454,7 @@ public final class LoftStore {
             self.activityHasMore = a.count >= 50
         }
         lastSync = Date()
+        answered = true
         refreshStatsSoon()
         if orchestratorId == nil || agent(orchestratorId) == nil {
             orchestratorId = Self.suggestOrchestrator(self.agents)?.id ?? orchestratorId
@@ -1581,7 +1589,7 @@ public final class LoftStore {
     // MARK: - Persistence
 
     private func resetData() {
-        info = nil; lastSync = nil
+        info = nil; lastSync = nil; answered = false
         agents = []; tasks = []; deliverySummaries = [:]; permissions = []; activity = []; pullRequests = []; deliveries = [:]; deliveryCards = [:]
         usage = nil; usageLoadedAt = nil; summaries = [:]; system = nil
         messages = [:]; historyHasMore = [:]; pending = []
