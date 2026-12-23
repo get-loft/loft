@@ -215,6 +215,32 @@ final class FlakyNetworkTests: XCTestCase {
         }
     }
 
+    /// Review: an outage Loft recovered from doesn't count towards the next one's grace.
+    func testAnEarlierOutageDoesNotShortenTheNextGrace() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.offlineAfter = .seconds(2)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+
+        api.streamFails = true
+        let first = api.streamAttempts
+        api.dropStream()
+        try await wait("a failed attempt") { api.streamAttempts > first }
+        api.streamFails = false
+        try await wait("recovered") { store.connection == .connected }
+        try await Task.sleep(for: .milliseconds(2500))  // longer than the grace
+
+        api.streamFails = true
+        api.infoFailures = 100
+        let second = api.streamAttempts
+        api.dropStream()
+        try await wait("a 2nd quick failure") { api.streamAttempts > second }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(store.connection, .connecting, "the new outage starts its own grace")
+        XCTAssertTrue(store.canWrite)
+    }
+
     /// Review: on a link that swallows packets the stream never opens; Retry still shows, and writes stop.
     func testABlackholedLinkReachesRetry() async throws {
         let api = FixtureAPI()
