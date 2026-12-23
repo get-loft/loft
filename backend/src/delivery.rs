@@ -3191,28 +3191,28 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
     let pr = d.pr.map(|pr| format!(" ({} https://github.com/{repo}/pull/{pr})", pr_name(d))).unwrap_or_default();
     let place = if d.local { format!(" of the project's own repo `{}`", repo_shown(state, d, &t.repo)) } else { String::new() };
     let posted = if d.local { "on the ticket's Loft issue".to_string() } else { format!("on the {}", pr_name(d)) };
-    // With Loft CI, its CI run has the lint, type checks and test suite: QA and the Code reviewer read it there.
-    let ci_run = || {
+    // With a CI run of the ticket, every reviewer reads the lint, type checks and test suite there. The QA checks each
+    // test fails without the change, so it changes code to test whatever its agent can fix.
+    let loft_ci = if t.loft_ci.is_empty() {
+        String::new()
+    } else {
         format!(
-            "Loft CI runs this project's CI recipe (its lint, type checks and whole test suite) on these commits: read that CI run with `mcp__loft__ci_run` with {} (`wait` true while it runs) instead of running them yourself. A red one already goes back to the Dev with its log, so don't ask for that again. {SKIPS}",
-            ticket_arg(d, t)
+            "- Loft CI runs this project's CI recipe (its lint, type checks and whole test suite) on these commits, so don't run them yourself. {} A red CI run already goes back to the Dev with its log, so don't ask for that again. {SKIPS}{}\n",
+            from_ci_run(&ticket_arg(d, t), role == "qa" || fixes != "nothing"),
+            if matches!(role, "qa" | "designer") { output_brief(state, d, t) } else { String::new() },
         )
     };
-    let (who, mut job) = match role {
-        "qa" if has_loft_ci(t) => ("QA", format!("Test that they deliver the ticket's acceptance criteria: try the behaviour the ticket changes, and run only the tests you need to check a criterion or investigate. {}", ci_run())),
-        "qa" => ("QA", "Test that they deliver the ticket's acceptance criteria: run the tests and try the behaviour the ticket changes.".to_string()),
-        "code_reviewer" if has_loft_ci(t) => ("Code reviewer", format!("Review the code: correctness, edge cases, and whether it fits the code around it. You still review the whole spec PR once every ticket is closed. {}", ci_run())),
-        "code_reviewer" => ("Code reviewer", "Review the code: correctness, edge cases, and whether it fits the code around it. You still review the whole spec PR once every ticket is closed.".to_string()),
-        "designer" => ("Designer", "This is a UI ticket: run the app on the branch (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket, its `## UI` section and the spec mockups when the UI grill left them: layout, states, copy and the components reused. Keep the screenshots in your workspace, never in the repo, and say in your notes what differs and where.".to_string()),
-        _ => ("Security", "Check them for security problems an attacker could really use, tracing each input to where it's used. No speculative findings.".to_string()),
+    let (who, job) = match role {
+        "qa" if !t.loft_ci.is_empty() => ("QA", "Test that they deliver the ticket's acceptance criteria: try the behaviour the ticket changes."),
+        "qa" => ("QA", "Test that they deliver the ticket's acceptance criteria: run the tests and try the behaviour the ticket changes."),
+        "code_reviewer" => ("Code reviewer", "Review the code: correctness, edge cases, and whether it fits the code around it. You still review the whole spec PR once every ticket is closed."),
+        "designer" => ("Designer", "This is a UI ticket: run the app on the branch (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket, its `## UI` section and the spec mockups when the UI grill left them: layout, states, copy and the components reused. Keep the screenshots in your workspace, never in the repo, and say in your notes what differs and where."),
+        _ => ("Security", "Check them for security problems an attacker could really use, tracing each input to where it's used. No speculative findings."),
     };
-    if matches!(role, "qa" | "designer") {
-        job += &output_brief(state, d, t);
-    }
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are {who} on this Delivery: review ticket {ticket}, submitted as {commits} on the {bname} `{branch}`{place}{pr}.\n\
          - Pull the branch and read the ticket and only these commits. {job}\n\
-         {map}{design}{design_md}- {fix}\n\
+         {loft_ci}{map}{design}{design_md}- {fix}\n\
          {no_wait}{follow_ups}- {own}\n\
          - When you're done, call `mcp__loft__review_ticket` with {arg}, `verdict` \"pass\" or \"changes\", and `notes`: what you checked and, for changes, each problem and how to see it. Loft posts it {posted}.",
         about = subject(d),
@@ -3247,13 +3247,23 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
     )
 }
 
-/// What the QA's and the Designer's brief on ticket `t` add when its CI run keeps a CI output: start the app from there.
-/// Empty when it keeps none (no Loft CI, no `outputs` in the recipe, or their commands skipped).
+/// What a reviewer's brief says of the CI run it reads with `arg`, on a ticket or in the final review (#858): look there
+/// for a test's result, wait for it, and compile only code of its own. `changes_code`: it may change the code to test.
+/// It's advice: Loft neither blocks nor asks about a reviewer's build.
+fn from_ci_run(arg: &str, changes_code: bool) -> String {
+    format!(
+        "To know whether a test passes on this commit, look for it in that CI run: `mcp__loft__ci_run` with {arg} and the test's name in `search`. While it's queued or running, read the code first, then wait for it with `wait` true. Compile only to run code you changed yourself.{}",
+        if changes_code { " When you change the code to see a test fail, put all your changes together in one build." } else { "" }
+    )
+}
+
+/// What the QA's and the Designer's brief on ticket `t` add on running the app: start it from the CI output its CI run
+/// keeps or, when it keeps none (no `outputs` in the recipe, or their commands skipped), build it.
 fn output_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
     let run = Some(t.loft_ci.as_str()).filter(|id| !id.is_empty()).and_then(|id| crate::loft_ci::get(state, id));
     let outputs: Vec<String> = run.iter().flat_map(|r| r.outputs()).map(|p| format!("`{p}`")).collect();
     if outputs.is_empty() {
-        return String::new();
+        return " This ticket's CI run keeps no built app, so build the app when you need to see it run.".into();
     }
     format!(
         " To see the app run, don't build it: this ticket's CI run keeps what it built, its CI output ({}). Read the code first, then `mcp__loft__ci_run` with {} (`wait` true while it runs) gives where each file is: start the app from there, with its data in your own workspace. Build it yourself only when it says a file you need isn't there, or to run code you changed.",
@@ -3309,7 +3319,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "verdict", "notes"] }
     }), json!({
         "name": "ci_run",
-        "description": "On a Delivery whose project has Loft CI (a CI recipe, `loft-ci.toml`): read the CI run Loft CI made of a ticket's last submitted commit or, with the spec PR's number in the final Code Review, of the PR's last commit. Loft, never an agent, runs the recipe (lint, type checks, the test suite) and records each CI run, so read its result here instead of running them again yourself. It answers with the run's state, each command's result and the end of the log of each that failed, or says that the run is still queued or running. To know whether a test ran on that commit and how it ended, give its name as `search`: it answers with the lines of the log that match instead, of every command, those that passed too. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed: it says which and why. The final review's runs every check. When a command of the recipe lists the files it delivers (`outputs`, such as the built app), it says where the CI run kept each, its CI output: start the app from there instead of building it. Only the agents of the Delivery's team read its CI runs.",
+        "description": "On a Delivery whose project has Loft CI (a CI recipe, `loft-ci.toml`): read the CI run Loft CI made of a ticket's last submitted commit or, with the spec PR's number in the final Code Review, of the PR's last commit. Loft, never an agent, runs the recipe (lint, type checks, the test suite) and records each CI run, so read its result here instead of running them again yourself. Every reviewer uses it, the QA, the Code reviewer, Security and the Designer, on a ticket and in the final review: to know whether a test passes on that commit, search the CI run for it (`search`), waiting for one still queued or running (`wait`), rather than compile the same code again. It answers with the run's state, each command's result and the end of the log of each that failed, or says that the run is still queued or running. To know whether a test ran on that commit and how it ended, give its name as `search`: it answers with the lines of the log that match instead, of every command, those that passed too. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed: it says which and why. The final review's runs every check. When a command of the recipe lists the files it delivers (`outputs`, such as the built app), it says where the CI run kept each, its CI output: start the app from there instead of building it. Only the agents of the Delivery's team read its CI runs.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number; for the final Code Review, the spec PR's number." },
             "wait": { "type": "boolean", "description": "true to wait up to 10 minutes for a queued or running CI run to end before answering." },
@@ -8395,6 +8405,9 @@ async fn resume_ticket(state: &AppState, repo: &str, spec: i64, t: &DeliveryTick
                     let done = if passed.is_empty() { vec![] } else { vec![format!("Verdicts already in: {} passed it.", passed.join(" and "))] };
                     // Its CI run, if Loft CI couldn't run it, is asked for again beside the reviews.
                     let again = if waits_for_loft_ci(&t) && !t.loft_ci_error.is_empty() { ask_loft_ci_again(state, &d, t.number).await? } else { String::new() };
+                    // Read again: the brief sends the reviewer to the CI run just asked for.
+                    let d = state.db.get_delivery(repo, spec).ok().flatten().unwrap_or(d);
+                    let t = d.ticket(t.number).cloned().unwrap_or(t);
                     for (role, a) in &reviewers {
                         let done = [done.clone(), answer_done(&d, Some(t.number), role)].concat();
                         let brief = format!("{}{}", review_brief(state, &d, &t, role).await, resume_section(stalled, &done));
@@ -9998,7 +10011,7 @@ pub(crate) fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent)
         own = own_rules("review it", &final_arg(d)),
         no_wait = no_ci_wait(d, "give your verdict"),
         loft_ci = if used_loft_ci(d) {
-            format!("- This project has Loft CI: Loft runs its CI recipe (its lint, type checks and whole test suite) on the {pname}'s last commit for this review. Read that CI run with `mcp__loft__ci_run` with {pr} (`wait` true while it runs) instead of running them yourself; a red one is a finding, with the end of its log. It runs every check, also those the tickets' CI runs skipped by their `paths`: wait for its result before you pass.\n{recipe}", pname = pr_name(d), recipe = recipe_brief(d))
+            format!("- This project has Loft CI: Loft runs its CI recipe (its lint, type checks and whole test suite) on the {pname}'s last commit for this review. Don't run them yourself. {read} A red CI run is a finding, with the end of its log. It runs every check, also those the tickets' CI runs skipped by their `paths`: wait for its result before you pass.\n{recipe}", pname = pr_name(d), read = from_ci_run(&pr.to_string(), cr.fixes() != "nothing"), recipe = recipe_brief(d))
         } else {
             recipe_brief(d)
         },

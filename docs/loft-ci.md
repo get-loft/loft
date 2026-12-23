@@ -697,8 +697,8 @@ either: GitHub's CI is the one Loft follows then.
 
 ## The agents read the CI run
 
-Loft, never an agent, runs the recipe, so the Dev, QA and the Code reviewer don't each run the whole suite in their
-clones on the same code. They read the CI run with `mcp__loft__ci_run`:
+Loft, never an agent, runs the recipe, so the Dev and the reviewers (QA, the Code reviewer, Security and the Designer)
+don't each compile and run the suite in their clones on the same code. They read the CI run with `mcp__loft__ci_run`:
 
 - With a ticket's number, it is the CI run of the ticket's last submit; with the spec PR's number, in the final Code
   Review, the CI run of the PR's last commit (Loft asks for it when the final review, or a round of it, begins or
@@ -728,14 +728,21 @@ Their briefs change in a project with Loft CI:
   The wakes of a Change round and of the final round say it too, and so do the refusal of a branch behind its base and
   the prompt's rule on merging the base (which, for an agent with projects of both kinds, names those with Loft CI). In
   a round for a red CI on the ready PR, it's GitHub's CI that runs the whole suite.
-- **QA**: tries the behaviour and runs only the tests it needs to check a criterion or investigate; lint, types and
-  the suite it reads from the CI run.
+- **Every reviewer** (QA, Code reviewer, Security, Designer), on a ticket: to know whether a test passes on the commit,
+  it looks for it in the CI run (`search`); while the run is queued or running, it reads the code first, then waits for
+  it (`wait`); it compiles only to run code it changed itself. One that may change code to test (QA, who checks each test
+  fails without the change, and any whose "What this reviewer can fix" isn't nothing) is also told to put all its
+  changes together in one build. It's advice: Loft neither blocks a reviewer that compiles nor asks you about it.
+- **QA**: tries the behaviour the ticket changes, with no word on running the tests on the commit as it is.
 - **QA** and **Designer**, on a ticket whose CI run keeps a CI output: start the app from it instead of building it, and
-  build only when a file they need isn't there or to run code they changed. With none, their briefs are as before.
-- **Code reviewer**: reviews the code and reads lint, types and the suite from the CI run, per ticket and, in the final
-  review, the PR's last commit's; a red one there is a finding.
+  build only when a file they need isn't there or to run code they changed. With none, they build the app when they
+  need to see it run.
+- **Code reviewer**, in the final review: the same as on a ticket, with the CI run of the PR's last commit; a red one
+  there is a finding.
 
-Without a recipe the briefs are as before, and the tool says the project has no Loft CI.
+Without a recipe, or on a ticket that got no CI run (Loft couldn't run it one), the reviewers' briefs say nothing of
+Loft CI, and QA runs the tests itself. The tool says when the project has no Loft CI. When Resume asks for the CI run
+again, the reviewers it wakes are sent to it.
 
 ## A change to the recipe
 

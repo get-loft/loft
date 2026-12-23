@@ -15440,7 +15440,9 @@ pub(crate) mod tests {
         st.db.save_delivery(&d).unwrap();
         let recipe = crate::loft_ci::tests::recipe(&[("deps", "true")], &[("wait", &gated(), "1m"), ("test", FAILS_ON_TICKET, "1m")]);
         let repo = loft_ci_project(&st, &fake, name, &recipe).await;
-        assert!(crate::mcp::tools(&st).as_array().unwrap().iter().any(|t| t["name"] == "ci_run"), "the agents get the tool");
+        let tools = crate::mcp::tools(&st);
+        let about = tools.as_array().unwrap().iter().find(|t| t["name"] == "ci_run").expect("the agents get the tool")["description"].as_str().unwrap().to_string();
+        assert!(about.contains("Every reviewer uses it, the QA, the Code reviewer, Security and the Designer, on a ticket and in the final review: to know whether a test passes on that commit, search the CI run for it (`search`)"), "{about}");
 
         // Before the submit, there's no CI run yet.
         let out = tool(&st, &dev, "ci_run", json!({ "number": 41 })).await.unwrap();
@@ -15594,7 +15596,7 @@ if [ -f store.rs ]; then exit 1; fi";
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn with_a_ci_recipe_the_dev_qa_and_code_reviewer_briefs_read_the_ci_run_instead_of_running_the_suite() {
+    async fn with_a_ci_recipe_the_dev_and_every_reviewers_brief_read_the_ci_run_instead_of_compiling() {
         let (fake, st) = (fake_github(), state());
         let (name, slug) = ("lci-briefs", "octo/lci-briefs");
         let (dev, team) = building(&st, &fake, name, &["qa"]).await;
@@ -15613,19 +15615,45 @@ if [ -f store.rs ]; then exit 1; fi";
         }
         assert!(!brief.contains("your local tests pass"), "{brief}");
 
-        // QA and the Code reviewer read lint, types and the suite from the CI run.
+        // Every reviewer reads lint, types and the suite from the CI run, and waits for it rather than compiling.
         let sha = delivered(&fake, slug, &repo, "store.rs");
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
-        let read = "Loft CI runs this project's CI recipe (its lint, type checks and whole test suite) on these commits: read that CI run with `mcp__loft__ci_run` with 41 (`wait` true while it runs) instead of running them yourself. A red one already goes back to the Dev with its log, so don't ask for that again. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed, and says so; the final review's runs every check.";
-        let qa = woken(&st, &team[0]).last().unwrap().clone();
-        assert!(qa.contains(&format!("Test that they deliver the ticket's acceptance criteria: try the behaviour the ticket changes, and run only the tests you need to check a criterion or investigate. {read}")), "{qa}");
-        assert!(!qa.contains("run the tests and try"), "{qa}");
         let d = delivery(&st, slug);
-        let cr = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), "code_reviewer").await;
-        assert!(cr.contains(&format!("You still review the whole spec PR once every ticket is closed. {read}")), "{cr}");
-        // Security and the Designer keep theirs.
-        let sec = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), "security").await;
-        assert!(!sec.contains("ci_run"), "{sec}");
+        let brief = async |role: &str| crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), role).await;
+        let build_app = " This ticket's CI run keeps no built app, so build the app when you need to see it run.\n";
+        for (role, job, changes_code, app) in [
+            ("qa", "Test that they deliver the ticket's acceptance criteria: try the behaviour the ticket changes.", true, build_app),
+            ("code_reviewer", "You still review the whole spec PR once every ticket is closed.", true, "\n"),
+            ("security", "No speculative findings.", false, "\n"),
+            ("designer", "say in your notes what differs and where.", false, build_app),
+        ] {
+            let (b, line) = (brief(role).await, reads_ci_run(changes_code));
+            assert!(b.contains(&format!("{job}\n{line}{app}")), "{role}: {b}");
+        }
+        let qa = woken(&st, &team[0]).last().unwrap().clone();
+        assert!(qa.contains(&reads_ci_run(true)) && !qa.contains("run the tests") && !qa.contains("run only the tests"), "{qa}");
+
+        // One build for all its changes: for a reviewer that may change code, by its agent's setting, and always for the
+        // QA, who checks each test fails without the change.
+        st.db.update_agent(&team[0].id, |a| a.can_fix = "nothing".into()).unwrap();
+        let qa = brief("qa").await;
+        assert!(qa.contains("What you can fix yourself is nothing") && qa.contains(ONE_BUILD), "{qa}");
+        for (role, can_fix, told) in [("security", "tests_docs", true), ("code_reviewer", "nothing", false)] {
+            let a = grouped(&st, role, "", name, role);
+            st.db.update_agent(&a.id, |a| a.can_fix = can_fix.into()).unwrap();
+            assert_eq!(brief(role).await.contains(ONE_BUILD), told, "{role} that fixes {can_fix}");
+        }
+
+        // A ticket Loft CI couldn't run a CI run for has none to read: its reviewers' briefs are those without Loft CI.
+        let mut none = d.clone();
+        let t = none.ticket_mut(41).unwrap();
+        (t.loft_ci, t.loft_ci_error) = (String::new(), "no recipe".into());
+        for role in ["qa", "code_reviewer", "security", "designer"] {
+            let b = crate::delivery::review_brief(&st, &none, none.ticket(41).unwrap(), role).await;
+            assert!(!b.contains("ci_run") && !b.contains("Loft CI") && !b.contains("Compile only"), "{role}: {b}");
+        }
+        assert!(crate::delivery::review_brief(&st, &none, none.ticket(41).unwrap(), "qa").await.contains("criteria: run the tests and try the behaviour the ticket changes.\n"));
+
         // A Change round's brief to the Dev runs only the tests the change touches too.
         tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Fix the store." })).await.unwrap();
         ci_run_ended(&st, slug, 41).await;
@@ -15641,6 +15669,26 @@ if [ -f store.rs ]; then exit 1; fi";
 
     /// #843: what each brief of a ticket with a CI run says of the checks it may skip.
     const SKIPS: &str = "A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed, and says so; the final review's runs every check.\n";
+
+    /// #858: what a reviewer that may change code to test is told besides.
+    const ONE_BUILD: &str = " When you change the code to see a test fail, put all your changes together in one build.";
+
+    /// #858: what every reviewer's brief says of the CI run it reads with `n`, for one that may change code or not.
+    fn from_ci_run(n: i64, changes_code: bool) -> String {
+        format!(
+            "To know whether a test passes on this commit, look for it in that CI run: `mcp__loft__ci_run` with {n} and the test's name in `search`. While it's queued or running, read the code first, then wait for it with `wait` true. Compile only to run code you changed yourself.{}",
+            if changes_code { ONE_BUILD } else { "" }
+        )
+    }
+
+    /// The Loft CI line of the briefs of ticket #41's reviewers, up to what the QA's and the Designer's add on the app.
+    fn reads_ci_run(changes_code: bool) -> String {
+        format!(
+            "- Loft CI runs this project's CI recipe (its lint, type checks and whole test suite) on these commits, so don't run them yourself. {} A red CI run already goes back to the Dev with its log, so don't ask for that again. {}",
+            from_ci_run(41, changes_code),
+            SKIPS.trim_end()
+        )
+    }
 
     /// #852: the line of the Dev's Change round and final round wakes in a project with Loft CI.
     const NO_WHOLE_SUITE: &str = "\n- Don't run the whole suite before you submit: Loft CI runs it. Run only the tests your change touches.\n";
@@ -15691,14 +15739,14 @@ if [ -f store.rs ]; then exit 1; fi";
         let round = woken(&st, &dev).last().unwrap().clone();
         assert!(round.contains("asked for changes on ticket #41") && round.contains(&no_ci_wait("submit")), "the Change round: {round}");
 
-        // With Loft CI: the same line, and QA and the Code reviewer still read the CI run instead of running the suite.
+        // With Loft CI: the same line, and the reviewers still read the CI run instead of running the suite.
         let (name, slug) = ("lci-wait", "octo/lci-wait");
         let (dev, team) = building(&st, &fake, name, &["qa", "code_reviewer"]).await;
         let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
         let sha = delivered(&fake, slug, &repo, "store.rs");
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
         briefs_say_not_to_wait_for_the_ci(&st, slug, &dev, &team[1]).await;
-        let read = "read that CI run with `mcp__loft__ci_run` with 41 (`wait` true while it runs) instead of running them yourself.";
+        let read = &reads_ci_run(true);
         let qa = woken(&st, &team[0]).last().unwrap().clone();
         assert!(qa.contains(&no_ci_wait("give your verdict")) && qa.contains(read), "{qa}");
         let d = delivery(&st, slug);
@@ -16071,7 +16119,13 @@ if [ -f store.rs ]; then exit 1; fi";
         // The Code reviewer's brief sends it to the CI run, and Loft already asked for it.
         let w = woken(&st, cr);
         assert_eq!(w.len(), 1);
-        assert!(w[0].contains("- This project has Loft CI: Loft runs its CI recipe (its lint, type checks and whole test suite) on the spec PR's last commit for this review. Read that CI run with `mcp__loft__ci_run` with 500 (`wait` true while it runs) instead of running them yourself; a red one is a finding, with the end of its log. It runs every check, also those the tickets' CI runs skipped by their `paths`: wait for its result before you pass.\n"), "{}", w[0]);
+        assert!(w[0].contains("- This project has Loft CI: Loft runs its CI recipe (its lint, type checks and whole test suite) on the spec PR's last commit for this review. Don't run them yourself. "), "{}", w[0]);
+        let read = |changes_code| format!("{} A red CI run is a finding, with the end of its log. It runs every check, also those the tickets' CI runs skipped by their `paths`: wait for its result before you pass.\n", from_ci_run(500, changes_code));
+        assert!(w[0].contains(&read(true)), "{}", w[0]);
+        let mut cant = cr.clone();
+        cant.can_fix = "nothing".into();
+        let b = crate::delivery::final_brief(&st, &delivery(&st, slug), &cant);
+        assert!(b.contains(&read(false)) && !b.contains(ONE_BUILD), "{b}");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         while !st.db.ci_runs_in(&["queued", "running", "passed"]).unwrap().iter().any(|r| r.contains(&head)) {
             assert!(std::time::Instant::now() < deadline, "Loft never asked for the CI run of the PR's last commit");
@@ -16270,8 +16324,12 @@ if [ -f store.rs ]; then exit 1; fi";
         let d = delivery(&st, slug);
         let cr = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), "code_reviewer").await;
         assert!(cr.contains("You still review the whole spec PR once every ticket is closed.\n"), "{cr}");
-        for b in [&qa, &cr, &crate::delivery::final_brief(&st, &d, &team[1])] {
-            assert!(!b.contains("ci_run") && !b.contains("Loft CI"), "{b}");
+        let sec = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), "security").await;
+        assert!(sec.contains("No speculative findings.\n- What you can fix"), "{sec}");
+        let designer = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), "designer").await;
+        assert!(designer.contains("say in your notes what differs and where.\n- What you can fix"), "{designer}");
+        for b in [&qa, &cr, &sec, &designer, &crate::delivery::final_brief(&st, &d, &team[1])] {
+            assert!(!b.contains("ci_run") && !b.contains("Loft CI") && !b.contains("Compile only") && !b.contains(ONE_BUILD), "{b}");
         }
         assert_eq!(tool(&st, &team[0], "ci_run", json!({ "number": 41 })).await.unwrap(), format!("Project {name} has no Loft CI (no loft-ci.toml on its base branch), so Loft runs no CI run: run its lint, type checks and tests yourself."));
         // An agent of another team working in the same project is refused before anything about the Delivery's CI.
@@ -17695,6 +17753,26 @@ if [ -f store.rs ]; then exit 1; fi";
         assert_eq!(ci_run_ended(&st, slug, 41).await.state, "passed");
         crate::delivery::follow_all(&st).await;
         assert_eq!(standing(&st, slug, 41).0, "closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reviewer_woken_with_no_ci_run_to_read_is_sent_to_the_one_resume_asks_for() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-cant-brief", "octo/lci-cant-brief");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, "[[check]]\nname = \"test\"\nrun = \"true\"\ntimeout = \"ten minutes\"\n").await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let qa = woken(&st, &team[0]).last().unwrap().clone();
+        assert!(!qa.contains("ci_run") && qa.contains("run the tests and try the behaviour the ticket changes."), "{qa}");
+
+        crate::loft_ci::tests::sh(&repo.work, &["checkout", "-q", "main"]);
+        repo.commit(&[(crate::loft_ci::RECIPE_FILE, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]))], "Fix the recipe");
+        // A stall on a failed run came first, and Loft CI's joined it: Resume wakes the QA again too.
+        crate::delivery::update(&st, slug, 40, |d| d.stall_reason = "run_failed".into()).unwrap();
+        crate::delivery::resume(&st, slug, 40).await.unwrap();
+        let qa = woken(&st, &team[0]).last().unwrap().clone();
+        assert!(qa.contains(&reads_ci_run(true)), "{qa}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
