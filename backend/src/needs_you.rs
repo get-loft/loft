@@ -176,7 +176,13 @@ fn size_text(bytes: u64) -> String {
 pub(crate) const LOFT_BIG: &str = "loft_big";
 
 /// The web app's Clean, every row shown; a path of its own where Loft has no Tailscale address to give.
-const CLEAN: &str = "/settings/mac/clean";
+pub(crate) const CLEAN: &str = "/settings/mac/clean";
+
+/// Where Needs you opens the web app's `path`: on Loft's web address (`web`, Tailscale's) when it has one, else the
+/// path alone, which the app opens on the address it was loaded from.
+pub(crate) fn web_link(web: Option<String>, path: &str) -> String {
+    web.map_or_else(|| path.to_string(), |web| format!("{web}{path}"))
+}
 
 /// The three biggest categories of `d` that take anything: "Simulator devices 16 GB · Clones 7.9 GB · scratch/ 5.3 GB".
 fn biggest(d: &crate::sweep::LoftDisk) -> String {
@@ -935,6 +941,10 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let loft_ci = d.stall_reason == "loft_ci";
         if let Some(url) = crate::delivery::checks_url(&d).filter(|_| infra || queued) {
             links.push(json!({ "label": "Checks on GitHub", "url": url }));
+        }
+        // A CI run that didn't start for lack of disk: Clean, where the user frees it.
+        if loft_ci && crate::delivery::loft_ci_low_disk(state, &d) {
+            actions.push(json!({ "kind": "open", "label": "Open Clean", "target": { "url": web_link(crate::tailnet::web_url(state.cfg.port), CLEAN) } }));
         }
         actions.extend([open, dismiss(&id)]);
         let (title, push) = match billing {
@@ -1737,7 +1747,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
     let warn = crate::sweep::loft_warn(&state.settings.get());
     if let Some(d) = total.filter(|d| d.total_bytes > warn) {
         let (size, limit) = (size_text(d.total_bytes), size_text(warn));
-        let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| CLEAN.to_string(), |web| format!("{web}{CLEAN}"));
+        let url = web_link(crate::tailnet::web_url(state.cfg.port), CLEAN);
         let actions = vec![json!({ "kind": "open", "label": "Open Clean", "target": { "url": url } }), dismiss(LOFT_BIG)];
         items.push(Item {
             kind: LOFT_BIG,
@@ -2241,6 +2251,13 @@ mod tests {
     use super::*;
     use crate::db::{PermissionRequest, PullRequest, now};
     use crate::tasks::tests::{agent, state};
+
+    /// #839: Open Clean leads to Clean with a web address and without one (no Tailscale or LAN host): the path alone.
+    #[test]
+    fn open_clean_leads_to_clean_with_or_without_a_web_address() {
+        assert_eq!(web_link(Some("https://mac.tail1.ts.net".into()), CLEAN), "https://mac.tail1.ts.net/settings/mac/clean");
+        assert_eq!(web_link(None, CLEAN), "/settings/mac/clean");
+    }
 
     /// #683: a design wait's item keeps its id when what the user can do changes, so clients still hear of the change:
     /// its actions are in the fingerprint. Other items go by their ids and seen marks alone.

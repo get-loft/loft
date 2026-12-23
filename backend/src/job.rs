@@ -26,9 +26,10 @@ use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessComm
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME,
@@ -256,6 +257,11 @@ impl Tree {
         .map_err(std::io::Error::other)?
     }
 
+    /// What reads the job's use of the machine, for as long as the tree is held.
+    pub fn gauge(&self) -> Gauge {
+        Gauge(Arc::downgrade(&self.0))
+    }
+
     pub fn watch(&self) -> Watch {
         Watch(Arc::downgrade(&self.0))
     }
@@ -279,6 +285,37 @@ impl Tree {
         })
         .await;
     }
+}
+
+/// Reads what a [`Tree`]'s processes use (ci_usage.rs), without holding its job: that would keep it from ending with
+/// the tree.
+pub struct Gauge(Weak<Handle>);
+
+impl Gauge {
+    /// The CPU time every process of the job used, those that ended too, and the memory those running use: each one's
+    /// working set, less what of it can only be shared. None once the tree is gone.
+    pub fn read(&self) -> Option<(Duration, u64)> {
+        let job = self.0.upgrade()?;
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let size = std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
+        // SAFETY: an open job handle and the information its class gives, of `size` bytes.
+        if unsafe { QueryInformationJobObject(job.0, JobObjectBasicAccountingInformation, (&raw mut info).cast(), size, std::ptr::null_mut()) } == 0 {
+            return None;
+        }
+        // In 100 ns steps.
+        let cpu = Duration::from_nanos((info.TotalUserTime + info.TotalKernelTime).max(0) as u64 * 100);
+        Some((cpu, process_ids(&job).into_iter().filter_map(memory).sum()))
+    }
+}
+
+/// The memory process `pid` uses, while it runs: its working set, or its private memory when that is less.
+fn memory(pid: u32) -> Option<u64> {
+    let p = open(pid, 0)?;
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size, ..Default::default() };
+    // SAFETY: a handle opened for limited queries, and counters of `size` bytes, which the call takes in either form.
+    let ok = unsafe { K32GetProcessMemoryInfo(p.0, (&raw mut m).cast::<PROCESS_MEMORY_COUNTERS>(), size) } != 0;
+    ok.then(|| m.WorkingSetSize.min(m.PrivateUsage) as u64)
 }
 
 /// Sets the limits of `job` to just `flags`.

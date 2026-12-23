@@ -135,7 +135,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
     // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
-    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)).or_else(|| body.get("disk_writes_day_gb").and_then(crate::settings::disk_writes_day_gb_refused)) {
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)).or_else(|| body.get("disk_writes_day_gb").and_then(crate::settings::disk_writes_day_gb_refused)).or_else(|| body.get("ci_slots").and_then(crate::settings::ci_slots_refused)) {
         return Err(bad(why));
     }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
@@ -179,6 +179,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
         None
     };
     let wake_updater = s.update_from != state.settings.get().update_from;
+    let slots_changed = s.ci_slots != state.settings.get().ci_slots;
     s.github_token = match token {
         Some(Value::String(t)) => t.trim().to_string(),
         _ => state.settings.get().github_token,
@@ -189,6 +190,10 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     }
     if wake_updater {
         crate::updater::wake();
+    }
+    // More CI slots start at once the runs that can; fewer let those running end.
+    if slots_changed {
+        crate::loft_ci::slots_changed(&state);
     }
     Ok(Json(settings_view(&state)))
 }

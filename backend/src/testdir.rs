@@ -1,4 +1,5 @@
 //! The one place tests make temp folders: removed when dropped, even when the test panics.
+//! The tests in `tests/` include this file on its own, so it uses nothing else of the crate.
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
@@ -8,6 +9,7 @@ pub struct TempDir(PathBuf);
 impl TempDir {
     /// A new empty `loft-<name>-<uuid>` folder in the system temp folder.
     pub fn new(name: &str) -> Self {
+        enough_open_files();
         let dir = std::env::temp_dir().join(format!("loft-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         TempDir(dir)
@@ -56,6 +58,26 @@ pub fn for_this_test(name: &str) -> PathBuf {
 /// that start something (a process) a test may leave running. It must not panic.
 pub fn on_end(end: impl FnOnce() + 'static) {
     KEPT.with(|k| k.borrow_mut().ends.push(Box::new(end)));
+}
+
+/// The open files the whole suite may need at once, with room to spare.
+#[cfg(unix)]
+const ENOUGH: libc::rlim_t = 8192;
+
+/// Raises this process's limit of open files, once: where it starts at macOS's default of 256, the suite's tests at
+/// once, each with its runtimes and pipes, go past it. As far as the hard limit lets it.
+fn enough_open_files() {
+    #[cfg(unix)]
+    {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| unsafe {
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < ENOUGH {
+                limit.rlim_cur = ENOUGH.min(limit.rlim_max);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        });
+    }
 }
 
 static PROCESS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -158,6 +180,15 @@ mod tests {
         assert!(!dir.exists());
     }
 
+    /// A use behind `#[cfg(windows)]` would only fail to build there.
+    #[test]
+    fn this_file_uses_nothing_else_of_the_crate_on_any_system() {
+        // A Windows checkout may have CRLF.
+        let text = include_str!("testdir.rs").replace("\r\n", "\n");
+        let code = text.split_once("\n#[cfg(test)]\n").unwrap().0;
+        assert!(!code.contains("crate::"), "tests/ can't build it");
+    }
+
     #[test]
     fn a_dropped_guard_removes_its_folder() {
         let dir = TempDir::new("guard");
@@ -165,5 +196,15 @@ mod tests {
         assert!(path.exists());
         drop(dir);
         assert!(!path.exists());
+    }
+
+    /// Only fails where the limit starts low, as at macOS's default (256).
+    #[cfg(unix)]
+    #[test]
+    fn a_test_folder_raises_a_low_limit_of_open_files() {
+        let _dir = TempDir::new("open-files");
+        let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        assert!(limit.rlim_cur >= ENOUGH.min(limit.rlim_max), "{} open files at most", limit.rlim_cur);
     }
 }

@@ -162,8 +162,9 @@ export type IssueDelivery = {
   stall_resets_at?: string | null;
   /** Stalled by a Billing block: the repo owner's billing page on GitHub; null otherwise. An older server doesn't send it. */
   billing_url?: string | null;
-  /** The card's state line as the server words it; null before it started. An older server doesn't send it. */
-  state_line?: { tone: string; text: string } | null;
+  /** The card's state line as the server words it; null before it started. An older server doesn't send it.
+   *  `starts_at`: while its text says when a CI run in line should start, that time (RFC 3339), to count down from. */
+  state_line?: { tone: string; text: string; starts_at?: string | null } | null;
   /** Pause applies: the Delivery is running (its final review and fixes included), and no ticket waits for the user. */
   can_pause?: boolean;
   /** Resume applies: the Delivery is stalled or paused, or a ticket or its final review waits for the user. */
@@ -205,6 +206,14 @@ export type IssueDelivery = {
    *  and `loft_ci_error` why Loft couldn't run it.
    *  `rounds`: its changes rounds so far; `log`: each submit, verdict and CI result, oldest first (an older server sends neither). */
   tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; loft_ci?: string | null; loft_ci_run?: import("./loftCi").CiRunBrief | null; loft_ci_error?: string | null; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
+  /** The final review's CI run, once it asked for one (its card's Final review row). */
+  final_loft_ci_run?: import("./loftCi").CiRunBrief | null;
+  /** What that run is for (`final_review`, or `every_check` before a PR with no review goes ready), and the step the
+   *  Delivery is at, or stopped at. */
+  final_row?: { kind: string; step: string } | null;
+  /** A standalone ticket's CI run, and why Loft couldn't run it: its card's agent and PR line. */
+  loft_ci_run?: import("./loftCi").CiRunBrief | null;
+  loft_ci_error?: string | null;
   /** With a Lead on the team: the ready tickets nobody has yet, while the Lead hands them out. */
   waiting_for_lead?: number[];
   /** Tickets that had too many rounds of changes: no agent runs them until the user resumes. */
@@ -813,8 +822,10 @@ export type UpdateStatus = {
   why: string | null;
   /** A voice rebuild: when its build, then its restart, began. */
   since?: string | null;
-  /** For "restart": the sweep or clean the restart waits for, with its build on disk, and since when. */
-  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs"; since: string } | null;
+  /** The sweep, clean, agent runs or CI runs the restart waits for, with its build on disk, and since when. */
+  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs" | "ci_runs"; since: string } | null;
+  /** The CI runs under way the restart waits for, once no agent runs (older servers omit it). */
+  ci_runs?: number;
   /** For "updating": the step it is on ("Pulling develop", "Building backend") and since when (older servers omit them). */
   step?: string | null;
   step_since?: string | null;
@@ -853,6 +864,10 @@ export type Settings = {
   loft_warn_gb: number;
   /** GB written to the disk in a day, by every program, past which Needs you warns; 0 turns the warning off, null is half the disk's size (the default). Missing from older servers. */
   disk_writes_day_gb?: number | null;
+  /** How many CI runs Loft CI runs at once on this machine, one of each project: a whole number from 1 to 64, 1 by default. Missing from older servers. */
+  ci_slots?: number;
+  /** When the CI slots last changed, null if never. The server's own: what a client sends is ignored. Missing from older servers. */
+  ci_slots_changed_at?: string | null;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
@@ -934,8 +949,9 @@ export type CleanItem = {
    * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
    * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked.
    * "loft_ci": Loft CI's checkout of a project, in Clean all only, owned by no agent: unticked while a Delivery of its
-   * project is under way, locked while a CI run uses it. */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci";
+   * project is under way, locked while a CI run uses it. "ci_output": the files a CI run built and kept for the
+   * reviewers, in Clean all only, owned by no agent: unticked while its ticket is open, locked while the CI run runs. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci" | "ci_output";
   bytes: number;
   changed: string;
   command: string;
@@ -1150,7 +1166,8 @@ export type ReviewerRow = { role: string; label: string; note: string; agent: Re
 export type ProjectSetting =
   | (ProjectSettingBase & { kind: "choice" | "branch" | "merge_method"; default: string; value: string })
   | (ProjectSettingBase & { kind: "reviewers"; default: string[]; value: string[]; reviewers: ReviewerRow[] })
-  | (ProjectSettingBase & { kind: "number"; default: number; value: number; min: number; max: number; unit: string });
+  | (ProjectSettingBase & { kind: "number"; default: number; value: number; min: number; max: number; unit: string })
+  | (ProjectSettingBase & { kind: "locks"; default: string[]; value: string[]; shared: import("./ciLocks").SharedLock[]; max: number; max_length: number });
 /** One entry of the Component registry: what an agent can `show` (`agents`), or a card only Loft places. Its
  * fields are its data's, in words, required ones first. */
 export type RegistryComponent = {
@@ -1452,8 +1469,16 @@ export const api = {
    *  (every one's when null). */
   loftCiRun: (id: string, logs: number[] | null = null) =>
     req<{ run: import("./loftCi").CiRun }>("GET", `/loft-ci/runs/${encodeURIComponent(id)}${logs ? `?logs=${logs.join(",")}` : ""}`),
+  /** Cancel and run again: cancels a CI run that runs and asks for another of the same commit, the next to start. */
+  runLoftCiAgain: (id: string) => req<{ ok: boolean; run_id: string | null }>("POST", `/loft-ci/runs/${encodeURIComponent(id)}/run-again`),
+  /** Loft CI's whole queue: the CI slots, the runs running and those that wait, of every project. */
+  loftCiQueue: () => req<import("./loftCi").CiQueueView>("GET", "/loft-ci/queue"),
+  /** The CI slots alone, saved at once. */
+  saveCiSlots: (ci_slots: number) => req<SettingsView>("PUT", "/settings", { ci_slots }),
   /** Whether a project has Loft CI, and the CI recipe on its base branch. */
   loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
+  /** A project's CI runs of the last 30 days: the time lost, its flaky checks and each command's usual time. */
+  loftCiHistory: (project: string) => req<import("./loftCi").CiHistory>("GET", `/loft-ci/history?project=${encodeURIComponent(project)}`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. `group`: the
    *  group picked to deliver it, when the Delivery's read lists `groups`. */
   startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),

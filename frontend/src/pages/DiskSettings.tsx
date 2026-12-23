@@ -7,6 +7,7 @@ import { SettingsField as Field } from "../components/SettingsField";
 import { HelpHint } from "../components/HelpHint";
 import { CleanLogView } from "../components/CleanLog";
 import { DayTotal } from "../components/DiskWritesRow";
+import { SplitBar } from "../components/SplitBar";
 import { errorText } from "../lib/useAction";
 import { BUILD_OUTPUT_DAYS, DISK_WRITES_DAY_GB, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, daysText, diskWritesDayGbError, fmtBytes, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
 import { projectHref } from "../lib/projectPage";
@@ -81,38 +82,10 @@ function Row({ label, help, value, error, children }: { label: string; help?: st
   );
 }
 
-/** "Loft uses": the bar of what Loft keeps on disk, a segment per category as big as it (2px apart), and under it the
- * legend, biggest first, each line leading to Clean with only its rows; the models' leads nowhere, as nothing deletes
- * them. */
+/** "Loft uses": what Loft keeps on disk by category, biggest first, each line leading to Clean with only its rows; the
+ * models' leads nowhere, as nothing deletes them. */
 function LoftUses({ categories }: { categories: DiskCategory[] }) {
-  return (
-    <>
-      <div className="mt-2 flex h-2.5 gap-0.5 overflow-hidden rounded-full" aria-hidden data-disk-bar>
-        {categories.filter((c) => c.bytes > 0).map((c) => <i key={c.key} className={c.color} style={{ flex: c.bytes }} />)}
-      </div>
-      <ul className="-mx-1.5 mt-2">
-        {categories.map((c) => {
-          const line = (
-            <>
-              <span aria-hidden className={cx("size-[7px] rounded-full", c.color)} />
-              <span className="min-w-0 truncate text-fg">
-                {c.name}
-                {!c.to && <span className="text-[12px] text-fg-3"> · not deletable</span>}
-              </span>
-              <span className="text-right font-mono text-[12px] tabular-nums text-fg">{fmtBytes(c.bytes)}</span>
-              <span className="text-fg-3">{c.to && <ChevronRight className="size-3" />}</span>
-            </>
-          );
-          const grid = "grid grid-cols-[10px_minmax(0,1fr)_64px_14px] items-center gap-2.5 rounded-lg px-1.5 py-[5px] text-[13px]";
-          return (
-            <li key={c.key} data-disk-category={c.key}>
-              {c.to ? <Link to={c.to} className={cx(grid, "hover:bg-white/[0.04]")}>{line}</Link> : <div className={grid}>{line}</div>}
-            </li>
-          );
-        })}
-      </ul>
-    </>
-  );
+  return <SplitBar parts={categories.map((c) => ({ key: c.key, name: c.name, size: c.bytes, color: c.color, value: fmtBytes(c.bytes), to: c.to, note: !c.to && " · not deletable" }))} />;
 }
 
 /** "Disk writes"' breakdown (#1271, #854): the last 24 h by Loft itself, its agents (the top ones under them, each

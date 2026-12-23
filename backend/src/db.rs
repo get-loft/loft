@@ -220,6 +220,14 @@ pub struct Delivery {
     /// pause and end cancel it with the tickets' runs, and a newer round's run cancels the one before. Empty until then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_loft_ci: String,
+    /// That CI run comes from the ready step, with no final Code Review left to read it: every check, before the PR goes
+    /// ready. False for a final review's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub final_every_check: bool,
+    /// Why Loft couldn't run that CI run with no final Code Review left to read it, so the Delivery stalled for the user
+    /// (`loft_ci`): Resume asks for it again. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_loft_ci_error: String,
     /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -1740,6 +1748,9 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ci_runs_content ON ci_runs (project, content, state);
+-- By date, for a project's usual times and history and for the queue's last days: records are never deleted.
+CREATE INDEX IF NOT EXISTS ci_runs_project_created ON ci_runs (project, created_at);
+CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs (created_at);
 -- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
 -- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
 -- refused is tried again from `next_at`. `settled` once the run's end was posted. Loft never reads the status back.
@@ -3033,6 +3044,8 @@ impl Db {
                 recipe_step_why: String::new(),
                 ci_mode: None,
                 final_loft_ci: String::new(),
+                final_every_check: false,
+                final_loft_ci_error: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),
@@ -3181,6 +3194,14 @@ impl Db {
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
+    /// Every project's saved `key`, by project.
+    pub fn setting_of_projects(&self, key: &str) -> Result<Vec<(String, Value)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT project, value FROM project_settings WHERE key = ?1 ORDER BY project")?;
+        let rows = st.query_map([key], |r| Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or(Value::Null))))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn set_project_setting(&self, project: &str, key: &str, s: &ProjectSetting) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(
@@ -3218,19 +3239,27 @@ impl Db {
         Ok(c.query_row("SELECT data FROM ci_runs WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     }
 
-    /// The newest CI run of `project` for `content` in one of `states`, as JSON.
-    pub fn ci_run_for(&self, project: &str, content: &str, states: &[&str]) -> Result<Option<String>> {
-        let c = self.0.lock().unwrap();
-        let states = serde_json::to_string(states)?;
-        let sql = "SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 AND state IN (SELECT value FROM json_each(?3)) ORDER BY created_at DESC, rowid DESC LIMIT 1";
-        Ok(c.query_row(sql, params![project, content, states], |r| r.get(0)).optional()?)
-    }
-
-    /// Every CI run of `project` for `content`, as JSON.
+    /// Every CI run of `project` for `content`, as JSON, oldest first.
     pub fn ci_runs_for(&self, project: &str, content: &str) -> Result<Vec<String>> {
         let c = self.0.lock().unwrap();
         let mut st = c.prepare("SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 ORDER BY created_at, rowid")?;
         let rows = st.query_map(params![project, content], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Every CI run of `project` asked for at `since` (RFC 3339) or later, in state `state` or, with None, in any, as JSON.
+    pub fn ci_runs_since(&self, project: &str, state: Option<&str>, since: &str) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM ci_runs WHERE project = ?1 AND (?2 IS NULL OR state = ?2) AND created_at >= ?3 ORDER BY created_at, rowid")?;
+        let rows = st.query_map(params![project, state, since], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Every CI run of any project asked for at `since` (RFC 3339) or later, as JSON.
+    pub fn ci_runs_asked_since(&self, since: &str) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM ci_runs WHERE created_at >= ?1 ORDER BY created_at, rowid")?;
+        let rows = st.query_map([since], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(rows)
     }
 
@@ -4375,6 +4404,22 @@ mod tests {
         drop(db);
         assert_eq!(Db::open(&path).unwrap().get_agent("a").unwrap().unwrap().quiet_hours, working, "migrated once");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ci_runs_by_date_are_found_by_index_on_an_older_database() {
+        let path = crate::testdir::for_this_test("ci-runs-by-date").join("d.db");
+        Db::open(&path).unwrap().0.lock().unwrap().execute_batch("DROP INDEX ci_runs_project_created; DROP INDEX ci_runs_created").unwrap();
+        let db = Db::open(&path).unwrap();
+        let c = db.0.lock().unwrap();
+        for (sql, index) in [
+            ("SELECT data FROM ci_runs WHERE project = 'a' AND ('passed' IS NULL OR state = 'passed') AND created_at >= '2026' ORDER BY created_at, rowid", "ci_runs_project_created (project=? AND created_at>?)"),
+            ("SELECT data FROM ci_runs WHERE created_at >= '2026' ORDER BY created_at, rowid", "ci_runs_created (created_at>?)"),
+        ] {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan = st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>().join("; ");
+            assert!(plan.contains(&format!("USING INDEX {index}")) && !plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+        }
     }
 
     #[test]

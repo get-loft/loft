@@ -6,7 +6,7 @@ import { cx } from "../lib/format";
 import { Sticker } from "../components/Sticker";
 import { GithubUser } from "../components/GithubUser";
 import { specProgress } from "../lib/issueOrder";
-import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, verdictChip, verdictName, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
+import { badgeText, deliveryWaits, deliveryOf, elsewhereNote, finalReviewRow, githubProgress, panelBadge, specOwner, stageOf, takeOverConfirm, ticketState, ticketsOf, verdictChip, verdictName, waitsForYou, type BoardTicket, type DeliverySummary, type Stage } from "../lib/specViews";
 import { barSegments, deliveryHeader, deliveryStateLine, ticketRows, type Segment, type Who } from "../lib/deliveryState";
 import { isDeliverableSpec } from "../lib/standaloneTicket";
 import { startDeliveryLabel, startGroups, startStep } from "../lib/startDelivery";
@@ -23,12 +23,15 @@ import { DesignWait } from "../components/DesignWait";
 import { StartWarning } from "../components/StartWarning";
 import { GroupChoice } from "../components/GroupChoice";
 import { WorkflowLine } from "../components/WorkflowWarnings";
-import { LoftCiMark, LoftCiRunPanel } from "../components/LoftCiRun";
+import { LoftCiMark, LoftCiRunPanel, LoftCiSlowLine, LoftCiWaitLine } from "../components/LoftCiRun";
 import { AgentLink, announceIssueDelivery, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
 
 /* Pieces shared by the Issues page's Specs board (./SpecBoard) and a spec's own page, which opens with its Delivery timeline (`SpecPanel`). */
 
 export const STAGE_TONE: Record<Stage, string> = { planned: "text-fg-3", delivery: "text-accent", ready: "text-warn", shipped: "text-merged", dropped: "text-fg-3" };
+/** The key the Final review row's open CI run goes by, beside the tickets' numbers. */
+const FINAL = "final-review";
+
 export const TONE_TEXT = { good: "text-good", accent: "text-accent", warn: "text-warn", muted: "text-fg-3" } as const;
 /** A verdict chip's text colour by its tone. */
 export const CHIP_TEXT = { good: "text-good", bad: "text-bad", muted: "text-fg-3" } as const;
@@ -296,6 +299,9 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
     if (!next.delete(key)) next.add(key);
     return next;
   });
+  // The final review's row, or every check's, once it has a CI run (never on another Loft's Delivery).
+  const final = other ? null : finalReviewRow(d);
+  const finalOpen = !!final && openCi.has(FINAL);
   const rows = own.map((x, i): { x: BoardTicket; who: Who | { kind: "owner"; login: string }; l?: { text: string; tone: keyof typeof TONE_TEXT } } => {
     const g = gh?.rows[i];
     if (g) return { x, who: g.owner ? { kind: "owner", login: g.owner } : null, l: g };
@@ -455,6 +461,10 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                   {who?.kind === "lead" && <span className="text-[12px] text-fg-3">The Lead</span>}
                 </span>
                 {x.waiting && <span className="col-[3/-1] text-[12px] text-fg-3">{x.waiting}</span>}
+                {/* Why its CI run waits in line, and who is ahead: inside the run once it's open. */}
+                {ci && !ciOpen && <LoftCiWaitLine run={x.loftCi} className="col-[3/-1]" />}
+                {/* Its command that takes much longer than usual, and Cancel and run again: inside the run too once it's open. */}
+                {ci && !ciOpen && <LoftCiSlowLine run={x.loftCi} className="col-[3/-1] my-0.5" />}
                 {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3">{elsewhereNote(x.skipped)}</span>}
                 {!other && x.change_rounds?.length ? <span className="col-[3/-1] text-[12px] text-fg-3" data-ticket-rounds>{roundsText(x.change_rounds)}</span> : null}
               </li>
@@ -466,6 +476,28 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
               </Fragment>
             );
           })}
+          {final && (
+            <>
+              {/* The final review's CI run, once it has one: after the tickets, under a line. */}
+              <li className="relative -ml-[25px] mt-1.5 border-t border-line" aria-hidden />
+              <li className="relative -ml-[25px] mt-1.5 grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] @min-[521px]:grid-cols-[16px_46px_minmax(10rem,1fr)_auto_auto_150px]" data-final-review>
+                <span className={cx("grid size-4 place-items-center rounded-full text-ink-950", TONE_BG[final.tone])}>{final.tone === "good" && <Check className="size-3" />}</span>
+                <span />
+                <span className="col-[3/-1] truncate text-fg @min-[521px]:col-auto">{final.name}</span>
+                <span className="col-[3/-1] flex flex-wrap items-center gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
+                  <LoftCiMark run={final.run} error={null} open={finalOpen} onToggle={() => toggleCi(FINAL)} />
+                </span>
+                <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[final.tone])}>{final.text}</span>
+                {!finalOpen && <LoftCiWaitLine run={final.run} className="col-[3/-1]" />}
+                {!finalOpen && <LoftCiSlowLine run={final.run} className="col-[3/-1] my-0.5" />}
+              </li>
+              {finalOpen && (
+                <li className="mt-0.5 mb-2.5 -ml-[25px] min-w-0 rounded-xl border border-line bg-ink-900 p-2.5 @min-[521px]:ml-[52px] @min-[521px]:px-3.5 @min-[521px]:py-3" aria-label={`CI run of ${final.name === "Final review" ? "the final review" : "every check"}`}>
+                  <LoftCiRunPanel key={final.run.id} id={final.run.id} brief={final.run} />
+                </li>
+              )}
+            </>
+          )}
         </ol>
       )}
       {/* The Follow-ups it left from the spec's own read, read again as it moves; the board's once the spec is closed. */}

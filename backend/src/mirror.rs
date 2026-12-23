@@ -181,14 +181,12 @@ async fn poll(state: AppState) {
 pub fn spawn_sync(state: &AppState, project: &str) {
     let (state, project) = (state.clone(), project.trim().to_string());
     #[cfg(test)]
-    let key = project.clone();
-    let task = tokio::spawn(crate::github::as_source("mirror", async move {
+    let done = tests::read_started(&project);
+    tokio::spawn(crate::github::as_source("mirror", async move {
         let _ = sync_project(&state, &project, true).await;
+        #[cfg(test)]
+        drop(done);
     }));
-    #[cfg(test)]
-    tests::SPAWNED.lock().unwrap().entry(key).or_default().push(task);
-    #[cfg(not(test))]
-    drop(task);
 }
 
 #[derive(Deserialize, Default)]
@@ -1406,16 +1404,56 @@ pub(crate) mod tests {
         assert_eq!(from, ["Loft"]);
     }
 
-    /// The full reads `spawn_sync` started, by project, until a test waits for them.
-    pub(crate) static SPAWNED: std::sync::Mutex<std::collections::BTreeMap<String, Vec<tokio::task::JoinHandle<()>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    /// The full reads `spawn_sync` started, by project, until a test waits for them: each closes its channel as it
+    /// ends. Never their `JoinHandle`s, which would keep the runtime of every test that doesn't wait open (its kqueue
+    /// or epoll) until the whole suite ends.
+    static SPAWNED: std::sync::Mutex<std::collections::BTreeMap<String, Vec<tokio::sync::oneshot::Receiver<()>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    /// Records a full read of `project` that starts now; it drops what this returns as it ends.
+    pub(super) fn read_started(project: &str) -> tokio::sync::oneshot::Sender<()> {
+        let (done, ended) = tokio::sync::oneshot::channel();
+        SPAWNED.lock().unwrap().entry(project.to_string()).or_default().push(ended);
+        done
+    }
 
     /// Waits for the background full reads of `project` to end, catch-up included: on a slow machine (Windows'
     /// CI) one can otherwise end in the middle of a later step and take replies the test queued for that step.
     pub(crate) async fn reads_done(project: &str) {
-        let tasks = SPAWNED.lock().unwrap().remove(project).unwrap_or_default();
-        for t in tasks {
-            let _ = t.await;
+        let reads = SPAWNED.lock().unwrap().remove(project).unwrap_or_default();
+        for r in reads {
+            let _ = r.await;
         }
+    }
+
+    /// A test that ends without waiting for its full reads leaves no runtime open. In a process of its own, whose open
+    /// files are only this test's.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_read_left_behind_doesnt_keep_its_tests_runtime_open() {
+        const CHILD: &str = "LOFT_TEST_READS_LEFT";
+        if std::env::var_os(CHILD).is_none() {
+            let out = crate::sys::command(std::env::current_exe().unwrap())
+                .args(["--exact", "mirror::tests::a_full_read_left_behind_doesnt_keep_its_tests_runtime_open", "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let st = crate::tasks::tests::state();
+        let test = || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async { spawn_sync(&st, "left-behind") });
+        };
+        let open = || std::fs::read_dir("/dev/fd").unwrap().count();
+        // The first one opens what the process keeps, like the pipe that tells tokio of signals.
+        test();
+        let before = open();
+        for _ in 0..20 {
+            test();
+        }
+        assert_eq!(open(), before, "20 tests that ended left files open");
     }
 
     /// A test state with a GitHub token whose projects folder is its own temp dir, read at boot like Loft does.

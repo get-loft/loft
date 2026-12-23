@@ -101,12 +101,24 @@ Loft running a project's checks itself, on the machine it runs on, for a Deliver
 _Avoid_: Local CI, native CI, runner, checks (alone)
 
 **CI recipe**:
-The commands of a project that the Loft CI runs (`loft-ci.toml`), read from the base branch. A Delivery whose branch changes it keeps running the base branch's until the user approves that change in Needs you, once per version of the recipe; refused, the base branch's stays and the Dev hears it in the next Change round. When the base branch has none and the repo has workflows, a Delivery's start has its Lead propose the first one, committed on the spec branch: approved in Needs you, it stands in for the base branch's in that Delivery until the PR merges it; refused, or with none that passes, the Delivery goes on with the CI on GitHub and Loft doesn't ask again.
+The commands of a project that the Loft CI runs (`loft-ci.toml`), read from the base branch. A check may list the paths it covers: a ticket's CI run skips it when nothing the whole branch changed is under them. A Delivery whose branch changes it keeps running the base branch's until the user approves that change in Needs you, once per version of the recipe; refused, the base branch's stays and the Dev hears it in the next Change round. When the base branch has none and the repo has workflows, a Delivery's start has its Lead propose the first one, committed on the spec branch: approved in Needs you, it stands in for the base branch's in that Delivery until the PR merges it; refused, or with none that passes, the Delivery goes on with the CI on GitHub and Loft doesn't ask again.
 _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, script
 
 **CI run**:
-One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice. One runs at a time in a Loft, the others queued; one a newer submit of its ticket replaced, or whose Delivery paused or ended, is cancelled with every process it started. A check that fails for the code is run again once from scratch (the build removed), at most once per content; a run that fails for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't, and stalls its Delivery for the user instead of opening a Change round. Its logs go 7 days after it ended, its record stays. The Dev, QA and the Code reviewer read a ticket's CI run (or, in the final review, the PR's last commit's) with `ci_run` instead of running the suite again, and only the Delivery's team reads it.
+One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice; one that skipped a check by its paths doesn't count as a full one, and the final Code Review's always runs the whole recipe. A Loft runs as many at once as it has CI slots, at most one per project and never two whose projects share a CI lock; the others are queued, oldest first. One a newer submit of its ticket replaced, whose Delivery paused or ended, or on which the user chose Cancel and run again (offered while one of its commands is slow; the new run is of the same commit), is cancelled with every process it started; the run that replaces it takes its place in the queue, or is the next to start when it was already running. A check that fails for the code is run again once from scratch (the build removed), at most once per content; a run that fails for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't, and stalls its Delivery for the user instead of opening a Change round, except that a timeout beside another CI run is run again once, alone, first. Its logs go 7 days after it ended, its record stays. The Dev and every reviewer read a ticket's CI run (or, in the final review, the PR's last commit's) with `ci_run` instead of running its tests again: a reviewer waits for it and searches its log for the tests it wants, and compiles only to run code it changed itself. Only the Delivery's team reads it.
 _Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
+
+**CI output**:
+The files a CI recipe says one of its commands delivers, such as a built app, that the Loft CI copies out of its checkout when that command ran in a CI run and keeps for that run, so a reviewer starts the app the CI run built instead of compiling it. A run that skipped the command keeps none. It is Disposable: it goes when its ticket closes, when the Delivery ends and in the Sweep.
+_Avoid_: Artifact (that is GitHub Actions'), build output (that is a workspace's)
+
+**CI slot**:
+Room for one CI run on the machine Loft runs on. How many there are is a setting of the Loft, not of a project: 1 until the user changes it, with effect at once. Loft measures each CI run and suggests one more or one fewer, and never changes the number itself.
+_Avoid_: Worker, runner, concurrency, turn
+
+**CI lock**:
+A name for something two CI runs can't use at once, such as a port or a database (`port:5432`), listed in a project's settings: CI runs of two projects that list the same name never run together. None by default; the project's Lead proposes them, and saves them after the user says yes.
+_Avoid_: Mutex, resource, lock (alone)
 
 **Flaky CI job**:
 A CI job that failed on GitHub Actions and passed when Loft re-ran it, or a CI run's check that failed and passed when Loft ran the CI run again from scratch (recorded as `Loft CI: <name>`, with no link). On a red CI, of a ticket or of the ready PR, Loft re-runs the failed jobs once per commit before any Change round opens; if they pass the Delivery goes on and keeps the job and the link to its failed run, listed in its done summary and its API (`measures.flaky`); if they fail again, the Change round opens with the re-run's log. A failure that isn't an Actions job, a commit already re-run, a Billing block and an Infrastructure failure keep their own rules: an Infrastructure failure is never a Flaky CI job. The re-run's minutes count in the Delivery's Actions minutes.
@@ -347,7 +359,7 @@ The part of build output that only speeds up the next build of the same tree, su
 _Avoid_: Incremental (alone), temp build
 
 **Disposable**:
-Something on disk that holds no work and can be made again: a `scratch/` entry, build output, the data of an agent's Simulator device, Loft CI's checkout. What is Disposable is decided by where it is, never by looking inside it, so Loft deletes it without a Check. Clones and worktrees are an agent's work and never Disposable; `notes/` and chat uploads are kept.
+Something on disk that holds no work and can be made again: a `scratch/` entry, build output, the data of an agent's Simulator device, Loft CI's checkout, a CI run's CI output. What is Disposable is decided by where it is, never by looking inside it, so Loft deletes it without a Check. Clones and worktrees are an agent's work and never Disposable; `notes/` and chat uploads are kept.
 _Avoid_: Throwaway, temp, junk
 
 **Sweep**:

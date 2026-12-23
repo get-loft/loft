@@ -3,6 +3,7 @@ import { Link, useNavigate } from "react-router";
 import { ArrowUp, Check, Clock, CloudUpload, ExternalLink, Eye, Link2, Pause, Pencil, Play, RotateCcw, Trash2, TriangleAlert, UserRound, UserRoundPlus, X } from "lucide-react";
 import { api, roleLabel, type Agent, type IssueDelivery, type Task, type TaskComment } from "../lib/api";
 import { cx } from "../lib/format";
+import { LoftCiMark, LoftCiRunPanel, LoftCiSlowLine, LoftCiWaitLine } from "../components/LoftCiRun";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { isSpec } from "../lib/issueOrder";
 import { useAutoGrow } from "../lib/autoGrow";
@@ -14,7 +15,7 @@ import { ActionButton } from "../components/ActionButton";
 import { useCopied } from "../lib/useCopied";
 import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
-import { ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
+import { ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, lineTick, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
 import { useNow } from "../lib/useNow";
 import { MeasuresLine } from "../components/MeasuresLine";
@@ -235,8 +236,8 @@ function ToneIcon({ tone }: { tone: DeliveryTone }) {
  *  reason under it, the button the server allows on the right (or `buttons` in its place; `below` puts them under the
  *  reason at every width, at the text's start from `sm` up), then the last action's result and the rest. */
 function StartedCard({ d, a, buttons, below, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; buttons?: ReactNode; below?: boolean; children?: ReactNode }) {
-  const line = deliveryStateLine(d);
-  const now = useNow(30_000, line?.tone === "ci");
+  const now = useNow(lineTick(d), d.state_line?.tone === "ci");
+  const line = deliveryStateLine(d, now);
   if (!line) return null;
   const { title, reason } = deliveryHeader(line);
   const since = line.tone === "ci" ? ciWait(d, now) : null;
@@ -406,6 +407,8 @@ export function DeliveryCard({ task: t, agentById, handed }: { task: Task; agent
   }, [refocus]);
   // Started before (here, on another device or from the end-of-planning card): say who has it.
   const [d, setD] = useIssueDelivery(t);
+  // Its CI run, opened inside the card from its loft-ci mark.
+  const [ciOpen, setCiOpen] = useState(false);
   const r = useDeliveryActions(t, setD);
   const wait = useDesignWait();
   const n = t.github?.number;
@@ -419,7 +422,13 @@ export function DeliveryCard({ task: t, agentById, handed }: { task: Task; agent
       !d.agent_id && !d.design_wait && <span key="gone">The agent building it is gone</span>,
       d.agent_id && <span key="who" className="inline-flex items-center gap-1.5">with <AgentLink id={d.agent_id} name={d.agent_name ?? "An agent"} agentById={agentById} /></span>,
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
+      (d.loft_ci_run || d.loft_ci_error) && (
+        <span key="ci" className="font-mono text-[11px]">
+          <LoftCiMark run={d.loft_ci_run} error={d.loft_ci_error} open={ciOpen && !!d.loft_ci_run} onToggle={() => setCiOpen((o) => !o)} />
+        </span>
+      ),
     ].filter(Boolean);
+    const ci = ciOpen ? d.loft_ci_run : null;
     // Only the design holds it: the header says who waits (Needs you), and its buttons take the card's. With no
     // Designer the reason is long, so its buttons go under it.
     const holds = d.design_wait?.holds ? d.design_wait : null;
@@ -427,8 +436,18 @@ export function DeliveryCard({ task: t, agentById, handed }: { task: Task; agent
       <StartedCard d={d} a={r} buttons={holds ? <DesignWaitButtons acts={wait} wait={holds} spec={n} onSkip={skipDesign} /> : undefined} below={!!holds?.no_designer}>
         {holds && <ErrorLine error={wait.error} />}
         {parts.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-1.5 pl-9 text-[12.5px] text-fg-3">
-            {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
+          <div className="grid gap-1 pl-9">
+            <div className="flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-fg-3">
+              {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
+            </div>
+            {/* Why its CI run waits in line, and who is ahead: inside the run once it's open. */}
+            {!ci && <LoftCiWaitLine run={d.loft_ci_run} />}
+            {!ci && <LoftCiSlowLine run={d.loft_ci_run} className="mt-0.5" />}
+          </div>
+        )}
+        {ci && (
+          <div className="min-w-0 rounded-xl border border-line bg-ink-900 p-2.5 sm:ml-9 sm:px-3.5 sm:py-3" aria-label={`CI run of #${n ?? ""}`}>
+            <LoftCiRunPanel key={ci.id} id={ci.id} brief={ci} />
           </div>
         )}
         <MeasuresLine d={d} className="pl-9" />

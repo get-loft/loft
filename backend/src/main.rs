@@ -43,6 +43,12 @@ mod kill_guard;
 mod lead_delivery;
 mod loftflow;
 mod loft_ci;
+mod ci_history;
+mod ci_output;
+mod ci_paths;
+mod ci_queue;
+mod ci_suggestion;
+mod ci_usage;
 mod chat_commands;
 mod codex;
 mod harness;
@@ -178,7 +184,10 @@ fn api_routes() -> Router<AppState> {
         .route("/loft-ci/runs", post(loft_ci::run_route))
         .route("/loft-ci/runs/{id}", get(loft_ci::get_route))
         .route("/loft-ci/runs/{id}/cancel", post(loft_ci::cancel_route))
+        .route("/loft-ci/runs/{id}/run-again", post(loft_ci::run_again_route))
+        .route("/loft-ci/queue", get(loft_ci::queue_route))
         .route("/loft-ci/recipe", get(loft_ci::recipe_route))
+        .route("/loft-ci/history", get(loft_ci::history_route))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
         .route("/deliveries/live", get(delivery::live_route))
@@ -309,6 +318,7 @@ async fn serve() -> anyhow::Result<()> {
     }
     tracing_subscriber::fmt().init();
     signing::ensure();
+    sys::raise_open_files();
 
     // The repo root is the parent of the backend crate, unless overridden.
     let root = std::env::var("LOFT_ROOT")
@@ -432,6 +442,7 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(mirror::poller(state.clone()));
     tokio::spawn(delivery::ci_poller(state.clone()));
     tokio::spawn(loft_ci::status_poller(state.clone()));
+    tokio::spawn(loft_ci::line_teller(state.clone()));
     tokio::spawn(loft_ci::read_known(state.clone()));
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));

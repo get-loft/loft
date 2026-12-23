@@ -21,8 +21,9 @@ use crate::sys::Canonical;
 
 pub const PERMISSION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// How long a tool call that waits for the user may run: the permission timeout plus a minute. It sets claude's
-/// MCP and Bash timeouts and the `timeout` the prompt tells agents to give a kill, so the three can't drift apart.
+/// How long a tool call that waits (for the user, or for a CI run) may run: the permission timeout plus a minute. It
+/// sets claude's MCP and Bash timeouts, how long the `loft` server may be silent in a call ([`loft_server`]) and the
+/// `timeout` the prompt tells agents to give a kill, so they can't drift apart.
 pub const TOOL_WAIT: Duration = Duration::from_secs(PERMISSION_TIMEOUT.as_secs() + 60);
 
 /// How long claude gets to exit after its final result before it is stopped, and after SIGTERM before SIGKILL.
@@ -2070,6 +2071,21 @@ pub(crate) fn write_cargo_config(ws: &Path, role: &str) -> Result<()> {
     Ok(())
 }
 
+/// Loft's own server in the agent's MCP config. Claude Code aborts an MCP call that is silent for 5 minutes, whatever
+/// `MCP_TOOL_TIMEOUT` says; `timeout` (in ms) raises that for this server only, so the user's servers keep the 5.
+fn loft_server(state: &AppState, agent_id: &str, instance_token: Option<&str>) -> Value {
+    let mut loft = json!({
+        "type": "http",
+        "url": format!("http://127.0.0.1:{}/mcp/{agent_id}", state.cfg.port),
+        "timeout": TOOL_WAIT.as_millis() as u64,
+    });
+    // In an org, this Loft answers only requests that carry its instance token (org.rs).
+    if let Some(t) = instance_token {
+        loft["headers"] = json!({ crate::org::INSTANCE_HEADER: t });
+    }
+    loft
+}
+
 /// The claude command for a run. Writing its files fails the run rather than putting them on argv.
 fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
     write_cargo_config(&workspace(state, &a.id), &a.role)?;
@@ -2079,12 +2095,7 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
             servers.insert(k.clone(), v.clone());
         }
     }
-    let mut loft = json!({ "type": "http", "url": format!("http://127.0.0.1:{}/mcp/{}", state.cfg.port, a.id) });
-    // In an org, this Loft answers only requests that carry its instance token (org.rs).
-    if let Some(t) = crate::org::instance_token() {
-        loft["headers"] = json!({ crate::org::INSTANCE_HEADER: t });
-    }
-    servers.insert("loft".into(), loft);
+    servers.insert("loft".into(), loft_server(state, &a.id, crate::org::instance_token()));
     crate::org::link_files(state, a);
     let mcp_config = json!({ "mcpServers": servers }).to_string();
 
@@ -3374,7 +3385,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_kill_timeout_the_prompt_names_is_the_one_claude_allows() {
+    fn the_time_limits_of_a_run_all_come_from_tool_wait() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
         let p = system_prompt(&st, &a);
@@ -3383,7 +3394,35 @@ pub(crate) mod tests {
         let env = |k: &str| cmd.as_std().get_envs().find(|(n, _)| *n == k).and_then(|(_, v)| v).map(|v| v.to_string_lossy().into_owned());
         assert_eq!(env("BASH_MAX_TIMEOUT_MS").as_deref(), Some(named));
         assert_eq!(env("MCP_TOOL_TIMEOUT").as_deref(), Some(named));
-        assert!(TOOL_WAIT > PERMISSION_TIMEOUT);
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(agent_file(&st, &a.id, "mcp.json")).unwrap()).unwrap();
+        assert_eq!(config["mcpServers"]["loft"]["timeout"].to_string(), named);
+        // Past every wait of Loft's tools: for the user, and for a CI run.
+        for wait in [PERMISSION_TIMEOUT, crate::delivery::CI_RUN_WAIT, crate::loft_ci::TRY_WAIT] {
+            assert!(TOOL_WAIT > wait, "{wait:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_loft_server_gets_a_time_limit_of_its_own() {
+        let st = crate::tasks::tests::state();
+        let mut a = crate::tasks::tests::agent(&st, "Worker");
+        let users = json!({ "gh": { "type": "http", "url": "http://gh" }, "slow": { "command": "npx", "args": ["slow"], "timeout": 5000 } });
+        a.mcp_servers = users.clone();
+        let cmd = build_command(&st, &a, false).unwrap();
+        let config: Value = serde_json::from_str(&std::fs::read_to_string(agent_file(&st, &a.id, "mcp.json")).unwrap()).unwrap();
+        let mut servers = config["mcpServers"].as_object().unwrap().clone();
+        assert_eq!(servers.remove("loft"), Some(loft_server(&st, &a.id, crate::org::instance_token())));
+        assert_eq!(Value::Object(servers), users, "the user's servers stay as they set them");
+        // In the environment it would hold for every server.
+        assert!(!cmd.as_std().get_envs().any(|(k, _)| k == "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT"));
+
+        // The same limit outside an org and in one, where the server also carries the instance token.
+        let (alone, in_org) = (loft_server(&st, &a.id, None), loft_server(&st, &a.id, Some("an-instance-token")));
+        for server in [&alone, &in_org] {
+            assert_eq!(server["timeout"], TOOL_WAIT.as_millis() as u64);
+        }
+        assert!(alone.get("headers").is_none());
+        assert_eq!(in_org["headers"], json!({ crate::org::INSTANCE_HEADER: "an-instance-token" }));
     }
 
     #[test]
