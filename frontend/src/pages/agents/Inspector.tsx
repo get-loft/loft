@@ -501,7 +501,7 @@ function ToolList({ title, hint, items, onChange, saving, error, presets, tone }
   );
 }
 
-function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] }) {
+export function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] }) {
   const save = (patch: Partial<Agent>) => api.updateAgent(agent.id, patch);
   const allow = useAction();
   const deny = useAction();
@@ -547,7 +547,7 @@ function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] 
 
       <ToolList
         title="Allowed tools"
-        hint="Used without asking. Anything else is asked in chat, and “Always allow” adds it here."
+        hint="Used without asking. Anything else is asked in chat, and “Always allow” adds it here. The checkout guard’s requests (Checkout), a Probe and a Loft CI recipe are “Allow once” only, so they never show here."
         items={agent.allowed_tools}
         onChange={(v) => allow.run(() => save({ allowed_tools: v }))}
         saving={allow.busy}
