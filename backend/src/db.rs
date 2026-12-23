@@ -1748,6 +1748,9 @@ CREATE TABLE IF NOT EXISTS ci_runs (
     data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ci_runs_content ON ci_runs (project, content, state);
+-- By date, for a project's usual times and history and for the queue's last days: records are never deleted.
+CREATE INDEX IF NOT EXISTS ci_runs_project_created ON ci_runs (project, created_at);
+CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs (created_at);
 -- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
 -- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
 -- refused is tried again from `next_at`. `settled` once the run's end was posted. Loft never reads the status back.
@@ -4401,6 +4404,22 @@ mod tests {
         drop(db);
         assert_eq!(Db::open(&path).unwrap().get_agent("a").unwrap().unwrap().quiet_hours, working, "migrated once");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ci_runs_by_date_are_found_by_index_on_an_older_database() {
+        let path = crate::testdir::for_this_test("ci-runs-by-date").join("d.db");
+        Db::open(&path).unwrap().0.lock().unwrap().execute_batch("DROP INDEX ci_runs_project_created; DROP INDEX ci_runs_created").unwrap();
+        let db = Db::open(&path).unwrap();
+        let c = db.0.lock().unwrap();
+        for (sql, index) in [
+            ("SELECT data FROM ci_runs WHERE project = 'a' AND ('passed' IS NULL OR state = 'passed') AND created_at >= '2026' ORDER BY created_at, rowid", "ci_runs_project_created (project=? AND created_at>?)"),
+            ("SELECT data FROM ci_runs WHERE created_at >= '2026' ORDER BY created_at, rowid", "ci_runs_created (created_at>?)"),
+        ] {
+            let mut st = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan = st.query_map([], |r| r.get::<_, String>(3)).unwrap().map(|r| r.unwrap()).collect::<Vec<_>>().join("; ");
+            assert!(plan.contains(&format!("USING INDEX {index}")) && !plan.contains("TEMP B-TREE"), "{sql}: {plan}");
+        }
     }
 
     #[test]
