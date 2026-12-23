@@ -4564,7 +4564,7 @@ mod tests {
                 let dir = clone.join(format!("target/d{d}"));
                 std::fs::create_dir_all(&dir).unwrap();
                 for f in 0..50 {
-                    std::fs::write(dir.join(format!("f{f}")), "x").unwrap();
+                    std::fs::write(dir.join(format!("f{f}")), "").unwrap();
                 }
             }
             std::fs::create_dir_all(clone.join("src")).unwrap();
@@ -4585,7 +4585,7 @@ mod tests {
         for d in 0..40 {
             std::fs::create_dir_all(big.join(format!("d{d}"))).unwrap();
             for f in 0..100 {
-                std::fs::write(big.join(format!("d{d}/f{f}")), "x").unwrap();
+                std::fs::write(big.join(format!("d{d}/f{f}")), "").unwrap();
             }
         }
         let request = tokio::spawn(clean_paths_owned(st.clone(), a.id.clone(), vec![ws.join("scratch")]));

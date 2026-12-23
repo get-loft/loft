@@ -1381,7 +1381,17 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// The state tests share. Its database is in memory: one file per test wrote 5 GB per run of the suite (#847).
     pub(crate) fn state() -> AppState {
+        state_with(|_| ":memory:".into())
+    }
+
+    /// [`state`] with its database in a file (`loft.db` in its root), for a test that backs it up or opens it again.
+    pub(crate) fn state_on_file() -> AppState {
+        state_with(|root| root.join("loft.db"))
+    }
+
+    fn state_with(db: impl FnOnce(&std::path::Path) -> std::path::PathBuf) -> AppState {
         // Tests don't read the real disk: plenty is free unless a test sets `FAKE_FREE` itself.
         crate::sweep::FAKE_FREE.with(|f| f.set(Some(u64::MAX)));
         // Removed when the test's thread ends.
@@ -1391,7 +1401,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&projects).unwrap();
         std::fs::write(dir.join("settings.json"), json!({ "projects_dir": projects }).to_string()).unwrap();
         let st = AppState {
-            db: crate::db::Db::open(&dir.join("loft.db")).unwrap(),
+            db: crate::db::Db::open(&db(&dir)).unwrap(),
             cfg: Arc::new(crate::state::Config {
                 port: 0,
                 root: dir.clone(),
@@ -1445,6 +1455,16 @@ pub(crate) mod tests {
         .unwrap();
         st.db.save_agent(&a).unwrap();
         a
+    }
+
+    #[test]
+    fn the_shared_state_keeps_its_database_in_memory_unless_a_test_asks_for_the_file() {
+        let st = state();
+        agent(&st, "Worker");
+        assert_eq!(st.db.path(), None, "a file per test wrote 5 GB per run of the suite");
+        assert!(!st.cfg.root.join("loft.db").exists());
+        let on_file = state_on_file();
+        assert!(on_file.db.path().is_some_and(|p| p.is_file()));
     }
 
     #[test]
