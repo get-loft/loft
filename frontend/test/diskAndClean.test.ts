@@ -578,7 +578,7 @@ test("an update from another branch waits for 'Update to <sha>' in the status me
   const sent: string[] = [];
   let answer = later<{ ok: boolean }>();
   api.installUpdate = (sha: string) => (sent.push(sha), answer.promise);
-  const { UpdateRow } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+  const { UpdateRow, settleUpdate } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
   const { Toaster } = await vite.ssrLoadModule("/src/components/FloatingBar.tsx");
   const { div, unmount } = await render(h("div", {}, h(UpdateRow, { s, live: true }), h(Toaster)));
   await flush();
@@ -600,4 +600,6 @@ test("an update from another branch waits for 'Update to <sha>' in the status me
   assert.equal(button().getAttribute("aria-busy"), "true", "busy until the status moves on");
   assert.equal(button().textContent, "Updating…");
   unmount();
+  // The update started: its timer for one that never does would hold the test's process for 90 seconds.
+  settleUpdate({ ...s, phase: "updating" });
 });
