@@ -6289,6 +6289,8 @@ pub(crate) mod tests {
     #[test]
     fn loft_ci_has_one_function_that_deletes_a_folder() {
         for (file, text, calls) in [("loft_ci.rs", include_str!("loft_ci.rs"), 1), ("ci_output.rs", include_str!("ci_output.rs"), 0)] {
+            // A Windows checkout may have CRLF.
+            let text = text.replace("\r\n", "\n");
             let code = text.split_once("\n#[cfg(test)]\n").unwrap().0;
             let of = |call: &str| code.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains(call)).count();
             assert_eq!(of("remove_dir"), 0, "{file}: a folder deleted past remove_folder");
