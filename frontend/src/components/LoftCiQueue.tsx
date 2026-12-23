@@ -27,7 +27,7 @@ export function CiQueueRows({ runs, own }: { runs: CiQueueRun[]; own?: boolean }
             <span className="flex items-center self-center justify-self-center font-mono text-[11px] text-fg-3 tabular-nums">
               {q ? <><span className="sr-only">Place </span>{q.position}</> : <><LiveDot /><span className="sr-only">Running</span></>}
             </span>
-            <span className={cx("truncate", why && "max-sm:col-span-2")} title={[ref, rest, r.kind === "final_review" && r.title].filter(Boolean).join(" · ")}>
+            <span className={cx("truncate", why && "max-sm:col-span-2")} title={[ref, rest, ["final_review", "every_check"].includes(r.kind) && r.title].filter(Boolean).join(" · ")}>
               {ref && <><span className="font-mono text-[12px] group-hover:text-accent">{ref}</span> </>}
               <span className="text-fg-2">{rest}</span>
             </span>

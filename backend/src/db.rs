@@ -220,6 +220,10 @@ pub struct Delivery {
     /// pause and end cancel it with the tickets' runs, and a newer round's run cancels the one before. Empty until then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_loft_ci: String,
+    /// That CI run comes from the ready step, with no final Code Review left to read it: every check, before the PR goes
+    /// ready. False for a final review's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub final_every_check: bool,
     /// Why Loft couldn't run that CI run with no final Code Review left to read it, so the Delivery stalled for the user
     /// (`loft_ci`): Resume asks for it again. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -3037,6 +3041,7 @@ impl Db {
                 recipe_step_why: String::new(),
                 ci_mode: None,
                 final_loft_ci: String::new(),
+                final_every_check: false,
                 final_loft_ci_error: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),

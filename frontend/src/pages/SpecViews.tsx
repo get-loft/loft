@@ -299,7 +299,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
     if (!next.delete(key)) next.add(key);
     return next;
   });
-  // The final review's row, once it has a CI run (never on another Loft's Delivery).
+  // The final review's row, or every check's, once it has a CI run (never on another Loft's Delivery).
   const final = other ? null : finalReviewRow(d);
   const finalOpen = !!final && openCi.has(FINAL);
   const rows = own.map((x, i): { x: BoardTicket; who: Who | { kind: "owner"; login: string }; l?: { text: string; tone: keyof typeof TONE_TEXT } } => {
@@ -483,7 +483,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
               <li className="relative -ml-[25px] mt-1.5 grid grid-cols-[16px_46px_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-0.5 rounded-md px-1.5 py-1 text-[12.5px] @min-[521px]:grid-cols-[16px_46px_minmax(10rem,1fr)_auto_auto_150px]" data-final-review>
                 <span className={cx("grid size-4 place-items-center rounded-full text-ink-950", TONE_BG[final.tone])}>{final.tone === "good" && <Check className="size-3" />}</span>
                 <span />
-                <span className="col-[3/-1] truncate text-fg @min-[521px]:col-auto">Final review</span>
+                <span className="col-[3/-1] truncate text-fg @min-[521px]:col-auto">{final.name}</span>
                 <span className="col-[3/-1] flex flex-wrap items-center gap-x-2 font-mono text-[10px] @min-[521px]:col-auto">
                   <LoftCiMark run={final.run} error={null} open={finalOpen} onToggle={() => toggleCi(FINAL)} />
                 </span>
@@ -492,7 +492,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 {!finalOpen && <LoftCiSlowLine run={final.run} className="col-[3/-1] my-0.5" />}
               </li>
               {finalOpen && (
-                <li className="mt-0.5 mb-2.5 -ml-[25px] min-w-0 rounded-xl border border-line bg-ink-900 p-2.5 @min-[521px]:ml-[52px] @min-[521px]:px-3.5 @min-[521px]:py-3" aria-label="CI run of the final review">
+                <li className="mt-0.5 mb-2.5 -ml-[25px] min-w-0 rounded-xl border border-line bg-ink-900 p-2.5 @min-[521px]:ml-[52px] @min-[521px]:px-3.5 @min-[521px]:py-3" aria-label={`CI run of ${final.name === "Final review" ? "the final review" : "every check"}`}>
                   <LoftCiRunPanel key={final.run.id} id={final.run.id} brief={final.run} />
                 </li>
               )}

@@ -157,11 +157,32 @@ test("the Delivery card's Final review row shows only once the final review has 
   const q = brief({ id: "f1", state: "queued", queue: inLine({ position: 1, in_line: "next in line" }) });
   assert.equal(finalReviewRow({ state: "final_review", final_loft_ci_run: null }), null);
   assert.equal(finalReviewRow({ state: "running" }), null, "an older server sends none");
-  assert.deepEqual(finalReviewRow({ state: "final_review", final_loft_ci_run: q }), { run: q, text: "reviewing", tone: "accent" });
+  assert.deepEqual(finalReviewRow({ state: "final_review", final_loft_ci_run: q }), { run: q, name: "Final review", text: "reviewing", tone: "accent" });
   assert.equal(finalReviewRow({ state: "final_fixes", final_loft_ci_run: q })?.text, "fixing");
   assert.equal(finalReviewRow({ state: "ready", final_loft_ci_run: brief({ state: "passed" }) })?.text, "done");
-  assert.equal(finalReviewRow({ state: "running", final_loft_ci_run: q })?.text, "checking", "no review: every check runs before the PR is ready");
   assert.equal(ciMark(finalReviewRow({ state: "final_review", final_loft_ci_run: q })?.run, null, NOW)?.text, "loft-ci next in line");
+});
+
+test("the last row is Every check with no final review, and done with its tick only once the PR is ready", () => {
+  const row = (state: string, run: string, step = state, kind = "every_check", tickets = [{ state: "closed" }]) => {
+    const r = finalReviewRow({ state, tickets, final_row: { kind, step }, final_loft_ci_run: brief({ state: run }) });
+    return [r?.name, r?.text, r?.tone];
+  };
+  for (const run of ["queued", "running", "failed", "passed"]) assert.deepEqual(row("running", run), ["Every check", "checking", "accent"], run);
+  // Stopped: the word of the step it stopped at, whatever its run says.
+  assert.deepEqual(row("stalled", "error", "running"), ["Every check", "checking", "muted"], "Loft CI couldn't run it");
+  assert.deepEqual(row("paused", "cancelled", "running"), ["Every check", "checking", "muted"]);
+  assert.deepEqual(row("stalled", "failed", "final_fixes"), ["Every check", "fixing", "muted"]);
+  assert.deepEqual(row("final_fixes", "failed"), ["Every check", "fixing", "accent"]);
+  assert.deepEqual(row("needs_human", "failed"), ["Every check", "Needs you", "warn"]);
+  assert.deepEqual(row("ready", "passed"), ["Every check", "done", "good"]);
+  assert.deepEqual(row("settled", "cancelled"), ["Every check", "done", "muted"], "its PR closed meanwhile");
+  assert.deepEqual(row("paused", "cancelled", "final_review", "final_review"), ["Final review", "reviewing", "muted"]);
+  assert.deepEqual(row("stalled", "failed", "final_fixes", "final_review"), ["Final review", "fixing", "muted"]);
+  assert.deepEqual(row("ready", "passed", "ready", "final_review"), ["Final review", "done", "good"]);
+  // A ticket added since is built before either.
+  assert.deepEqual(row("running", "passed", "running", "every_check", [{ state: "started" }]), ["Every check", "waiting", "muted"]);
+  assert.deepEqual(row("running", "passed", "running", "final_review", [{ state: "started" }]), ["Final review", "waiting", "muted"]);
 });
 
 const queued = (over: Partial<CiQueueRun> = {}): CiQueueRun => ({ id: "r", project: "kiln", kind: "ticket", number: 417, title: "Retry queue for offline edits", issue_id: "i-417", url: "https://github.com/octo/kiln/issues/417", ...over });
@@ -170,6 +191,7 @@ test("a run in the queue is named by its project and ticket, its final review or
   assert.deepEqual(queueName(queued()), { ref: "kiln #417", rest: "Retry queue for offline edits" });
   assert.deepEqual(queueName(queued(), true), { ref: "#417", rest: "Retry queue for offline edits" });
   assert.deepEqual(queueName(queued({ project: "atlas", kind: "final_review", number: 88, title: "Search filters" })), { ref: "atlas #88", rest: "Final review" });
+  assert.deepEqual(queueName(queued({ project: "atlas", kind: "every_check", number: 88, title: "Search filters" })), { ref: "atlas #88", rest: "Every check" });
   assert.deepEqual(queueName(queued({ project: "loom", kind: "recipe_try", number: null, title: null, agent_name: "Loom Lead" })), { ref: "loom recipe try", rest: "by Loom Lead" });
   assert.deepEqual(queueName(queued({ kind: "recipe_try", number: null, agent_name: null }), true), { ref: "recipe try", rest: "" }, "its Lead is gone");
   assert.deepEqual(queueName(queued({ kind: "other", number: null, title: null })), { ref: "kiln", rest: "CI run" });

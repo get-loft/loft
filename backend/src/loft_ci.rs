@@ -884,7 +884,8 @@ fn who(state: &AppState, e: &crate::ci_queue::Entry, from: &str) -> String {
     }
     if let Some(d) = crate::delivery::on_final_ci_run(state, &e.id) {
         let of = d.pr.map(|n| format!(" of #{n}")).unwrap_or_default();
-        return if own { format!("the final review{of}") } else { format!("{project}'s final review{of}") };
+        let what = if d.final_every_check { "run of every check" } else { "final review" };
+        return if own { format!("the {what}{of}") } else { format!("{project}'s {what}{of}") };
     }
     let tried = get(state, &e.id).is_some_and(|r| r.tried);
     match (own, tried) {
@@ -3097,7 +3098,8 @@ fn suggestion(state: &AppState, now: chrono::DateTime<chrono::Utc>) -> Option<cr
 
 /// CI run `run` as a row of the queue: its `project`, what it is for (`kind`) and, there, its `number` and `title` and
 /// where it leads. A `ticket`: its number, its Loft issue (`issue_id`) and its page on GitHub (`url`, none in a
-/// plan kept in Loft). A `final_review`: its spec PR's number, the spec's title, its Loft issue and the PR's page. A
+/// plan kept in Loft). A `final_review`: its spec PR's number, the spec's title, its Loft issue and the PR's page. An
+/// `every_check` (the run before a PR with no final review goes ready): the same. A
 /// `recipe_try`: the Lead that tried it (`agent_id`, `agent_name`; the project's Lead when it isn't recorded or is
 /// gone). `other`: a run asked for through the API. `started_at` is null until it starts.
 fn queue_row(state: &AppState, deliveries: &[crate::db::Delivery], run: &CiRun) -> Value {
@@ -3112,7 +3114,7 @@ fn queue_row(state: &AppState, deliveries: &[crate::db::Delivery], run: &CiRun) 
         v["url"] = json!((!d.local).then(|| github(&d.repo, "issues", t.number)));
     } else if let Some(d) = deliveries.iter().find(|d| d.final_loft_ci == run.id) {
         let issue = crate::delivery::delivery_task(state, d);
-        v["kind"] = json!("final_review");
+        v["kind"] = json!(crate::delivery::final_run_kind(d));
         v["number"] = json!(d.pr.or((!d.local).then_some(d.spec)));
         v["title"] = json!(issue.as_ref().map(|i| i.title.clone()));
         v["issue_id"] = json!(issue.map(|i| i.id));
@@ -7239,6 +7241,12 @@ pub(crate) mod tests {
         // Who waits behind it names it.
         line_up(&st, &[("final", "demo", &[])], &[("atlas-2", "atlas", &[])]);
         assert_eq!(read(&st, "atlas-2").await["queue"]["text"], "Waits for a CI slot: demo's final review of #430 is running.");
+
+        // With no final review left, it's the run of every check before the ready step.
+        d.final_every_check = true;
+        st.db.save_delivery(&d).unwrap();
+        assert_eq!(read(&st, "atlas-2").await["queue"]["text"], "Waits for a CI slot: demo's run of every check of #430 is running.");
+        assert_eq!(whole_queue(&st).await["running"][0]["kind"], "every_check");
 
         // A standalone ticket: its CI run on the Delivery itself.
         let mut one = ticket_on(&st, "kiln", 501, 502, 501, "kiln-501");

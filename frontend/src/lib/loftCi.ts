@@ -130,7 +130,7 @@ export type CiLost = { slot_ms: number | null; project_ms: number | null; lock_m
 
 /** A check that failed, then passed when Loft ran the recipe again from scratch, and those runs, newest first. */
 export type CiFlakyCheck = { name: string; runs: CiFlakyRun[] };
-export type CiFlakyRun = { id: string; sha: string; at: string; kind: "ticket" | "final_review" | "other" | string; number?: number | null };
+export type CiFlakyRun = { id: string; sha: string; at: string; kind: "ticket" | "final_review" | "every_check" | "other" | string; number?: number | null };
 
 /** The history's title: "Last 30 days · 42 CI runs". */
 export const historyTitle = (h: CiHistory | null | undefined): string => (h?.runs ? `Last 30 days · ${h.runs} CI run${h.runs === 1 ? "" : "s"}` : "Last 30 days");
@@ -154,7 +154,8 @@ export const timesText = (n: number) => (n === 1 ? "once" : `${n} times`);
 /** What a flaky check's run was for: "#417", "Final review #402", or nothing when that isn't known. */
 export function flakyRunName(r: CiFlakyRun): string {
   const number = r.number != null ? `#${r.number}` : "";
-  return r.kind === "final_review" ? `Final review ${number}`.trim() : number;
+  const what = r.kind === "final_review" ? "Final review " : r.kind === "every_check" ? "Every check " : "";
+  return `${what}${number}`.trim();
 }
 
 export type Tone = "muted" | "good" | "bad" | "warn";
@@ -344,7 +345,7 @@ export function isErrorLine(line: string): boolean {
 export type CiQueueRun = {
   id: string;
   project: string;
-  kind: "ticket" | "final_review" | "recipe_try" | "other" | string;
+  kind: "ticket" | "final_review" | "every_check" | "recipe_try" | "other" | string;
   /** The ticket's number, or the final review's spec PR's. */
   number?: number | null;
   /** The ticket's title, or the spec's. */
@@ -399,6 +400,7 @@ export function queueName(r: CiQueueRun, own = false): { ref: string; rest: stri
   const number = r.number != null ? `#${r.number}` : "";
   if (r.kind === "ticket") return { ref: ref(number), rest: r.title ?? "" };
   if (r.kind === "final_review") return { ref: ref(number), rest: "Final review" };
+  if (r.kind === "every_check") return { ref: ref(number), rest: "Every check" };
   if (r.kind === "recipe_try") return { ref: ref("recipe try"), rest: r.agent_name ? `by ${r.agent_name}` : "" };
   return { ref: ref(""), rest: "CI run" };
 }

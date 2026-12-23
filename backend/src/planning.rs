@@ -15619,6 +15619,7 @@ pub(crate) mod tests {
         assert!(out.contains("- check `store`: passed in ") && out.contains("- check `api`: passed in ") && !out.contains("skipped"), "{out}");
         let whole = crate::loft_ci::get(&st, &delivery(&st, slug).final_loft_ci).unwrap();
         assert!(whole.id != partial.id && whole.content == partial.content && !whole.partial());
+        assert_eq!(final_row(&st, slug), json!({ "kind": "final_review", "step": "final_review" }));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -15697,6 +15698,7 @@ pub(crate) mod tests {
 
         // It runs: polls don't mark the PR ready, nor ask for another run.
         run_runs(&st, &whole.id).await;
+        assert_eq!(final_row(&st, slug), json!({ "kind": "every_check", "step": "running" }));
         assert_eq!(crate::delivery::delivery_json(&st, &d)["state_line"], json!({ "tone": "ci", "text": "Waiting for Loft CI on spec PR #500: every check runs before it's ready" }));
         crate::planning::retry_ready(&st, slug, true).await;
         crate::delivery::follow_all(&st).await;
@@ -15711,6 +15713,71 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.ready_retry, ready_calls()), ("ready", false, 1));
+        assert_eq!(final_row(&st, slug), json!({ "kind": "every_check", "step": "ready" }));
+    }
+
+    /// Which row the Delivery card ends with, as clients get it.
+    fn final_row(st: &AppState, slug: &str) -> Value {
+        crate::delivery::delivery_json(st, &delivery(st, slug))["final_row"].clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pause_or_a_restart_in_the_middle_of_the_run_of_every_check_asks_for_a_new_one_and_stalls_nothing() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-gone-pause", "octo/lci-gone-pause");
+        reviewer_gone(&st, &fake, name, &gated()).await;
+        let end = |id: String| {
+            let (st, gate) = (st.clone(), crate::loft_ci::checkout_dir(&st, name).join("gate"));
+            async move {
+                run_runs(&st, &id).await;
+                std::fs::write(gate, "").unwrap();
+                ci_run_done(&st, &id).await
+            }
+        };
+        let first = delivery(&st, slug).final_loft_ci;
+        run_runs(&st, &first).await;
+        crate::delivery::pause(&st, slug, 40).await.unwrap();
+        assert_eq!(ci_run_done(&st, &first).await.state, "cancelled");
+        assert_eq!(final_row(&st, slug), json!({ "kind": "every_check", "step": "running" }), "the step it stopped at");
+        crate::delivery::resume(&st, slug, 40).await.unwrap();
+        let d = delivery(&st, slug);
+        assert!(d.state == "running" && d.final_loft_ci != first, "{d:?}");
+
+        // As Loft's start-up records a run it was in the middle of.
+        let mut lost = end(d.final_loft_ci).await;
+        (lost.state, lost.error) = ("error".into(), Some(crate::loft_ci::INTERRUPTED.into()));
+        st.db.save_ci_run(&lost.id, &lost.project, &lost.content, &lost.state, &lost.created_at, &serde_json::to_string(&lost).unwrap()).unwrap();
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert!(d.state == "running" && d.final_loft_ci != lost.id, "{d:?}");
+        assert_eq!((end(d.final_loft_ci).await.state.as_str(), marked_ready(&fake)), ("passed", 0));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!((delivery(&st, slug).state.as_str(), marked_ready(&fake)), ("ready", 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_of_every_check_still_red_on_the_last_round_waits_for_the_user_and_a_resubmit_of_the_same_commit_runs_it_again() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-gone-rounds", "octo/lci-gone-rounds");
+        crate::project_settings::set(&st, name, "max_rounds", &json!(1), None).unwrap();
+        let (dev, _repo) = reviewer_gone(&st, &fake, name, "exit 1").await;
+        let red = delivery(&st, slug).final_loft_ci;
+        let sha = ci_run_done(&st, &red).await.sha;
+        let before = woken(&st, &dev).len();
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_rounds, woken(&st, &dev).len(), marked_ready(&fake)), ("needs_human", 1, before, 0));
+
+        // Resume gives the Dev a fresh round, and its submit gets a run of its own, even with the same last commit.
+        let line = crate::delivery::resume(&st, slug, 40).await.unwrap();
+        assert!(line.contains("is fixing the checks Loft CI ran before the PR goes ready"), "{line}");
+        assert_eq!(woken(&st, &dev).len(), before + 1);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": [sha] })).await.unwrap();
+        let d = delivery(&st, slug);
+        assert!(d.state == "running" && d.final_loft_ci != red, "{d:?}");
+        assert_eq!(ci_run_done(&st, &d.final_loft_ci).await.state, "failed");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -15725,6 +15792,7 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         let d = delivery(&st, slug);
         assert_eq!((d.state.as_str(), d.final_rounds, d.ready_retry, marked_ready(&fake)), ("final_fixes", 1, false, 0));
+        assert_eq!(final_row(&st, slug), json!({ "kind": "every_check", "step": "final_fixes" }));
         assert_eq!(crate::delivery::delivery_json(&st, &d)["state_line"]["text"], "Final round: the Dev is fixing what failed when Loft CI ran every check.");
         assert_eq!(woken(&st, &dev).len(), before + 1);
         let brief = woken(&st, &dev).last().unwrap().clone();
@@ -15758,7 +15826,20 @@ pub(crate) mod tests {
         let items = stalled_items(&st);
         assert_eq!(items[0]["reason"], "Loft CI couldn't run the CI run of spec PR #500: `api` ran a command this machine doesn't have. Fix it, then Resume.");
         assert!(items[0]["text"].as_str().unwrap().contains("spec PR #500, `api`:\n    "), "{}", items[0]["text"]);
+        assert_eq!(final_row(&st, slug), json!({ "kind": "every_check", "step": "running" }));
 
+        // Too little disk for the next one: Needs you says so, and offers Clean.
+        let freed = crate::testdir::for_this_test(name).join("freed");
+        let f = freed.clone();
+        crate::loft_ci::tests::disk(&st, move || Some(if f.exists() { 40_000_000_000 } else { 1_200_000_000 }));
+        crate::delivery::resume(&st, slug, 40).await.unwrap();
+        assert!(ci_run_done(&st, &delivery(&st, slug).final_loft_ci).await.low_disk.is_some());
+        crate::delivery::follow_all(&st).await;
+        let items = stalled_items(&st);
+        assert!(items[0]["text"].as_str().unwrap().contains("Loft already deleted the Loft CI checkouts"), "{}", items[0]["text"]);
+        assert!(items[0]["actions"].as_array().unwrap().iter().any(|a| a["label"] == "Open Clean"), "{}", items[0]["actions"]);
+
+        std::fs::write(&freed, "").unwrap();
         std::fs::write(&ready, "").unwrap();
         let line = crate::delivery::resume(&st, slug, 40).await.unwrap();
         assert!(line.contains("Loft CI runs every check on `"), "{line}");

@@ -417,6 +417,22 @@ test("a slow command warns under its ticket with Cancel and run again; open, bot
   }
 });
 
+test("a PR with no final review ends with an Every check row, with no tick while its run holds the PR (#843)", async () => {
+  const tickets = [{ number: 61, title: "Empty state", state: "closed", skipped: "" }];
+  const run = { id: "fin", state: "failed", sha: "a41c9e2ffff", environment: "`api` ran a command this machine doesn't have" };
+  const show = async (state: string, over: object) => {
+    const { div, unmount } = await render({ ...summary, state, started: true, design_wait: null, tickets, final_loft_ci_run: { ...run, ...over }, final_row: { kind: "every_check", step: state === "stalled" ? "running" : state } });
+    try {
+      const row = div.querySelector("[data-final-review]")!;
+      return [row.textContent, !!row.querySelector("svg")];
+    } finally {
+      unmount();
+    }
+  };
+  assert.deepEqual(await show("stalled", {}), ["Every checkloft-ci can't runchecking", false]);
+  assert.deepEqual(await show("ready", { state: "passed", environment: null }), ["Every checkloft-ci ✓done", true]);
+});
+
 test("the final review's row warns of its slow command too (#840)", async () => {
   const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
   const pace = { command: 0, name: "test", started_at: ago(1442), usual_ms: 540_000, slow_at: ago(360) };

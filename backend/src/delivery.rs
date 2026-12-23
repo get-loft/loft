@@ -109,6 +109,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 recipe_step_why: String::new(),
                 ci_mode: None,
                 final_loft_ci: String::new(),
+                final_every_check: false,
                 final_loft_ci_error: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
@@ -3870,6 +3871,10 @@ pub(crate) async fn final_loft_ci(state: &AppState, d: &Delivery) -> Result<crat
     let kept = update(state, &d.repo, d.spec, |d| {
         if takes_final_run(d) {
             before = std::mem::replace(&mut d.final_loft_ci, run.id.clone());
+            // Its fixes keep whose it was.
+            if d.state != "final_fixes" {
+                d.final_every_check = d.state == "running";
+            }
         }
     })
     .is_some_and(|d| d.final_loft_ci == run.id);
@@ -9350,8 +9355,12 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
     if let Some(w) = crate::workflows::json(state, d).filter(|_| !matches!(d.state.as_str(), "ready" | "settled" | "merged")) {
         v["workflows"] = w;
     }
-    // The final review's CI run, once it asked for one: the card's Final review row.
+    // The final review's CI run, once it asked for one, or the ready step's of every check: the card's last row, which
+    // says which of the two it is and the step the Delivery is at, or stopped at.
     v["final_loft_ci_run"] = json!(ci_run_brief(state, &d.final_loft_ci));
+    if !v["final_loft_ci_run"].is_null() {
+        v["final_row"] = json!({ "kind": final_run_kind(d), "step": d.step_state() });
+    }
     if d.standalone {
         // Its one ticket's CI run, in its card's agent and PR line.
         let t = d.tickets.first();
@@ -9471,7 +9480,12 @@ pub(crate) fn on_ci_run(state: &AppState, id: &str) -> Vec<(Delivery, i64)> {
     all.into_iter().flat_map(|d| d.tickets.iter().filter(|t| t.loft_ci == id).map(|t| t.number).collect::<Vec<_>>().into_iter().map(move |n| (d.clone(), n))).collect()
 }
 
-/// The Delivery whose final review's CI run is `id`.
+/// What `d`'s [`Delivery::final_loft_ci`] is for, as the API names it.
+pub(crate) fn final_run_kind(d: &Delivery) -> &'static str {
+    if d.final_every_check { "every_check" } else { "final_review" }
+}
+
+/// The Delivery whose final review's CI run, or whose ready step's, is `id`.
 pub(crate) fn on_final_ci_run(state: &AppState, id: &str) -> Option<Delivery> {
     state.db.all_deliveries().unwrap_or_default().into_iter().find(|d| d.final_loft_ci == id)
 }

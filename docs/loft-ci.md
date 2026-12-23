@@ -374,7 +374,7 @@ content runs again when asked for. You can cancel a run yourself with `POST /api
 
 **A slow command.** While a command runs, Loft compares it with its usual time in the project: the median of its times in
 the CI runs that passed in the last 30 days, with at least 3. Past twice that time, and at least 2 minutes longer, it is
-slow: the Delivery warns under the ticket (or its Final review row, or a standalone ticket's card), and at the top of the CI
+slow: the Delivery warns under the ticket (or its Final review or Every check row, or a standalone ticket's card), and at the top of the CI
 run once it's open, with both times (`test: 24m, usually 9m`), and `ci_run` tells the agents the same. A command with no usual
 time has no warning, and the warning goes when the command ends. It is only told there: no notification, nothing in Needs
 you, and Loft never cancels the run for it, so the command runs until it ends or reaches its timeout.
@@ -506,7 +506,9 @@ when it is on GitHub.
   usual time runs, `pace` is that command: its index (`command`), `name`, `started_at`, `usual_ms`, and `slow_at`, when it is
   slow unless it ends before; null otherwise. A Delivery's ticket rows carry the same `queue` and `pace` in
   their `loft_ci_run`, as do its `final_loft_ci_run` (the final review's run, once it has one) and, for a standalone
-  ticket, its `loft_ci_run`.
+  ticket, its `loft_ci_run`. With a `final_loft_ci_run`, `final_row` says what it is for (`kind`: `final_review`, or
+  `every_check` when no review was left and Loft CI ran every check before the PR goes ready) and the `step` the Delivery
+  is at, or stopped at while it is stalled or paused.
   `environment` is `{ "command": <index>, "why": "…" }` for a run that failed for the machine, else null; `approved` is
   true when the run used the commit's own recipe, a change you approved for its Delivery. `first`,
   for a run Loft ran again from scratch or alone, is its first attempt's commands, each with its `log` too; `flaky`
@@ -521,7 +523,7 @@ when it is on GitHub.
   "<the new run>" }`, `run_id` null when that was done already. A 409 says why not, with nothing cancelled: the run doesn't
   run, no Delivery waits for it, or Loft can't ask for the new one.
 - `GET /api/loft-ci/queue` is the whole queue, of every project: `ci_slots`, the runs `running` and those `waiting`, in
-  the order they start. Each has its `id`, `project`, what it is for (`kind`: `ticket`, `final_review`, `recipe_try` or
+  the order they start. Each has its `id`, `project`, what it is for (`kind`: `ticket`, `final_review`, `every_check`, `recipe_try` or
   `other`, one asked for through the API), the ticket's or the spec PR's `number`, the ticket's or the spec's `title`,
   where it leads (`issue_id`, its Loft issue; `url`, its page on GitHub; `agent_id` and `agent_name`, the Lead of a recipe
   try), `started_at`, and `queue` while it waits, as in a run. `suggestion` is the CI slots Loft suggests instead, null
@@ -536,7 +538,7 @@ when it is on GitHub.
   Lead tried counts in none of it. `lost` is in milliseconds: the wait for a CI slot (`slot_ms`), for the project's own
   runs (`project_ms`) and for a CI lock (`lock_ms`), each null when no run recorded it; the wait of runs from before Loft
   recorded why (`unrecorded_ms`); `cancelled_ms` and `again_ms`. `flaky` lists each check's `name` and its `runs`, newest
-  first: `id`, `sha`, when it ended (`at`), and what it was for (`kind`: `ticket`, `final_review` or `other`, with its
+  first: `id`, `sha`, when it ended (`at`), and what it was for (`kind`: `ticket`, `final_review`, `every_check` or `other`, with its
   `number`). `usual` is each command's usual time by its name, without those that have none. It only reads.
 
 ## In a Delivery

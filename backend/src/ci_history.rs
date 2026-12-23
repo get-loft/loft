@@ -111,7 +111,7 @@ fn asked_by(deliveries: &[Delivery], run: &CiRun) -> (&'static str, Option<i64>)
         return ("ticket", Some(n));
     }
     if let Some(d) = deliveries.iter().find(|d| d.final_loft_ci == run.id) {
-        return ("final_review", d.pr.or((!d.local).then_some(d.spec)));
+        return (crate::delivery::final_run_kind(d), d.pr.or((!d.local).then_some(d.spec)));
     }
     let mine = || deliveries.iter().filter(|d| d.project.trim() == run.project.trim());
     let marked = mine().flat_map(|d| &d.flaky).find(|f| f.head == run.sha && f.job.starts_with("Loft CI: ")).and_then(|f| f.tickets.first().copied());
@@ -227,11 +227,12 @@ mod tests {
         kiln.flaky = vec![crate::db::Flaky { at: at(0), head: "marked-sha".into(), job: "Loft CI: test".into(), url: String::new(), tickets: vec![419] }];
         let mut atlas = delivery("atlas");
         atlas.tickets = vec![ticket(12, "", &["elsewhere-sha"])];
-        let runs = ["now", "final", "committed", "marked", "elsewhere"].map(|id| flaky(id, &["test"], 5));
+        (atlas.pr, atlas.final_loft_ci, atlas.final_every_check) = (Some(88), "every".into(), true);
+        let runs = ["now", "final", "committed", "marked", "elsewhere", "every"].map(|id| flaky(id, &["test"], 5));
         let h = history(&runs, &[atlas, kiln]);
         let mut named: Vec<_> = h.flaky[0].runs.iter().map(|r| (r.id.as_str(), r.kind, r.number)).collect();
         named.sort();
-        assert_eq!(named, [("committed", "ticket", Some(418)), ("elsewhere", "other", None), ("final", "final_review", Some(402)), ("marked", "ticket", Some(419)), ("now", "ticket", Some(417))]);
+        assert_eq!(named, [("committed", "ticket", Some(418)), ("elsewhere", "other", None), ("every", "every_check", Some(88)), ("final", "final_review", Some(402)), ("marked", "ticket", Some(419)), ("now", "ticket", Some(417))]);
     }
 
     #[test]

@@ -208,6 +208,9 @@ export type IssueDelivery = {
   tickets?: { number: number; title: string; state: string; skipped: string; waiting_on?: string[]; agent_id?: string | null; agent_name?: string | null; waiting?: string | null; waiting_for_ci?: boolean; waiting_for_loft_ci?: boolean; loft_ci?: string | null; loft_ci_run?: import("./loftCi").CiRunBrief | null; loft_ci_error?: string | null; ci_since?: string | null; step?: string | null; rounds?: number; change_rounds?: ChangeRound[]; reviewers?: string[]; log?: import("./loftflowLive").TicketEvent[] }[];
   /** The final review's CI run, once it asked for one (its card's Final review row). */
   final_loft_ci_run?: import("./loftCi").CiRunBrief | null;
+  /** What that run is for (`final_review`, or `every_check` before a PR with no review goes ready), and the step the
+   *  Delivery is at, or stopped at. */
+  final_row?: { kind: string; step: string } | null;
   /** A standalone ticket's CI run, and why Loft couldn't run it: its card's agent and PR line. */
   loft_ci_run?: import("./loftCi").CiRunBrief | null;
   loft_ci_error?: string | null;
