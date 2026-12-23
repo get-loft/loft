@@ -56,6 +56,8 @@ export type CiCommand = {
   duration_ms?: number | null;
   log?: string;
   log_truncated?: boolean;
+  /** Its log went 7 days after the run ended. */
+  log_deleted?: boolean;
   /** Its usual time in the project, null without one. */
   usual_ms?: number | null;
 };
@@ -103,6 +105,49 @@ export type CiRecipe = {
   why?: string;
   ask_lead?: { agent_id: string; agent_name: string; message: string } | null;
 };
+
+/** A project's CI runs of the last 30 days (`GET /api/loft-ci/history`), without the recipes its Lead tried. */
+export type CiHistory = {
+  runs: number;
+  lost: CiLost;
+  /** The one that was most often flaky first. */
+  flaky: CiFlakyCheck[];
+  /** Each command's usual time by its name, only of those with one. */
+  usual: Record<string, number>;
+};
+
+/** The time lost, in milliseconds. In the queue by reason (null when no run recorded it: absent, not zero) or with none
+ *  recorded, in cancelled runs and in runs done again. */
+export type CiLost = { slot_ms: number | null; project_ms: number | null; lock_ms: number | null; unrecorded_ms: number; cancelled_ms: number; again_ms: number };
+
+/** A check that failed, then passed when Loft ran the recipe again from scratch, and those runs, newest first. */
+export type CiFlakyCheck = { name: string; runs: CiFlakyRun[] };
+export type CiFlakyRun = { id: string; sha: string; at: string; kind: "ticket" | "final_review" | "other" | string; number?: number | null };
+
+/** The history's title: "Last 30 days · 42 CI runs". */
+export const historyTitle = (h: CiHistory | null | undefined): string => (h?.runs ? `Last 30 days · ${h.runs} CI run${h.runs === 1 ? "" : "s"}` : "Last 30 days");
+
+/** The parts of the time lost, in their order and each with its own colour whatever the others (the classes written out
+ *  whole so the stylesheet has them). */
+const LOST: { key: keyof CiLost; name: string; color: string }[] = [
+  { key: "slot_ms", name: "Waiting for a CI slot", color: "bg-chart-1" },
+  { key: "project_ms", name: "Waiting for its own project", color: "bg-chart-2" },
+  { key: "lock_ms", name: "Waiting for a CI lock", color: "bg-chart-3" },
+  { key: "cancelled_ms", name: "Cancelled runs", color: "bg-chart-4" },
+  { key: "again_ms", name: "Runs done again", color: "bg-chart-5" },
+  { key: "unrecorded_ms", name: "Waiting, reason not recorded", color: "bg-chart-other" },
+];
+
+/** The parts of the time lost that took some: one under a second reads as none. */
+export const lostParts = (lost: CiLost) => LOST.map((p) => ({ ...p, ms: lost[p.key] ?? 0 })).filter((p) => p.ms >= 1000);
+
+export const timesText = (n: number) => (n === 1 ? "once" : `${n} times`);
+
+/** What a flaky check's run was for: "#417", "Final review #402", or nothing when that isn't known. */
+export function flakyRunName(r: CiFlakyRun): string {
+  const number = r.number != null ? `#${r.number}` : "";
+  return r.kind === "final_review" ? `Final review ${number}`.trim() : number;
+}
 
 export type Tone = "muted" | "good" | "bad" | "warn";
 

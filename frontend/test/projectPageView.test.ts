@@ -29,6 +29,8 @@ const repo = {
   sites: [{ name: "harbor-preview", url: "http://box:20261", description: null, group: null, private: false }], error: null,
 };
 
+const noHistory = { runs: 0, lost: { slot_ms: null, project_ms: null, lock_ms: null, unrecorded_ms: 0, cancelled_ms: 0, again_ms: 0 }, flaky: [], usual: {} };
+
 async function render(path: string, stub: (api: any) => void, go?: (to: (path: string) => Promise<void>) => void) {
   const { createRoot } = await import("react-dom/client");
   const { api } = await vite.ssrLoadModule("/src/lib/api.ts");
@@ -42,6 +44,7 @@ async function render(path: string, stub: (api: any) => void, go?: (to: (path: s
   api.projectActions = () => Promise.resolve({ project: "harbor", repo: null, why: "Not on GitHub." });
   api.loftCiRecipe = () => Promise.resolve({ on: false, file: "loft-ci.toml", why: "harbor has no Loft CI: there's no loft-ci.toml on `main`.", ask_lead: null });
   api.loftCiQueue = () => Promise.resolve({ ci_slots: 1, running: [], waiting: [] });
+  api.loftCiHistory = () => Promise.resolve(noHistory);
   stub(api);
   const { createMemoryRouter, RouterProvider } = await vite.ssrLoadModule("/test/withRouter.ts");
   const { default: ProjectPage } = await vite.ssrLoadModule("/src/pages/ProjectPage.tsx");
@@ -119,7 +122,7 @@ test("the Loft CI panel shows it on, the recipe that counts with each command's 
   const text = panel.textContent ?? "";
   assert.match(text, /CI recipe on main · loft-ci\.toml/);
   assert.match(text, /Prepare/i);
-  assert.deepEqual([...panel.querySelectorAll("[data-loft-ci-step]")].map((r) => [...r.children].map((c) => c.textContent)), [["install", "pnpm install --frozen-lockfile", "10m"], ["lint", "pnpm lint", "5m"], ["test", "pnpm test", "20m"]]);
+  assert.deepEqual([...panel.querySelectorAll("[data-loft-ci-step]")].map((r) => [...r.children].map((c) => c.textContent)), [["install", "pnpm install --frozen-lockfile", "–", "10m"], ["lint", "pnpm lint", "–", "5m"], ["test", "pnpm test", "–", "20m"]]);
   assert.equal(panel.querySelector("[data-ci-mode-line]")?.textContent, "CI mode: Loft CI. GitHub runs once, on the ready PR. Change");
   const change = [...panel.querySelectorAll("a")].find((a) => a.textContent === "Change")!;
   assert.equal(change.getAttribute("href"), "/projects/harbor/settings/delivery", "Change opens Project settings › Delivery");
@@ -241,4 +244,99 @@ test("the Loft CI panel starts with the project's own runs in the queue and lead
   assert.equal(now() === null, true, "that part goes");
   assert.equal(link().length, 1);
   assert.ok(mode.compareDocumentPosition(link()[0]) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "at the panel's foot");
+});
+
+const recipeOn = { has_recipe: true, loft_ci: true, mode: "loft_ci", file: "loft-ci.toml", branch: "main", prepare: [{ name: "install", run: "pnpm install", timeout: "10m" }], check: [{ name: "lint", run: "pnpm lint", timeout: "5m" }, { name: "test", run: "pnpm test", timeout: "20m" }] };
+const lastDays = (div: HTMLElement) => loftCiPanel(div).querySelector<HTMLElement>("[data-loft-ci-history]")!;
+
+test("the recipe shows each command's usual time beside its limit, or a dash until 3 CI runs passed", async () => {
+  const some = loftCiPanel(await render("/projects/harbor", (api) => {
+    api.loftCiRecipe = () => Promise.resolve(recipeOn);
+    api.loftCiHistory = () => Promise.resolve({ ...noHistory, runs: 4, usual: { install: 18_000, lint: 41_900, test: 540_000, gone: 1000 } });
+  }));
+  const steps = (panel: HTMLElement) => [...panel.querySelectorAll("[data-loft-ci-step]")].map((r) => [...r.children].slice(2).map((c) => c.textContent));
+  assert.deepEqual(steps(some), [["18s", "10m"], ["41s", "5m"], ["9m", "20m"]]);
+  assert.deepEqual([...some.querySelectorAll(".eyebrow")].map((e) => e.textContent).slice(1, 5), ["Prepare", "usual", "limit", "Check"]);
+  assert.equal(some.querySelector("[data-loft-ci-no-usual]"), null);
+  const few = loftCiPanel(await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve(recipeOn))));
+  assert.deepEqual(steps(few), [["–", "10m"], ["–", "5m"], ["–", "20m"]]);
+  assert.equal(few.querySelector("[data-loft-ci-no-usual]")?.textContent, "The usual time shows after 3 CI runs that passed.");
+  // Not read: nothing says there's none.
+  const unread = loftCiPanel(await render("/projects/harbor", (api) => {
+    api.loftCiRecipe = () => Promise.resolve(recipeOn);
+    api.loftCiHistory = () => Promise.reject(new Error("no database"));
+  }));
+  assert.deepEqual(steps(unread), [["", "10m"], ["", "5m"], ["", "20m"]]);
+  assert.equal(unread.querySelector("[data-loft-ci-no-usual]"), null);
+});
+
+test("the last 30 days sit after the recipe and before the CI mode: the time lost by what took it, in fixed colours", async () => {
+  const div = await render("/projects/harbor", (api) => {
+    api.loftCiRecipe = () => Promise.resolve(recipeOn);
+    api.loftCiHistory = () => Promise.resolve({ ...noHistory, runs: 42, lost: { slot_ms: 72 * 60_000, project_ms: 0, lock_ms: null, cancelled_ms: 24 * 60_000, again_ms: 17 * 60_000, unrecorded_ms: 31 * 60_000 } });
+  });
+  const days = lastDays(div);
+  assert.equal(days.querySelector(".eyebrow")?.textContent, "Last 30 days · 42 CI runs");
+  const step = loftCiPanel(div).querySelector("[data-loft-ci-step]")!, mode = loftCiPanel(div).querySelector("[data-ci-mode-line]")!;
+  assert.ok(step.compareDocumentPosition(days) & 4 && days.compareDocumentPosition(mode) & 4, "recipe, last 30 days, CI mode");
+  assert.match(days.textContent!, /Time lost2h 24m/);
+  assert.deepEqual([...days.querySelectorAll("[data-split-part]")].map((l) => l.textContent), ["Waiting for a CI slot1h 12m", "Cancelled runs24m", "Runs done again17m", "Waiting, reason not recorded31m"], "a part with no time, or not recorded, isn't there");
+  assert.deepEqual([...days.querySelector("[data-split-bar]")!.children].map((s) => s.className), ["bg-chart-1", "bg-chart-4", "bg-chart-5", "bg-chart-other"], "each keeps its colour");
+  assert.doesNotMatch(days.textContent!, /Flaky checks/);
+});
+
+test("with no CI run in 30 days, or nothing lost and nothing flaky, the last 30 days say so", async () => {
+  const none = lastDays(await render("/projects/harbor", () => {}));
+  assert.equal(none.textContent, "Last 30 daysNo CI run in the last 30 days. The time lost and the flaky checks show here once there are some.");
+  const fine = lastDays(await render("/projects/harbor", (api) => (api.loftCiHistory = () => Promise.resolve({ ...noHistory, runs: 12 }))));
+  assert.equal(fine.textContent, "Last 30 days · 12 CI runsNo time lost and no flaky check.");
+});
+
+test("a read of the last 30 days that fails offers Try again, with the recipe still there", async () => {
+  let fail = true;
+  const div = await render("/projects/harbor", (api) => {
+    api.loftCiRecipe = () => Promise.resolve(recipeOn);
+    api.loftCiHistory = () => (fail ? Promise.reject(new Error("no database")) : Promise.resolve({ ...noHistory, runs: 1 }));
+  });
+  assert.match(lastDays(div).textContent!, /Couldn't read the last 30 days: no database/);
+  assert.equal(loftCiPanel(div).querySelectorAll("[data-loft-ci-step]").length, 3);
+  fail = false;
+  await act(async () => [...lastDays(div).querySelectorAll("button")].find((b) => b.textContent === "Try again")!.click());
+  assert.equal(lastDays(div).textContent, "Last 30 days · 1 CI runNo time lost and no flaky check.");
+});
+
+test("a flaky check opens its runs, and a run opens its details there, a deleted log saying so", async () => {
+  const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+  const read: string[] = [];
+  const div = await render("/projects/harbor", (api) => {
+    api.loftCiHistory = () => Promise.resolve({ ...noHistory, runs: 9, flaky: [
+      { name: "backend", runs: [{ id: "r1", sha: "c19f04aaa", at: ago(9), kind: "ticket", number: 417 }, { id: "r2", sha: "e07b1d4aa", at: ago(19), kind: "final_review", number: 402 }, { id: "r3", sha: "7be20d1aa", at: ago(20), kind: "other", number: null }] },
+      { name: "web", runs: [{ id: "r1", sha: "c19f04aaa", at: ago(9), kind: "ticket", number: 417 }] },
+    ] });
+    api.loftCiRun = (id: string) => {
+      read.push(id);
+      const c = { phase: "check", name: "backend", run: "cargo test", timeout: "45m", duration_ms: 542_000, log: "", log_deleted: true };
+      return Promise.resolve({ run: { id, project: "harbor", sha: "c19f04aaa", state: "passed", ended_at: ago(9), duration_ms: 860_000, flaky: ["backend"], first: [{ ...c, state: "failed" }], commands: [{ ...c, state: "passed" }] } });
+    };
+  });
+  const days = lastDays(div);
+  const click = (b: Element | null | undefined) => act(async () => (b as HTMLButtonElement).click());
+  const checks = [...days.querySelectorAll("[data-loft-ci-flaky-check]")];
+  assert.deepEqual(checks.map((c) => c.textContent), ["backend3 times", "webonce"]);
+  assert.ok(checks.every((c) => c.querySelector(".text-warn")));
+  assert.equal(days.querySelector("[data-loft-ci-lost]"), null);
+
+  await click(checks[0].querySelector("button"));
+  const runs = [...checks[0].querySelectorAll("[data-loft-ci-flaky-run]")];
+  assert.deepEqual(runs.map((r) => r.textContent), ["#417 c19f04a9d ago", "Final review #402 e07b1d419d ago", "7be20d120d ago"]);
+  assert.deepEqual(read, [], "a run is read once it's open");
+
+  await click(runs[0].querySelector("button"));
+  assert.equal(read[0], "r1");
+  const run = runs[0].querySelector("[data-loft-ci-run]")!;
+  assert.match(run.textContent!, /passed · flaky.*Ran twice: backend failed, then passed on the retry from scratch\./);
+  await click(run.querySelector("[data-loft-ci-command]"));
+  assert.equal(run.querySelector("[data-loft-ci-log]")?.textContent, "backendIts log was deleted after 7 days.");
+  await click(runs[0].querySelector("button"));
+  assert.equal(runs[0].querySelector("[data-loft-ci-run]"), null, "a second click closes it");
 });

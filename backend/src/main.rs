@@ -43,6 +43,7 @@ mod kill_guard;
 mod lead_delivery;
 mod loftflow;
 mod loft_ci;
+mod ci_history;
 mod ci_queue;
 mod ci_suggestion;
 mod ci_usage;
@@ -184,6 +185,7 @@ fn api_routes() -> Router<AppState> {
         .route("/loft-ci/runs/{id}/run-again", post(loft_ci::run_again_route))
         .route("/loft-ci/queue", get(loft_ci::queue_route))
         .route("/loft-ci/recipe", get(loft_ci::recipe_route))
+        .route("/loft-ci/history", get(loft_ci::history_route))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
         .route("/deliveries/live", get(delivery::live_route))

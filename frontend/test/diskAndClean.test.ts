@@ -60,7 +60,7 @@ test("Disk shows its rows with skeleton bars at once, fills each as its own answ
   const { div, unmount } = await render(h(DiskSettings, { idleHours: 4, onIdleHours() {}, buildDays: 7, savedBuildDays: 7, onBuildDays() {}, cloneDays: 14, savedCloneDays: 14, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {}, loftGb: 30, onLoftGb() {} }));
   await flush();
   for (const label of ["Free space", "Loft uses", "Last clean"]) assert.ok(row(div, label).querySelector(".skeleton"), `${label} waits with a skeleton bar`);
-  assert.equal(div.querySelector("[data-disk-bar]"), null, "no bar while it loads");
+  assert.equal(div.querySelector("[data-split-bar]"), null, "no bar while it loads");
   assert.match(div.textContent!, /Measuring workspaces…/);
   // #723: the agents' Simulator devices are in Clean now, not a row of their own.
   assert.equal(div.querySelector('[data-disk-row="Simulators"]'), null);
@@ -131,13 +131,13 @@ test("Disk shows what Loft uses after Free space: the total, a bar segment per c
   assert.deepEqual(rows.slice(0, 2), ["Free space", "Loft uses"]);
   const uses = row(div, "Loft uses");
   assert.match(uses.querySelector(".font-mono")!.textContent!, /^40 GB$/);
-  const bar = uses.querySelector("[data-disk-bar]")!;
+  const bar = uses.querySelector("[data-split-bar]")!;
   const segments = [...bar.children] as HTMLElement[];
   assert.deepEqual(segments.map((s) => s.className), ["bg-chart-1", "bg-chart-2", "bg-chart-3", "bg-chart-4", "bg-chart-5", "bg-chart-other", "bg-chart-other", "bg-chart-other"], "an empty category has no segment");
   assert.deepEqual(segments.map((s) => s.style.flex.split(" ")[0]), ["16000000000", "8000000000", "5000000000", "4000000000", "3000000000", "2000000000", "1000000000", "1000000000"]);
-  const lines = [...uses.querySelectorAll("[data-disk-category]")];
+  const lines = [...uses.querySelectorAll("[data-split-part]")];
   assert.deepEqual(lines.map((l) => l.textContent), ["Simulator devices16 GB", "Clones8.0 GB", "scratch/5.0 GB", "Transcripts4.0 GB", "Models · not deletable3.0 GB", "Other Lofts' data2.0 GB", "DerivedData1.0 GB", "Build output1.0 GB", "notes/ and uploads0 bytes"]);
-  const href = (key: string) => uses.querySelector(`[data-disk-category="${key}"] a`)?.getAttribute("href") ?? null;
+  const href = (key: string) => uses.querySelector(`[data-split-part="${key}"] a`)?.getAttribute("href") ?? null;
   assert.equal(href("clones"), "/settings/mac/clean?category=clones");
   assert.equal(href("devices"), "/settings/mac/clean?category=devices");
   assert.equal(href("notes"), "/settings/mac/clean?category=notes");
@@ -150,7 +150,7 @@ test("Disk shows what Loft uses after Free space: the total, a bar segment per c
   api.workspaces = async () => ({ ...sizes(), loft: { total_bytes: 3e9, categories: [{ key: "clones", bytes: 2e9 }, { key: "models", bytes: 1e9 }] } });
   const off = await render(h(DiskSettings, props));
   await flush();
-  assert.deepEqual([...off.div.querySelectorAll("[data-disk-category]")].map((l) => l.getAttribute("data-disk-category")), ["clones", "models"]);
+  assert.deepEqual([...off.div.querySelectorAll("[data-split-part]")].map((l) => l.getAttribute("data-split-part")), ["clones", "models"]);
   off.unmount();
 
   // The sizes fail: the row says so, like the others, with no bar.
@@ -158,7 +158,7 @@ test("Disk shows what Loft uses after Free space: the total, a bar segment per c
   const bad = await render(h(DiskSettings, props));
   await flush();
   assert.match(row(bad.div, "Loft uses").querySelector("[role=alert]")!.textContent!, /storage unreadable/);
-  assert.equal(bad.div.querySelector("[data-disk-bar]"), null);
+  assert.equal(bad.div.querySelector("[data-split-bar]"), null);
   bad.unmount();
 });
 

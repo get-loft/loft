@@ -259,7 +259,8 @@ function CommandLog({ c, live }: { c: CiCommand; live: boolean }) {
     <div className="code-block mt-1.5 mb-1 overflow-hidden rounded-xl border border-line bg-ink-950 @min-[521px]:ml-[34px]" data-loft-ci-log={c.name}>
       <div className="flex h-8 items-center gap-2 border-b border-line pr-1.5 pl-3 font-mono text-[11px] text-fg-3">
         <span className="min-w-0 truncate">
-          {c.name} · {live ? "live" : full ? `${lines.length} lines` : tail.lines.length === 1 ? "last line" : `last ${tail.lines.length} lines`}
+          {c.name}
+          {!c.log_deleted && <> · {live ? "live" : full ? `${lines.length} lines` : tail.lines.length === 1 ? "last line" : `last ${tail.lines.length} lines`}</>}
         </span>
         {(tail.more || c.log_truncated) && !full && (
           <button type="button" className="msg-act ml-auto shrink-0" onClick={() => setFull(true)}>Full log</button>
@@ -267,7 +268,7 @@ function CommandLog({ c, live }: { c: CiCommand; live: boolean }) {
       </div>
       <pre tabIndex={0} role="region" aria-label={`${c.name} log`} className="code-body overflow-x-auto px-3 py-2.5 font-mono text-[12px] leading-[1.6] whitespace-pre text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent">
         {lines.length === 0 ? (
-          <span className="text-fg-3">{live || c.log == null ? "…" : "No output."}</span>
+          <span className="text-fg-3">{live || c.log == null ? "…" : c.log_deleted ? "Its log was deleted after 7 days." : "No output."}</span>
         ) : (
           // As wide as its longest line, so an error line's band runs under all of it when the log scrolls sideways.
           <span className="block w-max min-w-full" data-log-lines>

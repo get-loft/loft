@@ -538,7 +538,7 @@ fn waiting_for(state: &AppState, id: &str) -> Option<Waiting> {
     Some(Waiting { why, before: before.map(|e| e.id.clone()) })
 }
 
-/// How far back a usual time looks.
+/// How far back a usual time looks, and the Project page's history.
 const USUAL_DAYS: i64 = 30;
 
 /// What a CI run took, for its project's usual time: from its start, after its wait in line, to its end. For one Loft
@@ -547,11 +547,15 @@ fn took_for_usual(run: &CiRun) -> Option<u64> {
     if run.first.is_some() { run.commands.iter().map(|c| c.duration_ms).sum() } else { run.duration_ms }
 }
 
+/// [`USUAL_DAYS`] before `now`.
+fn lately(now: chrono::DateTime<chrono::Utc>) -> String {
+    (now - chrono::Duration::days(USUAL_DAYS)).to_rfc3339()
+}
+
 /// The CI runs of `project` that passed in the [`USUAL_DAYS`] before `now`: never a Lead's tried recipe, which isn't
 /// the project's.
 fn passed_lately(state: &AppState, project: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<CiRun> {
-    let since = (now - chrono::Duration::days(USUAL_DAYS)).to_rfc3339();
-    let rows = state.db.ci_runs_since(project, "passed", &since).unwrap_or_default();
+    let rows = state.db.ci_runs_since(project, Some("passed"), &lately(now)).unwrap_or_default();
     rows.iter().filter_map(|r| serde_json::from_str::<CiRun>(r).ok()).filter(|r| !r.tried).collect()
 }
 
@@ -2659,7 +2663,8 @@ pub fn log_tail(state: &AppState, id: &str, i: usize, lines: usize) -> String {
     format!("… cut\n{}", &tail[at..])
 }
 
-/// A CI run as the API shows it: with each command's log when `logs`.
+/// A CI run as the API shows it: with each command's log when `logs`, `log_deleted` on one whose log went after
+/// [`LOGS_KEPT`].
 fn run_json(state: &AppState, run: &CiRun, logs: Option<&RunQuery>) -> Value {
     let mut v = json!(run);
     v["github_statuses"] = json!(state.db.ci_statuses(Some(&run.id), "", "").unwrap_or_default());
@@ -2667,6 +2672,8 @@ fn run_json(state: &AppState, run: &CiRun, logs: Option<&RunQuery>) -> Value {
     v["flaky"] = json!(run.flaky());
     if let Some(q) = logs {
         let only: Option<Vec<usize>> = q.logs.as_deref().map(|l| l.split(',').filter_map(|i| i.trim().parse().ok()).collect());
+        let ended = run.ended_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+        let past = ended.is_some_and(|t| (chrono::Utc::now() - t.to_utc()).to_std().is_ok_and(|d| d >= LOGS_KEPT));
         for (key, logs, all) in [("commands", logs_dir(state, &run.id), only.is_none()), ("first", logs_dir(state, &run.id).join("first"), q.first)] {
             for (i, c) in v[key].as_array_mut().into_iter().flatten().enumerate() {
                 if !all && (key == "first" || !only.as_ref().is_some_and(|o| o.contains(&i))) {
@@ -2675,6 +2682,10 @@ fn run_json(state: &AppState, run: &CiRun, logs: Option<&RunQuery>) -> Value {
                 let (log, cut) = read_log(&logs, i);
                 c["log"] = json!(log);
                 c["log_truncated"] = json!(cut);
+                // One that never ran had none.
+                if past && !matches!(c["state"].as_str(), Some("waiting" | "skipped")) && !log_file(&logs, i).exists() {
+                    c["log_deleted"] = json!(true);
+                }
             }
         }
     }
@@ -2991,6 +3002,18 @@ pub async fn recipe_route(State(state): State<AppState>, Query(q): Query<Project
     if on && !has {
         v["ask_lead"] = json!(ask_for_recipe(&state, &q.project));
     }
+    Ok(Json(v))
+}
+
+/// `GET /api/loft-ci/history?project=`: the project's CI runs of the last 30 days, for its Project page
+/// ([`crate::ci_history::history`]), and the usual time of each command by its name (`usual`, [`usual_commands`]), only
+/// of those with one. It only reads.
+pub async fn history_route(State(state): State<AppState>, headers: HeaderMap, Query(q): Query<ProjectQuery>) -> ApiResult<Value> {
+    crate::guard::same_site_read(&headers)?;
+    let now = chrono::Utc::now();
+    let runs: Vec<CiRun> = state.db.ci_runs_since(&q.project, None, &lately(now))?.iter().filter_map(|r| serde_json::from_str(r).ok()).collect();
+    let mut v = json!(crate::ci_history::history(&runs, &state.db.all_deliveries()?));
+    v["usual"] = json!(usual_commands(&state, &q.project, now));
     Ok(Json(v))
 }
 
@@ -4146,6 +4169,8 @@ pub(crate) mod tests {
         // Its record stays, with each command's result; its log reads empty.
         let v = finished(&st, &ids[0]).await;
         assert_eq!((v["state"].as_str(), v["commands"][0]["state"].as_str(), v["commands"][0]["log"].as_str()), (Some("passed"), Some("passed"), Some("")));
+        assert_eq!(v["commands"][0]["log_deleted"], true, "and says why");
+        assert!(finished(&st, &ids[1]).await["commands"][0]["log_deleted"].is_null());
         // Its content still counts as green.
         assert_eq!(post(&st, "demo", &one).await.unwrap()["reused"], true);
     }
@@ -6848,6 +6873,48 @@ pub(crate) mod tests {
         // Another site open in the browser can't read it.
         let cross: HeaderMap = [(axum::http::HeaderName::from_static("sec-fetch-site"), "cross-site".parse().unwrap())].into_iter().collect();
         assert_eq!(queue_route(State(st.clone()), cross).await.err().map(|e| e.0), Some(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn a_projects_history_reads_its_runs_of_the_last_30_days_and_writes_nothing() {
+        let st = crate::tasks::tests::state();
+        let history = async |project: &str| history_route(State(st.clone()), HeaderMap::new(), Query(ProjectQuery { project: project.into() })).await.unwrap().0;
+        let nothing = json!({ "runs": 0, "lost": { "slot_ms": null, "project_ms": null, "lock_ms": null, "unrecorded_ms": 0, "cancelled_ms": 0, "again_ms": 0 }, "flaky": [], "usual": {} });
+        assert_eq!(history("kiln").await, nothing, "no run");
+
+        let ago = |days: i64| (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let ticket = mirrored(&st, "octo/kiln", 417, "Resolve sync conflicts");
+        ticket_on(&st, "kiln", 400, 430, 417, "flaky");
+        let flaky = |id: &str, project: &str, days: i64| CiRun {
+            created_at: ago(days),
+            ended_at: Some(ago(days)),
+            first: Some(vec![took_cmd("test", "failed", MIN)]),
+            commands: vec![took_cmd("test", "passed", 2 * MIN)],
+            waited: Some(Waited { slot_ms: 5 * MIN, ..Default::default() }),
+            ..line_run(id, project, "passed")
+        };
+        save(&st, &flaky("flaky", "kiln", 2)).unwrap();
+        // Older than the period, another project's, and a recipe the Lead tried.
+        save(&st, &flaky("old", "kiln", 31)).unwrap();
+        save(&st, &flaky("other", "atlas", 2)).unwrap();
+        save(&st, &CiRun { tried: true, ..flaky("try", "kiln", 2) }).unwrap();
+        // Two that passed: no usual time yet. A third, and there is one.
+        passed_runs(&st, "kiln", 1, 4 * MIN, 1);
+        let rows = |st: &AppState| (st.db.list_tasks().unwrap().len(), st.db.ci_runs_asked_since("").unwrap());
+        let before = rows(&st);
+        let v = history("kiln").await;
+        assert_eq!((v["runs"].as_u64(), &v["lost"]["slot_ms"], &v["lost"]["again_ms"]), (Some(2), &json!(5 * MIN), &json!(2 * MIN)), "{v}");
+        let runs = v["flaky"][0]["runs"].as_array().unwrap();
+        assert_eq!((v["flaky"].as_array().unwrap().len(), v["flaky"][0]["name"].as_str(), runs.len()), (1, Some("test"), 1), "{v}");
+        assert_eq!((runs[0]["id"].as_str(), runs[0]["kind"].as_str(), runs[0]["number"].as_i64()), (Some("flaky"), Some("ticket"), Some(417)));
+        assert_eq!(v["usual"], json!({}));
+        assert_eq!(rows(&st), before, "a flaky check opens no ticket and no Follow-up");
+        assert!(st.db.get_task(&ticket).unwrap().is_some());
+        passed_runs(&st, "kiln", 1, 4 * MIN, 3);
+        assert_eq!(history("kiln").await["usual"], json!({ "test": 4 * MIN }));
+
+        let cross: HeaderMap = [(axum::http::HeaderName::from_static("sec-fetch-site"), "cross-site".parse().unwrap())].into_iter().collect();
+        assert_eq!(history_route(State(st.clone()), cross, Query(ProjectQuery { project: "kiln".into() })).await.err().map(|e| e.0), Some(StatusCode::FORBIDDEN));
     }
 
     #[tokio::test]

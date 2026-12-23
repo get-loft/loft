@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciMark, commandMark, commandTime, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, slowCommand, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief, parseSlots, queueHref, queueName, queueOf, suggestionText, type CiQueueRun } from "../src/lib/loftCi.ts";
+import { ciMark, commandMark, commandTime, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, slowCommand, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief, parseSlots, queueHref, queueName, queueOf, suggestionText, type CiQueueRun, lostParts } from "../src/lib/loftCi.ts";
 import { finalReviewRow, ticketsOf, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 
@@ -210,4 +210,9 @@ test("a command's time is what it took, or how long it has run", () => {
   assert.equal(commandTime(cmd("lint", "passed", { duration_ms: 41_000 }), NOW), "41s");
   assert.equal(commandTime(cmd("test", "waiting"), NOW), "");
   assert.equal(commandTime(cmd("test", "timed_out"), NOW), "timed out");
+});
+
+test("a part of the time lost is there only when it took a second or more, in a colour of its own", () => {
+  const lost = { slot_ms: null, project_ms: 0, lock_ms: 999, cancelled_ms: 1000, again_ms: 5000, unrecorded_ms: 0 };
+  assert.deepEqual(lostParts(lost).map((p) => [p.key, p.color, p.ms]), [["cancelled_ms", "bg-chart-4", 1000], ["again_ms", "bg-chart-5", 5000]]);
 });

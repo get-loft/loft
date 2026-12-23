@@ -1471,6 +1471,8 @@ export const api = {
   saveCiSlots: (ci_slots: number) => req<SettingsView>("PUT", "/settings", { ci_slots }),
   /** Whether a project has Loft CI, and the CI recipe on its base branch. */
   loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
+  /** A project's CI runs of the last 30 days: the time lost, its flaky checks and each command's usual time. */
+  loftCiHistory: (project: string) => req<import("./loftCi").CiHistory>("GET", `/loft-ci/history?project=${encodeURIComponent(project)}`),
   /** "Start delivery" on a standalone ticket or a spec: its branch, its draft PR and the team's Dev, once. `group`: the
    *  group picked to deliver it, when the Delivery's read lists `groups`. */
   startIssueDelivery: (id: string, group?: string) => req<IssueDelivery & { ok: boolean; duplicate: boolean; ticket: number }>("POST", `/issues/${id}/start-delivery${group ? `?group=${encodeURIComponent(group)}` : ""}`),

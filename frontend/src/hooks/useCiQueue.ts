@@ -1,22 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
-import type { CiQueueView } from "../lib/loftCi";
 import { errorText } from "../lib/useAction";
 
-/** Loft CI's queue, read again as the server says it moved (and as the event stream comes back). Only the latest read
- *  counts. A read that fails keeps the queue shown, if there is one; `retry` starts over. */
-export function useCiQueue() {
-  const [queue, setQueue] = useState<CiQueueView | null>(null);
+/** What `load` reads of Loft CI, read again as the server says its queue moved (and as the event stream comes back).
+ *  Only the latest read counts. A read that fails keeps what is shown, if there is any; `retry` starts over. */
+function useLoftCi<T>(load: () => Promise<T>) {
+  const [value, setValue] = useState<T | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const latest = useRef(0);
   const reload = useCallback(() => {
     const n = ++latest.current;
-    api.loftCiQueue().then(
-      (q) => n === latest.current && (setQueue(q), setFailed(null)),
+    load().then(
+      (v) => n === latest.current && (setValue(v), setFailed(null)),
       (e) => n === latest.current && setFailed(errorText(e)),
     );
-  }, []);
+  }, [load]);
   const live = useLiveConnection();
   useEffect(() => {
     reload();
@@ -27,5 +26,16 @@ export function useCiQueue() {
     setFailed(null);
     reload();
   }, [reload]);
-  return { queue, failed: queue ? null : failed, reload, retry };
+  return { value, failed: value ? null : failed, reload, retry };
 }
+
+const loadQueue = () => api.loftCiQueue();
+
+/** Loft CI's queue, live. */
+export function useCiQueue() {
+  const { value: queue, ...read } = useLoftCi(loadQueue);
+  return { queue, ...read };
+}
+
+/** The last 30 days of `project`'s Loft CI: a CI run that ends moves the queue, so it's read again then. */
+export const useCiHistory = (project: string) => useLoftCi(useCallback(() => api.loftCiHistory(project), [project]));

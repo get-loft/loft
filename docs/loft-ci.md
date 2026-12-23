@@ -352,6 +352,22 @@ counts in the second too, with what it uses from then on.
 Measuring never fails a run: what Loft can't read is absent, as it is for a run too short to be read and for those
 recorded before Loft measured them. Absent isn't zero.
 
+### The last 30 days
+
+The Project page's Loft CI panel shows what the project's CI runs of the last 30 days lost, and which checks to look at.
+It's only for reading: Loft opens no ticket and no Follow-up from it.
+
+- **Time lost**, split in: waiting for a CI slot, for its own project and for a CI lock; what cancelled runs ran; the
+  runs done again, which is their second attempt and any wait for a run to run again alone; and the waits whose reason
+  wasn't recorded, of runs from before Loft measured it. A part with no time isn't shown, so a reason no run recorded
+  is absent, never zero.
+- **Flaky checks**: each check that failed and then passed when Loft ran the recipe again from scratch, how many times,
+  and those runs, each with its ticket.
+- **The usual time** of each command of the recipe, beside its timeout: the median of the CI runs that passed, once there
+  are 3.
+
+A recipe the Lead tried counts in none of them.
+
 ## On disk
 
 Loft CI's checkout and logs are Disposable (ADR 0013): they hold no work, and Loft deletes them without asking.
@@ -416,7 +432,7 @@ when it is on GitHub.
   `error` saying why Loft couldn't run it), the commit (`sha`, `tree`), the `branch` the recipe came from, when it
   started and ended, `duration_ms`, and each command: its `phase` (`prepare` or `check`), `name`, `run`, `timeout`,
   `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms` and `log`
-  (its last 1 MB; `log_truncated` when there was more). A running command's log is what it printed so far. A queued
+  (its last 1 MB; `log_truncated` when there was more, `log_deleted` when it went after its 7 days). A running command's log is what it printed so far. A queued
   run says why it waits (`wait`: `slot` when every CI slot holds a run, `project` when a run of its project runs or is
   queued before it, `lock` when a run of another project that lists its CI lock `lock` runs or is queued before it,
   `alone` when a run runs again alone or waits to, null when it starts now) and the ticket whose CI run it waits for (`waits_for`, like `#417`, or
@@ -453,6 +469,13 @@ when it is on GitHub.
 - `GET /api/loft-ci/recipe?project=<project>` says whether the base branch has a recipe (`has_recipe`), with the base
   branch and the recipe's commands, or `why` not; whether Loft CI is on (`loft_ci`) and the CI mode (`mode`), for the
   Project page's Loft CI panel; and, on without a recipe, the Lead to ask for one (`ask_lead`).
+- `GET /api/loft-ci/history?project=<project>` is the last 30 days of the project's CI runs, for the same panel: how many
+  (`runs`), the time lost, the flaky checks and the usual times ([The last 30 days](#the-last-30-days)). A recipe the
+  Lead tried counts in none of it. `lost` is in milliseconds: the wait for a CI slot (`slot_ms`), for the project's own
+  runs (`project_ms`) and for a CI lock (`lock_ms`), each null when no run recorded it; the wait of runs from before Loft
+  recorded why (`unrecorded_ms`); `cancelled_ms` and `again_ms`. `flaky` lists each check's `name` and its `runs`, newest
+  first: `id`, `sha`, when it ended (`at`), and what it was for (`kind`: `ticket`, `final_review` or `other`, with its
+  `number`). `usual` is each command's usual time by its name, without those that have none. It only reads.
 
 ## In a Delivery
 
