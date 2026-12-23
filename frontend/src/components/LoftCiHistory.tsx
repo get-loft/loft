@@ -38,7 +38,7 @@ export function LoftCiHistory({ history }: { history: CiHistory }) {
 
 const Chevron = ({ open }: { open: boolean }) => (open ? <ChevronDown className="size-3 text-fg-3" aria-hidden /> : <ChevronRight className="size-3 text-fg-3" aria-hidden />);
 
-const ROW = "-mx-1.5 grid w-[calc(100%+12px)] grid-cols-[minmax(0,1fr)_auto_12px] items-center gap-2.5 rounded-lg px-1.5 py-[5px] text-left text-[12.5px] hover:bg-white/[0.04] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11";
+const ROW = "-mx-1.5 grid w-[calc(100%+12px)] grid-cols-[minmax(0,1fr)_auto_12px] items-center gap-2.5 rounded-lg px-1.5 py-[5px] text-left hover:bg-white/[0.04] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent max-md:min-h-11";
 
 /** A flaky check and how many times, in `{colors.warn}`: click it for its runs, and one of them for the run itself. */
 function FlakyCheck({ check }: { check: CiFlakyCheck }) {
@@ -46,7 +46,7 @@ function FlakyCheck({ check }: { check: CiFlakyCheck }) {
   const [shown, setShown] = useState<string | null>(null);
   return (
     <li data-loft-ci-flaky-check={check.name}>
-      <button type="button" className={ROW} aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button type="button" className={cx(ROW, "text-[12.5px]")} aria-expanded={open} onClick={() => setOpen(!open)}>
         <span className="truncate text-warn" title={check.name}>{check.name}</span>
         <span className="font-mono text-[11px] text-fg-2">{timesText(check.runs.length)}</span>
         <Chevron open={open} />
