@@ -47,6 +47,8 @@ const onCi = { number: 741, title: TITLE, state: "review", skipped: "", waiting_
 const building = { number: 744, title: TITLE, state: "started", skipped: "", agent_id: "a1", agent_name: "Release Engineering and Quality Agent", verdicts: {} };
 const REF = "averylongorganizationname/another_long_repository_name_here#1234";
 const elsewhere = { number: 747, title: TITLE, state: "elsewhere", skipped: `built in ${REF}`, verdicts: {} };
+const WAIT = `needs the API of https://github.com/${REF.replace("#", "/issues/")}`;
+const waiting = { number: 748, title: TITLE, state: "started", skipped: "", waiting: WAIT, verdicts: {} };
 const delivery = { repo: "octo/loft", spec: 733, spec_id: "s1", local: false, state: "running", started: true, tickets: [onCi, building], waiting_for_lead: [744] };
 
 test("on a narrow spec card, a ticket waiting for CI keeps its number, cuts its title and wraps its whole state inside the card", async () => {
@@ -87,7 +89,7 @@ test("the spec panel's ticket rows and the Follow-ups it left hold no text that 
     depends_on: [], due_at: null, created_by: "user", note: "", summary: "", error: "", created_at: "", updated_at: "", started_at: null, completed_at: null,
   };
   const panel = await render(h(SpecPanel as any, { spec, tasks: [], deliveries: [delivery], agentById: new Map(), openTicket: () => {}, reload: () => {} }));
-  const held = await render(h(SpecPanel as any, { spec, tasks: [], deliveries: [{ ...delivery, tickets: [{ number: 746, title: TITLE, state: "open", skipped: "", waiting_on: [REF], verdicts: {} }, onCi, elsewhere] }], agentById: new Map(), openTicket: () => {}, reload: () => {} }));
+  const held = await render(h(SpecPanel as any, { spec, tasks: [], deliveries: [{ ...delivery, tickets: [{ number: 746, title: TITLE, state: "open", skipped: "", waiting_on: [REF], verdicts: {} }, onCi, elsewhere, waiting] }], agentById: new Map(), openTicket: () => {}, reload: () => {} }));
   // Left from a ticket with no number: the label names it by its title.
   const left = { id: "f1", title: TITLE, severity: "low", state: "open", role: "qa", ticket: null, ticket_title: TITLE };
   const rounds = await render(h(RoundsDetail as any, { m: { by: {}, follow_ups: [left] } }));
@@ -102,6 +104,8 @@ test("the spec panel's ticket rows and the Follow-ups it left hold no text that 
     // A line that spans the columns would widen them the same way.
     const note = [...held.div.querySelectorAll("ol li > span")].find((x) => x.textContent!.includes("counts as done"))!;
     assert.ok(note.textContent!.includes(REF) && has(note, "[overflow-wrap:anywhere]"));
+    const reason = [...held.div.querySelectorAll("ol li > span")].find((x) => x.textContent === WAIT)!;
+    assert.ok(has(reason, "[overflow-wrap:anywhere]"), "why a ticket waits, with a long link");
     const row = rounds.div.querySelector("[data-follow-ups-left] li")!;
     assert.ok(row.textContent!.includes(`on “${TITLE}”`));
     assert.deepEqual(rigid(row), []);
