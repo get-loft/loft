@@ -18,7 +18,10 @@ pub struct Disk {
     /// The bytes written to it since `booted`, by every program.
     pub written: u64,
     /// When the machine started, in seconds since 1970, when the system says: the counter starts over there.
+    /// It is worked out from the clock, so it moves when the clock is set.
     pub booted: Option<i64>,
+    /// The system's id for this run of the machine, when it has one (Windows doesn't): the clock doesn't change it.
+    pub boot: Option<String>,
 }
 
 /// One process's counter.
@@ -168,7 +171,7 @@ mod macos {
             let written = number(CFDictionaryGetValue(stats, key));
             CFRelease(key);
             CFRelease(stats);
-            Some(Disk { name: whole.0, size: whole.1, written: written?, booted: booted() })
+            Some(Disk { name: whole.0, size: whole.1, written: written?, booted: booted(), boot: boot() })
         }
     }
 
@@ -177,6 +180,15 @@ mod macos {
         let mut len = size_of::<libc::timeval>();
         let ok = unsafe { libc::sysctlbyname(c"kern.boottime".as_ptr(), (&raw mut at).cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
         ok.then_some(at.tv_sec)
+    }
+
+    fn boot() -> Option<String> {
+        // A UUID and its NUL.
+        let mut id = [0u8; 64];
+        let mut len = id.len();
+        let ok = unsafe { libc::sysctlbyname(c"kern.bootsessionuuid".as_ptr(), id.as_mut_ptr().cast(), &mut len, std::ptr::null_mut(), 0) } == 0;
+        let id = CStr::from_bytes_until_nul(&id).ok()?.to_str().ok()?;
+        (ok && !id.is_empty()).then(|| id.to_string())
     }
 }
 
@@ -234,7 +246,8 @@ mod linux {
             names.push(d.file_name()?.to_string_lossy().into_owned());
         }
         let booted = std::fs::read_to_string(root.join("proc/stat")).ok().and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok());
-        (!disks.is_empty()).then(|| Disk { name: names.join("+"), size, written, booted })
+        let boot = std::fs::read_to_string(root.join("proc/sys/kernel/random/boot_id")).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        (!disks.is_empty()).then(|| Disk { name: names.join("+"), size, written, booted, boot })
     }
 
     /// The physical disks under the block device `device` (its folder in /sys): the disk a partition is on, and those
@@ -347,7 +360,7 @@ mod windows {
         let size = ask::<DISK_GEOMETRY_EX>(&device, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX).and_then(|g| u64::try_from(g.DiskSize).ok());
         // SAFETY: no arguments.
         let up = unsafe { GetTickCount64() } / 1000;
-        Some(Disk { name, size, written: u64::try_from(written).ok()?, booted: Some(chrono::Utc::now().timestamp() - up as i64) })
+        Some(Disk { name, size, written: u64::try_from(written).ok()?, booted: Some(chrono::Utc::now().timestamp() - up as i64), boot: None })
     }
 }
 
@@ -370,6 +383,8 @@ mod tests {
         assert!(d.written > 0 && !d.name.is_empty(), "{d:?}");
         assert!(d.size.is_some_and(|s| s > 1_000_000_000), "{d:?}");
         assert!(d.booted.is_some_and(|b| b > 0 && b <= chrono::Utc::now().timestamp()), "{d:?}");
+        assert_eq!(d.boot.is_some(), cfg!(unix), "{d:?}");
+        assert_eq!(disk(dir).unwrap().boot, d.boot, "the same until the machine restarts");
         assert!(disk(dir).unwrap().written >= d.written, "it only grows");
     }
 
@@ -382,6 +397,7 @@ mod tests {
         fn new() -> Sys {
             let s = Sys(crate::testdir::TempDir::new("disk-sys"));
             s.file("proc/stat", "cpu  1 2 3\nbtime 1766300000\nprocesses 9\n");
+            s.file("proc/sys/kernel/random/boot_id", "6f1c2d4e-0000-4000-8000-1234567890ab\n");
             for d in ["sys/dev/block", "sys/class/block"] {
                 std::fs::create_dir_all(s.0.join(d)).unwrap();
             }
@@ -417,7 +433,7 @@ mod tests {
         s.device("pci0/sda", "8:0", 2_000, 1_000_000);
         s.device("pci0/sda/sda2", "8:2", 500, 900_000);
         s.file("sys/devices/pci0/sda/sda2/partition", "2\n");
-        let want = Disk { name: "sda".into(), size: Some(512_000_000), written: 1_024_000, booted: Some(1_766_300_000) };
+        let want = Disk { name: "sda".into(), size: Some(512_000_000), written: 1_024_000, booted: Some(1_766_300_000), boot: Some("6f1c2d4e-0000-4000-8000-1234567890ab".into()) };
         assert_eq!(s.disk("/home/leo", 8, 2), Some(want));
         assert_eq!(s.disk("/home/leo", 7, 7), None, "no such device, and no mounts to look in");
     }

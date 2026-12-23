@@ -73,6 +73,9 @@ pub struct Last {
     name: String,
     size: Option<u64>,
     written: u64,
+    /// The run of the machine it was read in ([`Disk::boot`]). None too when saved by a Loft from before it was kept.
+    #[serde(default)]
+    boot: Option<String>,
     /// When the history started: Loft's first reading ever.
     since: i64,
 }
@@ -150,7 +153,7 @@ impl Monitor {
         let Some(disk) = r.disk else { return };
         let to = at.timestamp();
         let wrote = self.processes_wrote(r.procs, r.adds_children);
-        let last = self.last.replace(Last { at: to, name: disk.name, size: disk.size, written: disk.written, since: to });
+        let last = self.last.replace(Last { at: to, name: disk.name, size: disk.size, written: disk.written, boot: disk.boot, since: to });
         let Some(last) = last else { return };
         let now = self.last.as_mut().unwrap();
         now.since = last.since;
@@ -158,9 +161,12 @@ impl Monitor {
             return;
         }
         // The counter starts over with the machine: all of it was written since, none of it while the machine was off.
-        let restarted = disk.booted.is_some_and(|b| last.at < b) || disk.written < last.written;
-        let total = if restarted { disk.written } else { disk.written - last.written };
-        let from = disk.booted.map_or(last.at, |b| b.max(last.at));
+        // With the same id it didn't restart, though its start moves past the last reading when the clock is set forward.
+        // Another id alone doesn't say it did: a container gets a new one each time it starts, and the counter goes on.
+        let same_boot = last.boot.is_some() && last.boot == now.boot;
+        let booted = disk.booted.filter(|b| !same_boot && last.at < *b);
+        let total = if booted.is_some() || disk.written < last.written { disk.written } else { disk.written - last.written };
+        let from = booted.unwrap_or(last.at);
         self.spread(from, to, total, |w| &mut w.total);
         for (owner, bytes) in wrote {
             match owner {
@@ -405,7 +411,7 @@ pub(crate) mod tests {
     /// A reading of a 500 GB disk of a machine that started on December 1.
     pub(crate) fn reading(disk: u64, procs: Vec<Proc>) -> Reading {
         let booted = Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap().timestamp();
-        Reading { procs, disk: Some(Disk { name: "SSD".into(), size: Some(500 * GB), written: disk, booted: Some(booted) }), adds_children: false }
+        Reading { procs, disk: Some(Disk { name: "SSD".into(), size: Some(500 * GB), written: disk, booted: Some(booted), boot: None }), adds_children: false }
     }
 
     fn writes(total: u64, loft: u64, agents: &[(&str, u64)]) -> Writes {
@@ -532,6 +538,35 @@ pub(crate) mod tests {
         m.add(at(10, 0), r);
         assert_eq!(m.days(), [(at(8, 0).date_naive(), writes(300 * GB, 0, &[]))], "all of it today's, none on the days it was off");
         assert_eq!(m.slots.keys().next(), Some(&(at(8, 0).timestamp() / SLOT)), "from its start on");
+    }
+
+    #[test]
+    fn a_clock_set_right_isnt_a_restart() {
+        let read = |gb: u64, booted: u32, boot: Option<&str>| {
+            let mut r = reading(gb * GB, vec![]);
+            let d = r.disk.as_mut().unwrap();
+            (d.booted, d.boot) = (Some(at(booted, 0).timestamp()), boot.map(Into::into));
+            r
+        };
+        // A VM up since 8:00 and paused from 10:00 to 18:00: its clock is then set right, and its start moves with it.
+        let mut m = Monitor::default();
+        m.add(at(8, 1), read(1, 8, Some("a")));
+        m.add(at(10, 0), read(40, 8, Some("a")));
+        m.add(at(18, 1), read(41, 16, Some("a")));
+        assert_eq!(m.today().unwrap().1.total, 40 * GB);
+        assert!(m.slots.contains_key(&(at(12, 0).timestamp() / SLOT)), "spread from the last reading, not from the start that moved");
+        // It restarts at 19:00, with another id.
+        m.add(at(20, 0), read(50, 19, Some("b")));
+        assert_eq!(m.today().unwrap().1.total, 90 * GB);
+        // A container started again has a new id on a machine that didn't restart.
+        m.add(at(20, 5), read(51, 19, Some("c")));
+        assert_eq!(m.today().unwrap().1.total, 91 * GB);
+        // A reading saved before the id was kept has none: the machine's start says.
+        let mut old = serde_json::to_value(m.last.take().unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("boot");
+        m.last = Some(serde_json::from_value(old).unwrap());
+        m.add(at(22, 0), read(60, 21, Some("d")));
+        assert_eq!(m.today().unwrap().1.total, 151 * GB);
     }
 
     #[test]

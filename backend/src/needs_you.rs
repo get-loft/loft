@@ -2965,7 +2965,7 @@ mod tests {
                 Proc { pid: 1, io: Io { start: 1, written: loft * GB, parent: 0 }, owner: Owner::Loft },
                 Proc { pid: 2, io: Io { start: 1, written: by_dev * GB, parent: 0 }, owner: Owner::Agent(dev.id.clone()) },
             ],
-            disk: Some(Disk { name: "SSD".into(), size: Some(500 * GB), written: disk * GB, booted: None }),
+            disk: Some(Disk { name: "SSD".into(), size: Some(500 * GB), written: disk * GB, booted: None, boot: None }),
             adds_children: false,
         };
         let warned = |st: &AppState| collect(st).unwrap().into_iter().filter(|i| i.kind == "disk_writes").collect::<Vec<_>>();
