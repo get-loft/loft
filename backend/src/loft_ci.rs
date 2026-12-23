@@ -2528,7 +2528,14 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
                 .await;
                 match again {
                     Ok(Ok(())) => attempt(state, &mut run, &work, &logs, cancel, &mut meter).await,
-                    Ok(Err(e)) => tracing::warn!("CI run {}: couldn't run it again, so its failure stands: {e}", run.id),
+                    Ok(Err(e)) => {
+                        tracing::warn!("CI run {}: couldn't run it again, so its failure stands: {e}", run.id);
+                        // It said it ran while it waited to run again alone, which it never did.
+                        run.state = "failed".into();
+                        if run.first.is_none() {
+                            run.alone = false;
+                        }
+                    }
                     Err(why) => {
                         // Cancelled before it ran again: it never ran alone.
                         if run.first.is_none() {
@@ -6283,6 +6290,27 @@ pub(crate) mod tests {
         let err = post(&st, "demo", &repo.commit(&[("n.txt", "2\n")], "Two")).await.unwrap_err();
         assert!(err.1.ends_with(" is a symlink."), "{}", err.1);
         assert!(project.join("unsaved/notes").exists());
+    }
+
+    /// As above, beside another CI run: it waits to run again alone, and once it can't, its failure stands too.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_that_cant_run_again_alone_ends_failed_not_running() {
+        let st = crate::tasks::tests::state();
+        set_slots(&st, json!(2)).await.unwrap();
+        let kiln = gated_project(&st, "kiln");
+        let k = asked(&st, "kiln", &kiln).await;
+        running(&st, &k).await;
+        let repo = Repo::new(&st, "demo");
+        let project = st.settings.boot().projects_dir.join("demo");
+        let swap = format!("d=$PWD; cd ..; mv \"$d\" \"$d.away\"; ln -s '{}' \"$d\"; exit 1", project.display());
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &swap, "1m")]))], "One");
+        let id = asked(&st, "demo", &sha).await;
+        waits_to_run_alone(&st, &id).await;
+        open_gate(&st, "kiln");
+        let run = until(&st, &id, "ended", |r| r.ended_at.is_some()).await;
+        assert_eq!((run.state.as_str(), run.first.is_none(), run.alone, run.beside), ("failed", true, false, true), "{run:?}");
+        assert_eq!(run.commands[0].state, "failed", "its one attempt stays as it ended");
     }
 
     /// Every delete of a folder goes through [`remove_folder`], which has the only call that can.
