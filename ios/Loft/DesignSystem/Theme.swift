@@ -175,9 +175,15 @@ struct StaleBanner: View {
     @Environment(LoftStore.self) private var store
 
     var body: some View {
-        if !store.isLive, store.connection != .notConfigured {
+        // Connecting… only once it has lasted a moment: a quick reconnect shows nothing (#1310).
+        if !store.isLive, store.connection != .notConfigured, store.connection != .connecting || store.connectingIsSlow {
             HStack(spacing: 8) {
-                Image(systemName: store.connection == .polling ? "arrow.triangle.2.circlepath" : "wifi.slash")
+                if store.connection == .connecting {
+                    // Something moves while the user waits (DESIGN.md, Never a frozen screen).
+                    ProgressView().controlSize(.small).tint(store.connection.color)
+                } else {
+                    Image(systemName: store.connection == .polling ? "arrow.triangle.2.circlepath" : "wifi.slash")
+                }
                 VStack(alignment: .leading, spacing: 1) {
                     Text(store.connection.label).font(.footnote.weight(.semibold))
                     if let sync = store.lastSync {

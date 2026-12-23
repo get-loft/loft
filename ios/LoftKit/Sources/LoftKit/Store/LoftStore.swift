@@ -35,7 +35,14 @@ public enum ConnectionState: Equatable {
 @Observable
 public final class LoftStore {
     public private(set) var api: LoftAPI?
-    public private(set) var connection: ConnectionState = .notConfigured
+    public private(set) var connection: ConnectionState = .notConfigured {
+        didSet { if connection != oldValue { startConnectingTimer() } }
+    }
+    /// The Connecting… wait has lasted `connectingGrace`: only then does the banner show it, so a stream that opens
+    /// quickly (as on most returns to the app) shows nothing, like the web (#1310).
+    public private(set) var connectingIsSlow = false
+    var connectingGrace: Duration = .seconds(1)
+    private var connectingTimer: Task<Void, Never>?
     public private(set) var info: ServerInfo?
     public private(set) var lastSync: Date?
 
@@ -308,6 +315,8 @@ public final class LoftStore {
     /// The app came to the foreground.
     public func activate() {
         isActive = true
+        // The grace counts from now, not from when the app left.
+        startConnectingTimer()
         if api != nil && connectionTask == nil { startConnection() }
         sendOverdueVoiceSend()
     }
@@ -380,6 +389,19 @@ public final class LoftStore {
                     try? await Task.sleep(for: .seconds(backoff.next()))
                 }
             }
+        }
+    }
+
+    private func startConnectingTimer() {
+        connectingTimer?.cancel()
+        connectingIsSlow = false
+        // Not in the background: the snapshot iOS shows on the way back would carry the banner.
+        guard isActive, connection == .connecting else { return }
+        let grace = connectingGrace
+        connectingTimer = Task { [weak self] in
+            try? await Task.sleep(for: grace)
+            guard !Task.isCancelled else { return }
+            self?.connectingIsSlow = true
         }
     }
 

@@ -115,6 +115,36 @@ final class FlakyNetworkTests: XCTestCase {
         XCTAssertFalse(store.canWrite, "Loft hasn't answered once yet")
     }
 
+    /// Design review: Connecting… shows only once it has lasted a moment, so a quick return to the app shows nothing.
+    func testAQuickReconnectNeverShowsConnecting() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.connectingGrace = .milliseconds(300)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+        XCTAssertFalse(store.connectingIsSlow, "the fixture opens at once")
+
+        store.deactivate()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertFalse(store.connectingIsSlow, "not shown in the background, where iOS takes its snapshot")
+        store.activate()
+        XCTAssertFalse(store.connectingIsSlow, "the grace counts from the return, not from leaving")
+        try await wait("connected") { store.connection == .connected }
+        XCTAssertFalse(store.connectingIsSlow)
+    }
+
+    func testALongConnectingWaitShows() async throws {
+        let api = FixtureAPI()
+        api.streamFails = true
+        api.infoFailures = 100
+        let store = makeStore(api)
+        store.connectingGrace = .milliseconds(200)
+        store.activate()
+        XCTAssertFalse(store.connectingIsSlow)
+        try await wait("shown after the grace", timeout: 2) { store.connectingIsSlow }
+        XCTAssertEqual(store.connection, .connecting)
+    }
+
     func testTimeoutsSuitALossyLink() {
         XCTAssertGreaterThan(LiveLoftAPI.requestTimeout, 15, "a slow request isn't failed at 15 s")
         XCTAssertGreaterThan(LiveLoftAPI.streamIdleTimeout, 30, "just over two 15 s keep-alives")
