@@ -28,7 +28,7 @@ To try a change in a running Loft, start a test Loft with `scripts/test-loft.sh 
 
 A rebuild of the whole backend after a one-line change writes 1.7 GB to the SSD: the Build cache and the binaries are written again each time. In `backend/`, use the command that compiles least:
 
-- While you iterate: `cargo check --tests`. It type-checks the binary, its unit tests and the integration tests, and links nothing (0.4 GB).
+- While you iterate: `cargo check --tests`. It type-checks the unit test harness (the binary's code built for tests) and the integration tests, and links nothing (0.4 GB). It skips `#[cfg(not(test))]` code: when you change some, or code it uses, run `cargo check --tests --bins`, which type-checks the binary too (0.6 GB).
 - To run tests: `cargo test --bin loft <filter>`. It compiles only the unit test harness, not the binary or the integration tests (1.1 GB).
 - The integration tests (`backend/tests/`) and the whole suite are Loft CI's: plain `cargo test` compiles the harness, the binary and every integration test (1.7 GB), and Loft CI runs it on each submit. Run one integration test yourself (`cargo test --test <name>`) only when you change it or the script it covers.
 
