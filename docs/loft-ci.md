@@ -134,6 +134,14 @@ you approve it (see [A change to the recipe](#a-change-to-the-recipe)). A recipe
 valid TOML, misses a key or has a bad value is refused with what is wrong: `loft-ci.toml on `main` isn't a valid CI
 recipe: `test` has the timeout `ten minutes`, which isn't a duration like `90s`, `10m` or `1h30m``.
 
+### Loft's own recipe
+
+This repo's `loft-ci.toml` has the checks of the `test` job in `.github/workflows/ci.yml`: the backend tests, the voice
+tests (the backend with the `whisper` feature) and the web build and tests. The **voice tests don't run on macOS**: a
+Mac's build never has whisper.cpp (`backend/build.rs`), so they would compile the backend a second time, with the same
+code, to run tests the backend tests check already ran. There the check passes at once, and its log says it was skipped
+and why. On Linux and Windows it runs, and GitHub's CI runs the voice tests on both.
+
 ## A CI run
 
 A **CI run** runs the recipe on one commit:
@@ -238,6 +246,10 @@ Loft CI's checkout and logs are Disposable (ADR 0013): they hold no work, and Lo
 - **Clean** (Clean all) lists each checkout as Loft's row, "Loft CI checkout of <project>", with its size: ticked when
   no Delivery of its project is under way, unticked (but deletable) during one, and locked while a CI run uses it.
   Settings → Disk counts them as **Loft CI**.
+- **What a CI run writes** to the disk (its commands, what they start, and the git that readies the checkout) counts in
+  Settings → Disk's **Disk writes** as "Loft CI" of its project, over the last 24 hours. It's approximate: Loft reads
+  the processes every 2 seconds. A service that runs outside Loft, like a database your machine always runs, counts as
+  not attributed even when a check uses it.
 
 **The same content never runs twice.** A CI run is recorded for its content, a hash of the commit's tree and the
 recipe's text, not for the commit. Asking for a commit whose content already has a green CI run returns that run
@@ -413,6 +425,9 @@ Their briefs change in a project with Loft CI:
 
 - **Dev**: runs only what it needs to build and check its work (the tests its change touches), not the whole suite,
   before each submit, and reads its ticket's CI run when it needs it. A red one comes back in its Change round anyway.
+  The wakes of a Change round and of the final round say it too, and so do the refusal of a branch behind its base and
+  the prompt's rule on merging the base (which, for an agent with projects of both kinds, names those with Loft CI). In
+  a round for a red CI on the ready PR, it's GitHub's CI that runs the whole suite.
 - **QA**: tries the behaviour and runs only the tests it needs to check a criterion or investigate; lint, types and
   the suite it reads from the CI run.
 - **Code reviewer**: reviews the code and reads lint, types and the suite from the CI run, per ticket and, in the final

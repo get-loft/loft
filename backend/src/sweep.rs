@@ -15,8 +15,8 @@
 //! `notes/`, in `scratch/`) no project file sits beside it, so there build output counts only by the file its tool
 //! leaves in it (`SIGNED`: a `target` with Cargo's `CACHEDIR.TAG`, a `.venv` with its `pyvenv.cfg`), with the same days.
 //! An agent that works often never leaves its `.cargo-build/` that old, so there its `*/incremental` caches go
-//! once together they pass 2 GB, and once it passes 8 GB the `*/deps` files no build wrote for a day go, oldest
-//! first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). At the end of
+//! once together they pass 6 GB, and once the rest of it passes 8 GB the `*/deps` files no build wrote for a day go,
+//! oldest first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). At the end of
 //! a ticket the Build cache rows of `RULES` (`*/incremental`, `.next/cache`…) go from reviewers' workspaces whatever
 //! their age ([`drops_build_cache`]); a Dev keeps its. It
 //! runs once a day, before Loft restarts into an update, on a workspace whose agent was deleted with its
@@ -141,9 +141,10 @@ const LOG_FILE: &str = "clean-log.json";
 const TEST_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A `*.txt` in `notes/` this big is test output, not a report.
 const BIG_TXT: u64 = 10_000_000;
-/// Past this, a young `.cargo-build/`'s `*/incremental` caches go.
-const INCREMENTAL_CAP: u64 = 2_000_000_000;
-/// Past this, a young `.cargo-build/`'s old `*/deps` files go until it's under.
+/// Past this, a young `.cargo-build/`'s `*/incremental` caches go. A Dev of a project of Loft's size keeps 4.5 GB there
+/// (rustc keeps the last two sessions of each of its four builds), and must find it on its next ticket.
+const INCREMENTAL_CAP: u64 = 6_000_000_000;
+/// Past this, not counting those caches, a young `.cargo-build/`'s old `*/deps` files go until it's under.
 const DEPS_CAP: u64 = 8_000_000_000;
 /// A `deps/` file no build wrote for this long is old.
 const DEPS_OLD: Duration = Duration::from_secs(24 * 60 * 60);
@@ -2493,9 +2494,9 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
         if shared_dir && b == shared {
             let caches: Vec<_> = subdirs(&b).map(|(_, profile)| profile.join("incremental")).filter(|d| d.symlink_metadata().is_ok_and(|m| m.is_dir())).collect();
             let cached = caches.iter().map(|d| size(d)).sum::<u64>();
-            let mut total = size(&b);
+            // Without the caches, kept or not: one kept never costs the compiled dependencies.
+            let total = size(&b).saturating_sub(cached);
             if cache || cached > incremental_cap() {
-                total = total.saturating_sub(cached);
                 for d in caches {
                     let (_, changed) = measure(&d);
                     folder(root, id, &rel(&d), d, changed, Again::default(), p);
@@ -4564,7 +4565,7 @@ mod tests {
                 let dir = clone.join(format!("target/d{d}"));
                 std::fs::create_dir_all(&dir).unwrap();
                 for f in 0..50 {
-                    std::fs::write(dir.join(format!("f{f}")), "x").unwrap();
+                    std::fs::write(dir.join(format!("f{f}")), "").unwrap();
                 }
             }
             std::fs::create_dir_all(clone.join("src")).unwrap();
@@ -4585,7 +4586,7 @@ mod tests {
         for d in 0..40 {
             std::fs::create_dir_all(big.join(format!("d{d}"))).unwrap();
             for f in 0..100 {
-                std::fs::write(big.join(format!("d{d}/f{f}")), "x").unwrap();
+                std::fs::write(big.join(format!("d{d}/f{f}")), "").unwrap();
             }
         }
         let request = tokio::spawn(clean_paths_owned(st.clone(), a.id.clone(), vec![ws.join("scratch")]));
@@ -4866,7 +4867,7 @@ mod tests {
     fn over_the_cap_a_working_agent_s_incremental_caches_go_and_deps_stay() {
         let storage = temp();
         cargo_build(&storage.join("a"));
-        // 2 GB, scaled down: the two caches take about 128 KB on disk.
+        // 6 GB, scaled down: the two caches take about 128 KB on disk.
         FAKE_CAP.with(|c| c.set(Some(100_000)));
 
         let l = sweep(&storage, None, &|_| false, SystemTime::now(), IDLE);
@@ -4897,6 +4898,31 @@ mod tests {
         assert_eq!(l.lines.len(), 0, "{:?}", l.lines);
         assert!(storage.join("b/.cargo-build/debug/incremental/x-1/s-1/dep-graph.bin").exists());
         FAKE_CAP.with(|c| c.set(None));
+    }
+
+    /// A Dev's `.cargo-build/` in a project of Loft's size, in 1:10,000: `cached` MB of incremental cache, and 5 GB of
+    /// dependencies compiled 3 days ago. What a sweep under the real caps leaves of (the cache, the dependencies).
+    fn dev_build_left(cached: usize) -> (bool, bool) {
+        let storage = temp();
+        let shared = storage.join("dev/.cargo-build/debug");
+        let (cache, deps) = (shared.join("incremental/loft-1/s-1/query-cache.bin"), shared.join("deps/libdep.rlib"));
+        for (f, mb) in [(&cache, cached), (&deps, 5_000)] {
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(f, vec![1u8; mb * 100]).unwrap();
+        }
+        crate::testdir::set_modified(&deps, SystemTime::now() - Duration::from_secs(72 * 3600));
+        FAKE_CAP.with(|c| c.set(Some(INCREMENTAL_CAP / 10_000)));
+        FAKE_DEPS_CAP.with(|c| c.set(Some(DEPS_CAP / 10_000)));
+        sweep(&storage, None, &|_| false, SystemTime::now(), IDLE);
+        FAKE_CAP.with(|c| c.set(None));
+        FAKE_DEPS_CAP.with(|c| c.set(None));
+        (cache.exists(), deps.exists())
+    }
+
+    #[test]
+    fn a_dev_s_build_cache_the_size_of_loft_s_stays_with_its_dependencies_and_one_over_the_cap_goes() {
+        assert_eq!(dev_build_left(4_500), (true, true), "4.5 GB, as measured on Loft's own repo");
+        assert_eq!(dev_build_left(6_500), (false, true), "over 6 GB");
     }
 
     /// A young `.cargo-build/` whose `debug/deps` holds four 64 KB files written 3, 2 and 1.5 days ago and now.

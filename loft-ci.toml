@@ -22,6 +22,11 @@ timeout = "45m"
 [[check]]
 name = "voice tests"
 run = """
+# A Mac's build never has whisper.cpp (backend/build.rs): there this would compile the backend tests' code a second time.
+if [ "$(uname -s)" = Darwin ]; then
+  echo "Skipped on macOS: whisper.cpp is only in Linux and Windows builds, so this would compile and test the same code as the backend tests check."
+  exit 0
+fi
 cd backend
 cargo test --locked --features whisper whisper
 """

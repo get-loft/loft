@@ -68,6 +68,10 @@ pub struct Delivery {
     /// The question the stalling run ended with, when its reply asked the user to decide something.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_ask: Option<StallAsk>,
+    /// What the agents on its steps asked the user (`update_issue`, `blocked`), at most one per step: that step waits for
+    /// the answer instead of stalling. An answered one stays until its step ends, for a Resume to hand the answer over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
     /// The Lead's resumes of the last day (ADR 0006), for the brakes: how many in the hour and the day, and
     /// whether the same stall came right back. Kept across stalls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -522,6 +526,44 @@ pub struct StallAsk {
     pub text: String,
 }
 
+/// The `wait_for` of a ticket whose Dev asked the user something: no agent has this id (they are UUIDs).
+pub const WAIT_USER: &str = "user";
+
+/// A question the agent on a Delivery's step asked the user, and the answer once it came.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    /// The ticket whose step it's on; none for the final review and its fixes.
+    #[serde(default)]
+    pub ticket: Option<i64>,
+    /// "dev" (building it, or the final fixes) or the reviewing role.
+    pub role: String,
+    pub agent: String,
+    /// The step's Change round (the final review's with no ticket): the question goes when it moves on.
+    pub round: u32,
+    pub text: String,
+    /// When it was asked (RFC 3339): a new question is a new Needs you item.
+    pub at: String,
+    /// The user's answer; empty while the step waits for it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+}
+
+impl Question {
+    pub fn open(&self) -> bool {
+        self.answer.is_empty()
+    }
+}
+
+/// While a Delivery's question blocks a Loft issue ([`Question`]): who asked, its Needs you item, and the status the issue
+/// goes back to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Asked {
+    pub by: String,
+    pub item: String,
+    pub status: String,
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -635,7 +677,7 @@ pub struct DeliveryTicket {
     pub notes: String,
     /// What a "started" ticket waits on, after its Dev called `wait_ticket`: an issue as `owner/repo#N`, or an
     /// agent's id. Empty while it's being built. Loft wakes the Dev when that issue closes or that agent
-    /// messages it.
+    /// messages it. Or [`WAIT_USER`], after its Dev asked the user something ([`Question`]), until the answer.
     #[serde(default)]
     pub wait_for: String,
     /// Why it waits, in the Dev's words.
@@ -713,7 +755,7 @@ impl DeliveryTicket {
         DeliveryTicket { number, title: title.into(), blocked_by, state: state.into(), ..Default::default() }
     }
 
-    /// Being built: started, and its Dev isn't waiting on an issue or an agent.
+    /// Being built: started, and its Dev isn't waiting on an issue, an agent or the user's answer.
     pub fn building(&self) -> bool {
         self.state == "started" && self.wait_for.is_empty()
     }
@@ -1208,6 +1250,8 @@ pub struct Task {
     pub was_on_github: bool,
     /// A Follow-up's record (an issue labelled `follow-up`, spec #733): its severity and where it was found.
     pub follow_up: Option<FollowUp>,
+    /// Blocked by a question an agent on its Delivery's step asked the user: who the user's answer goes to.
+    pub asked: Option<Asked>,
 }
 
 /// What a Follow-up keeps besides its issue: how much it hurts, and who found it on which ticket of which Delivery.
@@ -1384,7 +1428,7 @@ impl Task {
 impl Serialize for Task {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut m = s.serialize_struct("Task", 28)?;
+        let mut m = s.serialize_struct("Task", 29)?;
         m.serialize_field("id", &self.id)?;
         m.serialize_field("title", &self.title)?;
         m.serialize_field("description", &self.description)?;
@@ -1411,6 +1455,9 @@ impl Serialize for Task {
         m.serialize_field("was_on_github", &self.was_on_github)?;
         if self.follow_up.is_some() {
             m.serialize_field("follow_up", &self.follow_up)?;
+        }
+        if self.asked.is_some() {
+            m.serialize_field("asked", &self.asked)?;
         }
         m.end()
     }
@@ -1517,6 +1564,17 @@ CREATE TABLE IF NOT EXISTS task_comments (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS task_comments_task ON task_comments(task_id, id);
+CREATE TABLE IF NOT EXISTS disk_writes (
+    slot INTEGER PRIMARY KEY,
+    total INTEGER NOT NULL,
+    loft INTEGER NOT NULL,
+    agents TEXT NOT NULL,
+    loft_ci TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS disk_writes_last (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS needs_you_dismissed (
     item_id TEXT PRIMARY KEY,
     dismissed_at TEXT NOT NULL
@@ -2014,6 +2072,11 @@ impl Db {
         let has_erased: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('agent_devices') WHERE name = 'erased_at'", [], |r| r.get(0))?;
         if !has_erased {
             conn.execute("ALTER TABLE agent_devices ADD COLUMN erased_at TEXT", [])?;
+        }
+        // Disk writes saved before Loft CI's part was counted have none.
+        let has_loft_ci: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('disk_writes') WHERE name = 'loft_ci'", [], |r| r.get(0))?;
+        if !has_loft_ci {
+            conn.execute("ALTER TABLE disk_writes ADD COLUMN loft_ci TEXT NOT NULL DEFAULT '{}'", [])?;
         }
         // FYIs used to wait in the agent's `data`; move any still there to their table, once.
         conn.execute_batch(
@@ -2688,6 +2751,33 @@ impl Db {
     }
 
 
+    /// The disk writes history (disk_writes.rs): the disk's counter as last read, as JSON, and each stretch's totals.
+    pub fn disk_writes(&self) -> Result<(Option<String>, Vec<(i64, crate::disk_writes::Writes)>)> {
+        let c = self.0.lock().unwrap();
+        let last = c.query_row("SELECT data FROM disk_writes_last WHERE id = 1", [], |r| r.get(0)).optional()?;
+        let mut st = c.prepare("SELECT slot, total, loft, agents, loft_ci FROM disk_writes")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
+        let mut out = vec![];
+        for r in rows {
+            let (slot, total, loft, agents, loft_ci) = r?;
+            out.push((slot, crate::disk_writes::Writes { total: total as u64, loft: loft as u64, agents: serde_json::from_str(&agents)?, loft_ci: serde_json::from_str(&loft_ci)? }));
+        }
+        Ok((last, out))
+    }
+
+    /// Saves the counter as last read with the stretches that changed, together, and forgets the ones before `first`.
+    pub fn save_disk_writes(&self, last: &str, rows: &[(i64, crate::disk_writes::Writes)], first: i64) -> Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO disk_writes_last (id, data) VALUES (1, ?1)", [last])?;
+        for (slot, w) in rows {
+            tx.execute("INSERT OR REPLACE INTO disk_writes (slot, total, loft, agents, loft_ci) VALUES (?1, ?2, ?3, ?4, ?5)", params![slot, w.total as i64, w.loft as i64, serde_json::to_string(&w.agents)?, serde_json::to_string(&w.loft_ci)?])?;
+        }
+        tx.execute("DELETE FROM disk_writes WHERE slot < ?1", [first])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// "Needs you" items the user dismissed in the last 30 days (older ones are forgotten). A flagged push
     /// (workflow_pushes.rs) is kept until then, so it goes with the dismissal that hid it, of its own
     /// `push_workflows:{repo}:{key}` item or of the `pr_workflows:{id}:{key}` one of a PR in its repo; else it would show
@@ -2905,6 +2995,7 @@ impl Db {
                 stalled_at: String::new(),
                 stalled_on: vec![],
                 stall_ask: None,
+                questions: vec![],
                 lead_resumes: vec![],
                 brake: String::new(),
                 auto_resumes: vec![],
@@ -4243,6 +4334,25 @@ mod tests {
         let table = serde_json::json!({ "name": "table", "data": { "columns": ["A"], "rows": [] }, "text": "No rows." });
         let new = db.add_saved("New", "", "No rows.", std::slice::from_ref(&table), "a", "Dev", 2).unwrap();
         assert_eq!(db.get_saved(new.id).unwrap().unwrap().components, vec![table]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn disk_writes_from_before_loft_cis_part_have_none() {
+        use crate::disk_writes::Writes;
+        let path = crate::testdir::for_this_test("disk-writes-loft-ci").join("writes.db");
+        let old = Writes { total: 900, loft: 10, agents: [("a".to_string(), 500)].into(), ..Default::default() };
+        {
+            let db = Db::open(&path).unwrap();
+            db.save_disk_writes("{}", &[(7, old.clone())], 0).unwrap();
+            // As the table was before Loft CI's part was counted.
+            db.0.lock().unwrap().execute("ALTER TABLE disk_writes DROP COLUMN loft_ci", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.disk_writes().unwrap().1, [(7, old.clone())]);
+        let new = Writes { loft_ci: [("loft".to_string(), 300)].into(), ..old.clone() };
+        db.save_disk_writes("{}", &[(8, new.clone())], 0).unwrap();
+        assert_eq!(db.disk_writes().unwrap().1, [(7, old), (8, new)]);
         let _ = std::fs::remove_file(&path);
     }
 

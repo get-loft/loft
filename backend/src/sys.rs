@@ -389,6 +389,8 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     if let Some((k, v)) = exe_search_env(std::env::consts::OS) {
         cmd.env(k, v);
     }
+    #[cfg(test)]
+    cmd.env("GIT_TEMPLATE_DIR", crate::testdir::git_template());
     cmd
 }
 

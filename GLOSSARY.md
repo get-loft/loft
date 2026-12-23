@@ -81,8 +81,8 @@ A Delivery waiting on a step no agent is working on: the run woken for it ended,
 _Avoid_: Stuck, failed, paused
 
 **Waiting** (ticket):
-A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue closes or another agent answers. Its Delivery keeps running and shows "waiting on …" with the reason, not a stall. Loft wakes the Dev on it when that issue closes or that agent messages it, and the Dev may take another ready ticket meanwhile.
-_Avoid_: Blocked (a ticket's blockers are set when it's published), parked
+A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue closes or another agent answers. Its Delivery keeps running and shows "waiting on …" with the reason, not a stall. Loft wakes the Dev on it when that issue closes or that agent messages it, and the Dev may take another ready ticket meanwhile. A ticket can also wait for the user's answer: whoever is on its step (the Dev, or a reviewer in review or in the final round) asked the user a question with `update_issue` (`blocked`, the question in `error`). It's in Needs you, the Delivery shows "waiting for your answer to …", and the answer wakes that agent on the step.
+_Avoid_: Blocked (a ticket's blockers are set when it's published; `blocked` is only the status its Loft issue shows while a question is open), parked
 
 **Waiting for CI** (ticket):
 A ticket in review whose reviewers have all passed, so only its CI is left: its CI on GitHub, its CI run in a project with Loft CI, or both. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails, after re-running the failed jobs on GitHub once. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled, and as waiting for Loft CI when only its CI run is left.
@@ -361,6 +361,14 @@ _Avoid_: Cleanup page, disk manager
 **Check**:
 Loft's read-only git check of a clone or worktree: it is safe to delete only when nothing in it (uncommitted, unpushed or stashed work, tags) exists outside GitHub or another remote. A worktree's Check looks only at what deleting the worktree would lose: its uncommitted, untracked and ignored files (not build output), and a detached HEAD's commits no ref of the clone holds. Branches, tags and the stash live in the clone, whose Check answers for them, the worktree's own branch included. A worktree whose clone isn't at the top of the same workspace, or can't be read, gets the whole Check.
 _Avoid_: Git scan, lock check
+
+**Disk writes**:
+How much the machine's disk had written in the last 24 hours, counted for the whole disk, whatever program wrote it, with the share of Loft, its agents and each project's Loft CI shown apart and the rest as not attributed. Loft never holds work because of it: it only warns in Needs you, by the SSD wear's projection where it can read the drive, and elsewhere when a day's total passes the user's line. A dismissed warning comes back on the next day over the line.
+_Avoid_: Disk usage (that is space taken), I/O, write load
+
+**SSD wear**:
+What the drive itself reports about its life: the percentage of its rated endurance used and the total written since it was new. Loft reads it from the drive (on macOS for now), shows it in Settings → Disk with the years the drive would last at the last 7 days' rate of Disk writes, and warns in Needs you when that falls under 5 years.
+_Avoid_: Disk health, SMART status (alone)
 
 **Test Loft**:
 A second Loft an agent starts from its clone with `scripts/test-loft.sh` to try a change: its own folder, port, fake GitHub, fake Claude and sample projects, isolated from the user's Loft. `down` stops only what `up` started in that folder.

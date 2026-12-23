@@ -245,6 +245,10 @@ EOF
     "${embeddings[@]}"
   )
   printf '%s\n' "${env[@]}" > "$dir/env"
+  # What this start's Loft logs comes after what earlier ones left there.
+  touch "$dir/logs/loft.log"
+  local logged
+  logged=$(wc -c < "$dir/logs/loft.log")
   (
     cd "$dir/root"
     nohup env -u GH_TOKEN -u GITHUB_TOKEN -u GH_HOST -u LOFT_MODE -u LOFT_AGENT_PORTS -u LOFT_RESTART_BY_EXIT \
@@ -252,14 +256,24 @@ EOF
       >> "$dir/logs/loft.log" 2>&1 &
     record $! "$dir/pids/loft"
   )
-  local loft
+  # Up is the Loft started here having opened the port: another process that took it since the check above may answer
+  # there too.
+  local loft ready=0
   loft=$(head -1 "$dir/pids/loft")
   for _ in $(seq 1 600); do
-    [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/info")" = 200 ] && break
+    if grep -q "loft listening on" <(tail -c +$((logged + 1)) "$dir/logs/loft.log") &&
+      [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/info")" = 200 ]; then
+      ready=1
+      break
+    fi
     kill -0 "$loft" 2>/dev/null || break
     sleep 0.2
   done
-  if [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/info")" != 200 ]; then
+  if [ "$ready" = 0 ]; then
+    if grep -q "^Error: .*Address already in use" <(tail -c +$((logged + 1)) "$dir/logs/loft.log"); then
+      down "$dir" >/dev/null || true
+      die "port $port is taken"
+    fi
     tail -30 "$dir/logs/loft.log" >&2
     down "$dir" >/dev/null || true
     die "Loft didn't answer on port $port"

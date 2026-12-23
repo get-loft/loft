@@ -83,6 +83,19 @@ pub fn for_this_process(name: &str) -> PathBuf {
 /// `git maintenance` running in the background, which makes and removes files in the repo while the test reads it.
 pub const NO_MAINTENANCE: [&str; 4] = ["-c", "maintenance.auto=false", "-c", "gc.auto=0"];
 
+/// The template of every repo a test makes: git's folders without its 14 sample hooks, which each of the suite's
+/// hundreds of repos would write to disk.
+pub fn git_template() -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = for_this_process("git-template");
+        for d in ["hooks", "info"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        dir
+    })
+}
+
 /// Dates the file or folder `p` to `t`.
 pub fn set_modified(p: &Path, t: std::time::SystemTime) {
     try_set_modified(p, t).unwrap_or_else(|e| panic!("{}: {e}", p.display()));

@@ -18,7 +18,7 @@
 //! These calls block (I/O, and the system's process table in some): async code runs them on tokio's blocking threads.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -63,6 +63,8 @@ impl Handle {
 
 // SAFETY: a kernel handle may be used and closed from any thread.
 unsafe impl Send for Handle {}
+// SAFETY: as above, and from several at once.
+unsafe impl Sync for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -216,7 +218,16 @@ fn resume(process: &Handle) -> std::io::Result<()> {
 /// [`Tree::terminate`] ends every process in it, and so does dropping it: Windows ends a job's processes once its last
 /// handle closes, so they end with Loft, however it stops (a restart, an update, a crash). Loft CI holds it until the
 /// CI run ends, so what the command left running (a server a prepare command started) serves the commands after it.
-pub struct Tree(Handle);
+pub struct Tree(Arc<Handle>);
+
+/// The processes of a [`Tree`]'s job, read without holding the job: none once the tree is gone.
+pub struct Watch(Weak<Handle>);
+
+impl Watch {
+    pub fn pids(&self) -> Vec<u32> {
+        self.0.upgrade().map(|job| process_ids(&job)).unwrap_or_default()
+    }
+}
 
 impl Tree {
     /// Puts the suspended `child` (started with [`CREATION_FLAGS`]) in a new job, then lets it run, on a blocking
@@ -233,7 +244,7 @@ impl Tree {
                     return Err(std::io::Error::last_os_error());
                 }
                 resume(&process)?;
-                Ok(Tree(job))
+                Ok(Tree(Arc::new(job)))
             })();
             if joined.is_err() {
                 // SAFETY: Loft's own open handle on the child, with the access tokio's has (all of it).
@@ -243,6 +254,10 @@ impl Tree {
         })
         .await
         .map_err(std::io::Error::other)?
+    }
+
+    pub fn watch(&self) -> Watch {
+        Watch(Arc::downgrade(&self.0))
     }
 
     /// Ends every process in the job.
@@ -453,7 +468,7 @@ fn tree(root: u32, root_at: u64, procs: &[(u32, u32, u64)]) -> Vec<u32> {
 }
 
 /// Every process's PID and its parent's.
-fn parents() -> Vec<(u32, u32)> {
+pub fn parents() -> Vec<(u32, u32)> {
     snapshot().into_iter().map(|e| (e.th32ProcessID, e.th32ParentProcessID)).collect()
 }
 
