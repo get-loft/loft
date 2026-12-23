@@ -14869,6 +14869,22 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         let round = woken(&st, &dev).last().unwrap().clone();
         assert!(round.contains("asked for changes on ticket #41") && round.contains("run the tests your change touches (Loft CI runs the whole suite)"), "{round}");
+        assert!(round.contains(NO_WHOLE_SUITE), "{round}");
+        // A submit refused for a branch behind its base says the same.
+        behind_main(&st, &fake, slug);
+        let err = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["feed1234"] })).await.unwrap_err();
+        assert!(err.contains("resolve any conflicts, run the tests your change touches (Loft CI runs the whole suite), push, then submit again."), "{err}");
+    }
+
+    /// #852: the line of the Dev's Change round and final round wakes in a project with Loft CI.
+    const NO_WHOLE_SUITE: &str = "\n- Don't run the whole suite before you submit: Loft CI runs it. Run only the tests your change touches.\n";
+
+    /// The spec PR of `slug`'s Delivery tracked against `main`, 2 commits ahead of its branch.
+    fn behind_main(st: &AppState, fake: &Fake, slug: &str) {
+        let mut pr = st.db.list_pull_requests(None).unwrap().into_iter().find(|p| p.slug == slug && p.number == 500).expect("the spec PR is tracked");
+        pr.base_ref = "main".into();
+        st.db.save_pull_request(&pr).unwrap();
+        fake.route("GET", &format!("/repos/{slug}/compare/main...spec/40-rounds"), 200, json!({ "status": "diverged", "ahead_by": 1, "behind_by": 2 }));
     }
 
     /// #784: the line of every role's brief that says not to wait for the CI on GitHub, and why.
@@ -14975,6 +14991,52 @@ pub(crate) mod tests {
         assert!(fix.contains(&no_ci_wait("submit")), "{fix}");
         let fixes = crate::delivery::fixes_brief(&st, &delivery(&st, slug));
         assert!(fixes.contains("run the tests your change touches (Loft CI runs the whole suite)"), "{fixes}");
+        for b in [&fix, &fixes] {
+            assert!(b.contains(NO_WHOLE_SUITE), "{b}");
+        }
+        // Once the PR is ready Loft follows GitHub's CI, not Loft CI: the final round for a red one says who runs the suite.
+        let mut red = delivery(&st, slug);
+        red.final_ci = "fixing".into();
+        let ready = crate::delivery::fixes_brief(&st, &red);
+        assert!(ready.contains("run the tests your change touches (the CI on GitHub runs the whole suite)"), "{ready}");
+        assert!(ready.contains("\n- Don't run the whole suite before you submit: the CI on GitHub runs it. Run only the tests your change touches.\n"), "{ready}");
+    }
+
+    #[tokio::test]
+    async fn without_loft_ci_the_change_round_the_final_rounds_and_the_merge_refusal_say_to_run_the_tests_as_before() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("no-lci-rounds", "octo/no-lci-rounds");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "code_reviewer"]).await;
+        let merge = "resolve any conflicts and run the tests, then pull the branch again";
+
+        // A ticket's Change round.
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Off by one." })).await.unwrap();
+        let round = woken(&st, &dev).last().unwrap().clone();
+        assert!(round.contains("asked for changes on ticket #41") && round.contains(merge), "{round}");
+        assert!(round.contains(&format!("all the ticket's commits, oldest first.\n{}", no_ci_wait("submit"))), "{round}");
+
+        // The final Code Review's.
+        for n in [41, 42] {
+            tool(&st, &dev, "submit_ticket", json!({ "number": n, "commits": ["0123abcd"] })).await.unwrap();
+            tool(&st, &team[0], "review_ticket", json!({ "number": n, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        }
+        tool(&st, &team[1], "review_ticket", json!({ "number": 500, "verdict": "changes", "notes": "api.rs:3 drops the error." })).await.unwrap();
+        let fix = woken(&st, &dev).last().unwrap().clone();
+        assert!(fix.contains("asked for changes on the spec PR") && fix.contains(&format!("the new commits, oldest first.\n{}", no_ci_wait("submit"))), "{fix}");
+        // Resume's, and the one for a red CI on the ready PR.
+        let d = delivery(&st, slug);
+        let mut red = d.clone();
+        red.final_ci = "fixing".into();
+        for b in [&round, &fix, &crate::delivery::fixes_brief(&st, &d), &crate::delivery::fixes_brief(&st, &red)] {
+            assert!(b.contains(merge) && !b.contains("whole suite") && !b.contains("Loft CI"), "{b}");
+        }
+
+        // A submit refused for a branch behind its base.
+        behind_main(&st, &fake, slug);
+        let err = tool(&st, &dev, "submit_ticket", json!({ "number": 500, "commits": ["feed1234"] })).await.unwrap_err();
+        assert!(err.contains("resolve any conflicts, re-run the tests, push, then submit again."), "{err}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -20529,6 +20591,20 @@ pub(crate) mod tests {
         assert_eq!(private, crate::grill::Private::repos(&["grill-slow-a", "grill-slow-b"]));
         // One after another it would take 0.8 + 2 + 0.8 seconds.
         assert!(started.elapsed() < Duration::from_millis(3000), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn as_loft_starts_it_reads_which_of_the_agents_projects_have_loft_ci_for_their_prompts_merge_rule() {
+        let st = state();
+        let fake = own_fake(&st);
+        let mut a = lead_on(&st, &fake, "start-lci", true);
+        a.projects = vec!["start-lci".into()];
+        st.db.save_agent(&a).unwrap();
+        recipe_on(&fake, "start-lci", 200);
+        let touched = "run the tests your change touches (Loft CI runs the whole suite), then push.";
+        assert!(!crate::agents::system_prompt(&st, &a).contains(touched));
+        crate::loft_ci::read_known(st.clone()).await;
+        assert!(crate::agents::system_prompt(&st, &a).contains(touched));
     }
 
     #[tokio::test]

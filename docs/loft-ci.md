@@ -413,6 +413,9 @@ Their briefs change in a project with Loft CI:
 
 - **Dev**: runs only what it needs to build and check its work (the tests its change touches), not the whole suite,
   before each submit, and reads its ticket's CI run when it needs it. A red one comes back in its Change round anyway.
+  The wakes of a Change round and of the final round say it too, and so do the refusal of a branch behind its base and
+  the prompt's rule on merging the base (which, for an agent with projects of both kinds, names those with Loft CI). In
+  a round for a red CI on the ready PR, it's GitHub's CI that runs the whole suite.
 - **QA**: tries the behaviour and runs only the tests it needs to check a criterion or investigate; lint, types and
   the suite it reads from the CI run.
 - **Code reviewer**: reviews the code and reads lint, types and the suite from the CI run, per ticket and, in the final

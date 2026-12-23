@@ -437,6 +437,27 @@ pub async fn is_on(state: &AppState, project: &str) -> Result<bool, String> {
     has_recipe(state, project).await
 }
 
+/// [`is_on`] by what Loft last read, with no GitHub read: for the agents' prompt, and when GitHub doesn't answer in time.
+/// Off when it never could tell.
+pub fn known_on(state: &AppState, project: &str) -> bool {
+    crate::project_settings::loft_ci_saved(state, project) != Some(false) && state.ci.known_recipe(project).unwrap_or(false)
+}
+
+/// Reads once, as Loft starts, whether each project on GitHub the agents work on has a CI recipe, so their prompts go
+/// by it ([`known_on`]) before a Delivery asks.
+pub async fn read_known(state: AppState) {
+    let agents = state.db.list_agents().unwrap_or_default();
+    let projects: std::collections::BTreeSet<String> = agents.into_iter().flat_map(|a| a.projects).filter(|p| !p.trim().is_empty()).collect();
+    for p in projects {
+        if crate::project_settings::loft_ci_saved(&state, &p) == Some(false) || crate::repos::github_repo(&state, &p).await.is_err() {
+            continue;
+        }
+        if let Err(e) = has_recipe(&state, &p).await {
+            tracing::warn!("loft ci: couldn't tell whether {p} has a CI recipe: {e}");
+        }
+    }
+}
+
 /// Whether `project` has a CI recipe, as cheaply as Loft can tell, so a project without one never gets a checkout: for
 /// a repo on GitHub, whether GitHub has the recipe on its base branch; for any other, by reading it in Loft's checkout.
 /// A recipe that isn't valid counts, since asking for a CI run says what is wrong with it. No without a project folder

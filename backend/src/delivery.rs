@@ -2090,15 +2090,32 @@ fn origin_base(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> St
     if base.is_empty() { format!("origin/<base>` (`<base>` is the {}'s base branch)", if d.local { "spec branch" } else { pr_name(d) }) } else { format!("origin/{base}`") }
 }
 
-/// How a Dev hands its commits in: one push per submission, with the base merged in and the tests run first: with
-/// `loft` (the project has Loft CI) only those the change touches, as Loft CI runs the rest. Every push runs the
-/// repo's CI, so a partial push costs a whole run.
-fn one_push(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>, loft: bool) -> String {
+/// What runs the whole suite on a submit when `loft` (the project has Loft CI), so the Dev doesn't: Loft CI, or GitHub
+/// for a fix of the ready PR's CI, which is the one Loft follows then. None without Loft CI.
+fn suite_runner(d: &Delivery, loft: bool) -> Option<&'static str> {
+    loft.then_some(if d.final_ci == "fixing" { "the CI on GitHub" } else { "Loft CI" })
+}
+
+/// The tests a Dev runs once the base is merged in: with a `runner` of the whole suite ([`suite_runner`]), only those
+/// its change touches.
+fn tests_to_run(runner: Option<&str>) -> String {
+    format!("the tests{}", runner.map(|r| format!(" your change touches ({r} runs the whole suite)")).unwrap_or_default())
+}
+
+/// The line of a Change round's wake (a ticket's or the final one) that keeps the Dev from running the whole suite, as
+/// the build wake's Loft CI line does (#852); empty without a `runner` ([`suite_runner`]).
+fn no_whole_suite(runner: Option<&str>) -> String {
+    runner.map(|r| format!("- Don't run the whole suite before you submit: {r} runs it. Run only the tests your change touches.\n")).unwrap_or_default()
+}
+
+/// How a Dev hands its commits in: one push per submission, with the base merged in and the tests run first
+/// ([`tests_to_run`]). Every push runs the repo's CI, so a partial push costs a whole run.
+fn one_push(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>, runner: Option<&str>) -> String {
     format!(
-        "Push once per submission, when the work is done: `git fetch origin`, `git merge {base} into the branch (merge, not rebase), resolve any conflicts and run the tests{touched}, then pull the branch again (other Devs may push to it while you work) and push it with `git push origin {branch}`. Every push runs the repo's CI: never push work in progress.",
+        "Push once per submission, when the work is done: `git fetch origin`, `git merge {base} into the branch (merge, not rebase), resolve any conflicts and run {tests}, then pull the branch again (other Devs may push to it while you work) and push it with `git push origin {branch}`. Every push runs the repo's CI: never push work in progress.",
         base = origin_base(state, d, t),
         branch = d.branch,
-        touched = if loft { " your change touches (Loft CI runs the whole suite)" } else { "" },
+        tests = tests_to_run(runner),
     )
 }
 
@@ -2146,7 +2163,7 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
         own = own_rules("build and check the work"),
         follow_ups = follow_up_rules(state, d, "mcp__loft__submit_ticket", "ticket", None),
         no_wait = no_ci_wait(d, "submit"),
-        push = one_push(state, d, Some(t), loft),
+        push = one_push(state, d, Some(t), suite_runner(d, loft)),
         tested = if loft { "the tests you ran for what you built pass" } else { "your local tests pass" },
         loft_ci = if loft {
             format!(
@@ -3946,10 +3963,12 @@ async fn refuse_behind(state: &AppState, d: &Delivery) -> Result<(), String> {
         return Ok(());
     }
     let base = &pr.base_ref;
+    let runner = suite_runner(d, loft_ci_on(state, d).await.unwrap_or_else(|_| used_loft_ci(d)));
     Err(format!(
-        "`{}` is {behind} commit{} behind origin/{base}, so Loft took nothing in: `git fetch origin`, `git merge origin/{base}` into it (merge, not rebase), resolve any conflicts, re-run the tests, push, then submit again.",
+        "`{}` is {behind} commit{} behind origin/{base}, so Loft took nothing in: `git fetch origin`, `git merge origin/{base}` into it (merge, not rebase), resolve any conflicts, {tests}, push, then submit again.",
         d.branch,
         if behind == 1 { "" } else { "s" },
+        tests = if runner.is_some() { format!("run {}", tests_to_run(runner)) } else { "re-run the tests".into() },
     ))
 }
 
@@ -5028,12 +5047,14 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
 fn changes_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, rounds: u32, who: &str, notes: &str) -> String {
     let limit = max_rounds(state, &d);
     let commits = t.commits.iter().map(|c| format!("`{}`", short(c))).collect::<Vec<_>>().join(", ");
+    let runner = suite_runner(d, has_loft_ci(t));
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. {who} asked for changes on ticket {ticket} (round {rounds} of {limit}), submitted as {commits}:\n\n{notes}\n\n\
-         Fix it on the {bname} `{branch}` with new commits, each ending with `{refs}`. {push} Then call `mcp__loft__submit_ticket` again with {arg} and all the ticket's commits, oldest first{map}.\n{no_wait}{own}",
+         Fix it on the {bname} `{branch}` with new commits, each ending with `{refs}`. {push} Then call `mcp__loft__submit_ticket` again with {arg} and all the ticket's commits, oldest first{map}.\n{suite}{no_wait}{own}",
         own = own_rules("build and check the work"),
         no_wait = no_ci_wait(d, "submit"),
-        push = one_push(state, d, Some(t), has_loft_ci(t)),
+        push = one_push(state, d, Some(t), runner),
+        suite = no_whole_suite(runner),
         map = if t.proofs.is_empty() { "" } else { ". Your criterion → test map stands: give `map` again, whole, only to change it (a test added or renamed)" },
         about = subject(d),
         bname = branch_name(d),
@@ -6362,9 +6383,10 @@ fn recipe_fixes(state: &AppState, d: &Delivery, head: &str, version: &str) -> St
         return " But the Delivery record couldn't be saved.".into();
     };
     let pr = d.pr.unwrap_or_default();
+    let runner = suite_runner(&d, true);
     let brief = format!(
         "[Loft Delivery: {about}] This is not a message from the user. The {pname} https://github.com/{repo}/pull/{pr} can't be marked ready: its last commit `{sha}` changes `{file}`, and {because}. Merged, the change would be the CI recipe of `{branch}`.\n\n\
-         {put_back} on the {bname} `{b}`, with a new commit ending with `Refs #{spec}`{pass}. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{no_wait}{own}",
+         {put_back} on the {bname} `{b}`, with a new commit ending with `Refs #{spec}`{pass}. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{suite}{no_wait}{own}",
         about = subject(&d),
         pname = pr_name(&d),
         repo = d.repo,
@@ -6373,7 +6395,8 @@ fn recipe_fixes(state: &AppState, d: &Delivery, head: &str, version: &str) -> St
         bname = branch_name(&d),
         b = d.branch,
         spec = d.spec,
-        push = one_push(state, &d, None, true),
+        push = one_push(state, &d, None, runner),
+        suite = no_whole_suite(runner),
         own = own_rules("build and check the work"),
     );
     crate::agents::wake_on_ticket(state, &d.dev, &ticket_key(&d, None), true, brief, wake_for(&d, Step::FinalFixes { round: d.final_rounds }));
@@ -7254,11 +7277,12 @@ pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
     let limit = max_rounds(state, &d);
     // None yet after a Resume on a final review that waited for the user: its rounds start over.
     let rounds = if d.final_rounds > 0 { format!(" (round {} of {limit})", d.final_rounds) } else { String::new() };
+    let runner = suite_runner(d, used_loft_ci(d));
     if d.final_ci == "fixing" {
         let notes = if d.last_notes.trim().is_empty() { String::new() } else { format!("\n\n{}", d.last_notes.trim()) };
         return format!(
             "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: the CI failed on the {pname} https://github.com/{repo}/pull/{pr} after Loft marked it ready, so this is a final round of changes{rounds}, like one from the final Code Review.{notes}\n\n\
-             Fix it on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first. The PR stays ready; Loft follows its CI again until it's green.\n{no_wait}{follow_ups}- {own}",
+             Fix it on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first. The PR stays ready; Loft follows its CI again until it's green.\n{suite}{no_wait}{follow_ups}- {own}",
             about = subject(d),
             pname = pr_name(d),
             repo = d.repo,
@@ -7268,7 +7292,8 @@ pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
             spec = d.spec,
             own = own_rules("build and check the work"),
             no_wait = no_ci_wait(d, "submit"),
-        push = one_push(state, d, None, false),
+            push = one_push(state, d, None, runner),
+            suite = no_whole_suite(runner),
         );
     }
     if d.local {
@@ -7279,13 +7304,13 @@ pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
             branch = d.branch,
             spec_id = d.spec_id,
             own = own_rules("build and check the work"),
-        push = one_push(state, d, None, used_loft_ci(d)),
+            push = one_push(state, d, None, runner),
         );
     }
     let pr = d.pr.unwrap_or_default();
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: fix what the Code reviewer asked for on the {pname} https://github.com/{repo}/pull/{pr}{rounds}. Its notes are its last comment there.\n\
-         Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{no_wait}{follow_ups}- {own}",
+         Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{suite}{no_wait}{follow_ups}- {own}",
         about = subject(d),
         pname = pr_name(d),
         repo = d.repo,
@@ -7294,7 +7319,8 @@ pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
         spec = d.spec,
         own = own_rules("build and check the work"),
         no_wait = no_ci_wait(d, "submit"),
-        push = one_push(state, d, None, used_loft_ci(d)),
+        push = one_push(state, d, None, runner),
+        suite = no_whole_suite(runner),
     )
 }
 
@@ -9622,12 +9648,13 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
         let why = needs_human(state, &d, None, rounds, notes).await;
         return Ok(format!("Posted your changes on {on}.{labelled}{fu} That's round {rounds} of changes on the {what}, so it waits for the user now{why}."));
     }
+    let runner = suite_runner(&d, used_loft_ci(&d));
     let brief = if d.local {
         format!(
             "[Loft Delivery: {about}] This is not a message from the user. {who} (Code reviewer) asked for changes on the spec branch `{branch}` (round {rounds} of {limit}):\n\n{notes}\n\n\
              Fix them on that branch with new commits, each ending with `Refs {spec_id}`. {push} Then call `mcp__loft__submit_ticket` with \"{spec_id}\" and the new commits, oldest first.\n{own}",
         own = own_rules("build and check the work"),
-        push = one_push(state, &d, None, used_loft_ci(&d)),
+        push = one_push(state, &d, None, runner),
             about = subject(&d),
             spec_id = d.spec_id,
             who = me.name,
@@ -9636,10 +9663,11 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     } else {
         format!(
             "[Loft Delivery: {about}] This is not a message from the user. {who} (Code reviewer) asked for changes on the {pname} https://github.com/{slug}/pull/{pr} (round {rounds} of {limit}):\n\n{notes}\n\n\
-             Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{no_wait}{own}",
+             Fix them on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first.\n{suite}{no_wait}{own}",
         own = own_rules("build and check the work"),
         no_wait = no_ci_wait(&d, "submit"),
-        push = one_push(state, &d, None, used_loft_ci(&d)),
+        push = one_push(state, &d, None, runner),
+        suite = no_whole_suite(runner),
             about = subject(&d),
             pname = pr_name(&d),
             bname = branch_name(&d),
