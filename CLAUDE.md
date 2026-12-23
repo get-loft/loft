@@ -23,3 +23,13 @@ They live in `~/.local/share/loft/<checkout>-<hash>/agent-local-storage/`, outsi
 ### Test Loft
 
 To try a change in a running Loft, start a test Loft with `scripts/test-loft.sh up <your scratch folder> <your port>` and stop it with `scripts/test-loft.sh down <folder>`: its own folder, port, fake GitHub, fake Claude and sample projects, and the embedding model the machine already has. Use the kit instead of writing your own fake GitHub, fake Claude or start scripts; when it lacks something, extend it. See `docs/test-loft.md`.
+
+### Backend builds
+
+A rebuild of the whole backend after a one-line change writes 1.7 GB to the SSD: the Build cache and the binaries are written again each time. In `backend/`, use the command that compiles least:
+
+- While you iterate: `cargo check --tests`. It type-checks the binary, its unit tests and the integration tests, and links nothing (0.4 GB).
+- To run tests: `cargo test --bin loft <filter>`. It compiles only the unit test harness, not the binary or the integration tests (1.1 GB).
+- The integration tests (`backend/tests/`) and the whole suite are Loft CI's: plain `cargo test` compiles the harness, the binary and every integration test (1.7 GB), and Loft CI runs it on each submit. Run one integration test yourself (`cargo test --test <name>`) only when you change it or the script it covers.
+
+Keep the Build cache on: without it (`CARGO_INCREMENTAL=0`) every rebuild is about 30 s slower.

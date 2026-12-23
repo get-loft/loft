@@ -57,6 +57,8 @@ embeddings = ["dep:fastembed", "dep:tokenizers"]
 # No debug info: on macOS it lives in every build's object files, which pile up in debug/deps (#1015).
 # Panics still print file:line; only backtraces lose line numbers.
 debug = false
+# With debug off, cargo strips every binary unless told not to, which writes each one to disk a second time (#847).
+strip = "none"
 
 # whisper.cpp unoptimized is far slower than real time.
 [profile.dev.package.whisper-rs-sys]
