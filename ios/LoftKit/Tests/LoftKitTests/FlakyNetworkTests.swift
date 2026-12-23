@@ -1,0 +1,127 @@
+import XCTest
+@testable import LoftKit
+
+/// #1310: on a lossy link the app stays usable and chats stay fresh, like the web.
+@MainActor
+final class FlakyNetworkTests: XCTestCase {
+    private func makeStore(_ api: FixtureAPI) -> LoftStore {
+        let store = LoftStore(api: api, cache: SnapshotStore(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
+        store.refreshRetryBackoff = Backoff(base: 0.1, cap: 0.1)
+        return store
+    }
+
+    private func wait(_ what: String, timeout: Double = 8, _ ok: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(timeout)
+        while !ok() && Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertTrue(ok(), what)
+    }
+
+    private func has(_ store: LoftStore, _ text: String) -> Bool {
+        store.conversation("orch").contains { $0.content == text }
+    }
+
+    func testTheOpenChatReloadsWhenTheStreamConnectsAgain() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+        store.showChat("orch")
+
+        api.sayQuietly("Sent while the stream was down", in: "orch")
+        api.dropStream()
+        try await wait("the drop is seen") { store.connection != .connected }
+        XCTAssertEqual(store.connection, .connecting, "one dropped stream shows connecting, not Retry")
+        XCTAssertTrue(store.canWrite, "and writes still go out")
+        try await wait("back") { store.connection == .connected }
+        try await wait("the chat caught up") { has(store, "Sent while the stream was down") }
+    }
+
+    func testAChatOffScreenIsNotReloaded() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+        store.showChat("orch")
+        store.hideChat("orch")
+        api.sayQuietly("Nobody is looking", in: "orch")
+        try await store.refresh()
+        XCTAssertFalse(has(store, "Nobody is looking"))
+    }
+
+    func testTheBackgroundIsNotLiveAndTheChatCatchesUpInTheForeground() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+        store.showChat("orch")
+
+        store.deactivate()
+        XCTAssertEqual(store.connection, .connecting, "not left as connected while away")
+        XCTAssertFalse(store.isLive)
+        api.sayQuietly("Sent while you were away", in: "orch")
+        store.activate()
+        try await wait("live again") { store.connection == .connected }
+        try await wait("the chat caught up") { has(store, "Sent while you were away") }
+    }
+
+    func testPollingReloadsTheChatAndAllowsWrites() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+        store.showChat("orch")
+
+        api.streamFails = true
+        api.sayQuietly("Sent while only requests work", in: "orch")
+        api.dropStream()
+        try await wait("polling", timeout: 10) { store.connection == .polling }
+        XCTAssertTrue(store.canWrite)
+        try await wait("the chat caught up") { has(store, "Sent while only requests work") }
+    }
+
+    func testAFailedSnapshotKeepsTheStreamAndTriesAgain() async throws {
+        let api = FixtureAPI()
+        api.infoFailures = 1
+        let store = makeStore(api)
+        store.activate()
+        try await wait("connected on the open stream") { store.connection == .connected }
+        XCTAssertNil(store.lastSync, "the first snapshot failed")
+        try await wait("the snapshot was retried") { store.lastSync != nil }
+        XCTAssertEqual(store.connection, .connected)
+        XCTAssertEqual(api.streamsOpened, 1, "the stream was kept")
+        XCTAssertFalse(store.agents.isEmpty)
+    }
+
+    func testRetryShowsOnlyAfterTheGrace() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+
+        api.streamFails = true
+        api.infoFailures = 100
+        api.dropStream()
+        try await wait("the drop is seen") { store.connection != .connected }
+        XCTAssertEqual(store.connection, .connecting, "no Retry on the first failure")
+        XCTAssertTrue(store.canWrite)
+        try await wait("really out of reach", timeout: 10) { store.connection.isReconnecting }
+        XCTAssertFalse(store.canWrite, "Offline once Loft can't be reached")
+        XCTAssertEqual(LoftStore.failuresBeforeOffline, 2)
+    }
+
+    func testNothingLoadedYetIsNotWritable() {
+        let store = makeStore(FixtureAPI())
+        XCTAssertEqual(store.connection, .connecting)
+        XCTAssertFalse(store.canWrite, "Loft hasn't answered once yet")
+    }
+
+    func testTimeoutsSuitALossyLink() {
+        XCTAssertGreaterThan(LiveLoftAPI.requestTimeout, 15, "a slow request isn't failed at 15 s")
+        XCTAssertGreaterThan(LiveLoftAPI.streamIdleTimeout, 30, "just over two 15 s keep-alives")
+        XCTAssertLessThanOrEqual(LiveLoftAPI.streamIdleTimeout, 35)
+    }
+}
+
+private extension ConnectionState {
+    var isReconnecting: Bool { if case .reconnecting = self { true } else { false } }
+}

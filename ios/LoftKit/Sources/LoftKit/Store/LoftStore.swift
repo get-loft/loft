@@ -8,7 +8,7 @@ import WidgetKit
 public enum ConnectionState: Equatable {
     case notConfigured
     case connecting
-    /// Live: the event stream is open and a fresh snapshot was loaded.
+    /// Live: the event stream is open (a fresh snapshot loads behind it, like the web's EventSource).
     case connected
     /// Requests work but the event stream doesn't; data refreshes periodically.
     case polling
@@ -121,7 +121,9 @@ public final class LoftStore {
     // MARK: - Derived state
 
     public var isLive: Bool { connection == .connected }
-    public var canWrite: Bool { connection.isUsable }
+    /// Writes go out unless Loft has really been out of reach (#1310): a dropped stream that is still reconnecting
+    /// (`.connecting` after Loft answered once) doesn't block them; a write that fails says so itself.
+    public var canWrite: Bool { connection.isUsable || (connection == .connecting && lastSync != nil) }
     public var supportsTasks: Bool { info?.supports(.tasks) ?? false }
     public var supportsGrill: Bool { info?.supports(.grill) ?? false }
     public var supportsActivity: Bool { info?.supports(.activity) ?? false }
@@ -311,10 +313,12 @@ public final class LoftStore {
     }
 
     /// The app went to the background: drop the stream (iOS would suspend it anyway) and save.
+    /// Not live any more: coming back shows connecting until the stream is open again (#1310).
     public func deactivate() {
         isActive = false
         connectionTask?.cancel()
         connectionTask = nil
+        if api != nil { connection = .connecting }
         saveNow()
     }
 
@@ -345,10 +349,13 @@ public final class LoftStore {
                     let lines = try await api.eventLines()
                     // The stream is open, so nothing after this point is missed. There is no replay of
                     // what happened while disconnected, so load a fresh snapshot rather than trust the cache.
-                    try await self.refresh()
+                    // Live from here (#1310): events wait in the stream until the snapshot is in. A slow or failed
+                    // snapshot keeps the stream and the cached data, and tries again.
                     self.connection = .connected
                     backoff.reset()
                     failures = 0
+                    let catchUp: Task<Void, Never>? = (try? await self.refresh()) == nil ? self.refreshUntilDone() : nil
+                    defer { catchUp?.cancel() }
                     var parser = SSEParser()
                     for try await line in lines {
                         if let data = parser.feed(line) { self.apply(eventData: data) }
@@ -360,8 +367,12 @@ public final class LoftStore {
                     if e == .cancelled { return }
                     failures += 1
                     Log.sync.error("connection attempt \(failures) failed: \(e.diagnostic, privacy: .public)")
-                    // Requests may still work when only the stream is blocked (e.g. a proxy buffering SSE).
-                    if failures >= 2, (try? await self.refresh()) != nil {
+                    // One dropped stream isn't "can't reach Loft" (#1310): the first retry shows connecting, with no
+                    // Retry and writes still allowed. Requests may still work when only the stream is blocked (e.g. a
+                    // proxy buffering SSE).
+                    if failures < Self.failuresBeforeOffline {
+                        self.connection = .connecting
+                    } else if (try? await self.refresh()) != nil {
                         self.connection = .polling
                     } else {
                         self.connection = .reconnecting(attempt: failures, error: e)
@@ -372,25 +383,46 @@ public final class LoftStore {
         }
     }
 
+    /// Failed connection attempts in a row before Retry and the Offline composer show (#1310).
+    static let failuresBeforeOffline = 2
+    /// How long a failed snapshot on an open stream waits before trying again; tests shorten it.
+    var refreshRetryBackoff = Backoff(base: 2, cap: 30)
+
+    /// Refreshes until one works, on an open stream whose first snapshot failed.
+    private func refreshUntilDone() -> Task<Void, Never> {
+        var backoff = refreshRetryBackoff
+        return Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(backoff.next()))
+                guard !Task.isCancelled, let self else { return }
+                if (try? await self.refresh()) != nil { return }
+            }
+        }
+    }
+
     // MARK: - Sync
 
-    /// Load authoritative state from the server.
+    /// Load authoritative state from the server. The independent requests go out together (#1310).
     public func refresh() async throws {
         guard let api else { throw APIError.notConfigured }
-        let info = try await api.info()
+        async let info = api.info()
         async let agents = api.agents()
         async let permissions = api.permissions()
         async let prs = api.pullRequests()
-        let tasks: [HBTask]? = info.supports(.tasks) ? try await api.tasks() : nil
-        let activity: [ActivityItem]? = info.supports(.activity) ? try await api.activity(limit: 50, before: nil) : nil
-        self.info = info
+        // Asked before knowing whether the server has them; an older server's 404 is ignored below.
+        async let tasks = api.tasks()
+        async let activity = api.activity(limit: 50, before: nil)
+        let i = try await info
+        let t: [HBTask]? = i.supports(.tasks) ? try await tasks : nil
+        let a: [ActivityItem]? = i.supports(.activity) ? try await activity : nil
+        self.info = i
         self.agents = try await agents
         self.permissions = try await permissions
         self.pullRequests = (try? await prs) ?? self.pullRequests
-        self.tasks = tasks ?? []
-        if let activity {
-            self.activity = activity
-            self.activityHasMore = activity.count >= 50
+        self.tasks = t ?? []
+        if let a {
+            self.activity = a
+            self.activityHasMore = a.count >= 50
         }
         lastSync = Date()
         refreshStatsSoon()
@@ -398,12 +430,27 @@ public final class LoftStore {
             orchestratorId = Self.suggestOrchestrator(self.agents)?.id ?? orchestratorId
         }
         // Interviews are started from the Orchestrator chat; restore its state after a reconnect.
-        if let o = orchestratorId { await refreshGrill(o) }
-        if info.supports(.grill) { await loadGrillPhrases() }
-        if info.supports(.needsYou) { await refreshNeedsYou() }
-        // A reconnect may have missed `delivery` events: open cards catch up.
-        for id in deliveryCards.keys { try? await loadDelivery(id) }
+        let orchestrator = orchestratorId, cards = Array(deliveryCards.keys), chats = Array(openChats.keys)
+        await withTaskGroup(of: Void.self) { g in
+            if let o = orchestrator { g.addTask { @MainActor in await self.refreshGrill(o) } }
+            if i.supports(.grill) { g.addTask { @MainActor in await self.loadGrillPhrases() } }
+            if i.supports(.needsYou) { g.addTask { @MainActor in await self.refreshNeedsYou() } }
+            // A reconnect (or the app coming back) may have missed events: open Delivery cards and chats catch up.
+            for id in cards { g.addTask { @MainActor in try? await self.loadDelivery(id) } }
+            for id in chats { g.addTask { @MainActor in try? await self.loadConversation(id) } }
+        }
         scheduleSave()
+    }
+
+    /// Chats on screen, with how many copies: each refresh (a reconnect, the app coming back, a polling round)
+    /// reloads them, so messages sent meanwhile show up (#1310).
+    private var openChats: [String: Int] = [:]
+
+    public func showChat(_ agentId: String) { openChats[agentId, default: 0] += 1 }
+
+    public func hideChat(_ agentId: String) {
+        guard let n = openChats[agentId] else { return }
+        openChats[agentId] = n > 1 ? n - 1 : nil
     }
 
     /// An agent whose name says it coordinates the others. None when nothing fits: the user picks one.

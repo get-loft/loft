@@ -189,7 +189,8 @@ struct StaleBanner: View {
                     }
                 }
                 Spacer()
-                if store.connection != .polling {
+                // Only once Loft has really been out of reach, not while a dropped stream reconnects (#1310).
+                if store.connection.isReconnecting {
                     Button("Retry") { store.reconnect() }
                         .font(.footnote.weight(.semibold))
                         .buttonStyle(.bordered)
