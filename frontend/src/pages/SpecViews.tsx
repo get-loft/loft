@@ -167,6 +167,13 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
   );
 }
 
+/** A ticket's state in the spec panel's row. Its column is never narrower than its longest word: only a word over 12
+ *  characters (a long `owner/repo#n` it waits on) breaks anywhere, so it can't push the row past the panel's border, and
+ *  "Security" stays whole. */
+function StateText({ text }: { text: string }) {
+  return <>{text.split(/(\S{13,})/).map((w, i) => (i % 2 ? <span key={i} className="[overflow-wrap:anywhere]">{w}</span> : w))}</>;
+}
+
 const prUrl = (spec: Task, d: DeliverySummary | null) => (d?.pr && spec.github ? `https://github.com/${spec.github.repo}/pull/${d.pr}` : null);
 
 const BADGE = { accent: "bg-accent/15 text-accent", bad: "bg-bad/15 text-bad", warn: "bg-warn/15 text-warn", good: "bg-good/15 text-good", muted: "bg-fg-3/15 text-fg-3" } as const;
@@ -456,7 +463,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                     {ci && <LoftCiMark run={x.loftCi} error={x.loftCiError} open={ciOpen} onToggle={() => toggleCi(x.key)} />}
                   </span>
                 )}
-                <span className={cx("col-[3/-1] font-mono text-[10.5px] wrap-break-word @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
+                <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}><StateText text={l.text} /></span>
                 <span className={cx("relative z-10 col-[3/-1] flex min-w-0 max-w-full justify-self-start @min-[521px]:col-start-6", !who && "hidden @min-[521px]:flex")}>
                   {who?.kind === "owner" && (
                     <span className="inline-flex min-w-0 items-center gap-1.5 text-[12px] text-fg-2" data-ticket-owner>
@@ -475,7 +482,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 {ci && !ciOpen && <LoftCiWaitLine run={x.loftCi} className="col-[3/-1]" />}
                 {/* Its command that takes much longer than usual, and Cancel and run again: inside the run too once it's open. */}
                 {ci && !ciOpen && <LoftCiSlowLine run={x.loftCi} className="col-[3/-1] my-0.5" />}
-                {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3">{elsewhereNote(x.skipped)}</span>}
+                {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3 [overflow-wrap:anywhere]">{elsewhereNote(x.skipped)}</span>}
                 {!other && x.change_rounds?.length ? <span className="col-[3/-1] text-[12px] text-fg-3" data-ticket-rounds>{roundsText(x.change_rounds)}</span> : null}
               </li>
               {ciOpen && x.loftCi && (
