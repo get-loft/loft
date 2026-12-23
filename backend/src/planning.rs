@@ -11151,11 +11151,25 @@ pub(crate) mod tests {
 
     /// The user answers a Needs you item with its own answer action.
     async fn answer(st: &AppState, item: &Value, text: &str) -> Value {
+        reply(st, item, text).await.unwrap()
+    }
+
+    /// The same, on an item that may be out of date: the refusal's status and text, if it's refused.
+    async fn reply(st: &AppState, item: &Value, text: &str) -> Result<Value, (u16, String)> {
         let a = item["actions"].as_array().unwrap().iter().find(|a| a["kind"] == "answer").unwrap();
         assert_eq!(a["path"], json!(format!("/api/tasks/{}/comments", item["task_id"].as_str().unwrap())));
         let mut body = a["body"].clone();
         body["text"] = json!(text);
-        crate::tasks::add_comment(State(st.clone()), Path(item["task_id"].as_str().unwrap().into()), Json(serde_json::from_value(body).unwrap())).await.unwrap().1.0
+        crate::tasks::add_comment(State(st.clone()), Path(item["task_id"].as_str().unwrap().into()), Json(serde_json::from_value(body).unwrap())).await.map(|r| r.1.0).map_err(|e| (e.0.as_u16(), e.1))
+    }
+
+    /// `item`'s Reply is refused as out of date, and leaves nothing in its issue's thread.
+    async fn reply_is_stale(st: &AppState, item: &Value) {
+        let thread = || st.db.list_task_comments(item["task_id"].as_str().unwrap(), 500, None).unwrap().len();
+        let before = thread();
+        let (status, why) = reply(st, item, "Yes.").await.unwrap_err();
+        assert!(status == 409 && why.contains("That question was already answered, or its step moved on"), "{status} {why}");
+        assert_eq!(thread(), before, "nothing saved");
     }
 
     /// A question of `a`'s, asked as its brief says: one item, no stall. Then its answer, which wakes `a` with `call` left.
@@ -11307,6 +11321,91 @@ pub(crate) mod tests {
         assert!(woken(&st, qa)[0].contains("Is an empty cart valid?"));
         assert!(questions(&st).is_empty() && github_task(&st, slug, 41).status != "blocked");
         assert!(stalled_items(&st).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reply_sent_twice_never_answers_another_agents_question() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (dev, team) = building(&st, &fake, "ask-stale", &["qa", "security"]).await;
+        let (qa, sec) = (&team[0], &team[1]);
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        asks(&st, qa, "May I skip the auth test?").await;
+        asks(&st, sec, "Is the log private?").await;
+        let of = |a: &Agent| questions(&st).into_iter().find(|i| i["agent"]["id"] == json!(a.id)).unwrap();
+        let item = of(sec);
+        answer(&st, &item, "Yes.").await;
+        run_starts(&st, sec);
+        reply_is_stale(&st, &item).await;
+        // Nor does one that names only its agent, as an item from before the question's id was in it.
+        let mut old = item.clone();
+        for a in old["actions"].as_array_mut().unwrap() {
+            if let Some(b) = a["body"].as_object_mut() {
+                b.remove("question");
+            }
+        }
+        reply_is_stale(&st, &old).await;
+        assert!(woken(&st, qa).is_empty() && woken(&st, sec).is_empty());
+        assert_eq!(questions(&st).len(), 1, "QA's question still waits");
+
+        // Asked something else meanwhile: the reply to the first question isn't the answer to the second.
+        let first = of(qa);
+        asks_again(&st, qa, "May I skip the store test?").await;
+        reply_is_stale(&st, &first).await;
+        assert!(woken(&st, qa).is_empty());
+        answer(&st, &of(qa), "No.").await;
+        let w = woken(&st, qa);
+        assert!(w.len() == 1 && w[0].contains("May I skip the store test?") && w[0].contains("No."), "{w:?}");
+    }
+
+    /// `a`, on its step with a question open, asks another one instead.
+    async fn asks_again(st: &AppState, a: &Agent, question: &str) {
+        let r = crate::mcp::call_tool(st, &a.id, "update_issue", json!({ "id": 41, "status": "blocked", "error": question })).await;
+        assert!(r["isError"] != true, "{r}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_sent_twice_with_no_question_left_hands_the_ticket_to_nobody() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ask-twice";
+        let (dev, team) = building(&st, &fake, "ask-twice", &["qa"]).await;
+        let qa = &team[0];
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        asks(&st, qa, "Is an empty cart valid?").await;
+        let item = questions(&st).remove(0);
+        // Two devices at once: both find the question open, and one of them answers it.
+        let held = st.publish_locks.of(slug).lock_owned().await;
+        let release = async {
+            tokio::task::yield_now().await;
+            drop(held);
+        };
+        let (a, b, ()) = tokio::join!(reply(&st, &item, "Yes."), reply(&st, &item, "No."), release);
+        let refused = [&a, &b].into_iter().filter_map(|r| r.as_ref().err()).collect::<Vec<_>>();
+        assert!(refused.len() == 1 && refused[0].0 == 409, "{a:?} {b:?}");
+        let id = item["task_id"].as_str().unwrap();
+        let said = st.db.list_task_comments(id, 500, None).unwrap().into_iter().filter(|c| c.author == "user" && c.kind == "comment").count();
+        assert_eq!((woken(&st, qa).len(), said), (1, 1), "one answer, one wake");
+        run_starts(&st, qa);
+
+        reply_is_stale(&st, &item).await;
+        assert!(woken(&st, qa).is_empty(), "no second wake");
+        assert_eq!(st.db.get_task(id).unwrap().unwrap().agent_id, None, "still nobody's issue");
+
+        // Even as the issue's own agent, the one on the step can't close the ticket past the reviews.
+        for own in [false, true] {
+            let mut x = st.db.get_task(id).unwrap().unwrap();
+            x.agent_id = own.then(|| qa.id.clone());
+            st.db.save_task(&x).unwrap();
+            for args in [json!({ "id": id, "status": "done", "summary": "Fine." }), json!({ "id": id, "status": "failed", "error": "No." })] {
+                let r = crate::mcp::call_tool(&st, &qa.id, "update_issue", args).await;
+                assert!(r["isError"] == true && r["content"][0]["text"].as_str().unwrap().contains("review_ticket"), "{r}");
+            }
+        }
+        let r = crate::mcp::call_tool(&st, &qa.id, "update_issue", json!({ "id": id, "note": "Half way." })).await;
+        assert!(r["isError"] != true, "its own issue still takes a note: {r}");
+        assert_eq!(patched(&fake), 0, "nothing closed on GitHub");
+        assert_eq!(delivery(&st, slug).tickets[0].state, "review");
     }
 
     #[tokio::test]

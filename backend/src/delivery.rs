@@ -4903,8 +4903,8 @@ fn place_of(d: &Delivery, x: &crate::db::Task) -> Option<Option<i64>> {
 /// `update_issue` from an agent on a Delivery's step: the one thing it can do there is ask the user something, `blocked`
 /// with the question in `error`, naming the ticket as its brief does (its number, or the spec PR's in the final round)
 /// or by its Loft issue id. The step then waits for the answer, which wakes the agent on it ([`answered`]). Never done
-/// or failed: those would close the issue on GitHub past its reviewers. None when the call isn't about a step the agent
-/// is on, so it's an ordinary report on its own Loft issue.
+/// or failed, even when the Loft issue is its own: those would close the issue on GitHub past its reviewers. None when the
+/// call isn't about a step the agent is on, or is another report on its own Loft issue.
 async fn ask_user(state: &AppState, me: &crate::db::Agent, args: &Value) -> Option<Result<String, String>> {
     let num = number_of(&args["id"])?;
     let field = |k: &str| args[k].as_str().map(str::trim).unwrap_or("");
@@ -4917,12 +4917,14 @@ async fn ask_user(state: &AppState, me: &crate::db::Agent, args: &Value) -> Opti
         },
         TicketNumber::Loft(id) => {
             let x = state.db.get_task(&crate::tasks::id_of(id)).ok().flatten()?;
-            // Its own issue: its other reports go on as before.
-            if !question && (x.agent_id.as_deref() == Some(&me.id) || x.created_by == me.id) {
+            let own = x.agent_id.as_deref() == Some(&me.id) || x.created_by == me.id;
+            let all = state.db.all_deliveries().unwrap_or_default();
+            let (d, n) = all.into_iter().find_map(|d| place_of(&d, &x).filter(|n| step_role(state, &d, *n, me).is_some()).map(|n| (d, n)))?;
+            // Its own issue: its other reports go on as before, but not one that ends a ticket on GitHub.
+            if own && !question && (d.local || !matches!(field("status"), "done" | "failed")) {
                 return None;
             }
-            let all = state.db.all_deliveries().unwrap_or_default();
-            all.into_iter().find_map(|d| place_of(&d, &x).filter(|n| step_role(state, &d, *n, me).is_some()).map(|n| (d, n)))?
+            (d, n)
         }
     };
     if step_role(state, &d, ticket, me).is_none() {
@@ -4972,21 +4974,33 @@ async fn put_question(state: &AppState, me: &crate::db::Agent, d: &Delivery, tic
     Ok(format!("Asked the user: {name} waits for their answer, and the Delivery shows so, not a stall. End your run now: Loft wakes you on {name} with the answer.{next}"))
 }
 
-/// The open question the user answers on Loft issue `x`: the one agent `who` asked, else the oldest.
-pub(crate) fn question_on(state: &AppState, x: &crate::db::Task, who: Option<&str>) -> Option<(Delivery, Question)> {
+/// Why a reply to a question that isn't open any more is refused.
+pub(crate) const QUESTION_CLOSED: &str = "That question was already answered, or its step moved on. Nothing was sent.";
+
+/// The open question the user answers on Loft issue `x`: the one whose Needs you item is `item`, else the one agent `who`
+/// asked, else (the reply names neither) the oldest. None when the reply answers no question. Err when the one it names
+/// isn't open any more: it's never taken as the answer to another.
+pub(crate) fn question_on(state: &AppState, x: &crate::db::Task, item: Option<&str>, who: Option<&str>) -> Result<Option<(Delivery, Question)>, &'static str> {
     let mut found: Vec<(Delivery, Question)> = vec![];
     for d in state.db.all_deliveries().unwrap_or_default().into_iter().filter(|d| d.questions.iter().any(Question::open)) {
         if let Some(place) = place_of(&d, x) {
             found.extend(open_questions(&d, place).map(|q| (d.clone(), q.clone())));
         }
     }
-    let i = found.iter().position(|(_, q)| Some(q.agent.as_str()) == who).unwrap_or(0);
-    (i < found.len()).then(|| found.swap_remove(i))
+    if item.is_none() && found.is_empty() {
+        return Ok(None);
+    }
+    let named = |(d, q): &(Delivery, Question)| match (item, who) {
+        (Some(id), _) => question_item_id(d, q) == id,
+        (None, Some(a)) => q.agent == a,
+        (None, None) => true,
+    };
+    found.into_iter().find(named).map(Some).ok_or(QUESTION_CLOSED)
 }
 
 /// The user answered question `q` of `d` with `text`: its step no longer waits, and the agent that asked is woken on it
-/// with the answer (on a paused Delivery, by its Resume). `before_wake` runs just before that. False when the step moved on
-/// meanwhile, so there was nothing left to answer.
+/// with the answer (on a paused Delivery, by its Resume). `before_wake` runs just before that, once the answer is taken. False
+/// when it was answered or the step moved on meanwhile, so there was nothing left to answer.
 pub(crate) async fn answered(state: &AppState, d: &Delivery, q: &Question, text: &str, before_wake: impl FnOnce()) -> bool {
     let _held = state.publish_locks.of(&d.repo).lock_owned().await;
     let mut hit = false;
@@ -5000,10 +5014,10 @@ pub(crate) async fn answered(state: &AppState, d: &Delivery, q: &Question, text:
         }
     });
     let Some(d) = d.filter(|_| hit) else { return false };
+    before_wake();
     if let Some(x) = question_issue(state, &d, q) {
         crate::tasks::log_status(state, &x, "user", "Answered by you");
     }
-    before_wake();
     if d.state == "paused" {
         return true;
     }

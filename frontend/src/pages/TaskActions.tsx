@@ -796,6 +796,8 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
   const [send, setSend] = useState(true);
   const [github, setGithub] = useState(true);
   const [reopen, setReopen] = useState(false);
+  // The question open when the text was begun: if another one takes its place meanwhile, this isn't the answer to it.
+  const [answering, setAnswering] = useState<string>();
   const comment = useAction();
   const [note, setNote] = useState<string | null>(null);
   const finished = FINISHED.includes(t.status);
@@ -819,6 +821,7 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
     setText("");
     setReopen(false);
     setPicked("");
+    setAnswering(undefined);
     comment.setError(null);
   }, [t.id, comment.setError]);
   useEffect(() => {
@@ -831,15 +834,18 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
     const v = text.trim();
     if (!v) return;
     await comment.run(async () => {
-      const sending = !!agent && send;
+      const question = send ? (answering ?? t.asked?.item) : undefined;
+      const sending = !!question || (!!agent && send);
       const posting = !!t.github && github;
-      const r = await api.commentTask(t.id, v, { send: sending, github: posting, reopen: sending && rerun, agent_id: onIt && !t.asked ? undefined : agent?.id });
+      // Refused as out of date, the text stays, and sending it again goes by what the page shows now.
+      setAnswering(undefined);
+      const r = await api.commentTask(t.id, v, { send: sending, github: posting, reopen: sending && rerun, agent_id: onIt && !t.asked ? undefined : agent?.id, question });
       setText("");
       setReopen(false);
       setPicked("");
       setNote(
         r.task ? `Reopened; ${agent!.name} is on it${r.queued ? " after its current run" : ""}.`
-        : r.delivered_to ? `Sent to ${agent!.name}${r.queued ? "; it reads it after its current run" : ""}.`
+        : r.delivered_to ? `Sent to ${agents.find((a) => a.id === r.delivered_to)?.name ?? "the agent"}${r.queued ? "; it reads it after its current run" : ""}.`
         : posting ? "Saved; it goes to GitHub once approved."
         : "Saved as a private note.",
       );
@@ -853,7 +859,10 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
       <div className="rounded-2xl border border-line-strong bg-ink-850 p-2 pl-3 transition focus-within:border-accent/40">
         <textarea
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            if (!text.trim()) setAnswering(t.asked?.item);
+            setText(e.target.value);
+          }}
           onKeyDown={(e) => {
             if (flat.length > 0) {
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {

@@ -87,8 +87,10 @@ prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[r
 { "kind": "answer", "label": "Answer", "method": "POST", "path": "/api/agents/<id>/messages",
   "body": { "text": "", "meta": { "grill": { "role": "answer", "session_id": "…", "question_id": "…" } } } }
 { "kind": "answer", "label": "Reply on the issue", "method": "POST", "path": "/api/tasks/<id>/comments", "body": { "text": "", "send": true } }
-// On a question from an agent on a Delivery's step, `agent_id` says whose question it answers:
-{ "kind": "answer", "label": "Reply", "method": "POST", "path": "/api/tasks/<id>/comments", "body": { "text": "", "send": true, "github": false, "agent_id": "<agent>" } }
+// On a question from an agent on a Delivery's step, `question` (the item's id) says which one it answers. Once that question
+// was answered or its step moved on, the reply is refused with 409 and nothing is sent: show the error and keep the text.
+{ "kind": "answer", "label": "Reply", "method": "POST", "path": "/api/tasks/<id>/comments",
+  "body": { "text": "", "send": true, "github": false, "agent_id": "<agent>", "question": "asks:…" } }
 // The reply goes to the issue's agent and hands the turn back: blocked or waiting_approval moves to in_progress,
 // failed runs again with the reply. The item clears at once. When the item has no `agent`, ask which agent to
 // send it to and add `"agent_id"` (the agent takes the issue); without one the reply is kept as a private note and

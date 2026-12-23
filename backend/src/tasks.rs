@@ -828,6 +828,9 @@ pub struct CommentBody {
     reopen: bool,
     /// On an issue with nobody on it: hand it to this agent and deliver the comment to it.
     agent_id: Option<String>,
+    /// The question an agent on a Delivery's step asked that this answers, by its Needs you item's id. Refused (409) once
+    /// that question isn't open.
+    question: Option<String>,
 }
 
 fn yes() -> bool {
@@ -849,8 +852,10 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
         return Ok((StatusCode::OK, Json(json!({ "comment": found.first(), "duplicate": true }))));
     }
     let mut agent = t.agent_id.as_deref().and_then(|a| state.db.get_agent(a).ok().flatten());
-    // An agent on a Delivery's step asked the user something here: a reply is the answer, and goes to that agent.
-    let question = if b.send { crate::delivery::question_on(&state, &t, b.agent_id.as_deref()) } else { None };
+    // An agent on a Delivery's step asked the user something here: a reply is the answer, and goes to that agent. One to a
+    // question that isn't open any more stops here: it's no answer to another one, nor a hand-off.
+    let stale = |e: &str| ApiError(StatusCode::CONFLICT, e.into());
+    let question = if b.send { crate::delivery::question_on(&state, &t, b.question.as_deref(), b.agent_id.as_deref()).map_err(stale)? } else { None };
     if let Some((_, q)) = &question {
         agent = state.db.get_agent(&q.agent)?;
     }
@@ -892,22 +897,29 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
     if let (true, Some(a)) = (deliver, &agent) {
         meta["to_agent"] = json!(a.id);
     }
-    let c = log(&state, &t, "user", "comment", text, meta).ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "couldn't save the comment".into()))?;
+    let unsaved = || ApiError(StatusCode::INTERNAL_SERVER_ERROR, "couldn't save the comment".into());
     // The chat keeps what you wrote, as a task row (title, then your comment); the agent's prompt adds
     // how to answer. Queued behind a running run like any message.
-    let row = |a: &Agent| agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
+    let row = |a: &Agent, c: &TaskComment| agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
     if let Some((d, q)) = &question {
         let queued = agent.as_ref().is_some_and(|a| is_running(&state, &a.id));
+        // In the thread only once it's taken: another device may have answered since.
+        let mut saved = None;
         let before_wake = || {
-            if let Some(a) = &agent {
-                row(a);
+            saved = log(&state, &t, "user", "comment", text, meta);
+            if let (Some(a), Some(c)) = (&agent, &saved) {
+                row(a, c);
             }
         };
-        let taken = Box::pin(crate::delivery::answered(&state, d, q, text, before_wake)).await;
-        let to = agent.as_ref().filter(|_| taken).map(|a| a.id.clone());
+        if !Box::pin(crate::delivery::answered(&state, d, q, text, before_wake)).await {
+            return Err(stale(crate::delivery::QUESTION_CLOSED));
+        }
+        let c = saved.ok_or_else(unsaved)?;
+        let to = agent.map(|a| a.id);
         deliver_mentions(&state, &t, &c, &who, to.as_deref());
-        return Ok((StatusCode::CREATED, Json(json!({ "comment": c, "queued": queued && taken, "delivered_to": to }))));
+        return Ok((StatusCode::CREATED, Json(json!({ "comment": c, "queued": queued, "delivered_to": to }))));
     }
+    let c = log(&state, &t, "user", "comment", text, meta).ok_or_else(unsaved)?;
     let prompt = comment_prompt(&t, text);
     let mut t = t;
     let mut queued = false;
@@ -1537,12 +1549,12 @@ pub(crate) mod tests {
             mcp_call(&st, &a, "update_task", &json!({ "id": t.id, "note": note }), find).unwrap().unwrap();
         }
         mcp_call(&st, &a, "update_task", &json!({ "id": t.id, "status": "done", "summary": "Fixed." }), find).unwrap().unwrap();
-        let (_, Json(c)) = add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "Thanks!".into(), client_id: Some("c1".into()), send: false, github: None, reopen: false, agent_id: None })).await.unwrap();
+        let (_, Json(c)) = add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "Thanks!".into(), client_id: Some("c1".into()), send: false, github: None, reopen: false, agent_id: None, question: None })).await.unwrap();
         let c = c["comment"].clone();
         // A retried post isn't added twice.
-        let (code, Json(again)) = add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "Thanks!".into(), client_id: Some("c1".into()), send: false, github: None, reopen: false, agent_id: None })).await.unwrap();
+        let (code, Json(again)) = add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "Thanks!".into(), client_id: Some("c1".into()), send: false, github: None, reopen: false, agent_id: None, question: None })).await.unwrap();
         assert_eq!((code, again["comment"]["id"].clone()), (StatusCode::OK, c["id"].clone()));
-        assert!(add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "  ".into(), client_id: None, send: true, github: None, reopen: false, agent_id: None })).await.is_err());
+        assert!(add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "  ".into(), client_id: None, send: true, github: None, reopen: false, agent_id: None, question: None })).await.is_err());
 
         let Json(thread) = list_comments(State(st.clone()), Path(t.id.clone()), Query(CommentsQuery { limit: None, before: None })).await.unwrap();
         let rows: Vec<(String, String)> = thread.as_array().unwrap().iter().map(|c| (c["kind"].as_str().unwrap().into(), c["text"].as_str().unwrap().into())).collect();
@@ -1567,7 +1579,7 @@ pub(crate) mod tests {
     }
 
     fn comment(text: &str, send: bool, reopen: bool) -> Json<CommentBody> {
-        Json(CommentBody { text: text.into(), client_id: None, send, github: None, reopen, agent_id: None })
+        Json(CommentBody { text: text.into(), client_id: None, send, github: None, reopen, agent_id: None, question: None })
     }
 
     fn status_of(st: &AppState, id: &str) -> String {

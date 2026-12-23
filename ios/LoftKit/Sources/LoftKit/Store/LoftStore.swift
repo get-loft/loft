@@ -1341,8 +1341,8 @@ public final class LoftStore {
 
     public func taskComments(_ id: String) async throws -> [TaskComment] { try await requireTasks().taskComments(id: id) }
 
-    public func addTaskComment(_ id: String, text: String, github: Bool? = nil) async throws {
-        try await requireTasks().addTaskComment(id: id, text: text, clientId: UUID().uuidString, github: github)
+    public func addTaskComment(_ id: String, text: String, github: Bool? = nil, question: String? = nil) async throws {
+        try await requireTasks().addTaskComment(id: id, text: text, clientId: UUID().uuidString, github: github, question: question)
     }
 
     /// Settings › GitHub issues, or nil when this server has none.

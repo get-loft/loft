@@ -529,8 +529,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 created_at: q.at.clone(),
                 links: vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })],
                 actions: vec![
-                    // It stays in Loft: posting it on GitHub would need an approval of its own.
-                    action("answer", "Reply", "POST", format!("/api/tasks/{}/comments", t.id), json!({ "text": "", "send": true, "github": false, "agent_id": q.agent })),
+                    // It stays in Loft: posting it on GitHub would need an approval of its own. It names its question, so a
+                    // late one is refused, not taken as the answer to another.
+                    action("answer", "Reply", "POST", format!("/api/tasks/{}/comments", t.id), json!({ "text": "", "send": true, "github": false, "agent_id": q.agent, "question": id })),
                     open_task(&t.id),
                     dismiss(&id),
                 ],
