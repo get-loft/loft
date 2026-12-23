@@ -19,21 +19,24 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// The Loft these tests built.
+const LOFT: &str = env!("CARGO_BIN_EXE_loft");
+
 /// Runs the kit as a caller on a machine whose home is `machine` (no embedding model there, so the test Loft runs
 /// without one and nothing is downloaded), with the binary these tests built.
 fn kit(machine: &Path, args: &[&str]) -> String {
-    let (ok, text) = try_kit(machine, args);
+    let (ok, text) = try_kit(machine, Path::new(LOFT), args);
     assert!(ok, "test-loft.sh {args:?} failed:\n{text}");
     text
 }
 
-/// The same, with whether it succeeded.
-fn try_kit(machine: &Path, args: &[&str]) -> (bool, String) {
+/// The same with `loft` as the binary, and whether it succeeded.
+fn try_kit(machine: &Path, loft: &Path, args: &[&str]) -> (bool, String) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts").join("test-loft.sh");
     let out = Command::new("bash")
         .arg(script)
         .args(args)
-        .env("LOFT_BIN", env!("CARGO_BIN_EXE_loft"))
+        .env("LOFT_BIN", loft)
         .env("HOME", machine)
         .env_remove("XDG_DATA_HOME")
         .env_remove("LOFT_MODELS_DIR")
@@ -52,12 +55,17 @@ struct Up<'a> {
 
 impl<'a> Up<'a> {
     fn new(machine: &'a Path, folder: PathBuf) -> Self {
-        // Another process may take the port once `free_port` lets it go: then `up` says so, and another port is tried.
+        Self::on(machine, folder, free_port)
+    }
+
+    /// On the first port `pick` gives that no other process has, five at most: another process may take one once
+    /// `free_port` lets it go, and then `up` says so. Any other failure of `up` fails the test.
+    fn on(machine: &'a Path, folder: PathBuf, mut pick: impl FnMut() -> u16) -> Self {
         let mut tries = 0;
         let port = loop {
-            let port = free_port();
+            let port = pick();
             let args = ["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"];
-            let (ok, text) = try_kit(machine, &args);
+            let (ok, text) = try_kit(machine, Path::new(LOFT), &args);
             if ok {
                 break port;
             }
@@ -487,4 +495,165 @@ fn two_test_lofts_in_their_own_folders_and_ports_run_side_by_side() {
     assert_eq!(http(b.port, "GET", "/api/info", None).0, 200);
     b.down();
     assert_eq!(running(&scratch.canonicalize().unwrap(), &[]), Vec::<String>::new());
+}
+
+/// Tries `up` on the ports `pick` gives, for a test Loft that mustn't come up: how many ports it tried, and what the
+/// test fails with.
+fn fails_up(machine: &Path, folder: PathBuf, mut pick: impl FnMut() -> u16) -> (usize, String) {
+    let mut tried = 0;
+    let up = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Up::on(machine, folder, || {
+            tried += 1;
+            pick()
+        })
+    }));
+    match up {
+        Ok(up) => {
+            up.down();
+            panic!("a test Loft came up on {}", up.port);
+        }
+        Err(e) => (tried, *e.downcast::<String>().unwrap()),
+    }
+}
+
+#[test]
+fn a_port_taken_before_up_is_left_for_another_five_at_most_and_any_other_failure_fails_at_once() {
+    let machine = testdir::TempDir::new("kit-machine7");
+    let scratch = testdir::TempDir::new("kit7");
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = other.local_addr().unwrap().port();
+
+    let mut first = Some(taken);
+    let up = Up::on(&machine, scratch.join("a"), || first.take().unwrap_or_else(free_port));
+    assert_ne!(up.port, taken);
+    assert_eq!(http(up.port, "GET", "/api/info", None).0, 200);
+    up.down();
+
+    let (tried, text) = fails_up(&machine, scratch.join("b"), || taken);
+    assert_eq!(tried, 5, "{text}");
+    assert!(text.contains(&format!("port {taken} is taken")), "{text}");
+
+    // A folder that isn't a test Loft's: another port wouldn't help.
+    std::fs::create_dir_all(scratch.join("c")).unwrap();
+    std::fs::write(scratch.join("c/notes.txt"), "mine").unwrap();
+    let (tried, text) = fails_up(&machine, scratch.join("c"), free_port);
+    assert_eq!(tried, 1, "{text}");
+    assert!(text.contains("isn't empty and isn't a test Loft"), "{text}");
+}
+
+/// Writes a script `up` runs as its Loft. A child process writes it, as `fake_program::write` does, so it can run on
+/// Linux while other tests fork.
+fn script(path: &Path, text: &str) {
+    let out = Command::new("sh").args(["-c", "printf %s \"$2\" > \"$1\" && chmod +x \"$1\"", "sh"]).arg(path).arg(text).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Another process that takes a port while `up` runs: the port is its own from the start, so nobody else gets it, but
+/// `up`'s first check finds it free, as it listens there only once `loft`, the binary to give `up`, starts. That one
+/// then goes on as the real Loft.
+struct Taker {
+    process: std::process::Child,
+    port: u16,
+    loft: PathBuf,
+    /// Where `loft` writes its pid.
+    pid: PathBuf,
+}
+
+impl Taker {
+    /// With its files in `dir`. It answers every request with a 200, or none when `answers` is false.
+    fn new(dir: &Path, answers: bool) -> Self {
+        let code = r#"
+import os, socket, sys, time
+folder, answers = sys.argv[1], sys.argv[2] == "true"
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1], flush=True)
+while not os.path.exists(folder + "/starting"):
+    time.sleep(0.02)
+s.listen(16)
+open(folder + "/taken", "w").close()
+while True:
+    if not answers:
+        time.sleep(1)
+        continue
+    c, _ = s.accept()
+    try:
+        c.recv(65536)
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+    except OSError:
+        pass
+    c.close()
+"#;
+        std::fs::create_dir_all(dir).unwrap();
+        let (loft, pid) = (dir.join("loft"), dir.join("pid"));
+        let at = dir.display();
+        script(&loft, &format!("#!/bin/sh\necho $$ > '{at}/pid'\n: > '{at}/starting'\nn=0\nwhile [ ! -e '{at}/taken' ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\nexec '{LOFT}'\n"));
+        let mut process = Command::new("python3").args(["-c", code]).arg(dir).arg(answers.to_string()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut port = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(process.stdout.take().unwrap()), &mut port).unwrap();
+        Taker { process, port: port.trim().parse().unwrap(), loft, pid }
+    }
+}
+
+impl Drop for Taker {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// A port taken after `up` found it free and before its Loft opens it, by a process that answers as a Loft would and
+/// by one that never answers: `up` says it's taken and stops what it started, not that process.
+#[test]
+fn a_port_taken_while_up_runs_is_told_and_leaves_no_process_and_a_folder_another_up_takes() {
+    let machine = testdir::TempDir::new("kit-machine8");
+    let scratch = testdir::TempDir::new("kit8");
+    let scratch = scratch.canonicalize().unwrap();
+    for answers in [true, false] {
+        let mut taker = Taker::new(&scratch.join(format!("taker-{answers}")), answers);
+        let folder = scratch.join(format!("loft-{answers}"));
+        let (ok, text) = try_kit(&machine, &taker.loft, &["up", folder.to_str().unwrap(), &taker.port.to_string(), "--no-build"]);
+        let loft = std::fs::read_to_string(&taker.pid).unwrap_or_else(|e| panic!("up never started its Loft ({e}):\n{text}"));
+        if ok {
+            kit(&machine, &["down", folder.to_str().unwrap()]);
+        }
+        assert!(!ok, "up succeeded on a port another process has (it answers: {answers}):\n{text}");
+        assert!(text.contains(&format!("port {} is taken", taker.port)), "{text}");
+        assert!(!text.contains("didn't answer"), "{text}");
+
+        assert_eq!(running(&folder, &[loft.trim().to_string()]), Vec::<String>::new(), "processes of the failed up left running");
+        assert!(taker.process.try_wait().unwrap().is_none(), "up stopped the process that has the port");
+        if answers {
+            assert_eq!(http(taker.port, "GET", "/api/info", None), (200, "{}".to_string()));
+        } else {
+            assert!(TcpStream::connect(("127.0.0.1", taker.port)).is_ok());
+        }
+
+        let up = Up::new(&machine, folder);
+        assert_ne!(up.port, taker.port);
+        assert!(agents(up.port).iter().any(|a| a["name"] == "Dev"));
+        up.down();
+    }
+}
+
+/// A Loft that ends for its own reasons: `up` shows the end of its log, and what an earlier start left there (one that
+/// opened its port, one that found it taken) doesn't count.
+#[test]
+fn a_loft_that_ends_for_another_reason_didnt_answer_and_its_log_is_shown() {
+    let machine = testdir::TempDir::new("kit-machine9");
+    let scratch = testdir::TempDir::new("kit9");
+    let (folder, loft) = (scratch.join("a"), scratch.join("loft"));
+    script(&loft, "#!/bin/sh\necho 'Error: the database is broken' >&2\nexit 1\n");
+    std::fs::create_dir_all(folder.join("logs")).unwrap();
+    std::fs::write(folder.join("test-loft"), "A test Loft").unwrap();
+    std::fs::write(folder.join("logs/loft.log"), "loft listening on http://127.0.0.1:1\nError: Address already in use (os error 48)\n").unwrap();
+    // A port no other process gets meanwhile: the taker's, which never listens as its own `loft` never starts.
+    let taker = Taker::new(&scratch.join("taker"), false);
+    let port = taker.port;
+    let (ok, text) = try_kit(&machine, &loft, &["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("Error: the database is broken"), "{text}");
+    assert!(text.contains(&format!("Loft didn't answer on port {port}")), "{text}");
+    assert!(!text.contains("is taken"), "{text}");
+    assert_eq!(running(&folder.canonicalize().unwrap(), &[]), Vec::<String>::new());
 }
