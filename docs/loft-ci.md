@@ -314,6 +314,18 @@ macOS and Linux, SIGTERM first; its job object on Windows), as on a timeout, the
 why. Only that run's processes end: another run running beside it goes on. A cancel that comes after its last command ended leaves its result as it was. A cancelled run is no result: its
 content runs again when asked for. You can cancel a run yourself with `POST /api/loft-ci/runs/<id>/cancel`.
 
+**A slow command.** While a command runs, Loft compares it with its usual time in the project: the median of its times in
+the CI runs that passed in the last 30 days, with at least 3. Past twice that time, and at least 2 minutes longer, it is
+slow: the Delivery warns under the ticket (or its Final review row, or a standalone ticket's card), and at the top of the CI
+run once it's open, with both times (`test: 24m, usually 9m`), and `ci_run` tells the agents the same. A command with no usual
+time has no warning, and the warning goes when the command ends. It is only told there: no notification, nothing in Needs
+you, and Loft never cancels the run for it, so the command runs until it ends or reaches its timeout.
+
+**Cancel and run again**, beside the warning, cancels the run at once and asks for another of the same commit, which is the
+next to start. What waited for the old run waits for the new one, so its cancel is no result: no Change round opens and the
+Delivery doesn't stall. A second click asks for nothing more. When Loft can't ask for the new run (the repo can't be
+reached, say), it cancels nothing and says why.
+
 **What a run uses, and how long it waited.** Loft measures each run on its own machine (`backend/src/ci_usage.rs`), on
 macOS, Linux and Windows. The measures are in the run's record and its API, and stay in the Loft that took them: never
 on GitHub, in the repo or in another Loft.
@@ -412,7 +424,9 @@ when it is on GitHub.
   waits in the queue (queued, or waiting to run again alone) has `queue`: its `position` (from 1), `in_line` (`next in
   line`, `2nd in line`), `wait`, `lock`, `text` (why it waits and who is ahead, a CI lock's name in backticks) and
   `starts_at`, when it should start (null when that can't be told); null for any other run. Each command has
-  `usual_ms`, its usual time in the project (null without one). A Delivery's ticket rows carry the same `queue` in
+  `usual_ms`, its usual time in the project (null without one), and `started_at` once it started. While a command with a
+  usual time runs, `pace` is that command: its index (`command`), `name`, `started_at`, `usual_ms`, and `slow_at`, when it is
+  slow unless it ends before; null otherwise. A Delivery's ticket rows carry the same `queue` and `pace` in
   their `loft_ci_run`, as do its `final_loft_ci_run` (the final review's run, once it has one) and, for a standalone
   ticket, its `loft_ci_run`.
   `environment` is `{ "command": <index>, "why": "…" }` for a run that failed for the machine, else null; `approved` is
@@ -424,6 +438,10 @@ when it is on GitHub.
   (`posted`, empty before it took one), the last refused try's `error` and the number of `tries` since.
 - `POST /api/loft-ci/runs/<id>/cancel` cancels a run that is queued or running (a 409 for one that isn't). A ticket's
   run is asked for again when its Delivery follows it.
+- `POST /api/loft-ci/runs/<id>/run-again` is **Cancel and run again**: it cancels a run that runs and asks for another of the
+  same commit, the next to start, for every ticket and final review that waited for it. It answers `{ "ok": true, "run_id":
+  "<the new run>" }`, `run_id` null when that was done already. A 409 says why not, with nothing cancelled: the run doesn't
+  run, no Delivery waits for it, or Loft can't ask for the new one.
 - `GET /api/loft-ci/queue` is the whole queue, of every project: `ci_slots`, the runs `running` and those `waiting`, in
   the order they start. Each has its `id`, `project`, what it is for (`kind`: `ticket`, `final_review`, `recipe_try` or
   `other`, one asked for through the API), the ticket's or the spec PR's `number`, the ticket's or the spec's `title`,

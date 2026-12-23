@@ -18342,6 +18342,125 @@ pub(crate) mod tests {
         assert_eq!(ci_run_done(&st, &again).await.state, "passed");
     }
 
+    // ---- Cancel and run again on a slow command (#840) ----
+
+    /// Cancel and run again on CI run `id`, as the button does: the new run's id, or why not.
+    async fn run_again(st: &AppState, id: &str) -> Result<Option<String>, (u16, String)> {
+        let out = crate::loft_ci::run_again_route(State(st.clone()), Path(id.to_string())).await;
+        out.map(|Json(v)| v["run_id"].as_str().map(str::to_string)).map_err(|e| (e.0.as_u16(), e.1))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_and_run_again_on_a_slow_command_replaces_the_ci_run_once_first_in_line_and_the_delivery_goes_on() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-again", "octo/lci-again");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", &gated(), "1m")])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let old = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
+        run_runs(&st, &old).await;
+        let pond = other_projects_run(&st, "pond").await;
+        let needs_you = || crate::needs_you::snapshot(&st).unwrap()["items"].clone();
+        let (before, wakes) = (needs_you(), woken(&st, &dev).len());
+
+        // Slow: the agents read it as the user does, and it is no item in Needs you.
+        crate::loft_ci::tests::runs_since(&st, &old, "wait", 9 * 60_000, 24 * 60_000).await;
+        let out = tool(&st, &dev, "ci_run", json!({ "number": 41 })).await.unwrap();
+        assert!(out.contains("A command is slow: wait: 24m, usually 9m."), "{out}");
+        crate::delivery::follow_all(&st).await;
+        assert_eq!((needs_you(), delivery(&st, slug).ticket(41).unwrap().loft_ci.clone()), (before.clone(), old.clone()), "only told");
+
+        // Clicked twice at once, and once more: one new CI run, of the same commit.
+        let (a, b) = tokio::join!(run_again(&st, &old), run_again(&st, &old));
+        let new = [a.unwrap(), b.unwrap()].into_iter().flatten().collect::<Vec<_>>();
+        assert_eq!(new.len(), 1, "one click asked for a run: {new:?}");
+        let new = new[0].clone();
+        assert_eq!(run_again(&st, &old).await, Ok(None));
+        let cancelled = ci_run_done(&st, &old).await;
+        assert_eq!((cancelled.state.as_str(), cancelled.error.as_deref()), ("cancelled", Some("the user cancelled it to run it again")));
+        assert_eq!(run_again(&st, &old).await, Ok(None), "once it stopped too");
+        let of_ticket: Vec<_> = st.db.ci_runs_for(&cancelled.project, &cancelled.content).unwrap();
+        assert_eq!(of_ticket.len(), 2, "the cancelled one and the new one");
+
+        // It is the next to start, ahead of the run that waited behind the old one.
+        run_runs(&st, &new).await;
+        assert_eq!((crate::loft_ci::get(&st, &new).unwrap().sha, queued_behind(&st, &pond)), (sha, "next in line".to_string()));
+
+        // The Delivery goes on: no Change round, no stall, nothing in Needs you, nobody woken.
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        let t = d.ticket(41).unwrap();
+        assert_eq!((d.state.as_str(), t.state.as_str(), t.loft_ci.as_str(), t.verdicts.get("loft_ci").map(String::as_str)), ("running", "review", new.as_str(), Some("pending")));
+        assert_eq!((rounds_by(&d, 41).len(), t.rounds, needs_you(), woken(&st, &dev).len()), (0, 0, before, wakes));
+
+        // The new run's result is the ticket's.
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        open_gate(&st, slug, name, 41).await;
+        assert_eq!(ci_run_done(&st, &new).await.state, "passed");
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+        assert_eq!(run_again(&st, &new).await, Err((409, "The CI run is passed, so there's nothing to cancel.".to_string())));
+        end_other_runs(&st, &[("pond", &pond)]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_and_run_again_that_loft_cant_ask_for_cancels_nothing_and_says_why() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-again-no", "octo/lci-again-no");
+        let (dev, _team) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", &gated(), "1m")])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let id = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
+        run_runs(&st, &id).await;
+
+        // The project's repo can't be reached.
+        let origin = repo.work.with_file_name("origin.git");
+        std::fs::rename(&origin, origin.with_extension("away")).unwrap();
+        let (status, why) = run_again(&st, &id).await.unwrap_err();
+        assert!(status == 409 && !why.is_empty(), "{status} {why}");
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.ticket(41).unwrap().loft_ci.as_str(), crate::loft_ci::get(&st, &id).unwrap().state.as_str()), ("running", id.as_str(), "running"), "it runs on");
+
+        // Reached again, the same click works.
+        std::fs::rename(origin.with_extension("away"), &origin).unwrap();
+        let new = run_again(&st, &id).await.unwrap().expect("a new run");
+        assert_eq!(ci_run_done(&st, &id).await.state, "cancelled");
+        open_gate(&st, slug, name, 41).await;
+        assert_eq!(ci_run_done(&st, &new).await.state, "passed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_and_run_again_on_the_final_reviews_ci_run_replaces_it_and_one_no_delivery_waits_for_is_refused() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-again-final", "octo/lci-again-final");
+        building_both(&st, &fake, name, &["code_reviewer"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("wait", &gated(), "1m")])).await;
+        crate::delivery::update(&st, slug, 40, |d| d.state = "final_review".into()).unwrap();
+        let last = repo.commit(&[("store.rs", "work\n")], "Work");
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": last } }));
+        let old = crate::delivery::final_loft_ci(&st, &delivery(&st, slug)).await.unwrap().id;
+        run_runs(&st, &old).await;
+
+        let new = run_again(&st, &old).await.unwrap().expect("a new run");
+        assert_eq!(ci_run_done(&st, &old).await.state, "cancelled");
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.final_loft_ci.as_str(), crate::loft_ci::get(&st, &new).unwrap().sha), ("final_review", new.as_str(), last));
+        // The Code reviewer reads that one from now on.
+        assert_eq!(crate::delivery::final_loft_ci(&st, &d).await.unwrap().id, new);
+        run_runs(&st, &new).await;
+        std::fs::write(crate::loft_ci::checkout_dir(&st, name).join("gate"), "").unwrap();
+        assert_eq!(ci_run_done(&st, &new).await.state, "passed");
+
+        // Asked for through the API: nothing would read a new one.
+        let pond = other_projects_run(&st, "pond").await;
+        run_runs(&st, &pond).await;
+        assert_eq!(run_again(&st, &pond).await, Err((409, "No Delivery waits for this CI run, so Loft doesn't run it again.".to_string())));
+        assert_eq!(run_again(&st, "nope").await.unwrap_err().0, 404);
+        end_other_runs(&st, &[("pond", &pond)]).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_loft_ci_checkout_left_with_no_delivery_under_way_is_ticked_in_clean_and_the_daily_sweep_removes_it() {
         let (fake, st) = (fake_github(), state());

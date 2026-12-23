@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Repeat, X } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Repeat, TriangleAlert, X } from "lucide-react";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
 import { errorText } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
-import { fmtDuration } from "../lib/time";
-import { ciMark, commandMark, isErrorLine, logTail, openedCommand, runHead, runNote, waitLine, type CiCommand, type CiRun, type CiRunBrief, type Tone } from "../lib/loftCi";
+import { useRunAgain } from "../lib/useRunAgain";
+import { ActionButton } from "./ActionButton";
+import { ErrorLine } from "./Callout";
+import { ciMark, commandMark, commandTime, isErrorLine, logTail, openedCommand, runHead, runNote, slowCommand, waitLine, type CiCommand, type CiRun, type CiRunBrief, type Tone } from "../lib/loftCi";
 
 const TONE: Record<Tone, string> = { muted: "text-fg-3", good: "text-good", bad: "text-bad", warn: "text-warn" };
 
@@ -20,6 +22,40 @@ export function LoftCiWaitLine({ run, className }: { run: CiRunBrief | null | un
   const text = waitLine(run);
   if (!text) return null;
   return <span className={cx("text-[12px] text-fg-3 [overflow-wrap:anywhere]", className)} data-loft-ci-wait><CiText text={text} /></span>;
+}
+
+/** The warning of a CI run's slow command, in `{colors.warn}`, with **Cancel and run again**: under a ticket (or the final
+ *  review) while the run is closed, at the top of the run once it's open (`open`: the button at the right). On a phone the
+ *  button has a line of its own, 44px high. Nothing while no command is slow. */
+export function LoftCiSlowLine({ run, open, className }: { run: CiRunBrief | CiRun | null | undefined; open?: boolean; className?: string }) {
+  const now = useNow(1000, run?.state === "running" && !!run.pace);
+  const slow = slowCommand(run, now);
+  if (!run || !slow) return null;
+  return <SlowCommand id={run.id} text={slow.text} open={open} className={className} />;
+}
+
+function SlowCommand({ id, text, open, className }: { id: string; text: string; open?: boolean; className?: string }) {
+  const again = useRunAgain(id);
+  return (
+    // Above the title's whole-row link, so the button takes its own clicks.
+    <div className={cx("relative z-10 flex flex-wrap items-center gap-x-2.5 gap-y-1.5", className)} data-loft-ci-slow>
+      <span className={cx("inline-flex min-w-0 items-start gap-1.5 text-[12.5px] text-warn max-md:basis-full", open && "md:flex-1")}>
+        <TriangleAlert className="mt-[3px] size-3.5 shrink-0" aria-hidden />
+        <span className="min-w-0 tabular-nums [overflow-wrap:anywhere]">{text}</span>
+      </span>
+      <ActionButton
+        type="button"
+        variant="secondary"
+        className={cx("shrink-0 px-2.5 py-1 text-[12px] max-md:h-11 max-md:px-3 max-md:text-[13px]", again.busy && "animate-breathe")}
+        pending={again.busy}
+        pendingLabel="Cancelling…"
+        onClick={again.run}
+      >
+        Cancel and run again
+      </ActionButton>
+      <ErrorLine error={again.error} className={open ? "basis-full" : undefined} />
+    </div>
+  );
 }
 
 /** The live dot: `{colors.accent}`, 6px, pulsing. */
@@ -107,6 +143,7 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
   const { run, failed, retry } = useCiRun(id, brief, shown);
   // Running, its time runs; waiting in line, when it should start counts down, with the card's state line.
   const now = useNow(1000, run?.state === "running" || !!run?.queue?.starts_at);
+  const slow = slowCommand(run, now);
   const auto = run ? openedCommand(run) : null;
   // A command that ends in a failure opens its log as the run ends: a fresh choice of the run, over a running one's.
   const lastAuto = useRef<string>("");
@@ -169,6 +206,7 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
           <span className="min-w-0 [overflow-wrap:anywhere]"><CiText text={note.text} /></span>
         </div>
       )}
+      <LoftCiSlowLine run={run} open className="mt-1.5" />
       {failed && <div className="mt-1 text-[12px] text-bad">Couldn't read the CI run again: {failed}</div>}
       {groups.map((g) => (
         <div key={g.phase}>
@@ -176,7 +214,7 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
           <ul className="grid grid-cols-[minmax(0,1fr)] gap-0.5">
             {g.rows.map(({ c, i }) => (
               <li key={i} className="min-w-0">
-                <CommandRow c={c} open={isOpen(i)} onToggle={() => toggle(i)} />
+                <CommandRow c={c} time={commandTime(c, now)} slow={slow?.command === i} open={isOpen(i)} onToggle={() => toggle(i)} />
                 {isOpen(i) && <CommandLog c={c} live={c.state === "running"} />}
               </li>
             ))}
@@ -187,7 +225,7 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
   );
 }
 
-function CommandRow({ c, open, onToggle }: { c: CiCommand; open: boolean; onToggle: () => void }) {
+function CommandRow({ c, time, slow, open, onToggle }: { c: CiCommand; time: string; slow: boolean; open: boolean; onToggle: () => void }) {
   const mark = commandMark(c);
   return (
     <button
@@ -202,7 +240,7 @@ function CommandRow({ c, open, onToggle }: { c: CiCommand; open: boolean; onTogg
       </span>
       <span className="truncate text-fg">{c.name}</span>
       <span className="hidden truncate font-mono text-[11.5px] text-fg-3 @min-[521px]:block" title={c.run}>{c.run}</span>
-      <span className="font-mono text-[11px] text-fg-2 tabular-nums">{c.duration_ms != null && mark !== "ring" ? fmtDuration(c.duration_ms) : c.state === "timed_out" ? "timed out" : ""}</span>
+      <span className={cx("font-mono text-[11px] tabular-nums", slow ? "text-warn" : "text-fg-2")}>{time}</span>
       <span className="text-fg-3">{open ? <ChevronDown className="size-3" aria-hidden /> : <ChevronRight className="size-3" aria-hidden />}</span>
     </button>
   );

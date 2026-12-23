@@ -291,6 +291,9 @@ pub struct CommandRun {
     /// `skipped` (a prepare command failed before it, or the run was cancelled).
     pub state: String,
     pub exit_code: Option<i32>,
+    /// When it started. None before it did, and for a run before Loft recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
     pub duration_ms: Option<u64>,
     /// From its start to its run's end on Unix: its process group, so a Loft that stopped before the run ended ends it
     /// when it starts again ([`interrupted`]), with what it left running. None on Windows, where its job ends with the
@@ -569,6 +572,56 @@ pub fn usual_commands(state: &AppState, project: &str, now: chrono::DateTime<chr
         }
     }
     times.into_iter().filter_map(|(name, t)| Some((name, crate::ci_queue::usual(t)?))).collect()
+}
+
+/// The command a CI run runs, against its usual time ([`pace`]).
+pub struct Pace {
+    /// Its index in the run's commands, and its name.
+    pub command: usize,
+    pub name: String,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub usual_ms: u64,
+}
+
+impl Pace {
+    /// When it is slow, unless it ends before ([`crate::ci_queue::slow_after`]).
+    pub fn slow_at(&self) -> chrono::DateTime<chrono::Utc> {
+        self.started_at + chrono::Duration::milliseconds(crate::ci_queue::slow_after(self.usual_ms).min(i64::MAX as u64 / 2) as i64)
+    }
+
+    /// The warning of a slow command at `now`, like "test: 24m, usually 9m". None while it isn't slow.
+    pub fn slow(&self, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+        let ran = (now - self.started_at).num_milliseconds().max(0) as u64;
+        (now >= self.slow_at()).then(|| format!("{}: {}, usually {}", self.name, span(ran), span(self.usual_ms)))
+    }
+
+    pub fn json(&self) -> Value {
+        json!({ "command": self.command, "name": self.name, "started_at": self.started_at.to_rfc3339(), "usual_ms": self.usual_ms, "slow_at": self.slow_at().to_rfc3339() })
+    }
+}
+
+/// The command `run` runs at `now`, against its usual time in the project ([`usual_commands`]): None when none runs, or
+/// it has no usual time, so nothing tells whether it is slow. A slow one is only told: Loft never cancels it, and its
+/// timeout holds.
+pub fn pace(state: &AppState, run: &CiRun, now: chrono::DateTime<chrono::Utc>) -> Option<Pace> {
+    if run.state != "running" {
+        return None;
+    }
+    let (command, c) = run.commands.iter().enumerate().find(|(_, c)| c.state == "running")?;
+    let started_at = chrono::DateTime::parse_from_rfc3339(c.started_at.as_deref()?).ok()?.to_utc();
+    let usual_ms = usual_commands(state, &run.project, now).remove(&c.name)?;
+    Some(Pace { command, name: c.name.clone(), started_at, usual_ms })
+}
+
+/// A span of time to its two largest units, as the web's `fmtSpan`: "45s", "24m", "1h 4m", "2h".
+fn span(ms: u64) -> String {
+    let s = ms / 1000;
+    match (s / 3600, s % 3600 / 60) {
+        (0, 0) => format!("{s}s"),
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
 }
 
 /// When a waiting CI run should start, as the user reads it: "about 9 min", at least 1.
@@ -1262,7 +1315,7 @@ fn content_key(tree: &str, recipe: &str) -> String {
 /// that is queued or running, or a new one, queued to run in its turn. The commit shows it on GitHub as the "Loft CI"
 /// status, on the repo `on_github` (a Delivery's), else on the project's `origin` when that is on GitHub.
 pub async fn request(state: &AppState, project: &str, sha: &str, on_github: Option<&str>) -> Result<(CiRun, bool), Refusal> {
-    request_in(state, project, sha, on_github, &[], None, None, None).await.map(|(run, reused, _)| (run, reused))
+    request_in(state, project, sha, on_github, &[], None, None, Replaces::run("")).await.map(|(run, reused, _)| (run, reused))
 }
 
 /// The CI recipe a commit has when it differs from its base branch's: a change a branch made, which counts only once
@@ -1291,13 +1344,34 @@ pub fn recipe_version(text: &str) -> String {
     Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The CI run a new one replaces, whose place in the queue it takes ([`crate::ci_queue::Queue::ask`]).
+#[derive(Clone, Copy)]
+pub struct Replaces<'a> {
+    /// Its id: empty for none.
+    id: &'a str,
+    /// It runs again as it is, on the same content ([`Replaces::again`]).
+    again: bool,
+}
+
+impl<'a> Replaces<'a> {
+    /// Run `id`, by the run of another commit; with the same content, it stays.
+    pub fn run(id: &'a str) -> Self {
+        Replaces { id, again: false }
+    }
+
+    /// Run `id`, which still runs and is about to be cancelled, by a new run of the same content.
+    pub fn again(id: &'a str) -> Self {
+        Replaces { id, again: true }
+    }
+}
+
 /// [`request`] for a commit of a Delivery's branch: its CI run uses the base branch's recipe, unless the commit's own
 /// differs from it and its version is one of `approved` (the changes the user approved for that Delivery). A commit whose
 /// recipe differs from the base branch's comes back with the change, approved or not. `first`, the first recipe the
 /// user approved for that Delivery (#783), stands in for the base branch's when it has none. A new CI run that replaces
 /// run `replaces` (the ticket's, or the final review's, before this commit) takes its place in the queue.
 #[allow(clippy::too_many_arguments)]
-pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String], first: Option<&str>, base: Option<&str>, replaces: Option<&str>) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
+pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String], first: Option<&str>, base: Option<&str>, replaces: Replaces<'_>) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
     let sha = sha.trim();
     if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(Refusal::Bad(format!("`{sha}` isn't a commit SHA.")));
@@ -1312,7 +1386,7 @@ pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: O
         (read.text, read.approved) = (c.text.clone(), true);
     }
     let repo = on_github.map(str::to_string).or_else(|| read.remote.slug.clone());
-    let (run, reused) = start(state, read, project, commit.clone(), tree, replaces.filter(|r| !r.is_empty())).await?;
+    let (run, reused) = start(state, read, project, commit.clone(), tree, replaces).await?;
     if let Some(repo) = repo {
         show(state, &repo, &commit, &run);
     }
@@ -1485,10 +1559,11 @@ pub fn diff(old: &str, new: &str) -> String {
 /// queued or running, or a new one, queued until a CI slot is free and no other run of its project runs
 /// ([`crate::ci_queue`]), in the place of run `replaces` when it replaces one. A run of a recipe the base branch doesn't
 /// have (the Lead's try) leaves no checkout behind once it ends, unless another run needs it.
-async fn start(state: &AppState, read: Read, project: String, commit: String, tree: String, replaces: Option<&str>) -> Result<(CiRun, bool), Refusal> {
+async fn start(state: &AppState, read: Read, project: String, commit: String, tree: String, replaces: Replaces<'_>) -> Result<(CiRun, bool), Refusal> {
     let content = content_key(&tree, &read.text);
     let _record = state.ci.record.lock().await;
-    if let Some(found) = recorded(state, &project, &content)? {
+    // Run again, the one it replaces still runs: it isn't its own run.
+    if let Some(found) = recorded(state, &project, &content)?.filter(|(run, reused)| *reused || !(replaces.again && run.id == replaces.id)) {
         return Ok(found);
     }
     // A tried recipe nobody reviewed yet holds a CI slot, and its project's turn, no longer than TRY_COMMAND_MAX a
@@ -1508,6 +1583,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
             timeout_secs: cap(s).1,
             state: "waiting".into(),
             exit_code: None,
+            started_at: None,
             duration_ms: None,
             group: None,
         })
@@ -1542,7 +1618,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
     let (dir, remote, on_base) = (read.dir, read.remote, read.on_base || read.approved);
     let (tx, mut cancel) = tokio::sync::watch::channel(None);
     state.ci.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(run.id.clone(), tx);
-    let (seat, turn) = queue(state, &run.id, &run.project, replaces);
+    let (seat, turn) = queue(state, &run.id, &run.project, Some(replaces.id).filter(|id| !id.is_empty()));
     tokio::spawn(async move {
         let project = queued.project.clone();
         {
@@ -1605,6 +1681,12 @@ fn signal(state: &AppState, id: &str, why: &str) -> bool {
         }
         first
     })
+}
+
+/// Why CI run `id` was cancelled, or was told to be and still stops: None when it wasn't.
+pub fn cancelled_why(state: &AppState, id: &str) -> Option<String> {
+    let told = state.ci.cancels.lock().unwrap_or_else(|e| e.into_inner()).get(id).and_then(|tx| tx.borrow().clone());
+    told.or_else(|| get(state, id).filter(|r| r.state == "cancelled").and_then(|r| r.error))
 }
 
 /// Records `run`, cancelled before it started (`why`).
@@ -1870,7 +1952,7 @@ pub async fn try_recipe(state: &AppState, lead: &crate::db::Agent, project: &str
             // The Lead's earlier try is moot now: it stops, rather than hold its project's turn this one waits for.
             cancel_tried(state, &project, &content_key(&tree, text));
             let read = Read { tried_by: Some(lead.id.clone()), ..read };
-            start(state, read, project.clone(), commit, tree, None).await.map(Ok)
+            start(state, read, project.clone(), commit, tree, Replaces::run("")).await.map(Ok)
         }
         .await;
         drop(git);
@@ -2112,6 +2194,7 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
             continue;
         }
         run.commands[i].state = "running".into();
+        run.commands[i].started_at = Some(crate::db::now());
         let _ = save(state, run);
         let (script, timeout) = (run.commands[i].run.clone(), Duration::from_secs(run.commands[i].timeout_secs));
         // Its process group, recorded as soon as it runs and kept until the run ends: a Loft that stops before then
@@ -2207,7 +2290,7 @@ async fn from_scratch(state: &AppState, run: &mut CiRun, dir: &Path, work: &Path
     }
     run.first = Some(run.commands.clone());
     for c in &mut run.commands {
-        (c.state, c.exit_code, c.duration_ms) = ("waiting".into(), None, None);
+        (c.state, c.exit_code, c.started_at, c.duration_ms) = ("waiting".into(), None, None, None);
     }
     run.state = "running".into();
     let _ = save(state, run);
@@ -2763,6 +2846,16 @@ pub async fn cancel_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
     Ok(Json(json!({ "ok": true })))
 }
 
+/// `POST /api/loft-ci/runs/{id}/run-again`: **Cancel and run again**, on a slow command ([`pace`]). Cancels the CI run,
+/// which runs, and asks for another of the same commit, the next to start ([`crate::delivery::run_ci_again`]). `run_id`
+/// is the new run, null when it was run again already (a second click). Refused, with nothing cancelled, for a run that
+/// doesn't run or that no Delivery waits for, or when Loft can't ask for the new one.
+pub async fn run_again_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Value> {
+    let run = get(&state, &id).ok_or_else(crate::api::not_found)?;
+    let new = crate::delivery::run_ci_again(&state, &run.id).await.map_err(|why| ApiError(StatusCode::CONFLICT, why))?;
+    Ok(Json(json!({ "ok": true, "run_id": new })))
+}
+
 /// `GET /api/loft-ci/runs/{id}`: the CI run, with each command's result, duration and log ([`RunQuery`] says which logs). A queued one says why it
 /// waits (`wait`: `slot`, every CI slot holds a run, `project`, a run of its project runs or is queued before it, or
 /// `lock`, a run of another project that lists its CI lock `lock` runs or is queued before it; null when it starts
@@ -2770,7 +2863,8 @@ pub async fn cancel_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
 /// that run isn't a ticket's, or there is no one run to name). A run that waits in Loft CI's queue, queued or waiting to
 /// run again alone, says where (`queue`: its `position` from 1, `in_line` as the user reads it, `wait`, `lock`, `text`
 /// saying why and who is ahead, and `starts_at`, when it should start, null when that can't be told); null otherwise.
-/// Each command has its usual time in the project (`usual_ms`, [`usual_commands`]), null without one. What it used of the
+/// Each command has its usual time in the project (`usual_ms`, [`usual_commands`]), null without one, and the one running
+/// is in `pace` with when it is slow ([`Pace::json`]), null without a usual time. What it used of the
 /// machine and how long it waited for each reason (`usage`, `waited`) are absent when Loft didn't measure them.
 pub async fn get_route(State(state): State<AppState>, headers: HeaderMap, UrlPath(id): UrlPath<String>, Query(q): Query<RunQuery>) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
@@ -2784,6 +2878,7 @@ pub async fn get_route(State(state): State<AppState>, headers: HeaderMap, UrlPat
     }
     let now = chrono::Utc::now();
     v["queue"] = json!(in_line(&state, &run, now).map(|l| l.json()));
+    v["pace"] = json!(pace(&state, &run, now).map(|p| p.json()));
     // Each command's usual time in its project, null without one.
     let usual = usual_commands(&state, &run.project, now);
     for c in v["commands"].as_array_mut().into_iter().flatten() {
@@ -3147,7 +3242,10 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
                 _ => "",
             };
             let again = if again.is_empty() { ":".to_string() } else { format!(".{again}") };
-            format!("The CI run of {at} is running{since}{again}\n{}\n\n{call}", command_lines(state, run, READ_LOG_LINES).join("\n"))
+            // What the user sees on the Delivery, and that it is theirs to act on.
+            let slow = pace(state, run, now).and_then(|p| Some((p.slow(now)?, &run.commands[p.command].timeout)));
+            let slow = slow.map(|(text, timeout)| format!("\n\nA command is slow: {text}. Loft doesn't cancel it: it runs until it ends or reaches its timeout of {timeout}, unless the user picks Cancel and run again on the Delivery.")).unwrap_or_default();
+            format!("The CI run of {at} is running{since}{again}\n{}{slow}\n\n{call}", command_lines(state, run, READ_LOG_LINES).join("\n"))
         }
         "error" => format!("Loft couldn't run the CI run of {at}: {}. That isn't the code's failure: the Delivery waits for the user to fix it and Resume, and Loft runs it again.", run.error.as_deref().unwrap_or("its CI run ended in an error").trim_end_matches('.')),
         "cancelled" => format!("The CI run of {at} was cancelled: {}. A newer one replaces it once Loft asks for it.", run.error.as_deref().unwrap_or("it was stopped before it ended").trim_end_matches('.')),
@@ -3609,12 +3707,12 @@ pub(crate) mod tests {
         repo.commit(&[(RECIPE_FILE, &base)], "Recipe");
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let same = repo.commit(&[("a.txt", "a\n")], "Work");
-        let (_, _, changed) = request_in(&st, "demo", &same, None, &[], None, None, None).await.unwrap();
+        let (_, _, changed) = request_in(&st, "demo", &same, None, &[], None, None, Replaces::run("")).await.unwrap();
         assert_eq!(changed, None, "the base branch's recipe: nothing changed");
 
         let mine = recipe(&[], &[("mine", "true", "1m")]);
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "My recipe");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, None).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, Replaces::run("")).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.base.as_str(), changed.branch.as_str(), changed.problem.as_deref()), (mine.as_str(), base.as_str(), "main", None));
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "not approved: the base branch's");
@@ -3622,12 +3720,12 @@ pub(crate) mod tests {
         assert_eq!(run["state"], "passed");
 
         // Approved, the same commit runs its own recipe: other content, so a run of its own.
-        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, None).await.unwrap();
+        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, Replaces::run("")).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved, reused), ("mine", true, false));
         assert_eq!(finished(&st, &run.id).await["approved"], true);
         // Another version isn't the one approved.
         let other = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("other", "true", "1m")]))], "Another recipe");
-        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()], None, None, None).await.unwrap();
+        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()], None, None, Replaces::run("")).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false));
         assert_ne!(again.unwrap().version(), changed.version());
 
@@ -3642,13 +3740,13 @@ pub(crate) mod tests {
             ("[[check]]\nname = \"t\\u0065st\"\nrun = \"true\"\ntimeout = \"1m\"\n", "the `name` of the command `test` isn't written"),
         ] {
             let sha = repo.commit(&[(RECIPE_FILE, text)], "Bad recipe");
-            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None, None, None).await.unwrap();
+            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None, None, Replaces::run("")).await.unwrap();
             assert!(changed.unwrap().problem.unwrap().starts_with(why), "{text}");
             assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "never its own, even with its version listed");
         }
         std::fs::remove_file(repo.work.join(RECIPE_FILE)).unwrap();
         let gone = repo.commit(&[], "No recipe");
-        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")], None, None, None).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")], None, None, Replaces::run("")).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), ("", Some("the branch removes loft-ci.toml, and a Delivery's branch can't turn Loft CI off")));
         assert_eq!(run.commands[0].name, "base");
@@ -3694,12 +3792,12 @@ pub(crate) mod tests {
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let mine = base.replace("\"1m\"", "\"2m\"");
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "A longer timeout");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, None).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, Replaces::run("")).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), (mine.as_str(), None), "asked about");
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("1m", false));
         finished(&st, &run.id).await;
-        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, None).await.unwrap();
+        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, Replaces::run("")).await.unwrap();
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("2m", true), "approved, it runs");
     }
 
@@ -4198,6 +4296,7 @@ pub(crate) mod tests {
                 timeout_secs: 60,
                 state: "running".into(),
                 exit_code: None,
+                started_at: None,
                 duration_ms: None,
                 group: Some(group.clone()),
             }],
@@ -4968,7 +5067,7 @@ pub(crate) mod tests {
         run.error = Some(INTERRUPTED.into());
         assert_eq!(status_of(&run, "abcdef0123", None).1, "Loft stopped before this CI run ended");
         run.state = "failed".into();
-        let command = |name: String| CommandRun { phase: "check".into(), name, run: "x".into(), timeout: "1m".into(), timeout_secs: 60, state: "failed".into(), exit_code: Some(1), duration_ms: None, group: None };
+        let command = |name: String| CommandRun { phase: "check".into(), name, run: "x".into(), timeout: "1m".into(), timeout_secs: 60, state: "failed".into(), exit_code: Some(1), started_at: None, duration_ms: None, group: None };
         run.commands = (0..40).map(|i| command(format!("check-{i}"))).collect();
         let (state, text) = status_of(&run, "abcdef0123", None);
         assert_eq!((state, text.chars().count()), ("failure", STATUS_DESCRIPTION));
@@ -6426,7 +6525,7 @@ pub(crate) mod tests {
 
     /// A command of a recorded CI run that took `ms`.
     pub(crate) fn took_cmd(name: &str, state: &str, ms: u64) -> CommandRun {
-        CommandRun { phase: "check".into(), name: name.into(), run: "true".into(), timeout: "1h".into(), timeout_secs: 3600, state: state.into(), exit_code: Some(0), duration_ms: Some(ms), group: None }
+        CommandRun { phase: "check".into(), name: name.into(), run: "true".into(), timeout: "1h".into(), timeout_secs: 3600, state: state.into(), exit_code: Some(0), started_at: None, duration_ms: Some(ms), group: None }
     }
 
     /// `n` CI runs of `project` that passed `days` ago, each in `ms` (its one command `test` too).
@@ -7202,5 +7301,74 @@ pub(crate) mod tests {
         save(&st, &CiRun { started_at: Some(crate::db::now()), beside: true, alone: true, first, ..line_run("slow", "demo", "passed") }).unwrap();
         assert_eq!(whole_queue(&st).await["suggestion"]["fewer"]["timed_out"], 1);
         assert_eq!(st.settings.get().ci_slots, 2);
+    }
+
+    // ---- A slow command, and Cancel and run again (#840) ----
+
+    /// Has the command `name` of `project` usually take `usual_ms`, and the command CI run `id` runs have started
+    /// `ran_ms` ago, once it runs.
+    pub(crate) async fn runs_since(st: &AppState, id: &str, name: &str, usual_ms: u64, ran_ms: u64) {
+        // Its last save before it ends: with its process group, on Unix.
+        let mut run = until(st, id, "ran its command", |r| r.commands.iter().any(|c| c.state == "running" && (cfg!(windows) || c.group.is_some()))).await;
+        for i in 0..3 {
+            let past = CiRun { commands: vec![took_cmd(name, "passed", usual_ms)], duration_ms: Some(usual_ms), ..line_run(&format!("{id}-usual-{i}"), &run.project, "passed") };
+            save(st, &past).unwrap();
+        }
+        let c = run.commands.iter_mut().find(|c| c.state == "running").unwrap();
+        c.started_at = Some((chrono::Utc::now() - chrono::Duration::milliseconds(ran_ms as i64)).to_rfc3339());
+        save(st, &run).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_command_is_slow_past_twice_its_usual_time_and_two_minutes_more_and_one_with_no_usual_time_never_is() {
+        let st = crate::tasks::tests::state();
+        let now = chrono::Utc::now();
+        // A run whose `test` runs for `ran`, in a project where it usually takes `usual`.
+        let slow = |project: &str, ran: u64| {
+            let c = CommandRun { state: "running".into(), exit_code: None, duration_ms: None, started_at: Some((now - chrono::Duration::milliseconds(ran as i64)).to_rfc3339()), ..took_cmd("test", "running", 0) };
+            pace(&st, &CiRun { commands: vec![took_cmd("lint", "passed", MIN), c], ..line_run("mine", project, "running") }, now).and_then(|p| p.slow(now))
+        };
+        passed_runs(&st, "long", 3, 9 * MIN, 1);
+        assert_eq!(slow("long", 18 * MIN), None, "twice its usual time isn't past it");
+        assert_eq!(slow("long", 18 * MIN + 1).as_deref(), Some("test: 18m, usually 9m"));
+        assert_eq!(slow("long", 24 * MIN + 2_000).as_deref(), Some("test: 24m, usually 9m"));
+        assert_eq!(slow("long", 64 * MIN).as_deref(), Some("test: 1h 4m, usually 9m"));
+        // A short command: twice as long isn't enough, it takes 2 minutes more too.
+        passed_runs(&st, "short", 3, 20_000, 1);
+        assert_eq!(slow("short", 2 * MIN + 19_999), None);
+        assert_eq!(slow("short", 2 * MIN + 20_000).as_deref(), Some("test: 2m, usually 20s"));
+        // No usual time: fewer than 3 runs that passed, or none.
+        passed_runs(&st, "new", 2, MIN, 1);
+        assert_eq!((slow("new", 600 * MIN), slow("none", 600 * MIN)), (None, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_slow_command_is_told_in_the_run_its_delivery_and_to_the_agents_and_loft_leaves_it_to_its_timeout() {
+        let st = crate::tasks::tests::state();
+        // Slow, then past its timeout: nothing ends it before that. The command after it still runs, on time.
+        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &looping("true", "sleep 0.05"), "10s"), ("lint", &gated("gate"), "1m")]))], "Recipe");
+        let id = asked(&st, "demo", &sha).await;
+        ticket_on(&st, "demo", 410, 440, 418, &id);
+        let d = || crate::delivery::delivery_json(&st, &st.db.get_delivery("octo/demo", 410).unwrap().unwrap());
+        running(&st, &id).await;
+        assert_eq!(read(&st, &id).await["pace"], Value::Null, "no usual time yet");
+        runs_since(&st, &id, "test", 9 * MIN, 24 * MIN).await;
+
+        let v = read(&st, &id).await;
+        assert_eq!((v["pace"]["command"].as_u64(), v["pace"]["name"].as_str(), v["pace"]["usual_ms"].as_u64()), (Some(0), Some("test"), Some(9 * MIN)), "{v}");
+        let at = |k: &str| chrono::DateTime::parse_from_rfc3339(v["pace"][k].as_str().unwrap()).unwrap();
+        assert_eq!((at("slow_at") - at("started_at")).num_milliseconds(), 18 * MIN as i64 + 1);
+        assert_eq!(d()["tickets"][0]["loft_ci_run"]["pace"], v["pace"], "the Delivery's card says the same");
+        let text = read_text(&st, &get(&st, &id).unwrap(), "ticket #418");
+        assert!(text.contains("\n\nA command is slow: test: 24m, usually 9m. Loft doesn't cancel it: it runs until it ends or reaches its timeout of 10s, unless the user picks Cancel and run again on the Delivery."), "{text}");
+
+        // It ran to its timeout, and the warning went with it.
+        let run = until(&st, &id, "went on to lint", |r| r.commands[1].state == "running").await;
+        assert_eq!(run.commands[0].state, "timed_out");
+        assert_eq!((read(&st, &id).await["pace"].clone(), d()["tickets"][0]["loft_ci_run"]["pace"].clone()), (Value::Null, Value::Null));
+        assert!(!read_text(&st, &get(&st, &id).unwrap(), "ticket #418").contains("slow"));
+        open_gate(&st, "demo");
+        let run = finished(&st, &id).await;
+        assert_eq!((run["state"].as_str(), &run["error"]), (Some("failed"), &Value::Null), "failed by its timeout, never cancelled");
     }
 }

@@ -139,6 +139,15 @@ pub fn usual(mut times: Vec<u64>) -> Option<u64> {
     Some(if times.len() % 2 == 1 { times[mid] } else { (times[mid - 1] + times[mid]) / 2 })
 }
 
+/// How far past its usual time a command runs, at least, before it is slow ([`slow_after`]).
+pub const SLOW_BY: u64 = 2 * 60 * 1000;
+
+/// How many milliseconds a command whose usual time is `usual` runs before it is slow: over twice as long, and at
+/// least [`SLOW_BY`] longer.
+pub fn slow_after(usual: u64) -> u64 {
+    (usual.saturating_mul(2).saturating_add(1)).max(usual.saturating_add(SLOW_BY))
+}
+
 /// In how many milliseconds CI run `id`, waiting, should start: the queue played forward with [`schedule`], each run
 /// taking its project's usual time. `running` are the runs running, each with the time it still should take (None
 /// when its project has no usual time, or it ran past it); `waiting` the runs that wait in order, each with its

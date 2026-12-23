@@ -23,7 +23,7 @@ import { DesignWait } from "../components/DesignWait";
 import { StartWarning } from "../components/StartWarning";
 import { GroupChoice } from "../components/GroupChoice";
 import { WorkflowLine } from "../components/WorkflowWarnings";
-import { LoftCiMark, LoftCiRunPanel, LoftCiWaitLine } from "../components/LoftCiRun";
+import { LoftCiMark, LoftCiRunPanel, LoftCiSlowLine, LoftCiWaitLine } from "../components/LoftCiRun";
 import { AgentLink, announceIssueDelivery, DeliveryButtons, SaidLine, useDeliveryActions } from "./TaskActions";
 
 /* Pieces shared by the Issues page's Specs board (./SpecBoard) and a spec's own page, which opens with its Delivery timeline (`SpecPanel`). */
@@ -463,6 +463,8 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 {x.waiting && <span className="col-[3/-1] text-[12px] text-fg-3">{x.waiting}</span>}
                 {/* Why its CI run waits in line, and who is ahead: inside the run once it's open. */}
                 {ci && !ciOpen && <LoftCiWaitLine run={x.loftCi} className="col-[3/-1]" />}
+                {/* Its command that takes much longer than usual, and Cancel and run again: inside the run too once it's open. */}
+                {ci && !ciOpen && <LoftCiSlowLine run={x.loftCi} className="col-[3/-1] my-0.5" />}
                 {x.state === "elsewhere" && x.skipped && <span className="col-[3/-1] text-[12px] text-fg-3">{elsewhereNote(x.skipped)}</span>}
                 {!other && x.change_rounds?.length ? <span className="col-[3/-1] text-[12px] text-fg-3" data-ticket-rounds>{roundsText(x.change_rounds)}</span> : null}
               </li>
@@ -487,6 +489,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                 </span>
                 <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[final.tone])}>{final.text}</span>
                 {!finalOpen && <LoftCiWaitLine run={final.run} className="col-[3/-1]" />}
+                {!finalOpen && <LoftCiSlowLine run={final.run} className="col-[3/-1] my-0.5" />}
               </li>
               {finalOpen && (
                 <li className="mt-0.5 mb-2.5 -ml-[25px] min-w-0 rounded-xl border border-line bg-ink-900 p-2.5 @min-[521px]:ml-[52px] @min-[521px]:px-3.5 @min-[521px]:py-3" aria-label="CI run of the final review">

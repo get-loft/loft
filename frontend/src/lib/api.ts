@@ -1463,6 +1463,8 @@ export const api = {
    *  (every one's when null). */
   loftCiRun: (id: string, logs: number[] | null = null) =>
     req<{ run: import("./loftCi").CiRun }>("GET", `/loft-ci/runs/${encodeURIComponent(id)}${logs ? `?logs=${logs.join(",")}` : ""}`),
+  /** Cancel and run again: cancels a CI run that runs and asks for another of the same commit, the next to start. */
+  runLoftCiAgain: (id: string) => req<{ ok: boolean; run_id: string | null }>("POST", `/loft-ci/runs/${encodeURIComponent(id)}/run-again`),
   /** Loft CI's whole queue: the CI slots, the runs running and those that wait, of every project. */
   loftCiQueue: () => req<import("./loftCi").CiQueueView>("GET", "/loft-ci/queue"),
   /** The CI slots alone, saved at once. */

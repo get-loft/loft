@@ -15,6 +15,10 @@ export type CiQueue = {
   starts_at?: string | null;
 };
 
+/** The command a CI run runs, against its usual time in the project: when it started, and when it is slow (`slow_at`,
+ *  the server's rule), unless it ends before. */
+export type CiPace = { command: number; name: string; started_at: string; usual_ms: number; slow_at: string };
+
 /** A ticket's CI run as its row in the Delivery has it (`loft_ci_run`). */
 export type CiRunBrief = {
   id: string;
@@ -35,6 +39,8 @@ export type CiRunBrief = {
   commit?: string | null;
   /** While it waits in Loft CI's queue: where, and why. */
   queue?: CiQueue | null;
+  /** The command it runs, null when none runs or it has no usual time. */
+  pace?: CiPace | null;
 };
 
 /** One command of a CI run (`GET /api/loft-ci/runs/{id}`). */
@@ -46,6 +52,7 @@ export type CiCommand = {
   /** `waiting`, `running`, `passed`, `failed`, `timed_out`, `cancelled` or `skipped`. */
   state: string;
   exit_code?: number | null;
+  started_at?: string | null;
   duration_ms?: number | null;
   log?: string;
   log_truncated?: boolean;
@@ -144,6 +151,14 @@ export function placeText(q: CiQueue, now = Date.now()): string {
 export function waitLine(run: CiRunBrief | null | undefined): string | null {
   return run?.queue?.text ?? null;
 }
+
+/** The slow command of a CI run and its warning, "test: 24m, usually 9m". Null while none is slow. */
+export function slowCommand(run: Pick<CiRunBrief, "state" | "pace"> | null | undefined, now = Date.now()): { command: number; text: string } | null {
+  const p = run?.state === "running" ? run.pace : null;
+  if (!p || !(now >= Date.parse(p.slow_at))) return null;
+  return { command: p.command, text: `${p.name}: ${fmtSpan(since(p.started_at, now) / 1000)}, usually ${fmtSpan(p.usual_ms / 1000)}` };
+}
+
 export const short = (sha: string | null | undefined) => (sha ?? "").slice(0, 7);
 
 /** The top line of an open CI run: its state word and tone, then its commit, how long it took and when it ended
@@ -222,6 +237,13 @@ export function commandMark(c: CiCommand): "pass" | "fail" | "live" | "ring" {
   if (c.state === "failed" || c.state === "timed_out") return "fail";
   if (c.state === "running") return "live";
   return "ring";
+}
+
+/** The time beside a command: what it took, or, while it runs, how long it has run. */
+export function commandTime(c: CiCommand, now = Date.now()): string {
+  if (c.state === "running") return c.started_at ? fmtDuration(since(c.started_at, now)) : "";
+  if (c.duration_ms != null && commandMark(c) !== "ring") return fmtDuration(c.duration_ms);
+  return c.state === "timed_out" ? "timed out" : "";
 }
 
 /** Lines a command's log shows before Full log. */

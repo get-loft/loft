@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router";
 import { ArrowUp, Check, Clock, CloudUpload, ExternalLink, Eye, Link2, Pause, Pencil, Play, RotateCcw, Trash2, TriangleAlert, UserRound, UserRoundPlus, X } from "lucide-react";
 import { api, roleLabel, type Agent, type IssueDelivery, type Task, type TaskComment } from "../lib/api";
 import { cx } from "../lib/format";
-import { LoftCiMark, LoftCiRunPanel, LoftCiWaitLine } from "../components/LoftCiRun";
+import { LoftCiMark, LoftCiRunPanel, LoftCiSlowLine, LoftCiWaitLine } from "../components/LoftCiRun";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { isSpec } from "../lib/issueOrder";
 import { useAutoGrow } from "../lib/autoGrow";
@@ -442,6 +442,7 @@ export function DeliveryCard({ task: t, agentById, handed }: { task: Task; agent
             </div>
             {/* Why its CI run waits in line, and who is ahead: inside the run once it's open. */}
             {!ci && <LoftCiWaitLine run={d.loft_ci_run} />}
+            {!ci && <LoftCiSlowLine run={d.loft_ci_run} className="mt-0.5" />}
           </div>
         )}
         {ci && (

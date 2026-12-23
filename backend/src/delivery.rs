@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::api::{ApiResult, bad, not_found};
 use crate::db::{ChangeRound, Delivery, DeliveryTicket, Question, WAIT_USER};
+use crate::loft_ci::Replaces;
 use crate::state::AppState;
 use crate::sys::Canonical;
 
@@ -275,16 +276,18 @@ fn moot_ci_runs<'a>(state: &AppState, ids: impl Iterator<Item = &'a str>, why: &
     cancel_ci_runs_with(state, ids, why, crate::loft_ci::moot);
 }
 
+/// Whether `d`, running, has a ticket or its final review waiting for CI run `id`.
+fn waits_on_ci_run(d: &Delivery, id: &str) -> bool {
+    under_way(d) && d.state != "paused" && ((d.final_loft_ci == id && in_final_review(d)) || d.tickets.iter().any(|t| t.loft_ci == id && waits_for_loft_ci(t)))
+}
+
 fn cancel_ci_runs_with<'a>(state: &AppState, ids: impl Iterator<Item = &'a str>, why: &str, cancel: fn(&AppState, &str, &str) -> bool) {
     let ids: Vec<&str> = ids.filter(|id| !id.is_empty()).collect();
     if ids.is_empty() {
         return;
     }
     let all = state.db.all_deliveries().unwrap_or_default();
-    let wanted = |id: &str| {
-        all.iter().filter(|d| under_way(d) && d.state != "paused").any(|d| (d.final_loft_ci == id && in_final_review(d)) || d.tickets.iter().any(|t| t.loft_ci == id && waits_for_loft_ci(t)))
-    };
-    for id in ids.into_iter().filter(|id| !wanted(id)) {
+    for id in ids.into_iter().filter(|id| !all.iter().any(|d| waits_on_ci_run(d, id))) {
         if cancel(state, id, why) {
             tracing::info!("loft ci: cancelled the CI run {id}: {why}");
         }
@@ -3842,7 +3845,7 @@ pub(crate) async fn final_loft_ci(state: &AppState, d: &Delivery) -> Result<crat
     let now = state.db.get_delivery(&d.repo, d.spec).ok().flatten();
     let (changes, replaces) = now.map_or_else(|| (d.recipe_changes.clone(), d.final_loft_ci.clone()), |d| (d.recipe_changes, d.final_loft_ci));
     let approved: Vec<String> = changes.iter().filter(|c| c.state == "approved").map(|c| c.version.clone()).collect();
-    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, &head, github_of(d), &approved, first_of(&changes), recipe_base(d), Some(&replaces)).await.map_err(|e| e.message())?;
+    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, &head, github_of(d), &approved, first_of(&changes), recipe_base(d), Replaces::run(&replaces)).await.map_err(|e| e.message())?;
     // A change made in the final fixes is asked about like a ticket's, and holds the ready step until it's decided.
     if let Some(c) = changed {
         note_recipe(state, d, 0, &run.sha, c);
@@ -5303,7 +5306,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let current = crate::loft_ci::get(state, &t.loft_ci).filter(|r| r.state != "cancelled").map(|r| r.sha);
     let asked = match mine.last().filter(|_| rerun) {
         Some((sha, _)) if current.is_some() && crate::loft_ci::contains(state, &d.project, current.as_deref().unwrap_or_default(), sha).await => None,
-        Some((sha, _)) => Some(loft_ci_request(state, &d, n, sha, &t.loft_ci).await),
+        Some((sha, _)) => Some(loft_ci_request(state, &d, n, sha, Replaces::run(&t.loft_ci)).await),
         None => None,
     };
     let pull = format!("{notes}\n\n{} committed on the {} `{}`: {shown}. Pull it before you fix.", me.name, branch_name(&d), d.branch).trim().to_string();
@@ -6575,18 +6578,18 @@ async fn ask_loft_ci(state: &AppState, d: &Delivery, n: i64, sha: &str, replaces
         Ok(false) => return None,
         Err(e) => return Some(Err(format!("Loft couldn't tell whether project {} has Loft CI: {}", d.project.trim(), e.trim_end_matches('.')))),
     }
-    Some(loft_ci_request(state, d, n, sha, replaces).await)
+    Some(loft_ci_request(state, d, n, sha, Replaces::run(replaces)).await)
 }
 
 /// Loft CI's run of commit `sha` of `d`'s branch, which ticket #n delivers: with the base branch's recipe, or the
 /// commit's own once the user approved that change for `d`. A commit whose recipe differs from the base branch's
 /// records the change ([`note_recipe`]). A new run that replaces the ticket's run `replaces` (a newer submit, a
 /// reviewer's commits) takes its place in the queue; with none, empty, it goes at the end.
-async fn loft_ci_request(state: &AppState, d: &Delivery, n: i64, sha: &str, replaces: &str) -> Result<crate::loft_ci::CiRun, String> {
+async fn loft_ci_request(state: &AppState, d: &Delivery, n: i64, sha: &str, replaces: Replaces<'_>) -> Result<crate::loft_ci::CiRun, String> {
     // Read again: the user may have approved a change since `d` was read.
     let changes = state.db.get_delivery(&d.repo, d.spec).ok().flatten().map_or_else(|| d.recipe_changes.clone(), |d| d.recipe_changes);
     let approved: Vec<String> = changes.iter().filter(|c| c.state == "approved").map(|c| c.version.clone()).collect();
-    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved, first_of(&changes), recipe_base(d), Some(replaces)).await.map_err(|e| e.message())?;
+    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved, first_of(&changes), recipe_base(d), replaces).await.map_err(|e| e.message())?;
     if let Some(c) = changed {
         note_recipe(state, d, n, &run.sha, c);
     }
@@ -6907,7 +6910,7 @@ fn tell_moved(state: &AppState, d: &Delivery, moved: &str) {
 async fn first_recipe_request(state: &AppState, d: &Delivery, n: i64, sha: &str) -> Result<crate::loft_ci::CiRun, String> {
     let changes = state.db.get_delivery(&d.repo, d.spec).ok().flatten().map_or_else(|| d.recipe_changes.clone(), |d| d.recipe_changes);
     let approved: Vec<String> = changes.iter().filter(|c| c.state == "approved").map(|c| c.version.clone()).collect();
-    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved, first_of(&changes), recipe_base(d), None).await.map_err(|e| e.message())?;
+    let (run, _, changed) = crate::loft_ci::request_in(state, &d.project, sha, github_of(d), &approved, first_of(&changes), recipe_base(d), Replaces::run("")).await.map_err(|e| e.message())?;
     if let Some(c) = changed.filter(|c| !c.text.is_empty()) {
         note_recipe(state, d, n, &run.sha, c);
     }
@@ -7000,7 +7003,7 @@ async fn ask_loft_ci_again(state: &AppState, d: &Delivery, n: i64) -> Result<Str
         return Ok(format!("\nProject {} has no Loft CI, so {name} needs no CI run: it waits for {}.", d.project.trim(), still_waits(t)));
     }
     let Some(sha) = crate::loft_ci::get(state, &t.loft_ci).map(|r| r.sha).or_else(|| t.commits.last().cloned()) else { return Ok(String::new()) };
-    let asked = loft_ci_request(state, d, n, &sha, "").await;
+    let asked = loft_ci_request(state, d, n, &sha, Replaces::run("")).await;
     let d = update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
             set_loft_ci(t, &asked);
@@ -7012,6 +7015,56 @@ async fn ask_loft_ci_again(state: &AppState, d: &Delivery, n: i64) -> Result<Str
         Ok(_) => format!("\nLoft CI runs the checks of {name} again, on `{}`.", short(&sha)),
         Err(why) => loft_ci_cant(state, &d, n, &why),
     })
+}
+
+/// Why the CI run of a slow command was cancelled: the user picked Cancel and run again.
+pub(crate) const RUN_AGAIN: &str = "the user cancelled it to run it again";
+
+/// **Cancel and run again**: the user cancels CI run `id`, which runs, and another of the same commit takes its place,
+/// the next to start. Every ticket and final review that waited for it waits for the new one, so its cancel is no result
+/// to any of them: no Change round, no stall. The new run is asked for first: when Loft can't, nothing is cancelled.
+/// The new run's id, None when it was run again already (a second click). Err says why not.
+pub(crate) async fn run_ci_again(state: &AppState, id: &str) -> Result<Option<String>, String> {
+    let waiting = || state.db.all_deliveries().unwrap_or_default().into_iter().filter(|d| waits_on_ci_run(d, id)).collect::<Vec<_>>();
+    // Its Delivery's lock, held as a submit or a review does: a second click waits for the first, and nothing follows
+    // the cancelled run meanwhile.
+    let repo = waiting().into_iter().next().map(|d| d.repo);
+    let _held = match &repo {
+        Some(repo) => Some(state.publish_locks.of(repo).lock_owned().await),
+        None => None,
+    };
+    let all = waiting();
+    let run = crate::loft_ci::get(state, id).ok_or("The CI run isn't recorded any more.")?;
+    let Some(d) = all.first() else {
+        return match crate::loft_ci::cancelled_why(state, id) {
+            Some(why) if why == RUN_AGAIN => Ok(None),
+            _ if run.state == "running" => Err("No Delivery waits for this CI run, so Loft doesn't run it again.".into()),
+            _ => Err(format!("The CI run is {}, so there's nothing to cancel.", run.state)),
+        };
+    };
+    if run.state != "running" {
+        return Err(format!("The CI run is {}, so there's nothing to cancel.", run.state));
+    }
+    // 0: the final review's.
+    let n = d.tickets.iter().find(|t| t.loft_ci == id && waits_for_loft_ci(t)).map_or(0, |t| t.number);
+    let new = loft_ci_request(state, d, n, &run.sha, Replaces::again(id)).await?.id;
+    // It passed meanwhile: that is its result.
+    if new == id {
+        return Err("The CI run just passed, so there's nothing to cancel.".into());
+    }
+    for d in &all {
+        update(state, &d.repo, d.spec, |d| {
+            if in_final_review(d) && d.final_loft_ci == id {
+                d.final_loft_ci = new.clone();
+            }
+            for t in d.tickets.iter_mut().filter(|t| t.loft_ci == id && waits_for_loft_ci(t)) {
+                t.loft_ci = new.clone();
+            }
+        });
+    }
+    // The new one too, when what waited for it no longer does.
+    cancel_ci_runs(state, [id, new.as_str()].into_iter(), RUN_AGAIN);
+    Ok(Some(new))
 }
 
 /// Ticket #n's CI run `run` passed: it closes when its reviewers (and its CI on GitHub, when it waits for it too)
@@ -9206,15 +9259,18 @@ fn loft_ci_run_json(state: &AppState, t: &DeliveryTicket) -> Value {
 }
 
 /// CI run `id` as a Delivery's row shows it, None without one: its state and times, the check commands that passed only
-/// when Loft ran it again from scratch (`flaky`), why it failed for the machine (`environment`), and while it waits in
-/// Loft CI's queue, where (`queue`, [`crate::loft_ci::InLine::json`]).
+/// when Loft ran it again from scratch (`flaky`), why it failed for the machine (`environment`), while it waits in
+/// Loft CI's queue, where (`queue`, [`crate::loft_ci::InLine::json`]), and the command it runs, with when it is slow
+/// (`pace`, [`crate::loft_ci::Pace::json`]).
 fn ci_run_brief(state: &AppState, id: &str) -> Option<Value> {
     let run = Some(id).filter(|id| !id.is_empty()).and_then(|id| crate::loft_ci::get(state, id))?;
+    let now = Utc::now();
     Some(json!({
         "id": run.id, "state": run.state, "sha": run.sha, "error": run.error,
         "started_at": run.started_at, "ended_at": run.ended_at, "duration_ms": run.duration_ms,
         "flaky": run.flaky(), "environment": run.environment().map(|(_, why)| why),
-        "queue": crate::loft_ci::in_line(state, &run, Utc::now()).map(|l| l.json()),
+        "queue": crate::loft_ci::in_line(state, &run, now).map(|l| l.json()),
+        "pace": crate::loft_ci::pace(state, &run, now).map(|p| p.json()),
     }))
 }
 

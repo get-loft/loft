@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciMark, commandMark, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief, parseSlots, queueHref, queueName, queueOf, suggestionText, type CiQueueRun } from "../src/lib/loftCi.ts";
+import { ciMark, commandMark, commandTime, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, slowCommand, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief, parseSlots, queueHref, queueName, queueOf, suggestionText, type CiQueueRun } from "../src/lib/loftCi.ts";
 import { finalReviewRow, ticketsOf, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 
@@ -191,4 +191,23 @@ test("a suggestion of CI slots says what to do, only the reasons that hold with 
   assert.equal(fewer({ free: 0.0999, runs: 3 }, 0, 2).why, "In the last 7 days, free memory fell to `9%` with 3 CI runs at once.");
   assert.equal(fewer(null, 2, 2).why, "In the last 7 days, 2 runs timed out beside another.");
   assert.equal(fewer(null, 2, 2).button, "Use 2 CI slots");
+});
+
+test("a CI run's command past its slow time shows both times, and nothing before it, without a usual time or once it ended (#840)", () => {
+  const pace = { command: 1, name: "test", started_at: "2026-12-15T11:35:58Z", usual_ms: 540_000, slow_at: "2026-12-15T11:53:58Z" };
+  const running = brief({ state: "running", pace });
+  assert.deepEqual(slowCommand(running, NOW), { command: 1, text: "test: 24m, usually 9m" });
+  assert.equal(slowCommand(running, Date.parse("2026-12-15T11:53:57Z")), null, "not slow yet");
+  assert.equal(slowCommand(running, Date.parse("2026-12-15T12:40:00Z"))?.text, "test: 1h 4m, usually 9m", "its time runs");
+  assert.equal(slowCommand(brief({ state: "running", pace: null }), NOW), null, "no usual time, or nothing runs");
+  assert.equal(slowCommand(brief({ state: "cancelled", pace }), NOW), null);
+  assert.equal(slowCommand(null, NOW), null);
+});
+
+test("a command's time is what it took, or how long it has run", () => {
+  assert.equal(commandTime(cmd("test", "running", { started_at: "2026-12-15T11:35:58Z" }), NOW), "24m 2s");
+  assert.equal(commandTime(cmd("test", "running"), NOW), "", "an older Loft doesn't say when it started");
+  assert.equal(commandTime(cmd("lint", "passed", { duration_ms: 41_000 }), NOW), "41s");
+  assert.equal(commandTime(cmd("test", "waiting"), NOW), "");
+  assert.equal(commandTime(cmd("test", "timed_out"), NOW), "timed out");
 });
