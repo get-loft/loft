@@ -60,12 +60,17 @@ impl<'a> Up<'a> {
 
     /// On the first port `pick` gives that no other process has, five at most: another process may take one once
     /// `free_port` lets it go, and then `up` says so. Any other failure of `up` fails the test.
-    fn on(machine: &'a Path, folder: PathBuf, mut pick: impl FnMut() -> u16) -> Self {
+    fn on(machine: &'a Path, folder: PathBuf, pick: impl FnMut() -> u16) -> Self {
+        Self::running(machine, Path::new(LOFT), folder, pick)
+    }
+
+    /// The same, running `loft`.
+    fn running(machine: &'a Path, loft: &Path, folder: PathBuf, mut pick: impl FnMut() -> u16) -> Self {
         let mut tries = 0;
         let port = loop {
             let port = pick();
             let args = ["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"];
-            let (ok, text) = try_kit(machine, Path::new(LOFT), &args);
+            let (ok, text) = try_kit(machine, loft, &args);
             if ok {
                 break port;
             }
@@ -392,6 +397,57 @@ fn loft_ci_on_a_sample_project_reads_and_fetches_its_local_remote_never_github_c
         std::fs::read_to_string(folder.join("github/requests.log")).unwrap().lines().any(|l| l.contains(&format!("/statuses/{sha}")) && l.contains("\"success\"") && l.ends_with("\"status\": 201}"))
     });
     up.down();
+}
+
+/// A Loft started with the `ulimit` commands `limits` runs a CI run: its command's soft and hard limits of open files,
+/// and Loft's log.
+fn open_files_of_a_ci_command(name: &str, limits: &str) -> (String, String, String) {
+    let machine = testdir::TempDir::new(&format!("{name}-machine"));
+    let scratch = testdir::TempDir::new(name);
+    let loft = scratch.join("limited-loft");
+    script(&loft, &format!("#!/bin/bash\n{limits} && exec '{LOFT}' \"$@\"\n"));
+    let up = Up::running(&machine, &loft, scratch.join("868"), free_port);
+    let (port, folder) = (up.port, up.folder.clone());
+    let demo = folder.join("projects/demo");
+    std::fs::write(demo.join("loft-ci.toml"), "[[check]]\nname = \"limit\"\nrun = \"echo open files $(ulimit -Sn) $(ulimit -Hn)\"\ntimeout = \"1m\"\n").unwrap();
+    git_in(&folder, &demo, &["add", "loft-ci.toml"]);
+    git_in(&folder, &demo, &["commit", "-q", "-m", "Loft CI recipe"]);
+    git_in(&folder, &demo, &["push", "-q", "origin", "HEAD:main"]);
+    let sha = git_in(&folder, &demo, &["rev-parse", "HEAD"]);
+    let run = json(port, "POST", "/api/loft-ci/runs", Some(serde_json::json!({ "project": "demo", "sha": sha })));
+    let id = run["run"]["id"].as_str().unwrap().to_string();
+    let mut last = Value::Null;
+    wait_for("the CI run to end", || {
+        last = json(port, "GET", &format!("/api/loft-ci/runs/{id}"), None)["run"].clone();
+        !matches!(last["state"].as_str(), Some("queued" | "running"))
+    });
+    assert_eq!(last["state"], "passed", "{last}");
+    let text = last.to_string();
+    let told = text.split("open files ").nth(1).unwrap_or_else(|| panic!("no limit in the log: {last}"));
+    let mut told = told.split(|c: char| !c.is_ascii_alphanumeric()).map(String::from);
+    let (soft, hard) = (told.next().unwrap(), told.next().unwrap());
+    let log = std::fs::read_to_string(folder.join("logs/loft.log")).unwrap();
+    up.down();
+    (soft, hard, log)
+}
+
+/// As launchd starts Loft: a soft limit of 256 open files and a higher hard one, whatever this machine's terminal has.
+#[test]
+fn a_ci_command_may_open_more_files_than_the_256_loft_was_started_with() {
+    let (soft, hard, log) = open_files_of_a_ci_command("kit-files", "ulimit -Sn 256");
+    let soft: u64 = soft.parse().unwrap();
+    let enough = hard.parse::<u64>().map_or(8192, |h| h.min(8192));
+    assert!(enough > 256, "this machine's hard limit is {hard}: too low to test with");
+    assert_eq!(soft, enough, "the hard limit is {hard}");
+    assert!(!log.contains("open files: ") || enough < 8192, "{log}");
+}
+
+/// A Loft that can't have more than 256 open files starts and runs its CI all the same, and logs the limit it has.
+#[test]
+fn a_loft_that_cant_raise_its_open_files_runs_its_ci_and_logs_the_limit() {
+    let (soft, hard, log) = open_files_of_a_ci_command("kit-files2", "ulimit -Sn 256 && ulimit -Hn 256");
+    assert_eq!((soft.as_str(), hard.as_str()), ("256", "256"));
+    assert!(log.contains("open files: the limit is 256"), "{log}");
 }
 
 /// `down` on a folder `up` never made a test Loft of (a typo, the parent of one, a workspace) stops nothing: it

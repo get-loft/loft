@@ -63,8 +63,8 @@ pub fn on_end(end: impl FnOnce() + 'static) {
 #[cfg(unix)]
 const ENOUGH: libc::rlim_t = 8192;
 
-/// Raises this process's limit of open files, once: a Loft that launchd started gives its CI runs macOS's default of
-/// 256, and the suite's tests at once, each with its runtimes and pipes, go past it. As far as the hard limit lets it.
+/// Raises this process's limit of open files, once: where it starts at macOS's default of 256, the suite's tests at
+/// once, each with its runtimes and pipes, go past it. As far as the hard limit lets it.
 fn enough_open_files() {
     #[cfg(unix)]
     {
@@ -188,7 +188,7 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// Only fails where the limit starts low, as in a CI run of a Loft that launchd started (256).
+    /// Only fails where the limit starts low, as at macOS's default (256).
     #[cfg(unix)]
     #[test]
     fn a_test_folder_raises_a_low_limit_of_open_files() {

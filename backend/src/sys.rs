@@ -14,6 +14,45 @@ pub fn exec(cmd: &mut Command) -> std::io::Error {
     }
 }
 
+/// How many files Loft, and each program it runs, may have open at once, as far as the hard limit lets them.
+#[cfg(unix)]
+const OPEN_FILES: libc::rlim_t = 8192;
+
+/// Raises Loft's soft limit of open files to [`OPEN_FILES`], for itself and for what it runs, which inherits it: a CI
+/// run's commands then don't depend on how Loft was started (launchd gives it 256). Refused, Loft goes on with the
+/// limit it has and logs it. Windows has no such limit.
+pub fn raise_open_files() {
+    #[cfg(unix)]
+    {
+        let mut now = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: a pointer to a rlimit, for the length of each call.
+        let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut now) } == 0;
+        let now = if read { Ok(now) } else { Err(std::io::Error::last_os_error()) };
+        let set = |l: libc::rlimit| if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) };
+        if let Some(short) = open_files_short(now, set) {
+            tracing::warn!("{short}");
+        }
+    }
+}
+
+/// Raises the limit of open files `now` with `set`, never past its hard limit nor below what it is; what to log when
+/// it ends under [`OPEN_FILES`].
+#[cfg(unix)]
+fn open_files_short(now: std::io::Result<libc::rlimit>, set: impl FnOnce(libc::rlimit) -> std::io::Result<()>) -> Option<String> {
+    let libc::rlimit { rlim_cur: soft, rlim_max: hard } = match now {
+        Ok(l) => l,
+        Err(e) => return Some(format!("open files: couldn't read the limit, so it stays as it is: {e}")),
+    };
+    let to = OPEN_FILES.min(hard);
+    if soft < to
+        && let Err(e) = set(libc::rlimit { rlim_cur: to, rlim_max: hard })
+    {
+        return Some(format!("open files: the limit stays at {soft}, for Loft and what it runs: raising it to {to} was refused: {e}"));
+    }
+    let left = soft.max(to);
+    (left < OPEN_FILES).then(|| format!("open files: the limit is {left}, for Loft and what it runs: the hard limit is under {OPEN_FILES}"))
+}
+
 /// This computer's name, lowercased: `gethostname` on Unix, `COMPUTERNAME` on Windows. Empty when unknown.
 pub fn hostname() -> String {
     #[cfg(unix)]
@@ -483,6 +522,44 @@ fn install_paths(bin: &str, os: &str, env: &dyn Fn(&str) -> Option<PathBuf>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Raises a limit of `soft` and `hard`: what it was set to, and what is logged.
+    #[cfg(unix)]
+    fn raised(soft: libc::rlim_t, hard: libc::rlim_t, refused: bool) -> (Option<(libc::rlim_t, libc::rlim_t)>, Option<String>) {
+        let mut to = None;
+        let short = open_files_short(Ok(libc::rlimit { rlim_cur: soft, rlim_max: hard }), |l| {
+            to = Some((l.rlim_cur, l.rlim_max));
+            if refused { Err(std::io::Error::from_raw_os_error(libc::EPERM)) } else { Ok(()) }
+        });
+        (to, short)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_limit_of_open_files_goes_up_to_8192_never_past_the_hard_one_nor_down() {
+        assert_eq!(raised(256, libc::RLIM_INFINITY, false), (Some((8192, libc::RLIM_INFINITY)), None), "as launchd starts Loft");
+        assert_eq!(raised(1024, 524_288, false), (Some((8192, 524_288)), None), "as systemd does");
+        let (to, short) = raised(256, 4096, false);
+        assert_eq!(to, Some((4096, 4096)));
+        assert!(short.unwrap().contains("the limit is 4096"));
+        for (soft, hard) in [(8192, 8192), (10_240, libc::RLIM_INFINITY), (libc::RLIM_INFINITY, libc::RLIM_INFINITY)] {
+            assert_eq!(raised(soft, hard, false), (None, None), "{soft} is enough: left as it is");
+        }
+        let (to, short) = raised(256, 256, false);
+        assert_eq!(to, None);
+        assert!(short.unwrap().contains("the limit is 256"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_raise_of_the_limit_of_open_files_says_the_limit_left() {
+        let (to, short) = raised(256, libc::RLIM_INFINITY, true);
+        assert_eq!(to, Some((8192, libc::RLIM_INFINITY)));
+        let short = short.unwrap();
+        assert!(short.contains("the limit stays at 256") && short.contains("raising it to 8192 was refused"), "{short}");
+        let unread = open_files_short(Err(std::io::Error::from_raw_os_error(libc::EPERM)), |_| panic!("nothing to raise from")).unwrap();
+        assert!(unread.contains("couldn't read the limit"), "{unread}");
+    }
 
     #[test]
     fn cmd_never_runs_a_program_from_the_folder_it_starts_in_on_windows() {

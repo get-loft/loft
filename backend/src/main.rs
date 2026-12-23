@@ -318,6 +318,7 @@ async fn serve() -> anyhow::Result<()> {
     }
     tracing_subscriber::fmt().init();
     signing::ensure();
+    sys::raise_open_files();
 
     // The repo root is the parent of the backend crate, unless overridden.
     let root = std::env::var("LOFT_ROOT")

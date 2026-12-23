@@ -245,6 +245,13 @@ of Loft's own `LOFT_*` variables. On macOS and Linux it also has the run's logs 
 other mark of its processes. Its output and errors go to one log file, `loft-ci/logs/<run>/<n>.log`. A log over 32 MB keeps only its last 1 MB, after a line saying how much
 was cut, so a command that writes without end doesn't fill the disk.
 
+On macOS and Linux each command may have 8192 files open at once (`ulimit -Sn`), however Loft was started: as it starts,
+Loft raises its own soft limit, which its commands and its agents inherit (launchd gives it 256). It never goes past the
+hard limit, so a machine whose hard limit is lower gives them that one, and a soft limit already higher stays. When the
+limit ends up under 8192, or the system refuses to raise it, Loft goes on with the one it has and logs it (`open files:
+the limit …`). A command that needs more raises it itself, up to the hard limit: `ulimit -Sn 20000`. Windows has no such
+limit.
+
 Loft's own git commands for a run (fetching, checking out) give up on a transfer that stalls for a minute, and stop
 after 30 minutes, so a hung git never holds a CI slot or the checkout; a cancel stops them too.
 
