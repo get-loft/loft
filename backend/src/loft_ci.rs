@@ -2436,6 +2436,31 @@ pub(crate) mod tests {
         assert!(parse("[[check]]\nname = \"t\"\nrun = \"true\"\ntimeout = \"1m\"\n").unwrap().prepare.is_empty());
     }
 
+    /// This repo's own recipe (#851): on a Mac the voice check would compile the backend tests' code a second time.
+    #[test]
+    fn this_repos_voice_check_is_skipped_on_macos_and_says_why_and_runs_on_linux_and_windows() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let recipe = parse(&std::fs::read_to_string(root.join(RECIPE_FILE)).unwrap()).unwrap();
+        let voice = recipe.check.iter().find(|s| s.name == "voice tests").unwrap();
+        // The check's script on a machine `uname -s` calls `os`, with a cargo that only says what it was asked.
+        let on = |os: &str| {
+            let script = format!("uname() {{ echo {os}; }}\ncargo() {{ echo \"cargo $*\"; }}\n{}", voice.run);
+            let out = crate::sys::command(crate::sys::program("bash"))
+                .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{os}: {out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let mac = on("Darwin");
+        assert!(mac.starts_with("Skipped on macOS: whisper.cpp is only in Linux and Windows builds"), "{mac}");
+        assert!(!mac.contains("cargo "), "{mac}");
+        for os in ["Linux", "MINGW64_NT-10.0-26100"] {
+            assert_eq!(on(os).trim(), "cargo test --locked --features whisper whisper", "{os}");
+        }
+    }
+
     #[test]
     fn a_queued_run_names_the_ticket_whose_run_is_running_with_its_project_when_it_is_another() {
         let st = crate::tasks::tests::state();

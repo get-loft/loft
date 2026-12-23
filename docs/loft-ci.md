@@ -134,6 +134,14 @@ you approve it (see [A change to the recipe](#a-change-to-the-recipe)). A recipe
 valid TOML, misses a key or has a bad value is refused with what is wrong: `loft-ci.toml on `main` isn't a valid CI
 recipe: `test` has the timeout `ten minutes`, which isn't a duration like `90s`, `10m` or `1h30m``.
 
+### Loft's own recipe
+
+This repo's `loft-ci.toml` has the checks of the `test` job in `.github/workflows/ci.yml`: the backend tests, the voice
+tests (the backend with the `whisper` feature) and the web build and tests. The **voice tests don't run on macOS**: a
+Mac's build never has whisper.cpp (`backend/build.rs`), so they would compile the backend a second time, with the same
+code, to run tests the backend tests check already ran. There the check passes at once, and its log says it was skipped
+and why. On Linux and Windows it runs, and GitHub's CI runs the voice tests on both.
+
 ## A CI run
 
 A **CI run** runs the recipe on one commit:
