@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router";
 import { ChevronRight, TriangleAlert } from "lucide-react";
-import { api, type CleanLog, type DiskWrites, type WorkspaceSizes } from "../lib/api";
+import { api, type CleanLog, type DiskWrites, type SsdWear, type WorkspaceSizes } from "../lib/api";
 import { SettingsCard } from "../components/SettingsCard";
 import { SettingsField as Field } from "../components/SettingsField";
 import { HelpHint } from "../components/HelpHint";
@@ -10,7 +10,7 @@ import { DayTotal } from "../components/DiskWritesRow";
 import { errorText } from "../lib/useAction";
 import { BUILD_OUTPUT_DAYS, DISK_WRITES_DAY_GB, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, daysText, diskWritesDayGbError, fmtBytes, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
 import { projectHref } from "../lib/projectPage";
-import { dateLabel, dayLabel, overLine } from "../lib/diskWrites";
+import { dateLabel, dayLabel, overLine, rateDays, yearsText } from "../lib/diskWrites";
 import { cleanOwner, diskCategories, followLog, sizesAge, type DiskCategory } from "../lib/clean";
 import { usePoll } from "../hooks/usePoll";
 import { relTime } from "../lib/time";
@@ -36,7 +36,7 @@ export type DiskProps = {
   /** As for `buildDays`, the GB Loft's total passes for a warning in Needs you. */
   loftGb: number;
   onLoftGb: (v: number) => void;
-  /** As for `buildDays`, the GB written to the disk in a day for a warning in Needs you; 0 is off, null is half the disk's size. */
+  /** As for `buildDays`, the GB written to the disk in a day for a warning in Needs you where the SSD wear can't be read; 0 is off, null is half the disk's size. */
   writesGb: number | null;
   savedWritesGb: number | null;
   onWritesGb: (v: number | null) => void;
@@ -171,6 +171,38 @@ function WritesBreakdown({ w }: { w: NonNullable<DiskWrites> }) {
   );
 }
 
+/** "SSD wear" (#856): the years left of the drive's rated life at the last days' rate, and under them what it says of
+ * itself and that rate. "Not available" where Loft can't read it. */
+function WearRow({ wear }: { wear: SsdWear | null }) {
+  const p = wear?.projection;
+  const value = !wear ? "Not available" : !p ? "Projection after a day of readings" : (
+    <span className={p.years < wear.warn_years ? "text-warn" : "text-fg"}>
+      {yearsText(p).split(/([\d.]+)/).map((t, i) => (i % 2 ? <span key={i} className="font-mono">{t}</span> : t))}{p.years > 0 && " left"}
+    </span>
+  );
+  const rows = wear ? [
+    { key: "used", name: "Rated life used", value: `${wear.used_percent}%` },
+    { key: "written", name: "Written since new", value: fmtBytes(wear.written) },
+    ...(p ? [{ key: "rate", name: `Written a day, ${rateDays(p.days)}`, value: fmtBytes(p.bytes_per_day) }] : []),
+  ] : [];
+  const note = !wear ? "Loft can't read this disk's own health record, so Needs you warns by the day's total instead." : p && p.days < 7 ? "Loft has less than 7 days of Disk writes yet: the projection goes by the days it has." : null;
+  return (
+    <Row label="SSD wear" help={`What the drive's own health record says, read on macOS only for now, and how long its rated life would last at the rate of Disk writes of the last 7 days. The rated life is an estimate: what was written since new over the percentage used. While that is 0%, Loft takes a low guess and says "more than". A drive can outlive its rated life. Under ${wear?.warn_years ?? 5} years, Needs you warns.`} value={value}>
+      {rows.length > 0 && (
+        <ul className="-mx-1.5 mt-1">
+          {rows.map((r) => (
+            <li key={r.key} data-wear-row={r.key} className="grid grid-cols-[minmax(0,1fr)_72px] items-center gap-2.5 rounded-lg px-1.5 py-[5px] text-[13px]">
+              <span className="min-w-0 truncate text-fg">{r.name}</span>
+              <span className="text-right font-mono text-[12px] tabular-nums text-fg">{r.value}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {note && <p className="mt-1 text-[12px] text-fg-3">{note}</p>}
+    </Row>
+  );
+}
+
 /** Settings → Disk: the free space, what Loft uses by category, and the last clean, each filled in when its own request
  * answers; Check space opens Clean, which lists the agents' Simulator devices too. The sweep's numbers are folded under
  * Automatic cleanup settings. */
@@ -209,7 +241,9 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
   usePoll(shown?.running ? () => api.cleanLog(!!shown.sweep).then((l) => { setFails(0); setShown((cur) => followLog(cur, l)); }).catch(() => setFails((n) => n + 1)) : null, 2000);
   const name = (id: string) => cleanOwner(s?.agents, id);
   const low = s?.free_bytes != null && s.free_bytes < s.low_disk_bytes;
-  const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), transcriptDaysError(transcriptDays), notesWarnMbError(notesMb), loftWarnGbError(loftGb), writes ? diskWritesDayGbError(writesGb) : null];
+  // The day's line warns only where the SSD wear can't be read.
+  const dayLine = writes && !writes.wear;
+  const errors = [buildOutputDaysError(buildDays), idleCloneDaysError(cloneDays), transcriptDaysError(transcriptDays), notesWarnMbError(notesMb), loftWarnGbError(loftGb), dayLine ? diskWritesDayGbError(writesGb) : null];
   // A refused number opens the fold, so the error under it shows.
   const unfolded = open || errors.some(Boolean);
   const free = s && (s.free_bytes == null ? "Unknown" : <span className={cx(low && "text-warn")}>{fmtBytes(s.free_bytes)} free{low && " · disk almost full"}</span>);
@@ -227,6 +261,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
         <Row label="Loft uses" value={s && <span className="font-mono text-fg">{fmtBytes(s.loft.total_bytes)}</span>} error={sErr}>
           {s && !sErr && <LoftUses categories={diskCategories(s.loft)} />}
         </Row>
+        {writes && <div id="ssd-wear" className="scroll-mt-20"><WearRow wear={writes.wear} /></div>}
         {writes && (
           <div id="disk-writes" className="scroll-mt-20">
             <Row label="Disk writes" help="Everything written to the disk Loft's data is on, by every program, from the system's own counter. Writes are what wear an SSD out. The total is exact. The parts are approximate: every few seconds Loft reads the processes it, its agents and Loft CI started, so what one wrote just before it ended can end up in Not attributed. So does what a service outside Loft writes, like a local database." value={<DayTotal w={writes} className="text-fg" />}>
@@ -277,7 +312,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
               <Field label="Warn when Loft's total passes (GB)" hint="Needs you says so. Nothing is deleted for it." help={`Loft uses, above: everything Loft keeps on disk. Measured when Loft starts, after each sweep or clean, and when this page or Clean shows the sizes. A warning you dismissed shows again the next time the total passes. It isn't a cap: you pick what goes in Clean. ${LOFT_WARN_GB.default} by default.`}>
                 {(id) => <DaysInput id={id} days={loftGb} range={LOFT_WARN_GB} error={errors[4]} onDays={onLoftGb} />}
               </Field>
-              {writes && (
+              {dayLine && (
                 <Field label="Warn when the disk writes of a day pass (GB)" hint="Needs you shows the total and its parts. 0 turns it off." help={`Disk writes, above, from midnight to midnight, by every program. A warning you dismissed shows again on the next day over it. It isn't a cap: Loft never holds a ticket or a CI run for it. ${writes.default_line_gb} by default, half the disk's size.`}>
                   {/* The default typed is the default kept: it follows the disk's size. */}
                   {(id) => <DaysInput id={id} days={writesGb ?? writes.default_line_gb} range={DISK_WRITES_DAY_GB} error={errors[5]} onDays={(v) => onWritesGb(v === writes.default_line_gb ? null : v)} />}

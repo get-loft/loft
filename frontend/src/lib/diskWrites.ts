@@ -1,4 +1,4 @@
-import type { DiskWrites } from "./api";
+import type { DiskWrites, SsdWear } from "./api";
 import { fmtBytes } from "./format";
 import { fmtClock } from "./time";
 
@@ -27,7 +27,21 @@ export function dateLabel(date: string, now: Date, locale?: string): string {
   return day.toDateString() === now.toDateString() ? "Today" : day.toLocaleDateString(locale, { weekday: "short", month: "short", day: "numeric" });
 }
 
-/** Whether a day's total passed the line Needs you warns at. */
+/** Whether a day's total passed the line Needs you warns at. Never where the SSD wear is read: the projection warns
+ * there, not the line. */
 export function overLine(w: NonNullable<DiskWrites>, total: number): boolean {
-  return w.line_gb > 0 && total > w.line_gb * 1e9;
+  return !w.wear && w.line_gb > 0 && total > w.line_gb * 1e9;
+}
+
+/** The years the drive would last: "4.2 years", "more than 84 years". Never rounded up, so "more than" holds and what
+ * warns never reads as the 5 it is under (as the Needs you item says it, disk_writes.rs). */
+export function yearsText({ years, at_least }: NonNullable<SsdWear["projection"]>): string {
+  if (years <= 0) return "past its rated life";
+  if (years < 0.1) return "under 0.1 years";
+  return `${at_least ? "more than " : ""}${years < 10 ? (Math.floor(years * 10) / 10).toFixed(1) : Math.floor(years)} years`;
+}
+
+/** The days a rate is of: "last 7 days", "last day". */
+export function rateDays(days: number): string {
+  return days === 1 ? "last day" : `last ${days} days`;
 }

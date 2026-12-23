@@ -872,8 +872,8 @@ export type BackupStatus = {
 
 /** What was written to the disk Loft's data is on, by every program, from the system's own counter (#854): the last 24
  * hours with the parts of Loft, its agents and each project's Loft CI (the one that wrote most first), and each of the last 7 days, the newest first. `since`: when the history
- * starts. `line_gb`: the day's total past which Needs you warns (0 is off), `default_line_gb` half the disk's size. The
- * server says null where it can't read the counter. */
+ * starts. `line_gb`: the day's total past which Needs you warns (0 is off) where `wear` can't be read, `default_line_gb`
+ * half the disk's size. The server says null where it can't read the counter. */
 export type DiskWrites = {
   since: string | null;
   day: { total: number; loft: number; agents: number; top: { id: string; name: string | null; bytes: number }[]; loft_ci: { project: string; bytes: number }[]; unattributed: number };
@@ -881,7 +881,18 @@ export type DiskWrites = {
   days: { date: string; total: number; loft: number; agents: number; loft_ci: number; unattributed: number }[];
   line_gb: number;
   default_line_gb: number;
+  wear: SsdWear | null;
 } | null;
+
+/** What the drive says of its own life (#856): the percentage of its rated life used and the bytes written since it was
+ * new; and how many years it would last at the rate of the last `days` days (7, or fewer in a new history; null until
+ * there is one), `at_least` those while its gauge says 0 %. Under `warn_years`, Needs you warns. */
+export type SsdWear = {
+  used_percent: number;
+  written: number;
+  projection: { years: number; at_least: boolean; bytes_per_day: number; days: number } | null;
+  warn_years: number;
+};
 
 /** Every agent's workspace size, whether it is busy, how many processes it left running, and the disk's free space. */
 export type WorkspaceSizes = {

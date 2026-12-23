@@ -14,8 +14,11 @@
 //!
 //! The history is a total per 5 minutes for the last 8 days, by which a day and the last 24 hours are added up. It is
 //! saved every 5 minutes with the disk's counter as last read, so it outlives a restart, and what was written while
-//! Loft wasn't running still counts, as not attributed. Loft never holds work for it: past Settings → Disk's line it
-//! only warns.
+//! Loft wasn't running still counts, as not attributed. Loft never holds work for it: it only warns.
+//!
+//! What that does to the drive is what the drive says (#856): its SSD wear, read with the history's saves. With the
+//! last 7 days' rate it gives the years left of the drive's rated life ([`Monitor::projection`]), and Needs you warns
+//! when they are under [`WARN_YEARS`]. Where the wear can't be read, it warns past Settings → Disk's line in a day.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -29,7 +32,7 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::disk_counters::{self, Disk, Io, Row};
+use crate::disk_counters::{self, Disk, Io, Row, Wear};
 use crate::loft_ci::Root;
 use crate::state::AppState;
 
@@ -48,6 +51,16 @@ const SHOWN_DAYS: usize = 7;
 const TOP_AGENTS: usize = 5;
 /// The line for a disk whose size the system doesn't say, in GB: half of a 500 GB one.
 const LINE_GB: u32 = 250;
+
+/// The days whose rate the projection goes by: the history has them whole.
+const RATE_DAYS: i64 = 7;
+/// Fewer years left than this warn.
+pub const WARN_YEARS: f64 = 5.0;
+/// How long the last wear read stands for a drive that stopped answering, in seconds: one failed reading must not
+/// change which warning counts.
+const WEAR_STANDS: i64 = 3600;
+/// The times a drive's whole capacity can be written in its rated life, while its gauge says 0 %.
+const RATED_CYCLES: u64 = 3_000;
 
 /// Who wrote: Loft, an agent (by id) or the Loft CI of a project (by name).
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +172,28 @@ impl Writes {
     }
 }
 
+/// How long the drive would last at the rate of the last days.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Projection {
+    /// The years left of its rated life, 0 once it is used up.
+    pub years: f64,
+    /// Whether they are at least those: the drive's gauge still says 0 %, so its rated life is a guess on the low side.
+    pub at_least: bool,
+    /// The rate, in bytes a day, and the whole days it is of: [`RATE_DAYS`], or fewer in a new history.
+    pub day: u64,
+    pub days: i64,
+}
+
+/// The years a drive worn `wear`, of `size` bytes, has left at `day` bytes a day. None at no writes at all.
+fn years_left(wear: Wear, size: Option<u64>, day: u64) -> Option<f64> {
+    let written = wear.written as f64;
+    let rated = match wear.used {
+        0 => (written * 100.0).max(size.unwrap_or(0) as f64 * RATED_CYCLES as f64),
+        used => written * 100.0 / used as f64,
+    };
+    (day > 0).then(|| (rated - written).max(0.0) / day as f64 / 365.0)
+}
+
 #[derive(Default)]
 pub struct Monitor {
     /// The last reading's processes, by (pid, start).
@@ -171,6 +206,8 @@ pub struct Monitor {
     /// The ones that changed since they were saved, and the one they were saved in.
     changed: BTreeSet<i64>,
     saved: Option<i64>,
+    /// The drive's wear and when it was read. None where it can't be.
+    wear: Option<(i64, Wear)>,
 }
 
 impl Monitor {
@@ -275,6 +312,33 @@ impl Monitor {
         self.last.as_ref()?.size
     }
 
+    /// Takes a reading of the drive's wear made at `at`, None when it failed.
+    pub fn set_wear(&mut self, at: DateTime<Local>, wear: Option<Wear>) {
+        let at = at.timestamp();
+        self.wear = wear.map(|w| (at, w)).or(self.wear.filter(|last| at - last.0 < WEAR_STANDS));
+    }
+
+    pub fn wear(&self) -> Option<Wear> {
+        self.wear.map(|w| w.1)
+    }
+
+    /// How long the drive would last, by its wear and the history's last [`RATE_DAYS`]. None until the history has a
+    /// whole day: an hour's build isn't a day's rate.
+    pub fn projection(&self) -> Option<Projection> {
+        let (wear, last) = (self.wear()?, self.last.as_ref()?);
+        // Totals from before the history's start are of one that couldn't be read and was started over.
+        let from = last.since.max(((last.at - 1).div_euclid(SLOT) - RATE_DAYS * DAY_SLOTS + 1) * SLOT);
+        let secs = last.at - from;
+        // The current stretch isn't whole yet, so 7 days are up to one short.
+        let days = (secs + SLOT).div_euclid(24 * 3600);
+        if days < 1 {
+            return None;
+        }
+        let total: u64 = self.slots.range(from.div_euclid(SLOT)..).map(|s| s.1.total).sum();
+        let day = (total as u128 * 24 * 3600 / secs as u128) as u64;
+        Some(Projection { years: years_left(wear, last.size, day)?, at_least: wear.used == 0, day, days })
+    }
+
     /// The last 24 hours.
     pub fn day(&self, now: DateTime<Local>) -> Writes {
         Writes::sum(self.slots.range((now.timestamp() - 1).div_euclid(SLOT) - DAY_SLOTS + 1..).map(|s| s.1))
@@ -331,21 +395,58 @@ pub fn line(s: &crate::settings::Settings, size: Option<u64>) -> Option<u64> {
 pub const ITEM: &str = "disk_writes";
 
 /// Today's total once it is over the line: the day, what was written and the line. The Needs you item is one per day,
-/// so a dismissed one shows again on the next day over the line.
+/// so a dismissed one shows again on the next day over the line. None where the drive's wear is read, however much was
+/// written: [`wearing_out`] warns there.
 pub fn over(state: &AppState) -> Option<(NaiveDate, Writes, u64)> {
     let settings = state.settings.get();
     let rt = state.rt.lock().unwrap();
+    if rt.disk_writes.wear().is_some() {
+        return None;
+    }
     let line = line(&settings, rt.disk_writes.size())?;
     let (day, w) = rt.disk_writes.today()?;
     (w.total > line).then_some((day, w, line))
 }
 
-/// Reads the counters every [`INTERVAL`], from where the Loft before this one left the history.
-pub async fn sampler(state: AppState) {
-    match Monitor::load(&state.db) {
-        Ok(m) => state.rt.lock().unwrap().disk_writes = m,
-        Err(e) => tracing::warn!("couldn't read the disk writes history, starting a new one: {e:#}"),
+/// The kind of the Needs you item for a drive wearing out.
+pub const WEAR_ITEM: &str = "ssd_wear";
+
+/// The drive's wear and its projection once that is under [`WARN_YEARS`], and the day of the last reading: the Needs you
+/// item is one per day too.
+pub fn wearing_out(state: &AppState) -> Option<(NaiveDate, Wear, Projection)> {
+    let rt = state.rt.lock().unwrap();
+    let m = &rt.disk_writes;
+    let p = m.projection().filter(|p| p.years < WARN_YEARS)?;
+    Some((m.last_read()?.date_naive(), m.wear()?, p))
+}
+
+/// The years as Loft says them: "4.2 years", "more than 84 years". Never rounded up, so "more than" holds and what
+/// warns never reads as the 5 it is under.
+pub fn years_text(p: &Projection) -> String {
+    if p.years < 0.1 {
+        return "under 0.1 years".into();
     }
+    let years = if p.years < 10.0 { format!("{:.1}", (p.years * 10.0).floor() / 10.0) } else { format!("{}", p.years.floor()) };
+    format!("{}{years} years", if p.at_least { "more than " } else { "" })
+}
+
+/// The wear of the drive under `data`. A reading that fails, even by a panic, is only no reading.
+async fn read_wear(data: &Path) -> Option<Wear> {
+    let data = data.to_path_buf();
+    tokio::task::spawn_blocking(move || disk_counters::wear(&data)).await.ok().flatten()
+}
+
+/// Reads the counters every [`INTERVAL`] and the drive's wear every [`SLOT`], from where the Loft before this one left
+/// the history.
+pub async fn sampler(state: AppState) {
+    let mut m = Monitor::load(&state.db).unwrap_or_else(|e| {
+        tracing::warn!("couldn't read the disk writes history, starting a new one: {e:#}");
+        Monitor::default()
+    });
+    // Before the history shows: which warning counts depends on it.
+    m.set_wear(Local::now(), read_wear(state.settings.dir()).await);
+    state.rt.lock().unwrap().disk_writes = m;
+    let mut worn = tokio::time::Instant::now();
     let mut tick = tokio::time::interval(INTERVAL);
     // One reading after a stall counts all of it: no burst of the ones missed.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -355,6 +456,11 @@ pub async fn sampler(state: AppState) {
         let known = state.rt.lock().unwrap().disk_writes.known();
         let Ok(reading) = tokio::task::spawn_blocking(move || read(&storage, &dir, &known)).await else { continue };
         record(&state, Local::now(), reading);
+        if worn.elapsed().as_secs() >= SLOT as u64 {
+            worn = tokio::time::Instant::now();
+            let wear = read_wear(state.settings.dir()).await;
+            state.rt.lock().unwrap().disk_writes.set_wear(Local::now(), wear);
+        }
     }
 }
 
@@ -382,8 +488,9 @@ pub fn names(state: &AppState) -> HashMap<String, String> {
     state.db.list_agents().unwrap_or_default().into_iter().map(|a| (a.id, a.name)).collect()
 }
 
-/// `GET /api/disk-writes`: the last 24 hours with their parts, each of the last 7 days' total, and the line past which a
-/// day warns; null where Loft can't read the disk's counter.
+/// `GET /api/disk-writes`: the last 24 hours with their parts, each of the last 7 days' total, the line past which a
+/// day warns, and the drive's wear with its projection (`wear` is null where it can't be read, and only there the line
+/// counts; its `projection` is null until there is a day of readings); null where Loft can't read the disk's counter.
 pub async fn get(State(state): State<AppState>) -> Json<Value> {
     Json(view(&state, Local::now()))
 }
@@ -397,12 +504,14 @@ fn view(state: &AppState, now: DateTime<Local>) -> Value {
     let top: Vec<Value> = day.top().into_iter().take(TOP_AGENTS).map(|(id, b)| json!({ "id": id, "name": names.get(id), "bytes": b })).collect();
     let loft_ci: Vec<Value> = day.projects().into_iter().map(|(project, b)| json!({ "project": project, "bytes": b })).collect();
     let days: Vec<Value> = m.days().into_iter().take(SHOWN_DAYS).map(|(d, w)| json!({ "date": d.to_string(), "total": w.total, "loft": w.loft, "agents": w.agents_total(), "loft_ci": w.loft_ci_total(), "unattributed": w.unattributed() })).collect();
+    let projection = m.projection().map(|p| json!({ "years": p.years, "at_least": p.at_least, "bytes_per_day": p.day, "days": p.days }));
     json!({
         "since": Local.timestamp_opt(last.since, 0).single().map(|s| s.to_rfc3339()),
         "day": { "total": day.total, "loft": day.loft, "agents": day.agents_total(), "top": top, "loft_ci": loft_ci, "unattributed": day.unattributed() },
         "days": days,
         "line_gb": settings.disk_writes_day_gb.unwrap_or_else(|| default_line_gb(last.size)),
         "default_line_gb": default_line_gb(last.size),
+        "wear": m.wear().map(|w| json!({ "used_percent": w.used, "written": w.written, "projection": projection, "warn_years": WARN_YEARS })),
     })
 }
 
@@ -785,6 +894,119 @@ pub(crate) mod tests {
         }
         assert_eq!(put(Value::Null).await.1["settings"]["disk_writes_day_gb"], Value::Null);
         assert_eq!(ask(&st, reqwest::Method::GET, "disk-writes", None).await.1["line_gb"], 250);
+    }
+
+    /// The gauge at 7 % after 22 TB, and at 0 %.
+    pub(crate) const WORN: Wear = Wear { used: 7, written: 22_000 * GB };
+    const NEW: Wear = Wear { used: 0, written: 22_000 * GB };
+
+    /// A Loft whose disk wrote `gb` a day in each of the last `days` days, up to now, by a reading an hour.
+    pub(crate) fn wrote(days: i64, gb: u64) -> AppState {
+        let (st, now) = (crate::tasks::tests::state(), Local::now());
+        for h in 0..=days * 24 {
+            record(&st, now - chrono::Duration::hours(days * 24 - h), reading(h as u64 * gb * GB / 24, vec![]));
+        }
+        st
+    }
+
+    pub(crate) fn wear_read(st: &AppState, wear: Option<Wear>) {
+        st.rt.lock().unwrap().disk_writes.set_wear(Local::now(), wear);
+    }
+
+    async fn wear_of(st: &AppState) -> Value {
+        ask(st, reqwest::Method::GET, "disk-writes", None).await.1["wear"].clone()
+    }
+
+    fn near(got: &Value, want: f64) {
+        assert!((got.as_f64().unwrap() / want - 1.0).abs() < 0.005, "{got} for {want}");
+    }
+
+    #[tokio::test]
+    async fn the_api_gives_the_drives_wear_and_the_years_left_at_the_last_7_days_rate() {
+        // Ten days: the first three, at the same rate, are out of the window.
+        let st = wrote(10, 400);
+        wear_read(&st, Some(WORN));
+        let w = wear_of(&st).await;
+        assert_eq!((&w["used_percent"], &w["written"], &w["warn_years"]), (&json!(7), &json!(22_000 * GB), &json!(5.0)));
+        // Rated 22 TB / 7 % = 314.3 TB, so 292.3 TB left at 0.4 TB a day.
+        let p = &w["projection"];
+        assert_eq!((&p["days"], &p["at_least"]), (&json!(7), &json!(false)));
+        near(&p["bytes_per_day"], 400e9);
+        near(&p["years"], 292_286.0 / 400.0 / 365.0);
+        // Its rated life used up: none left, not less than none.
+        wear_read(&st, Some(Wear { used: 104, written: 320_000 * GB }));
+        assert_eq!(wear_of(&st).await["projection"]["years"], 0.0);
+        // Only the last 7 days count: a day of 4 TB before them changes nothing.
+        let (st, now) = (crate::tasks::tests::state(), Local::now());
+        let ago = |h| now - chrono::Duration::hours(h);
+        for (h, gb) in [(9 * 24, 0), (8 * 24, 4_000), (7 * 24, 4_000), (0, 4_700)] {
+            record(&st, ago(h), reading(gb * GB, vec![]));
+        }
+        wear_read(&st, Some(WORN));
+        near(&wear_of(&st).await["projection"]["bytes_per_day"], 100e9);
+    }
+
+    #[tokio::test]
+    async fn with_the_gauge_at_0_the_years_are_at_least_those_of_the_larger_guess_of_the_rated_life() {
+        let st = wrote(7, 1_000);
+        // 100 times what was written, 2 200 TB, is more than 3 000 times the 500 GB disk.
+        wear_read(&st, Some(NEW));
+        let p = wear_of(&st).await["projection"].clone();
+        assert_eq!(p["at_least"], true);
+        near(&p["years"], (2_200_000.0 - 22_000.0) / 1_000.0 / 365.0);
+        // With 8 TB written, 3 000 times the disk is: 1 500 TB.
+        wear_read(&st, Some(Wear { used: 0, written: 8_000 * GB }));
+        near(&wear_of(&st).await["projection"]["years"], (1_500_000.0 - 8_000.0) / 1_000.0 / 365.0);
+        // A disk whose size isn't known goes by what was written.
+        assert_eq!(years_left(Wear { used: 0, written: 365 * GB }, None, 99 * GB), Some(1.0));
+        assert_eq!(years_left(NEW, None, 0), None, "nothing written lasts forever");
+    }
+
+    #[tokio::test]
+    async fn a_history_under_7_days_projects_by_the_days_it_has_and_says_how_many() {
+        let st = wrote(3, 400);
+        wear_read(&st, Some(WORN));
+        let p = wear_of(&st).await["projection"].clone();
+        assert_eq!(p["days"], 3);
+        near(&p["bytes_per_day"], 400e9);
+        // Totals older than the history's start don't count in the days since.
+        let st = wrote(7, 400);
+        wear_read(&st, Some(WORN));
+        st.rt.lock().unwrap().disk_writes.last.as_mut().unwrap().since = (Local::now() - chrono::Duration::days(2)).timestamp();
+        let p = wear_of(&st).await["projection"].clone();
+        assert_eq!(p["days"], 2);
+        near(&p["bytes_per_day"], 400e9);
+        // An hour of readings is no day's rate: the drive's own numbers show, and no projection yet.
+        let st = crate::tasks::tests::state();
+        record(&st, Local::now() - chrono::Duration::hours(1), reading(0, vec![]));
+        record(&st, Local::now(), reading(200 * GB, vec![]));
+        wear_read(&st, Some(WORN));
+        let w = wear_of(&st).await;
+        assert_eq!((&w["used_percent"], &w["projection"]), (&json!(7), &Value::Null));
+        assert_eq!(wearing_out(&st), None);
+    }
+
+    #[tokio::test]
+    async fn a_wear_that_cant_be_read_is_null_and_one_failed_reading_keeps_the_last() {
+        let st = wrote(7, 400);
+        assert_eq!(wear_of(&st).await, Value::Null, "never read");
+        wear_read(&st, None);
+        let v = ask(&st, reqwest::Method::GET, "disk-writes", None).await.1;
+        assert_eq!((&v["wear"], v["days"].as_array().unwrap().len()), (&Value::Null, 7), "the rest is as before");
+        wear_read(&st, Some(WORN));
+        wear_read(&st, None);
+        assert_eq!(wear_of(&st).await["used_percent"], 7);
+        // It went on failing for an hour: the drive doesn't answer.
+        st.rt.lock().unwrap().disk_writes.set_wear(Local::now() + chrono::Duration::hours(1), None);
+        assert_eq!(wear_of(&st).await, Value::Null);
+        assert_eq!(read_wear(Path::new("/not/a/disk")).await, None);
+    }
+
+    #[test]
+    fn the_years_are_never_rounded_up() {
+        let text = |years, at_least| years_text(&Projection { years, at_least, day: 1, days: 7 });
+        assert_eq!([4.99, 5.0, 9.99, 84.9, 0.04].map(|y| text(y, false)), ["4.9 years", "5.0 years", "9.9 years", "84 years", "under 0.1 years"]);
+        assert_eq!(text(84.9, true), "more than 84 years");
     }
 
     /// Whatever the moment of the readings, a process that writes 1 GB in the 20 seconds it lives is nearly all in the

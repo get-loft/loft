@@ -7,6 +7,8 @@
 //!   LVM and dm-crypt), and `/proc/<pid>/io` for a process.
 //! - Windows: `IOCTL_DISK_PERFORMANCE` on the physical disk under the folder's volume, which needs no administrator, and
 //!   `GetProcessIoCounters` for a process, which counts what it sent to pipes and the network too.
+//!
+//! And the drive's own record of its wear ([`wear`]), on macOS only for now.
 
 /// The disk under a folder, as the system counts it.
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +24,29 @@ pub struct Disk {
     pub booted: Option<i64>,
     /// The system's id for this run of the machine, when it has one (Windows doesn't): the clock doesn't change it.
     pub boot: Option<String>,
+}
+
+/// What a drive says of its own life (its NVMe SMART / Health record): the SSD wear.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct Wear {
+    /// The percentage of its rated life used, in whole points: past 100 once it outlived it.
+    pub used: u8,
+    /// The bytes written to it since it was new.
+    pub written: u64,
+}
+
+impl Wear {
+    /// From the record's bytes, as the NVMe specification lays them out. None for one that says nothing was ever
+    /// written, which no drive in use says.
+    #[cfg(any(target_os = "macos", test))]
+    fn from_record(log: &[u8]) -> Option<Self> {
+        /// The record counts in thousands of 512-byte sectors, whatever the drive's own.
+        const UNIT: u128 = 512_000;
+        let units = u128::from_le_bytes(log.get(48..64)?.try_into().ok()?);
+        let written = u64::try_from(units.saturating_mul(UNIT)).unwrap_or(u64::MAX);
+        (written > 0).then_some(Wear { used: log[5], written })
+    }
 }
 
 /// One process's counter.
@@ -53,18 +78,24 @@ pub struct Row {
 pub const PARENT_ADDS_CHILDREN: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 #[cfg(target_os = "macos")]
-pub use macos::{disk, process, table};
+pub use macos::{disk, process, table, wear};
 #[cfg(windows)]
 pub use windows::{disk, process, table};
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use linux::{disk, process, table};
+
+/// Linux gives the record to root alone, and Windows isn't read yet.
+#[cfg(not(target_os = "macos"))]
+pub fn wear(_: &std::path::Path) -> Option<Wear> {
+    None
+}
 
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::path::Path;
 
-    use super::{Disk, Io, Row};
+    use super::{Disk, Io, Row, Wear};
 
     /// Every process.
     pub fn table() -> Vec<Row> {
@@ -108,6 +139,7 @@ mod macos {
         fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
         fn CFNumberGetValue(n: CFTypeRef, kind: isize, out: *mut c_void) -> bool;
         fn CFRelease(t: CFTypeRef);
+        fn CFUUIDCreateFromUUIDBytes(alloc: CFTypeRef, bytes: Uuid) -> CFTypeRef;
     }
 
     #[link(name = "IOKit", kind = "framework")]
@@ -119,6 +151,31 @@ mod macos {
         fn IORegistryEntryCreateCFProperty(entry: u32, key: CFTypeRef, alloc: CFTypeRef, options: u32) -> CFTypeRef;
         fn IOObjectConformsTo(o: u32, class: *const c_char) -> bool;
         fn IOObjectRelease(o: u32) -> i32;
+        fn IOCreatePlugInInterfaceForService(service: u32, plugin: CFTypeRef, interface: CFTypeRef, out: *mut *mut *const Interface, score: *mut i32) -> i32;
+        fn IODestroyPlugInInterface(plugin: *mut *const Interface) -> i32;
+    }
+
+    /// A CFUUIDBytes.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Uuid([u8; 16]);
+
+    /// IOKit's NVMe SMART plug-in, the interface every plug-in has, and the one that reads the drive's record: what
+    /// smartctl uses too.
+    const SMART_PLUGIN: Uuid = Uuid(0xAA0FA6F9_C2D6_457F_B10B_59A13253292F_u128.to_be_bytes());
+    const PLUGIN: Uuid = Uuid(0xC244E858_109C_11D4_91D4_0050E4C6426F_u128.to_be_bytes());
+    const SMART: Uuid = Uuid(0xCCD1DB19_FD9A_4DAF_BF95_12454B230AB6_u128.to_be_bytes());
+
+    /// The functions of a plug-in's interface up to the one that reads the record, which only [`SMART`]'s has there.
+    #[repr(C)]
+    struct Interface {
+        reserved: *const c_void,
+        query: unsafe extern "C" fn(*mut *const Interface, Uuid, *mut *mut *const Interface) -> i32,
+        add_ref: unsafe extern "C" fn(*mut *const Interface) -> u32,
+        release: unsafe extern "C" fn(*mut *const Interface) -> u32,
+        version: u16,
+        revision: u16,
+        read: unsafe extern "C" fn(*mut *const Interface, *mut c_void) -> i32,
     }
 
     const UTF8: u32 = 0x0800_0100;
@@ -157,9 +214,9 @@ mod macos {
         (if named { unsafe { CStr::from_ptr(name.as_ptr()) }.to_string_lossy().into_owned() } else { String::new() }, bytes)
     }
 
-    /// The disk under the volume `path` is on: the block storage driver above it counts its writes (an APFS container
-    /// keeps statistics of its own, without them), and the media right under that driver is the whole disk.
-    pub fn disk(path: &Path) -> Option<Disk> {
+    /// The block storage driver above the volume `path` is on, to release, and the name and size of the media right
+    /// under it, which is the whole disk.
+    fn driver(path: &Path) -> Option<(u32, (String, Option<u64>))> {
         let c = CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
         let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
         if unsafe { libc::statfs(c.as_ptr(), &mut fs) } != 0 {
@@ -190,6 +247,15 @@ mod macos {
                 }
                 entry = parent;
             }
+            Some((entry, whole))
+        }
+    }
+
+    /// The disk under the volume `path` is on: its driver counts its writes (an APFS container keeps statistics of its
+    /// own, without them).
+    pub fn disk(path: &Path) -> Option<Disk> {
+        let (entry, whole) = driver(path)?;
+        unsafe {
             let stats = property(entry, "Statistics");
             IOObjectRelease(entry);
             if stats.is_null() {
@@ -200,6 +266,50 @@ mod macos {
             CFRelease(key);
             CFRelease(stats);
             Some(Disk { name: whole.0, size: whole.1, written: written?, booted: booted(), boot: boot() })
+        }
+    }
+
+    /// The record of the drive the volume `path` is on, which any user may read. None for one without a record (USB
+    /// disks, a virtual machine's) or that doesn't answer.
+    pub fn wear(path: &Path) -> Option<Wear> {
+        let (driver, _) = driver(path)?;
+        let mut drive = 0;
+        // SAFETY: `driver` is held; what each call gives is released once, here or in `record`.
+        unsafe {
+            let found = IORegistryEntryGetParentEntry(driver, c"IOService".as_ptr(), &mut drive) == 0;
+            IOObjectRelease(driver);
+            if !found {
+                return None;
+            }
+            let wear = record(drive);
+            IOObjectRelease(drive);
+            wear
+        }
+    }
+
+    /// The record of `drive`, through the plug-in it names for it.
+    unsafe fn record(drive: u32) -> Option<Wear> {
+        unsafe {
+            let (kind, interface) = (CFUUIDCreateFromUUIDBytes(kCFAllocatorDefault, SMART_PLUGIN), CFUUIDCreateFromUUIDBytes(kCFAllocatorDefault, PLUGIN));
+            let (mut plugin, mut score) = (std::ptr::null_mut(), 0);
+            let made = IOCreatePlugInInterfaceForService(drive, kind, interface, &mut plugin, &mut score) == 0;
+            CFRelease(kind);
+            CFRelease(interface);
+            if !made || plugin.is_null() {
+                return None;
+            }
+            let mut smart = std::ptr::null_mut();
+            let mut wear = None;
+            if ((**plugin).query)(plugin, SMART, &mut smart) == 0 && !smart.is_null() {
+                // The record takes 512 bytes; a page leaves room for a longer one.
+                let mut log = [0u8; 4096];
+                if ((**smart).read)(smart, log.as_mut_ptr().cast()) == 0 {
+                    wear = Wear::from_record(&log);
+                }
+                ((**smart).release)(smart);
+            }
+            IODestroyPlugInInterface(plugin);
+            wear
         }
     }
 
@@ -430,6 +540,32 @@ mod tests {
         assert_eq!(d.boot.is_some(), cfg!(unix), "{d:?}");
         assert_eq!(disk(dir).unwrap().boot, d.boot, "the same until the machine restarts");
         assert!(disk(dir).unwrap().written >= d.written, "it only grows");
+    }
+
+    #[test]
+    fn the_wear_is_read_from_the_drives_record() {
+        // As an M5's 500 GB drive answered on 2026-12-23, with 7 % used.
+        let mut log = [0u8; 512];
+        log[1..6].copy_from_slice(&[0x48, 0x01, 100, 99, 7]);
+        log[32..48].copy_from_slice(&53_966_635u128.to_le_bytes());
+        log[48..64].copy_from_slice(&43_512_014u128.to_le_bytes());
+        assert_eq!(Wear::from_record(&log), Some(Wear { used: 7, written: 22_278_151_168_000 }));
+        assert_eq!(Wear::from_record(&[0; 512]), None, "a drive that says nothing");
+        assert_eq!(Wear::from_record(&log[..60]), None, "half a record");
+        log[48..64].copy_from_slice(&u128::MAX.to_le_bytes());
+        assert_eq!(Wear::from_record(&log).unwrap().written, u64::MAX, "nonsense doesn't overflow");
+    }
+
+    /// On this machine's own drive, without a password. A virtual Mac's (GitHub's) has no record, nor has a folder that
+    /// isn't there.
+    #[test]
+    fn reading_the_wear_gives_a_record_or_nothing() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if let Some(w) = wear(dir) {
+            assert!(cfg!(target_os = "macos") && w.written > 0, "{w:?}");
+            assert!(wear(dir).unwrap().written >= w.written, "it only grows");
+        }
+        assert_eq!(wear(&dir.join("not/there")), None);
     }
 
     /// Files laid out as Linux's /sys and /proc under a folder, for [`linux::disk_in`].

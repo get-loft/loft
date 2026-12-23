@@ -1,4 +1,4 @@
-// Disk writes (#1271, #854): the This Mac menu's line, and Settings → Disk's breakdown of the disk's total, its last 7
+// Disk writes (#1271, #854) and SSD wear (#856): the This Mac menu's line, and Settings → Disk's breakdown of the disk's total, its last 7
 // days and the warning's line, in jsdom with `api` stubbed. Where the server can't read them (null) none of it shows.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
@@ -37,7 +37,9 @@ const WRITES = {
   days: [{ date: "2026-12-20", total: 90e9, loft: 3e9, agents: 20e9, loft_ci: 9e9, unattributed: 58e9 }, { date: "2026-12-19", total: 312e9, loft: 5e9, agents: 200e9, loft_ci: 40e9, unattributed: 67e9 }],
   line_gb: 250,
   default_line_gb: 250,
+  wear: null as import("../src/lib/api.ts").SsdWear | null,
 };
+const WEAR = { used_percent: 7, written: 22e12, projection: { years: 4.04, at_least: false, bytes_per_day: 200e9, days: 7 }, warn_years: 5 };
 
 async function render(el: ReactNode) {
   const div = document.body.appendChild(document.createElement("div"));
@@ -161,6 +163,61 @@ test("the warning's line follows Loft's total in the cleanup settings, half the 
   const bad = await render(h(DiskSettings, { ...props, writesGb: 1.5 }));
   assert.equal(bad.div.querySelector(".text-bad")!.textContent, "The disk writes warning must be a whole number of GB from 0 (off) to 100000");
   bad.unmount();
+});
+
+test("the years left are never rounded up, and at 0 % they are \"more than\"", () => {
+  const text = (years: number, at_least = false) => lib.yearsText({ years, at_least, bytes_per_day: 1, days: 7 });
+  assert.deepEqual([4.99, 5, 9.99, 84.9, 0.04, 0].map((y) => text(y)), ["4.9 years", "5.0 years", "9.9 years", "84 years", "under 0.1 years", "past its rated life"]);
+  assert.equal(text(84.9, true), "more than 84 years");
+  assert.deepEqual([1, 3].map(lib.rateDays), ["last day", "last 3 days"]);
+});
+
+test("SSD wear shows the years left at the 7 days' rate with the drive's two numbers, and the line of a day is gone", async () => {
+  const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
+  const show = async (wear: typeof WRITES.wear, more = {}) => {
+    api.diskWrites = async () => ({ ...WRITES, wear });
+    const r = await render(h(DiskSettings, { ...props, ...more }));
+    await unfold(r.div);
+    const row = r.div.querySelector('#ssd-wear [data-disk-row="SSD wear"]')!;
+    return { ...r, row, rows: [...row.querySelectorAll("[data-wear-row]")].map((l) => l.textContent) };
+  };
+  const hasLine = (div: Element) => [...div.querySelectorAll("label")].some((l) => l.textContent!.includes("disk writes of a day"));
+
+  // A refused line can't hold the fold open or show: nothing takes it here.
+  const under = await show(WEAR, { writesGb: NaN });
+  assert.match(under.row.textContent!, /4\.0 years left/);
+  assert.ok(under.row.querySelector(".text-warn"), "under 5 years");
+  assert.deepEqual(under.rows, ["Rated life used7%", "Written since new22 TB", "Written a day, last 7 days200 GB"]);
+  assert.doesNotMatch(under.row.textContent!, /less than 7 days/);
+  assert.equal(hasLine(under.div), false);
+  assert.equal(under.div.querySelector(".text-bad"), null);
+  assert.doesNotMatch(under.div.querySelector("#disk-writes")!.textContent!, /over the warning/, "312 GB in a day warns no more");
+  under.unmount();
+
+  const fresh = await show({ ...WEAR, used_percent: 0, projection: { years: 84.7, at_least: true, bytes_per_day: 71e9, days: 3 } });
+  assert.match(fresh.row.textContent!, /more than 84 years left/);
+  assert.equal(fresh.row.querySelector(".text-warn"), null);
+  assert.equal(fresh.rows[0], "Rated life used0%");
+  assert.equal(fresh.rows[2], "Written a day, last 3 days71 GB");
+  assert.match(fresh.row.textContent!, /less than 7 days of Disk writes yet: the projection goes by the days it has\./);
+  fresh.unmount();
+
+  const first = await show({ ...WEAR, projection: null });
+  assert.match(first.row.textContent!, /Projection after a day of readings/);
+  assert.equal(first.rows.length, 2);
+  first.unmount();
+
+  const none = await show(null);
+  assert.match(none.row.textContent!, /Not available.*Needs you warns by the day's total instead\./);
+  assert.deepEqual(none.rows, []);
+  assert.equal(hasLine(none.div), true, "the line of a day still counts");
+  none.unmount();
+});
+
+test("Needs you tags a drive wearing out Disk, and Open SSD wear is its primary action", async () => {
+  const { kindTag, opensPrimary } = await vite.ssrLoadModule("/src/lib/needsYou.ts");
+  assert.deepEqual(kindTag("ssd_wear"), { label: "Disk", tone: "warn" });
+  assert.equal(opensPrimary("ssd_wear"), true);
 });
 
 test("where the server can't read writes, Settings → Disk has neither the row nor the warning, nor its refusal", async () => {

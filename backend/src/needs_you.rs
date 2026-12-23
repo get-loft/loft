@@ -1762,11 +1762,10 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
         });
     }
 
-    // Too much written to the disk today, by every program (disk_writes.rs): one item a day, with the parts, leading to
-    // the breakdown in Settings → Disk. A dismissed one shows again on the next day over the line.
-    if let Some(item) = disk_writes_item(state) {
-        items.push(item);
-    }
+    // Too much written to the disk (disk_writes.rs), by every program: where the drive says how worn it is, that it would
+    // last under 5 years at this rate; elsewhere, today's total with its parts. One item a day, leading to Settings →
+    // Disk. A dismissed one shows again on the next day that warns.
+    items.extend(ssd_wear_item(state).or_else(|| disk_writes_item(state)));
 
     // The agents' workspaces stayed in the checkout on start (storage.rs): until a start moves them. Not dismissible:
     // the guard asks about commands in a workspace with no clone until they move.
@@ -1857,6 +1856,40 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
     // Most urgent first; within the same urgency, the newest first.
     items.sort_by(|a, b| b.urgency.cmp(&a.urgency).then_with(|| b.created_at.cmp(&a.created_at)));
     Ok(items)
+}
+
+/// The item for a drive that would last under 5 years: the projection, the rate it is of and what the drive says.
+fn ssd_wear_item(state: &AppState) -> Option<Item> {
+    use crate::disk_writes::{WARN_YEARS, WEAR_ITEM, years_text};
+    let (day, wear, p) = crate::disk_writes::wearing_out(state)?;
+    let title = if p.years > 0.0 { format!("At this rate the SSD would last {}", years_text(&p)) } else { "The SSD is past its rated life".to_string() };
+    let over = if p.days == 1 { "day".to_string() } else { format!("{} days", p.days) };
+    let reason = format!("{} written a day over the last {over}. {}% of its rated life used, {} written since new.", size_text(p.day), wear.used, size_text(wear.written));
+    let path = "/settings/mac#ssd-wear";
+    let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| path.to_string(), |web| format!("{web}{path}"));
+    let id = format!("{WEAR_ITEM}:{day}");
+    let actions = vec![json!({ "kind": "open", "label": "Open SSD wear", "target": { "url": url } }), dismiss(&id)];
+    Some(Item {
+        kind: WEAR_ITEM,
+        urgency: 1,
+        agent: None,
+        task_id: None,
+        push: (title.clone(), reason.clone()),
+        title: text(&title, MAX_TITLE),
+        reason: text(&reason, MAX_REASON),
+        text: text(&format!("Loft warns when the drive has under {WARN_YEARS} years of its rated life left at the rate of the last days, by every program on this machine. The rated life is an estimate from the drive's own health record, and a drive can outlive it. Settings → Disk shows who writes. Loft stops nothing for this warning: tickets and CI runs start as usual."), MAX_TEXT),
+        created_at: Utc::now().to_rfc3339(),
+        links: vec![],
+        actions,
+        project: None,
+        pr: None,
+        loftflow: None,
+        command: None,
+        tool: None,
+        severity: None,
+        diff: None,
+        id,
+    })
 }
 
 /// The disk writes item on a day whose total passed Settings → Disk's line: the total and its parts.
@@ -3014,6 +3047,49 @@ mod tests {
         assert_eq!(warned(&st)[0].reason, "Over the 80 GB warning in Settings → Disk. Loft 0 bytes, agents 0 bytes, not attributed 300 GB.");
         set(Some(0));
         assert!(warned(&st).is_empty());
+    }
+
+    /// #856: where the drive's wear is read, only its projection warns (fake readings): under 5 years one item with the
+    /// projection and the rate, over them none, however far today is over the line. Dismissed, it shows again on the
+    /// next day. Where the wear can't be read, the line warns.
+    #[test]
+    fn a_drive_that_would_last_under_5_years_shows_its_projection_and_replaces_the_line_of_a_day() {
+        use crate::disk_counters::Wear;
+        use crate::disk_writes::tests::{WORN, wear_read, wrote};
+        let warned = |st: &AppState| collect(st).unwrap().into_iter().filter(|i| i.kind == "ssd_wear" || i.kind == "disk_writes").collect::<Vec<_>>();
+        // 292 TB left. At 150 GB a day, 5.3 years, with a line of 1 GB that today is over.
+        let st = wrote(7, 150);
+        st.settings.save(crate::settings::Settings { disk_writes_day_gb: Some(1), ..st.settings.get() }).unwrap();
+        crate::disk_writes::record(&st, chrono::Local::now() + chrono::Duration::seconds(1), crate::disk_writes::tests::reading(1_060_000_000_000, vec![]));
+        wear_read(&st, Some(WORN));
+        assert!(warned(&st).is_empty(), "{:?}", warned(&st).first().map(|i| i.title.clone()));
+        // The drive stops answering: the line counts.
+        st.rt.lock().unwrap().disk_writes.set_wear(chrono::Local::now() + chrono::Duration::hours(2), None);
+        assert_eq!(warned(&st).iter().map(|i| i.kind).collect::<Vec<_>>(), ["disk_writes"]);
+
+        // At 200 GB a day, 4 years.
+        let st = wrote(7, 200);
+        wear_read(&st, Some(WORN));
+        let w = warned(&st);
+        assert_eq!(w.len(), 1);
+        assert_eq!((w[0].title.as_str(), w[0].urgency), ("At this rate the SSD would last 4.0 years", 1));
+        assert_eq!(w[0].reason, "200 GB written a day over the last 7 days. 7% of its rated life used, 22 TB written since new.");
+        assert!(w[0].text.contains("under 5 years"), "{}", w[0].text);
+        assert_eq!((w[0].actions[0]["label"].as_str(), w[0].actions[1]["kind"].as_str()), (Some("Open SSD wear"), Some("dismiss")));
+        assert!(w[0].actions[0]["target"]["url"].as_str().unwrap().ends_with("/settings/mac#ssd-wear"));
+        let today = st.rt.lock().unwrap().disk_writes.last_read().unwrap();
+        assert_eq!(w[0].id, format!("ssd_wear:{}", today.date_naive()));
+        st.db.dismiss_needs_you(&w[0].id).unwrap();
+        assert!(warned(&st).is_empty());
+        crate::disk_writes::record(&st, today + chrono::Duration::days(1), crate::disk_writes::tests::reading(1_600_000_000_000, vec![]));
+        assert_eq!(warned(&st).iter().map(|i| i.id.clone()).collect::<Vec<_>>(), [format!("ssd_wear:{}", (today + chrono::Duration::days(1)).date_naive())]);
+
+        // The gauge still at 0 %: at least so many years. And past its rated life, none.
+        let st = wrote(7, 2_000);
+        wear_read(&st, Some(Wear { used: 0, ..WORN }));
+        assert_eq!(warned(&st)[0].title, "At this rate the SSD would last more than 2.9 years");
+        wear_read(&st, Some(Wear { used: 100, ..WORN }));
+        assert_eq!(warned(&st)[0].title, "The SSD is past its rated life");
     }
 
     /// #726: Loft's total past Settings → Disk's warning (30 GB by default) shows one item, with the total and the
