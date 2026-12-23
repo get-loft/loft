@@ -512,7 +512,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // What the agents on Deliveries' steps asked you (#862): one item a question, whose answer wakes the agent that asked on
     // its step. The Loft issue each one blocks isn't listed again below.
     let mut asked_on: HashSet<String> = HashSet::new();
-    for d in state.db.all_deliveries().map_err(e)? {
+    for d in crate::delivery::IN_WORK.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
         for q in d.questions.iter().filter(|q| q.open()) {
             let Some(t) = crate::delivery::question_issue(state, &d, q) else { continue };
             asked_on.insert(t.id.clone());
@@ -3090,6 +3090,33 @@ mod tests {
         assert_eq!(warned(&st)[0].title, "At this rate the SSD would last more than 2.9 years");
         wear_read(&st, Some(Wear { used: 100, ..WORN }));
         assert_eq!(warned(&st)[0].title, "The SSD is past its rated life");
+    }
+
+    /// #847: near 5 years the projection crosses the line back and forth with each build. Once it warned, the item stays
+    /// for the day, and stays seen; the next day it shows only under 5 years.
+    #[test]
+    fn a_projection_going_back_and_forth_over_5_years_keeps_its_item_and_its_seen_mark_for_the_day() {
+        use crate::disk_counters::Wear;
+        use crate::disk_writes::tests::{WORN, reading, wear_read, wrote};
+        let st = wrote(7, 160);
+        let at = |years: f64| {
+            // What the drive wrote is 7 % of its rated life, so 93/7 of it is left.
+            let day = st.rt.lock().unwrap().disk_writes.projection().unwrap().day;
+            wear_read(&st, Some(Wear { written: (years * 365.0 * day as f64 * 7.0 / 93.0) as u64, ..WORN }));
+            let v = look(&st, &collect(&st).unwrap()).unwrap();
+            v["items"].as_array().unwrap().iter().find(|i| i["type"] == "ssd_wear").map(|i| (i["title"].as_str().unwrap().to_string(), i["seen"] == true))
+        };
+        let title = |years: &str| format!("At this rate the SSD would last {years} years");
+        wear_read(&st, Some(WORN));
+        assert_eq!(at(5.15), None, "it didn't warn yet");
+        assert_eq!(at(4.95), Some((title("4.9"), false)));
+        let today = st.rt.lock().unwrap().disk_writes.last_read().unwrap();
+        st.db.mark_needs_you_seen(&[format!("ssd_wear:{}", today.date_naive())]).unwrap();
+        assert_eq!([5.15, 4.95, 5.15].map(&at), [Some((title("5.1"), true)), Some((title("4.9"), true)), Some((title("5.1"), true))]);
+        // The next day is another item, with no warning of its own yet.
+        crate::disk_writes::record(&st, today + chrono::Duration::days(1), reading(8 * 160_000_000_000, vec![]));
+        assert_eq!(at(5.15), None);
+        assert_eq!(at(4.95), Some((title("4.9"), false)));
     }
 
     /// #726: Loft's total past Settings → Disk's warning (30 GB by default) shows one item, with the total and the

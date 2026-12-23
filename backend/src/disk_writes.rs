@@ -203,11 +203,13 @@ pub struct Monitor {
     last: Option<Last>,
     /// What was written in each stretch of [`SLOT`] seconds, by its number since 1970.
     slots: BTreeMap<i64, Writes>,
-    /// The ones that changed since they were saved, and the one they were saved in.
+    /// The ones that changed since they were saved, and the one a save was last tried in.
     changed: BTreeSet<i64>,
-    saved: Option<i64>,
+    tried: Option<i64>,
     /// The drive's wear and when it was read. None where it can't be.
     wear: Option<(i64, Wear)>,
+    /// The last day [`wearing_out`] warned on.
+    warned: Option<NaiveDate>,
 }
 
 impl Monitor {
@@ -365,13 +367,16 @@ impl Monitor {
         Some((day, Writes::sum(self.slots.range(since..).filter(|s| on(*s.0)).map(|s| s.1))))
     }
 
-    /// What to save, once the last time was in an earlier stretch: the counter as last read, as JSON, and the totals
-    /// that changed.
-    fn unsaved(&self) -> Option<(i64, String, Vec<(i64, Writes)>)> {
+    /// What to save, once the last try was in an earlier stretch: the counter as last read, as JSON, and the totals
+    /// that changed. It counts as a try: one that fails leaves them for the next stretch's.
+    fn unsaved(&mut self) -> Option<(String, Vec<(i64, Writes)>)> {
         let last = self.last.as_ref()?;
         let slot = last.at.div_euclid(SLOT);
-        let rows = || self.changed.iter().filter_map(|s| Some((*s, self.slots.get(s)?.clone()))).collect();
-        (self.saved != Some(slot)).then(|| (slot, serde_json::to_string(last).unwrap_or_default(), rows()))
+        if self.tried.replace(slot) == Some(slot) {
+            return None;
+        }
+        let rows = self.changed.iter().filter_map(|s| Some((*s, self.slots.get(s)?.clone()))).collect();
+        Some((serde_json::to_string(last).unwrap_or_default(), rows))
     }
 }
 
@@ -412,12 +417,14 @@ pub fn over(state: &AppState) -> Option<(NaiveDate, Writes, u64)> {
 pub const WEAR_ITEM: &str = "ssd_wear";
 
 /// The drive's wear and its projection once that is under [`WARN_YEARS`], and the day of the last reading: the Needs you
-/// item is one per day too.
+/// item is one per day too. Once it warned it does until that day ends: near the line it would come and go, new each time.
 pub fn wearing_out(state: &AppState) -> Option<(NaiveDate, Wear, Projection)> {
-    let rt = state.rt.lock().unwrap();
-    let m = &rt.disk_writes;
-    let p = m.projection().filter(|p| p.years < WARN_YEARS)?;
-    Some((m.last_read()?.date_naive(), m.wear()?, p))
+    let mut rt = state.rt.lock().unwrap();
+    let m = &mut rt.disk_writes;
+    let (day, wear) = (m.last_read()?.date_naive(), m.wear()?);
+    let p = m.projection().filter(|p| p.years < WARN_YEARS || m.warned == Some(day))?;
+    m.warned = Some(day);
+    Some((day, wear, p))
 }
 
 /// The years as Loft says them: "4.2 years", "more than 84 years". Never rounded up, so "more than" holds and what
@@ -471,14 +478,10 @@ pub fn record(state: &AppState, now: DateTime<Local>, reading: Reading) {
         rt.disk_writes.add(now, reading);
         rt.disk_writes.unsaved()
     };
-    let Some((slot, last, rows)) = unsaved else { return };
+    let Some((last, rows)) = unsaved else { return };
     match state.db.save_disk_writes(&last, &rows, first_kept(now.timestamp())) {
-        Ok(()) => {
-            let mut rt = state.rt.lock().unwrap();
-            rt.disk_writes.saved = Some(slot);
-            rt.disk_writes.changed.clear();
-        }
-        // The next reading tries again.
+        Ok(()) => state.rt.lock().unwrap().disk_writes.changed.clear(),
+        // The next stretch tries again: on a full disk each reading would, with a line in the log.
         Err(e) => tracing::warn!("couldn't save the disk writes history: {e:#}"),
     }
 }
@@ -1120,6 +1123,24 @@ pub(crate) mod tests {
         assert_eq!(again.day(at(9, 8)).total, 5 * GB, "saved at 9:05");
         again.add(at(9, 9), reading(9 * GB, vec![loft(0)]));
         assert_eq!(again.day(at(9, 9)).total, 9 * GB);
+    }
+
+    /// #847: a save that fails is tried again in the next stretch, not at each reading, and then saves everything.
+    #[test]
+    fn a_save_that_failed_waits_for_the_next_stretch_and_saves_everything_then() {
+        let st = crate::tasks::tests::state_on_file();
+        let file = rusqlite::Connection::open(st.db.path().unwrap()).unwrap();
+        let saved = || Monitor::load(&st.db).unwrap().day(at(9, 11)).total;
+        record(&st, at(9, 0), reading(0, vec![]));
+        file.execute_batch("ALTER TABLE disk_writes RENAME TO away").unwrap();
+        record(&st, at(9, 5), reading(5 * GB, vec![]));
+        // It could be saved again from here on.
+        file.execute_batch("ALTER TABLE away RENAME TO disk_writes").unwrap();
+        record(&st, at(9, 6), reading(6 * GB, vec![]));
+        record(&st, at(9, 9), reading(9 * GB, vec![]));
+        assert_eq!(saved(), 0, "not tried again in the same stretch");
+        record(&st, at(9, 10), reading(10 * GB, vec![]));
+        assert_eq!(saved(), 10 * GB);
     }
 
     /// The real counters, once each: this process is Loft's, and the disk is the one this checkout is on.
