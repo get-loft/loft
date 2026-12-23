@@ -14742,6 +14742,26 @@ pub(crate) mod tests {
         assert!(brief.contains("build ticket #42") && brief.contains("closes the ticket when they pass and its CI run is green (Loft CI runs this project's CI recipe on each submit; the CI on GitHub is checked once the PR is ready)"), "{brief}");
     }
 
+    /// #854: Disk writes only warn. Far over the line, a ticket starts, its submit's CI run runs, and it closes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn over_the_disk_writes_line_a_ticket_and_its_ci_run_start_as_usual() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-writes", "octo/lci-writes");
+        crate::disk_writes::tests::wrote_today(&st, 900);
+        assert!(crate::disk_writes::over(&st).is_some(), "900 GB in a day, over half of a 500 GB disk");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        assert!(woken(&st, &dev).last().unwrap().contains("build ticket #41"), "the ticket started");
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("ok", "true", "1m")])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        assert_eq!(ci_run_ended(&st, slug, 41).await.state, "passed", "its CI run ran");
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+        assert!(woken(&st, &dev).last().unwrap().contains("build ticket #42"), "and the next one started");
+        assert!(crate::disk_writes::over(&st).is_some(), "still over the line");
+    }
+
     // ---- The agents read the CI run (#711) ----
 
     /// A check command that fails, with `boom-output` in its log, on a commit that has `store.rs` (a ticket's), and

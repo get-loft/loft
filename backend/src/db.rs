@@ -1517,6 +1517,16 @@ CREATE TABLE IF NOT EXISTS task_comments (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS task_comments_task ON task_comments(task_id, id);
+CREATE TABLE IF NOT EXISTS disk_writes (
+    slot INTEGER PRIMARY KEY,
+    total INTEGER NOT NULL,
+    loft INTEGER NOT NULL,
+    agents TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS disk_writes_last (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS needs_you_dismissed (
     item_id TEXT PRIMARY KEY,
     dismissed_at TEXT NOT NULL
@@ -2687,6 +2697,33 @@ impl Db {
         Ok(c.execute("DELETE FROM devices WHERE token = ?1", [token])? > 0)
     }
 
+
+    /// The disk writes history (disk_writes.rs): the disk's counter as last read, as JSON, and each stretch's totals.
+    pub fn disk_writes(&self) -> Result<(Option<String>, Vec<(i64, crate::disk_writes::Writes)>)> {
+        let c = self.0.lock().unwrap();
+        let last = c.query_row("SELECT data FROM disk_writes_last WHERE id = 1", [], |r| r.get(0)).optional()?;
+        let mut st = c.prepare("SELECT slot, total, loft, agents FROM disk_writes")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?;
+        let mut out = vec![];
+        for r in rows {
+            let (slot, total, loft, agents) = r?;
+            out.push((slot, crate::disk_writes::Writes { total: total as u64, loft: loft as u64, agents: serde_json::from_str(&agents)? }));
+        }
+        Ok((last, out))
+    }
+
+    /// Saves the counter as last read with the stretches that changed, together, and forgets the ones before `first`.
+    pub fn save_disk_writes(&self, last: &str, rows: &[(i64, crate::disk_writes::Writes)], first: i64) -> Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO disk_writes_last (id, data) VALUES (1, ?1)", [last])?;
+        for (slot, w) in rows {
+            tx.execute("INSERT OR REPLACE INTO disk_writes (slot, total, loft, agents) VALUES (?1, ?2, ?3, ?4)", params![slot, w.total as i64, w.loft as i64, serde_json::to_string(&w.agents)?])?;
+        }
+        tx.execute("DELETE FROM disk_writes WHERE slot < ?1", [first])?;
+        tx.commit()?;
+        Ok(())
+    }
 
     /// "Needs you" items the user dismissed in the last 30 days (older ones are forgotten). A flagged push
     /// (workflow_pushes.rs) is kept until then, so it goes with the dismissal that hid it, of its own

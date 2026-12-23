@@ -2,19 +2,6 @@ import type { DiskWrites } from "./api";
 import { fmtBytes } from "./format";
 import { fmtClock } from "./time";
 
-/** Since when "today" counts: midnight, or when Loft started reading after it (the history is in memory only). */
-function from(w: NonNullable<DiskWrites>, now: Date): string {
-  const since = w.since ? new Date(w.since) : null;
-  const midnight = new Date(now);
-  midnight.setHours(0, 0, 0, 0);
-  return since && since > midnight ? `since ${fmtClock(since)}` : "today";
-}
-
-/** The This Mac menu's line: "Loft 2.1 GB today · agents 1.8 GB". */
-export function writesLine(w: NonNullable<DiskWrites>, now: Date): string {
-  return `Loft ${fmtBytes(w.today.loft)} ${from(w, now)} · agents ${fmtBytes(w.today.agents)}`;
-}
-
 /** When Loft started reading, if that's less than 24 h ago: the last 24 h count from then. */
 function daySince(w: NonNullable<DiskWrites>, now: Date): Date | null {
   const since = w.since ? new Date(w.since) : null;
@@ -27,8 +14,20 @@ export function dayLabel(w: NonNullable<DiskWrites>, now: Date): string {
   return since ? `Since ${fmtClock(since)}` : "Last 24 h";
 }
 
-/** Settings → Disk's value, the total the warning compares with its line: "24 GB in 24 h". */
+/** The disk's total, in the This Mac menu and as Settings → Disk's value: "96 GB in 24 h". */
 export function dayLine(w: NonNullable<DiskWrites>, now: Date): string {
   const since = daySince(w, now);
-  return `${fmtBytes(w.day.loft + w.day.agents)} ${since ? `since ${fmtClock(since)}` : "in 24 h"}`;
+  return `${fmtBytes(w.day.total)} ${since ? `since ${fmtClock(since)}` : "in 24 h"}`;
+}
+
+/** A day of the history, "2026-12-20", as "Today" or "Sun, Dec 20". */
+export function dateLabel(date: string, now: Date, locale?: string): string {
+  const [y, m, d] = date.split("-").map(Number);
+  const day = new Date(y, m - 1, d);
+  return day.toDateString() === now.toDateString() ? "Today" : day.toLocaleDateString(locale, { weekday: "short", month: "short", day: "numeric" });
+}
+
+/** Whether a day's total passed the line Needs you warns at. */
+export function overLine(w: NonNullable<DiskWrites>, total: number): boolean {
+  return w.line_gb > 0 && total > w.line_gb * 1e9;
 }
