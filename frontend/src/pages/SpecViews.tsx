@@ -100,10 +100,10 @@ export function RoundsDetail({ m }: { m: IssueDelivery["measures"] }) {
           <div className="mb-1.5 text-[12.5px] text-fg-3">Follow-ups it left · {left.length}</div>
           <ul className="grid gap-1.5" aria-label="Follow-ups it left">
             {left.map((f) => (
-              <li key={f.id} className="flex min-w-0 items-center gap-2" data-closed={f.state === "closed" || undefined}>
+              <li key={f.id} className="flex min-w-0 flex-wrap items-center gap-x-2" data-closed={f.state === "closed" || undefined}>
                 <SeverityChip value={asSeverity(f.severity)} />
-                <Link to={`/issues/${encodeURIComponent(f.id)}`} className={cx("min-w-0 flex-1 truncate text-[12.5px] hover:underline", f.state === "closed" ? "text-fg-3 line-through" : "text-accent")} title={f.title}>{f.title}</Link>
-                <span className="shrink-0 font-mono text-[10.5px] text-fg-3">{leftOn(f)}{f.state === "closed" && " · closed"}</span>
+                <Link to={`/issues/${encodeURIComponent(f.id)}`} className={cx("min-w-0 flex-1 basis-40 truncate text-[12.5px] hover:underline", f.state === "closed" ? "text-fg-3 line-through" : "text-accent")} title={f.title}>{f.title}</Link>
+                <span className="min-w-0 font-mono text-[10.5px] text-fg-3 [overflow-wrap:anywhere]">{leftOn(f)}{f.state === "closed" && " · closed"}</span>
               </li>
             ))}
           </ul>
@@ -115,7 +115,7 @@ export function RoundsDetail({ m }: { m: IssueDelivery["measures"] }) {
 
 /** The "Needs you", "waiting for the Lead" and "waiting for the design" lines of a Delivery, the same on the spec panel and the Delivery card. */
 export function DeliveryWaits({ d, className }: { d: Parameters<typeof deliveryWaits>[0]; className?: string }) {
-  return <>{deliveryWaits(d).map((l) => <div key={l.text} className={cx(TONE_TEXT[l.tone], className)}>{l.text}</div>)}</>;
+  return <>{deliveryWaits(d).map((l) => <div key={l.text} className={cx("[overflow-wrap:anywhere]", TONE_TEXT[l.tone], className)}>{l.text}</div>)}</>;
 }
 
 export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Map<string, Agent> }) {
@@ -141,17 +141,27 @@ export function Who({ d, agentById }: { d: DeliverySummary | null; agentById: Ma
         return (
           <div key={t.number} className="flex min-w-0 items-center gap-1.5">
             {a && <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={16} />}
-            <span className="truncate"><span className="text-fg">{t.agent_name ?? "An agent"}</span> on #{t.number} {t.title}</span>
+            {/* A long name leaves 5rem to the number, so it always shows. */}
+            <span className="flex min-w-0 flex-1" title={`${t.agent_name ?? "An agent"} on #${t.number} ${t.title}`}>
+              <span className="max-w-[calc(100%-5rem)] shrink-0 truncate text-fg">{t.agent_name ?? "An agent"}</span>
+              <span className="min-w-0 overflow-hidden text-ellipsis whitespace-pre"> on #{t.number} {t.title}</span>
+            </span>
           </div>
         );
       })}
-      {onCi.map((t) => (
-        <div key={t.number} className="flex min-w-0 items-center gap-1.5">
-          <span className="min-w-0 truncate"><span className="font-mono text-[10.5px] text-fg-3">#{t.number}</span> {t.title}</span>
-          <span className={cx("shrink-0 font-mono text-[10.5px]", TONE_TEXT[ticketState(t).tone])}>{ticketState(t).text}</span>
-          {t.waiting_for_loft_ci ? <span className="shrink-0 font-mono text-[10px] text-fg-3" title="loft-ci: pending">loft-ci …</span> : <span className="shrink-0 font-mono text-[10px] text-fg-3" title="ci: pending">ci …</span>}
-        </div>
-      ))}
+      {onCi.map((t) => {
+        const l = ticketState(t);
+        return (
+          // The title gives way down to 8rem; with less room than that the state takes the next line, whole.
+          <div key={t.number} className="flex min-w-0 flex-wrap items-center gap-x-1.5" data-on-ci>
+            <span className="min-w-0 max-w-max grow basis-32 truncate" title={t.title}><span className="font-mono text-[10.5px] text-fg-3">#{t.number}</span> {t.title}</span>
+            <span className="min-w-0 font-mono text-[10.5px] [overflow-wrap:anywhere]">
+              <span className={TONE_TEXT[l.tone]} title={l.text}>{l.text}</span>{" "}
+              {t.waiting_for_loft_ci ? <span className="text-[10px] whitespace-nowrap text-fg-3" title="loft-ci: pending">loft-ci …</span> : <span className="text-[10px] whitespace-nowrap text-fg-3" title="ci: pending">ci …</span>}
+            </span>
+          </div>
+        );
+      })}
       <DeliveryWaits d={d} />
     </div>
   );
@@ -446,7 +456,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                     {ci && <LoftCiMark run={x.loftCi} error={x.loftCiError} open={ciOpen} onToggle={() => toggleCi(x.key)} />}
                   </span>
                 )}
-                <span className={cx("col-[3/-1] font-mono text-[10.5px] @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
+                <span className={cx("col-[3/-1] font-mono text-[10.5px] wrap-break-word @min-[521px]:col-[5/6]", TONE_TEXT[still && l.tone === "accent" ? "muted" : l.tone])} title={x.waiting ?? undefined}>{l.text}</span>
                 <span className={cx("relative z-10 col-[3/-1] flex min-w-0 max-w-full justify-self-start @min-[521px]:col-start-6", !who && "hidden @min-[521px]:flex")}>
                   {who?.kind === "owner" && (
                     <span className="inline-flex min-w-0 items-center gap-1.5 text-[12px] text-fg-2" data-ticket-owner>
@@ -460,7 +470,7 @@ export function SpecPanel({ spec, openTicket, reload, ...c }: Ctx & { spec: Task
                   {who?.kind === "you" && <span className="text-[12px] text-warn">You</span>}
                   {who?.kind === "lead" && <span className="text-[12px] text-fg-3">The Lead</span>}
                 </span>
-                {x.waiting && <span className="col-[3/-1] text-[12px] text-fg-3">{x.waiting}</span>}
+                {x.waiting && <span className="col-[3/-1] text-[12px] text-fg-3 [overflow-wrap:anywhere]">{x.waiting}</span>}
                 {/* Why its CI run waits in line, and who is ahead: inside the run once it's open. */}
                 {ci && !ciOpen && <LoftCiWaitLine run={x.loftCi} className="col-[3/-1]" />}
                 {/* Its command that takes much longer than usual, and Cancel and run again: inside the run too once it's open. */}
