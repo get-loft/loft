@@ -63,6 +63,8 @@ curl -fsSL https://get-loft.com/install.sh | bash
 
 The installer downloads loft to `~/loft` (set `LOFT_DIR` to change it) and runs `setup.sh`, which asks where your git repos live, builds loft and can start it at login. Already have a clone? Run `./setup.sh` from it. To run it in the foreground, use `./start.sh`.
 
+On a Mac, if you started loft at login with an older version, run `./setup.sh` again and accept reinstalling the service: macOS limits the CPU and disk speed of the old one, and of every build and test it runs. An update doesn't change it.
+
 Then open http://localhost:7420 and check **Settings** (gear icon, top right) for your projects folder, the Claude command, a GitHub token and auto-update.
 
 ### Use it from other devices
