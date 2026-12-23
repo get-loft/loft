@@ -819,8 +819,10 @@ export type UpdateStatus = {
   why: string | null;
   /** A voice rebuild: when its build, then its restart, began. */
   since?: string | null;
-  /** For "restart": the sweep or clean the restart waits for, with its build on disk, and since when. */
-  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs"; since: string } | null;
+  /** The sweep, clean, agent runs or CI runs the restart waits for, with its build on disk, and since when. */
+  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs" | "ci_runs"; since: string } | null;
+  /** The CI runs under way the restart waits for, once no agent runs (older servers omit it). */
+  ci_runs?: number;
   /** For "updating": the step it is on ("Pulling develop", "Building backend") and since when (older servers omit them). */
   step?: string | null;
   step_since?: string | null;

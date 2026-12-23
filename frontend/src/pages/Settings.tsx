@@ -611,7 +611,7 @@ export default function SettingsPage() {
                   // Off hides Update from, so a branch typed there goes back to the saved one: none is saved unseen.
                   onChange={(v) => setDraft({ ...draft, auto_update: v, update_from: v ? draft.update_from : view.settings.update_from })}
                   label="Install updates automatically"
-                  help="Checks for new commits every minute. Installs once no agent is running, then restarts."
+                  help="Checks for new commits every minute. Installs once no agent is running, then restarts once the CI runs under way end."
                   end
                 />
                 {draft.auto_update && <UpdateFrom value={draft.update_from ?? ""} saved={view.settings.update_from ?? ""} onChange={(v) => set("update_from", v)} />}

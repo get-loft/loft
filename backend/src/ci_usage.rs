@@ -362,6 +362,8 @@ impl Waiting {
             Wait::Project => self.project += took,
             Wait::Lock(_) => self.lock += took,
             Wait::Alone => self.alone += took,
+            // Loft restarts, and the run is asked for again: only a restart that failed leaves one that waited so.
+            Wait::Update => {}
         }
     }
 }

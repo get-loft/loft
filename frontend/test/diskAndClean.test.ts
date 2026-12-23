@@ -464,6 +464,20 @@ test("while a restart sweeps, the status menu's Update row says so with the run 
   unmount();
 });
 
+test("while a restart waits only for CI runs, the status menu's Update row says how many, with Restart, also while still updating (#842)", async () => {
+  const { UpdateRow } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
+  for (const phase of ["restart", "updating"]) {
+    const s = { phase, current: "abc", latest: null, running_agents: 0, ci_runs: 2, error: null, why: null, before_restart: { what: "ci_runs", since: new Date().toISOString() } };
+    const { div, unmount } = await render(h(UpdateRow, { s, live: true }));
+    await flush();
+    assert.equal(div.querySelector("[role=status]")!.textContent, "Waiting for 2 CI runs to finish before restarting", phase);
+    const buttons = [...div.querySelectorAll("button")].filter((b) => b.textContent === "Restart");
+    assert.equal(buttons.length, 1, phase);
+    assert.equal(buttons[0].disabled, false, phase);
+    unmount();
+  }
+});
+
 test("while an update builds, the status menu's Update row names its step with the run indicator and its time, not just 'Updating…' (#1043)", async () => {
   const { UpdateRow } = await vite.ssrLoadModule("/src/components/UpdateStatus.tsx");
   const since = new Date(Date.now() - 185_000).toISOString();
@@ -515,6 +529,7 @@ test("in the status menu the Update row's state shows in full, wrapping, with th
     [{ phase: "restart" }, "Restart to update"],
     [{ phase: "error", error: "cargo build failed" }, "Failed"],
     [{ phase: "restart", before_restart: { what: "runs", since }, running_agents: 3 }, "Waiting for 3 runs to finish before restarting"],
+    [{ phase: "restart", before_restart: { what: "ci_runs", since }, ci_runs: 1 }, "Waiting for 1 CI run to finish before restarting"],
     [{ phase: "restart", before_restart: { what: "sweeping", since } }, "Sweeping workspaces before the restart"],
   ] as const;
   for (const [over, text] of cases) {

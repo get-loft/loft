@@ -199,19 +199,27 @@ first, starts each that has a free slot and no run of its project running or que
 own project takes no slot, so it never holds back a run of another project asked for after it.
 
 **Where a run waits, and when it starts.** A run that waits knows its place in line (`next in line`, `2nd in line`),
-why it waits (a CI slot, its own project's run, a CI lock, by name, or a run that runs again alone) and which project
+why it waits (a CI slot, its own project's run, a CI lock, by name, a run that runs again alone, or Loft's update) and which project
 and ticket is ahead of it, or which final review or Lead's recipe try: "Waits for a CI slot: kiln #417 is next, and
 atlas #88 is running." It also says when it should start ("starts in about 9 min"): Loft plays the queue forward with
 the same pass that starts the runs, each run taking its project's **usual time**, the median of its CI runs that passed
 in the last 30 days, counted from their start (the wait in line doesn't count) and, for a run Loft ran again from
 scratch or alone, only from its second attempt. A project with fewer than 3 such runs has none. When a run running or
-ahead of it has no usual time, or one running already ran past it, or it waits for a run that runs alone, only the
+ahead of it has no usual time, or one running already ran past it, or it waits for a run that runs alone or for Loft's update, only the
 place shows. Each command has a usual time by the same rule. The ticket's row, its open CI run and its Delivery's
 state line (which the iPhone and Mac show too) say all that and follow the queue live, the agents read it with
 `ci_run`, and GitHub shows only the place. While runs wait, Loft has the screens showing them read them again each
 minute, and as soon as a run running passes its usual time, so an estimate that no longer holds goes by itself; between
 those, the web counts down on its own (`state_line.starts_at` on the Delivery). With more than one ticket waiting, the
 state line names the one whose place it says, the first in line: "on #418, #419: #419 next in line".
+
+**Updates wait for the CI runs under way.** Once an update is built, Loft waits for the agents to end their runs, then for
+the CI runs under way, before it restarts. While it waits only for CI runs, no other starts ("Waits for Loft to update: it
+restarts once atlas #88 finishes."), except one that ran and runs again alone, which is under way too. While an agent
+still runs the queue moves as usual, since that agent may wait for its own CI run. After the restart, each Delivery asks
+again for the CI run it waited for. The status menu's Update row (and Settings on the Mac app) says how many CI runs the
+restart waits for. **Restart** there waits for none of them: it restarts at once and ends their commands. When the
+restart fails, or you turn automatic updates off, the queue moves on.
 
 **The whole queue.** The Loft CI card on Settings › This Mac has the CI slots, saved on Enter or on leaving the field,
 and under them the queue of every project, live: the runs running, with for how long, and those that wait, with their
@@ -298,7 +306,7 @@ in a session of their own too, with no trap run.
 A run Loft was in the middle of when it stopped is recorded as an `error` ("Loft stopped before this CI run ended."),
 and its commands' processes never run on beside the next run in the checkout:
 
-- Stopped on purpose (a Restart, an update, SIGTERM, SIGINT or SIGHUP), Loft ends the CI command of each run running,
+- Stopped on purpose (a Restart, SIGTERM, SIGINT or SIGHUP; an update waits for them instead), Loft ends the CI command of each run running,
   with every process it started and what the commands before it left running, before it exits. A restart that fails leaves Loft
   up with the run `cancelled`.
 - Stopped any other way (a crash, a kill), on macOS and Linux the run records each command's process group until the

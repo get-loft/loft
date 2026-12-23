@@ -9,7 +9,7 @@ import { projectHref } from "./projectPage.ts";
 export type CiQueue = {
   position: number;
   in_line: string;
-  wait: "slot" | "project" | "lock" | "alone" | string;
+  wait: "slot" | "project" | "lock" | "alone" | "update" | string;
   lock?: string | null;
   text: string;
   starts_at?: string | null;
@@ -77,8 +77,8 @@ export type CiRun = Omit<CiRunBrief, "flaky" | "environment" | "reused" | "commi
   environment?: { command: number; why: string } | null;
   /** Queued: why it waits, every CI slot holding a run (`slot`), a run of its project running or queued before it
    *  (`project`), a run of another project that lists its CI lock `lock` too (`lock`), or a run that runs again alone
-   *  (`alone`); null when it starts now. */
-  wait?: "slot" | "project" | "lock" | "alone" | null;
+   *  (`alone`), or Loft restarting into an update once the runs under way ended (`update`); null when it starts now. */
+  wait?: "slot" | "project" | "lock" | "alone" | "update" | null;
   /** Waiting for a CI lock: its name. */
   lock?: string | null;
   /** Queued: the ticket whose CI run it waits for ("#417", "kiln #417"), null when there's no one run to name. */

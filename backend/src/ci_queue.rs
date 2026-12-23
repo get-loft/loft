@@ -17,6 +17,9 @@
 //! A CI run that ran beside another and must run again alone ([`Queue::alone`]: a command timed out, or a check failed
 //! and runs again from scratch) goes back to the front of the line: it starts once no CI run runs, and none starts
 //! before it nor beside it until it ended.
+//!
+//! While an update that is built waits only for the CI runs under way ([`Queue::held`]), no other starts, so Loft
+//! restarts once they ended ([`schedule_held`]).
 
 use std::collections::HashSet;
 
@@ -44,16 +47,19 @@ pub enum Wait {
     /// A CI run runs again alone, or waits to: none starts beside it. Or it is that run, waiting for those running to
     /// end.
     Alone,
+    /// Loft restarts into an update once the CI runs under way ended ([`schedule_held`]).
+    Update,
 }
 
 impl Wait {
-    /// The reason as the API names it: `slot`, `project` or `lock`.
+    /// The reason as the API names it: `slot`, `project`, `lock`, `alone` or `update`.
     pub fn kind(&self) -> &'static str {
         match self {
             Wait::Slot => "slot",
             Wait::Project => "project",
             Wait::Lock(_) => "lock",
             Wait::Alone => "alone",
+            Wait::Update => "update",
         }
     }
 
@@ -122,6 +128,15 @@ pub fn schedule(slots: usize, running: &[Entry], waiting: &[Entry]) -> Plan {
         before.insert(project);
         kept.extend(e.locks.iter().map(String::as_str));
     }
+    plan
+}
+
+/// [`schedule`] while the queue is held for an update ([`Queue::held`]): only a run that runs again alone starts, once
+/// none runs, since it is under way (it ran before), and the others wait for the update.
+pub fn schedule_held(running: &[Entry], waiting: &[Entry]) -> Plan {
+    let (alone, others): (Vec<Entry>, Vec<Entry>) = waiting.iter().cloned().partition(|e| e.alone);
+    let mut plan = schedule(1, running, &alone);
+    plan.waits.extend(others.into_iter().map(|e| (e.id, Wait::Update)));
     plan
 }
 
@@ -211,6 +226,8 @@ pub struct Queue<T> {
     asked: u64,
     /// The runs that ran beside another CI run at some point, until they leave.
     beside: HashSet<String>,
+    /// A built update waits only for the CI runs under way: no other starts ([`schedule_held`]).
+    pub held: bool,
 }
 
 /// A place in line.
@@ -239,11 +256,21 @@ impl<T> Place<T> {
 
 impl<T> Default for Queue<T> {
     fn default() -> Self {
-        Queue { running: vec![], line: vec![], keep: HashSet::new(), asked: 0, beside: HashSet::new() }
+        Queue { running: vec![], line: vec![], keep: HashSet::new(), asked: 0, beside: HashSet::new(), held: false }
     }
 }
 
 impl<T> Queue<T> {
+    /// Which of the runs that wait start now, with `slots` CI slots, and why each of the others waits.
+    pub fn plan(&self, slots: usize) -> Plan {
+        if self.held { schedule_held(&self.running, &self.waiting()) } else { schedule(slots, &self.running, &self.waiting()) }
+    }
+
+    /// The CI runs under way, which an update waits for: those running, and those that ran and wait to run again alone.
+    pub fn under_way(&self) -> usize {
+        self.running.len() + self.waiting().iter().filter(|e| e.alone).count()
+    }
+
     /// The CI runs that wait, in the order they start: what [`schedule`] takes.
     pub fn waiting(&self) -> Vec<Entry> {
         self.line.iter().filter_map(|p| if let Place::Run { entry, .. } = p { Some(entry.clone()) } else { None }).collect()
@@ -414,6 +441,37 @@ mod tests {
         assert_eq!(plan(1, &[], &["a1", "b1", "c1"]), (ids(&["a1"]), waits(&[("b1", Wait::Slot), ("c1", Wait::Slot)])));
         assert_eq!(plan(1, &["a1"], &["b1", "c1"]), (ids(&[]), waits(&[("b1", Wait::Slot), ("c1", Wait::Slot)])));
         assert_eq!(plan(1, &[], &[]), (ids(&[]), waits(&[])));
+    }
+
+    #[test]
+    fn held_for_an_update_only_a_run_that_runs_again_alone_starts() {
+        let held = |running: &[Entry], waiting: &[Entry]| {
+            let p = schedule_held(running, waiting);
+            (p.start, p.waits)
+        };
+        let update = waits(&[("b1", Wait::Update), ("c1", Wait::Update)]);
+        assert_eq!(held(&entries(&["a1"]), &entries(&["b1", "c1"])), (ids(&[]), update.clone()));
+        assert_eq!(held(&[], &entries(&["b1", "c1"])), (ids(&[]), update.clone()), "with nothing running either");
+        // One that ran, and runs again alone, is under way: it waits for those running, then starts.
+        let mut line = entries(&["d1", "b1", "c1"]);
+        line[0].alone = true;
+        let alone = [waits(&[("d1", Wait::Alone)]), update.clone()].concat();
+        assert_eq!(held(&entries(&["a1"]), &line), (ids(&[]), alone));
+        assert_eq!(held(&[], &line), (ids(&["d1"]), update));
+
+        let mut q: Queue<()> = Queue::default();
+        for e in entries(&["a1", "b1", "c1"]) {
+            q.ask(e, (), None);
+        }
+        q.start("a1");
+        assert_eq!((q.under_way(), q.plan(2).start), (1, ids(&["b1"])));
+        q.held = true;
+        assert_eq!((q.under_way(), q.plan(2).start), (1, ids(&[])));
+        q.alone("a1", ());
+        assert_eq!((q.under_way(), q.plan(2).start), (1, ids(&["a1"])), "it still ran, and is to run again");
+        q.held = false;
+        q.leave("a1");
+        assert_eq!((q.under_way(), q.plan(2).start), (0, ids(&["b1", "c1"])));
     }
 
     #[test]

@@ -17662,6 +17662,28 @@ pub(crate) mod tests {
         assert_eq!(standing(&st, slug, 41).0, "closed");
     }
 
+    /// A CI run that waited for Loft's update is asked for again by its Delivery after the restart (#842).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_queued_behind_lofts_update_is_asked_for_again_after_the_restart() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-update", "octo/lci-update");
+        let (dev, _team) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        let hold = crate::loft_ci::hold_queue(&st);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let first = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
+        crate::loft_ci::tests::still_queued(&st, &first, "update").await;
+        // Loft starts again, then follows its Deliveries (the queue held until then, as this Loft still has the old run).
+        crate::loft_ci::interrupted(&st);
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert_eq!(d.state, "running", "no stall");
+        assert_ne!(d.ticket(41).unwrap().loft_ci, first, "a new CI run");
+        drop(hold);
+        assert_eq!(ci_run_ended(&st, slug, 41).await.state, "passed");
+    }
+
     // ---- Loft CI: the machine's failure, and a failure run again from scratch (#709) ----
 
     #[tokio::test(flavor = "multi_thread")]
