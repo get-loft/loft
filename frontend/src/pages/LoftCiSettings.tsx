@@ -2,14 +2,16 @@ import { useEffect, useRef, useState } from "react";
 import { api, type SettingsView } from "../lib/api";
 import { useCiQueue } from "../hooks/useCiQueue";
 import { useMachine } from "../hooks/useOffered";
-import { CI_SLOTS_REFUSED, parseSlots } from "../lib/loftCi";
+import { cx } from "../lib/format";
+import { CI_SLOTS_REFUSED, parseSlots, suggestionText, type CiSuggestion } from "../lib/loftCi";
 import { useAction } from "../lib/useAction";
-import { ErrorLine } from "../components/Callout";
+import { Callout, ErrorLine } from "../components/Callout";
 import { CiQueueRows } from "../components/LoftCiQueue";
+import { CiText } from "../components/LoftCiRun";
 import { SettingsCard } from "../components/SettingsCard";
 
 /** Loft CI on this machine: how many CI runs go at once (the CI slots, saved on their own as soon as they're typed, not
- *  with the page's Save) and the whole queue, of every project, live. `saved`: the CI slots the page read. */
+ *  with the page's Save), one more or one fewer when Loft suggests it, and the whole queue, of every project, live. `saved`: the CI slots the page read. */
 export function LoftCiSettings({ saved, onSaved }: { saved: number; onSaved: (v: SettingsView) => void }) {
   const mac = useMachine();
   const { queue, failed, reload, retry } = useCiQueue();
@@ -29,6 +31,8 @@ export function LoftCiSettings({ saved, onSaved }: { saved: number; onSaved: (v:
     });
   const running = queue?.running ?? [];
   const waiting = queue?.waiting ?? [];
+  // One for the number before goes as soon as the number changes, not once the queue is read again.
+  const suggestion = queue?.ci_slots === slots ? queue.suggestion : null;
   return (
     <SettingsCard
       id="loft-ci"
@@ -38,6 +42,7 @@ export function LoftCiSettings({ saved, onSaved }: { saved: number; onSaved: (v:
       stackAction
       error={save.error}
     >
+      {suggestion && <Suggestion suggestion={suggestion} busy={save.busy} onUse={choose} />}
       {failed ? (
         <ErrorLine error={`Couldn't read Loft CI's queue: ${failed}`} onRetry={retry} />
       ) : !queue ? (
@@ -61,6 +66,31 @@ export function LoftCiSettings({ saved, onSaved }: { saved: number; onSaved: (v:
         </div>
       )}
     </SettingsCard>
+  );
+}
+
+/** One CI slot more or one fewer, with the measures behind it, and a button that takes it. On a phone the button goes
+ *  under the text. */
+function Suggestion({ suggestion, busy, onUse }: { suggestion: CiSuggestion; busy: boolean; onUse: (n: number) => Promise<unknown> }) {
+  const [using, setUsing] = useState(false);
+  const said = suggestionText(suggestion);
+  if (!said) return null;
+  const use = () => {
+    setUsing(true);
+    void onUse(suggestion.ci_slots).finally(() => setUsing(false));
+  };
+  return (
+    <Callout
+      tone={said.tone}
+      className="max-sm:flex-col max-sm:items-stretch"
+      action={
+        <button type="button" className={cx("btn shrink-0 max-sm:h-11 max-sm:justify-center", using && "animate-breathe disabled:opacity-100")} disabled={busy} aria-busy={using} onClick={use}>
+          {said.button}
+        </button>
+      }
+    >
+      <span className="text-fg">{said.head}</span> <CiText text={said.why} />
+    </Callout>
   );
 }
 

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciMark, commandMark, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief, parseSlots, queueHref, queueName, queueOf, type CiQueueRun } from "../src/lib/loftCi.ts";
+import { ciMark, commandMark, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief, parseSlots, queueHref, queueName, queueOf, suggestionText, type CiQueueRun } from "../src/lib/loftCi.ts";
 import { finalReviewRow, ticketsOf, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 
@@ -171,4 +171,24 @@ test("a project's part of the queue keeps each run's place in the whole line", (
 test("the CI slots typed are a whole number of at least 1", () => {
   assert.deepEqual(["1", " 3 ", "64"].map(parseSlots), [1, 3, 64]);
   assert.deepEqual(["0", "-1", "1.5", "", "  ", "two"].map(parseSlots), [null, null, null, null, null, null]);
+});
+
+test("a suggestion of CI slots says what to do, only the reasons that hold with their numbers, and what its button does", () => {
+  assert.deepEqual(suggestionText({ ci_slots: 2, more: { waited_ms: 72 * 60_000, cpu: 0.34 } }), {
+    head: "Try 2 CI slots.",
+    why: "In the last 7 days, CI runs waited `1h 12m` for a CI slot with the CPU at `34%`, and there's memory for one more.",
+    button: "Use 2 CI slots",
+    tone: "accent",
+  });
+  assert.match(suggestionText({ ci_slots: 3, more: { waited_ms: 30 * 60_000, cpu: 0.499 } })!.why, /waited `30m` for a CI slot with the CPU at `49%`/, "under half never reads as half");
+  const fewer = (memory: { free: number; runs: number } | null, timed_out: number, ci_slots = 1) => suggestionText({ ci_slots, fewer: { memory, timed_out } })!;
+  assert.deepEqual(fewer({ free: 0.0625, runs: 2 }, 1), {
+    head: "Go back to 1 CI slot.",
+    why: "In the last 7 days, free memory fell to `6%` with 2 CI runs at once, and 1 run timed out beside another.",
+    button: "Use 1 CI slot",
+    tone: "warn",
+  });
+  assert.equal(fewer({ free: 0.0999, runs: 3 }, 0, 2).why, "In the last 7 days, free memory fell to `9%` with 3 CI runs at once.");
+  assert.equal(fewer(null, 2, 2).why, "In the last 7 days, 2 runs timed out beside another.");
+  assert.equal(fewer(null, 2, 2).button, "Use 2 CI slots");
 });

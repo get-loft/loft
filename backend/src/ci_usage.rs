@@ -59,6 +59,16 @@ pub struct Usage {
     /// The least memory the machine had free while it ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_free_mem_bytes: Option<u64>,
+    /// The same while other CI runs ran with it. Absent when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beside: Option<Beside>,
+}
+
+/// The least memory the machine had free with CI runs at once, and how many ran then.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Beside {
+    pub min_free_mem_bytes: u64,
+    pub runs: usize,
 }
 
 /// How long a CI run waited in the queue for each reason ([`Wait`]).
@@ -96,6 +106,7 @@ pub trait Probe: Send + Sync {
     fn cores(&self) -> usize;
     fn cpu(&self) -> Option<Ticks>;
     fn free_memory(&self) -> Option<u64>;
+    fn total_memory(&self) -> Option<u64>;
     fn usage(&self, run: &mut Owned) -> Option<Reading>;
 }
 
@@ -118,6 +129,10 @@ impl Probe for Machine {
 
     fn free_memory(&self) -> Option<u64> {
         os::free_memory()
+    }
+
+    fn total_memory(&self) -> Option<u64> {
+        os::total_memory()
     }
 
     fn usage(&self, run: &mut Owned) -> Option<Reading> {
@@ -177,6 +192,7 @@ pub struct Tally {
     over: Duration,
     peak: Option<u64>,
     free: Option<u64>,
+    beside: Option<Beside>,
 }
 
 impl Tally {
@@ -206,6 +222,13 @@ impl Tally {
         self.last = Some((now, r.cpu));
     }
 
+    /// `free` memory was read while `runs` CI runs ran, this one among them.
+    fn together(&mut self, free: Option<u64>, runs: usize) {
+        if let Some(free) = free.filter(|free| runs > 1 && self.beside.as_ref().is_none_or(|b| *free < b.min_free_mem_bytes)) {
+            self.beside = Some(Beside { min_free_mem_bytes: free, runs });
+        }
+    }
+
     /// The run's measures: None when nothing could be read. With no process of the run ever seen, its CPU isn't known
     /// either.
     pub fn usage(&self) -> Option<Usage> {
@@ -220,6 +243,7 @@ impl Tally {
             cpu_avg: seen.then(|| share(self.cpu.as_secs_f64() / self.over.as_secs_f64())),
             peak_mem_bytes: self.peak,
             min_free_mem_bytes: self.free,
+            beside: self.beside.clone(),
         };
         (usage != Usage::default()).then_some(usage)
     }
@@ -228,6 +252,8 @@ impl Tally {
 /// Reads what a CI run uses while the commands of each of its attempts run, into its [`Tally`]. Dropped, it stops.
 pub struct Meter {
     probe: Arc<dyn Probe>,
+    /// How many CI runs run now.
+    running: Arc<dyn Fn() -> usize + Send + Sync>,
     tally: Arc<Mutex<Tally>>,
     commands: Commands,
     /// The run's processes, while no attempt is read. None once a reading panicked or hung: which are the run's is lost
@@ -237,8 +263,8 @@ pub struct Meter {
 }
 
 impl Meter {
-    pub fn new(probe: Arc<dyn Probe>, run: Owned) -> Meter {
-        Meter { probe, tally: Default::default(), commands: run.commands.clone(), run: Some(run), reading: None }
+    pub fn new(probe: Arc<dyn Probe>, run: Owned, running: Arc<dyn Fn() -> usize + Send + Sync>) -> Meter {
+        Meter { probe, running, tally: Default::default(), commands: run.commands.clone(), run: Some(run), reading: None }
     }
 
     /// Starts reading an attempt, the first time before it returns: a process running then isn't the run's, but for
@@ -249,19 +275,22 @@ impl Meter {
         let Some(mut run) = self.run.take() else { return self.commands.clone() };
         let (stop, mut stopped) = tokio::sync::oneshot::channel();
         let (ready, first) = tokio::sync::oneshot::channel();
-        let (probe, tally) = (self.probe.clone(), self.tally.clone());
+        let (probe, tally, running) = (self.probe.clone(), self.tally.clone(), self.running.clone());
         let task = tokio::spawn(async move {
             let (mut ready, mut last, mut every) = (Some(ready), false, FIRST);
             loop {
-                let (p, t, begins) = (probe.clone(), tally.clone(), ready.is_some());
+                let (p, t, running, begins) = (probe.clone(), tally.clone(), running.clone(), ready.is_some());
                 let read = tokio::task::spawn_blocking(move || {
                     let reading = p.usage(&mut run);
-                    let (now, free) = (p.now(), p.free_memory());
+                    let (now, free, runs) = (p.now(), p.free_memory(), running());
+                    let mut t = lock(&t);
                     if begins {
-                        lock(&t).begin(now, reading, free);
+                        t.begin(now, reading, free);
                     } else {
-                        lock(&t).add(now, p.cores(), reading, free);
+                        t.add(now, p.cores(), reading, free);
                     }
+                    t.together(free, runs);
+                    drop(t);
                     run
                 });
                 run = match read.await {
@@ -380,7 +409,7 @@ mod os {
 
     use super::{MARK, MARK_FD, Owned, Reading, lock};
 
-    pub use sys::{cpu, free_memory};
+    pub use sys::{cpu, free_memory, total_memory};
 
     /// A process, as the system lists it.
     #[derive(Clone, Debug)]
@@ -545,6 +574,10 @@ mod os {
             crate::system::memory_used_total().map(|(used, total)| total - used)
         }
 
+        pub fn total_memory() -> Option<u64> {
+            crate::system::memory_used_total().map(|(_, total)| total)
+        }
+
         pub fn table() -> Option<Vec<Proc>> {
             // SAFETY: with no buffer it only counts.
             let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -649,12 +682,16 @@ mod os {
         }
 
         pub fn free_memory() -> Option<u64> {
-            parse_available(&std::fs::read_to_string("/proc/meminfo").ok()?)
+            parse_memory(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemAvailable:")
         }
 
-        /// `MemAvailable` in `/proc/meminfo`: free, or in a cache the system gives back.
-        pub fn parse_available(meminfo: &str) -> Option<u64> {
-            let kb: u64 = meminfo.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse().ok()?;
+        pub fn total_memory() -> Option<u64> {
+            parse_memory(&std::fs::read_to_string("/proc/meminfo").ok()?, "MemTotal:")
+        }
+
+        /// A line of `/proc/meminfo`, in bytes. `MemAvailable:` is the memory free, or in a cache the system gives back.
+        pub fn parse_memory(meminfo: &str, line: &str) -> Option<u64> {
+            let kb: u64 = meminfo.lines().find_map(|l| l.strip_prefix(line))?.split_whitespace().next()?.parse().ok()?;
             Some(kb * 1024)
         }
 
@@ -719,6 +756,10 @@ mod os {
             None
         }
 
+        pub fn total_memory() -> Option<u64> {
+            None
+        }
+
         pub fn table() -> Option<Vec<super::Proc>> {
             None
         }
@@ -742,7 +783,7 @@ mod os {
 
     #[cfg(test)]
     mod tests {
-        use super::proc_fs::{parse_available, parse_cpu, parse_stat, parse_statm};
+        use super::proc_fs::{parse_cpu, parse_memory, parse_stat, parse_statm};
         use super::*;
 
         const SECOND: Duration = Duration::from_secs(1);
@@ -805,8 +846,9 @@ mod os {
             assert_eq!(parse_statm("5000 900 300 10 0 700 0\n"), Some(600));
             let cpu = parse_cpu("cpu  100 5 45 800 50 0 0 0 30 0\ncpu0 1 1 1 1 1 1 1 1 0 0\n").unwrap();
             assert_eq!((cpu.busy, cpu.total), (150, 1000));
-            assert_eq!(parse_available("MemTotal:       16000 kB\nMemFree:          100 kB\nMemAvailable:    8000 kB\n"), Some(8000 * 1024));
-            assert!(parse_stat(1, "").is_none() && parse_statm("").is_none() && parse_cpu("").is_none() && parse_available("").is_none());
+            let meminfo = "MemTotal:       16000 kB\nMemFree:          100 kB\nMemAvailable:    8000 kB\n";
+            assert_eq!(["MemAvailable:", "MemTotal:"].map(|l| parse_memory(meminfo, l)), [Some(8000 * 1024), Some(16000 * 1024)]);
+            assert!(parse_stat(1, "").is_none() && parse_statm("").is_none() && parse_cpu("").is_none() && parse_memory("", "MemTotal:").is_none());
         }
     }
 }
@@ -850,9 +892,17 @@ mod os {
     }
 
     pub fn free_memory() -> Option<u64> {
+        memory().map(|m| m.ullAvailPhys)
+    }
+
+    pub fn total_memory() -> Option<u64> {
+        memory().map(|m| m.ullTotalPhys)
+    }
+
+    fn memory() -> Option<MEMORYSTATUSEX> {
         let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
         // SAFETY: a structure that says its size.
-        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullAvailPhys)
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m)
     }
 }
 
@@ -875,6 +925,10 @@ impl Probe for Blind {
     }
 
     fn free_memory(&self) -> Option<u64> {
+        None
+    }
+
+    fn total_memory(&self) -> Option<u64> {
         None
     }
 
@@ -905,7 +959,7 @@ mod tests {
             t.add(S * (100 + i), 4, reading(cpu, if i == 40 { 3 * GB } else { GB }), Some(if i == 70 { 2 * GB } else { 8 * GB }));
         }
         let u = t.usage().unwrap();
-        assert_eq!(u, Usage { cpu_p95: Some(0.25), cpu_avg: Some(0.288), peak_mem_bytes: Some(3 * GB), min_free_mem_bytes: Some(2 * GB) });
+        assert_eq!(u, Usage { cpu_p95: Some(0.25), cpu_avg: Some(0.288), peak_mem_bytes: Some(3 * GB), min_free_mem_bytes: Some(2 * GB), beside: None });
         // Its second attempt, one more second with all four. The 60 seconds of CPU time a service of the first used
         // between them are neither's.
         t.begin(S * 1000, reading(cpu + S * 60, GB), None);
@@ -916,6 +970,18 @@ mod tests {
         t.begin(S * 2000, None, None);
         t.add(S * 2001, 4, reading(cpu + S * 64, GB), None);
         assert_eq!(t.usage().unwrap().cpu_avg, Some(0.292));
+    }
+
+    #[test]
+    fn the_least_free_memory_with_other_runs_running_is_kept_apart_with_how_many_ran() {
+        let mut t = Tally::default();
+        t.add(S, 1, None, Some(GB));
+        t.together(Some(GB), 1);
+        assert_eq!(t.usage().unwrap().beside, None, "it ran alone");
+        for (free, runs) in [(Some(5 * GB), 2), (Some(3 * GB), 3), (None, 2), (Some(4 * GB), 2)] {
+            t.together(free, runs);
+        }
+        assert_eq!(t.usage().unwrap(), Usage { min_free_mem_bytes: Some(GB), beside: Some(Beside { min_free_mem_bytes: 3 * GB, runs: 3 }), ..Default::default() });
     }
 
     #[test]
@@ -978,6 +1044,9 @@ mod tests {
             fn free_memory(&self) -> Option<u64> {
                 None
             }
+            fn total_memory(&self) -> Option<u64> {
+                None
+            }
             fn usage(&self, _: &mut Owned) -> Option<Reading> {
                 if self.0 {
                     panic!("a reading panicked, as this test asked");
@@ -987,7 +1056,7 @@ mod tests {
             }
         }
         for panics in [true, false] {
-            let mut meter = Meter::new(Arc::new(Broken(panics)), Owned::new("run", PathBuf::new(), PathBuf::new()));
+            let mut meter = Meter::new(Arc::new(Broken(panics)), Owned::new("run", PathBuf::new(), PathBuf::new()), Arc::new(|| 1));
             // The second attempt goes on too.
             let took = async {
                 for _ in 0..2 {
@@ -1012,6 +1081,8 @@ mod tests {
         assert!(busy > 0 && busy <= total, "{busy} of {total}");
         let free = Machine.free_memory().expect("the machine's free memory");
         assert!((1 << 20..1 << 46).contains(&free), "{free} bytes free");
+        let total = Machine.total_memory().expect("the machine's memory");
+        assert!((free..1 << 46).contains(&total), "{free} free of {total}");
         assert!(Machine.cores() > 0);
     }
 }

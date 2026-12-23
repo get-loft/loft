@@ -20,6 +20,8 @@ let createRoot: typeof import("react-dom/client").createRoot;
 let slots = 2;
 let line: { running: object[]; waiting: object[] } = { running: [], waiting: [] };
 let sent: any[] = [];
+/** What the server suggests while the CI slots are the ones it was worked out for. */
+let suggested: { for: number; ci_slots: number; [why: string]: unknown } | null = null;
 const settings = () => ({ settings: { projects_dir: "~/dev", claude_bin: "claude", ssh_host: "", auto_update: true, ci_slots: slots }, github_token_set: false, restart_fields: [], pending_restart: [], running_agents: 0 });
 before(async () => {
   ({ createRoot } = await import("react-dom/client"));
@@ -52,7 +54,7 @@ const WAITING = [
 const flush = () => act(async () => new Promise((r) => setTimeout(r, 15)));
 async function render() {
   sent = [];
-  api.loftCiQueue = async () => ({ ci_slots: slots, ...line });
+  api.loftCiQueue = async () => ({ ci_slots: slots, ...line, suggestion: suggested?.for === slots ? suggested : null });
   api.saveCiSlots = async (n: number) => {
     sent.push(n);
     if (n > 64) throw new Error("CI slots must be a whole number from 1 to 64: how many CI runs run at once on this machine");
@@ -229,4 +231,75 @@ test("a queue that can't be read says so with Try again, the CI slots still ther
   await flush();
   assert.deepEqual(d.heads(), ["Running · 2 of 2"]);
   d.unmount();
+});
+
+const MORE = { for: 1, ci_slots: 2, more: { waited_ms: 72 * 60_000, cpu: 0.34 } };
+const FEWER = { for: 2, ci_slots: 1, fewer: { memory: { free: 0.06, runs: 2 }, timed_out: 1 } };
+/** The suggestion's box and its button, null when there is none. */
+const box = (card: HTMLElement) => {
+  const button = [...card.querySelectorAll("button")].find((b) => /^Use \d+ CI slots?$/.test(b.textContent!));
+  return button ? { button, text: button.parentElement!.firstElementChild!.textContent, el: button.parentElement! } : null;
+};
+
+test("a suggestion shows between the CI slots and the queue, and only its button changes the number", async (t) => {
+  t.after(() => (suggested = null));
+  slots = 1;
+  line = { running: [RUNNING[0]], waiting: [] };
+  suggested = MORE;
+  const c = await render();
+  const b = box(c.card())!;
+  assert.equal(b.text, "Try 2 CI slots. In the last 7 days, CI runs waited 1h 12m for a CI slot with the CPU at 34%, and there's memory for one more.");
+  assert.deepEqual([...b.el.querySelectorAll(".font-mono")].map((e) => e.textContent), ["1h 12m", "34%"], "the numbers in mono");
+  assert.equal(b.el.getAttribute("role"), "status", "a note, in accent");
+  assert.ok(b.el.compareDocumentPosition(c.card().querySelector(".eyebrow")!) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING, "above the queue");
+  assert.deepEqual([sent, c.input().value], [[], "1"], "nothing changed by itself");
+
+  // Pressed, it breathes until the server answers, and goes once the number changed.
+  let answer = () => {};
+  api.saveCiSlots = (n: number) => (sent.push(n), new Promise((r) => (answer = () => ((slots = n), r(settings())))));
+  // The queue read meanwhile is slow: the old suggestion doesn't wait for it.
+  api.loftCiQueue = () => new Promise(() => {});
+  await act(async () => b.button.click());
+  assert.deepEqual([sent, b.button.disabled, b.button.classList.contains("animate-breathe")], [[2], true, true]);
+  await act(async () => answer());
+  await flush();
+  assert.equal(c.input().value, "2");
+  assert.equal(box(c.card()), null);
+  c.unmount();
+});
+
+test("one CI slot fewer is a warning, and it goes too when the number is typed in the field", async (t) => {
+  t.after(() => (suggested = null));
+  slots = 2;
+  line = { running: [], waiting: [] };
+  suggested = FEWER;
+  const c = await render();
+  const b = box(c.card())!;
+  assert.equal(b.text, "Go back to 1 CI slot. In the last 7 days, free memory fell to 6% with 2 CI runs at once, and 1 run timed out beside another.");
+  assert.ok(b.el.classList.contains("border-warn/30"));
+  await c.type("3");
+  assert.ok(box(c.card()), "still there while typing");
+  await c.enter();
+  assert.deepEqual(sent, [3]);
+  assert.equal(box(c.card()), null);
+  // The server has one again, for the new number: it shows as the queue moves.
+  suggested = { ...FEWER, for: 3, ci_slots: 2 };
+  await moved();
+  assert.equal(box(c.card())!.button.textContent, "Use 2 CI slots");
+  c.unmount();
+});
+
+test("a suggestion that couldn't be applied says why under the field and stays", async (t) => {
+  t.after(() => (suggested = null));
+  slots = 1;
+  line = { running: [], waiting: [] };
+  suggested = MORE;
+  const c = await render();
+  api.saveCiSlots = async () => Promise.reject(new Error("Loft is restarting"));
+  await act(async () => box(c.card())!.button.click());
+  await flush();
+  assert.equal(c.card().querySelector("p[role=alert]")!.textContent, "Loft is restarting");
+  const b = box(c.card())!;
+  assert.deepEqual([b.button.disabled, b.button.classList.contains("animate-breathe"), c.input().value], [false, false, "1"]);
+  c.unmount();
 });

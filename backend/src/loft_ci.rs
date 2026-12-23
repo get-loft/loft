@@ -29,7 +29,7 @@
 //!   text, and in a clone of the checkout of its own (`loft-ci/tries/<run>/`), removed when the run ends: nothing it
 //!   leaves (an ignored file among them) reaches the checkout the project's CI runs use.
 //! - **Measures** ([`crate::ci_usage`]): what a run used of the machine and how long it waited for each reason, in its
-//!   record, for this Loft only.
+//!   record, for this Loft only. From them Loft suggests one CI slot more or one fewer ([`crate::ci_suggestion`]).
 //! - **The "Loft CI" status** (ADR 0012): each commit Loft CI is asked about shows its CI run on GitHub as a commit
 //!   status, pending while it waits or runs, then green or red with what failed: a commit whose content already has a
 //!   green run gets it at once. A status GitHub refuses is tried again ([`status_poller`]). It is only for people to
@@ -257,6 +257,13 @@ impl CiRun {
     /// ([`times_out_beside`]), not from scratch for the code.
     pub fn timed_out_first(&self) -> bool {
         self.first.as_deref().is_some_and(|f| f.iter().any(|c| c.state == "timed_out"))
+    }
+
+    /// Whether a command ran past its timeout while other CI runs ran beside it: in its first attempt, or in one that
+    /// wasn't run again alone. Known once the run ended, or waits to run again alone.
+    pub fn timed_out_beside(&self) -> bool {
+        let shared = !self.alone || self.first.is_none();
+        self.beside && (self.timed_out_first() || shared && self.commands.iter().any(|c| c.state == "timed_out"))
     }
 
     /// The commands of the first attempt that ran past their timeout.
@@ -1943,7 +1950,9 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
         }
         Ok(Ok(())) => {
             let owned = Owned::new(&run.id, work.canonical().unwrap_or_else(|_| work.clone()), logs.clone());
-            let mut meter = Meter::new(probe(state), owned);
+            let st = state.clone();
+            let running = move || st.ci.queue.lock().unwrap_or_else(|e| e.into_inner()).running.len();
+            let mut meter = Meter::new(probe(state), owned, Arc::new(running));
             attempt(state, &mut run, &work, &logs, cancel, &mut meter).await;
             run.beside = ran_beside(state, &run.id);
             let timed_out = times_out_beside(&run);
@@ -2716,7 +2725,7 @@ fn waits_for(state: &AppState, run: &CiRun) -> Option<String> {
 
 /// `GET /api/loft-ci/queue`: Loft CI's whole queue, of every project: the CI slots (`ci_slots`), the runs running
 /// (`running`, in the order they started) and those that wait (`waiting`, in the order they start), each as
-/// [`queue_row`] says. The event `loft_ci` tells when to read it again.
+/// [`queue_row`] says, and the CI slots Loft suggests instead (`suggestion`, null without one). The event `loft_ci` tells when to read it again.
 pub async fn queue_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let line = line(&state);
@@ -2743,7 +2752,17 @@ pub async fn queue_route(State(state): State<AppState>, headers: HeaderMap) -> A
             })
             .collect()
     };
-    Ok(Json(json!({ "ci_slots": line.slots, "running": list(&line.running), "waiting": list(&line.waiting) })))
+    Ok(Json(json!({ "ci_slots": line.slots, "running": list(&line.running), "waiting": list(&line.waiting), "suggestion": suggestion(&state, now) })))
+}
+
+/// One CI slot more or one fewer, when what the CI runs of the last days used of this machine and waited says so
+/// ([`crate::ci_suggestion::suggest`]).
+fn suggestion(state: &AppState, now: chrono::DateTime<chrono::Utc>) -> Option<crate::ci_suggestion::Suggestion> {
+    let since = (now - chrono::Duration::days(crate::ci_suggestion::DAYS)).to_rfc3339();
+    let runs: Vec<CiRun> = state.db.ci_runs_asked_since(&since).unwrap_or_default().iter().filter_map(|r| serde_json::from_str(r).ok()).collect();
+    let s = state.settings.get();
+    let changed = s.ci_slots_changed_at.and_then(|at| Some(chrono::DateTime::parse_from_rfc3339(&at).ok()?.to_utc()));
+    crate::ci_suggestion::suggest(s.ci_slots, &runs, probe(state).total_memory(), changed, now)
 }
 
 /// CI run `run` as a row of the queue: its `project`, what it is for (`kind`) and, there, its `number` and `title` and
@@ -6229,7 +6248,7 @@ pub(crate) mod tests {
     const MIN: u64 = 60_000;
 
     /// A CI run of `project` recorded as `state`, with no command: what the queue tests put in line.
-    fn line_run(id: &str, project: &str, state: &str) -> CiRun {
+    pub(crate) fn line_run(id: &str, project: &str, state: &str) -> CiRun {
         CiRun {
             id: id.into(),
             project: project.into(),
@@ -6257,7 +6276,7 @@ pub(crate) mod tests {
     }
 
     /// A command of a recorded CI run that took `ms`.
-    fn took_cmd(name: &str, state: &str, ms: u64) -> CommandRun {
+    pub(crate) fn took_cmd(name: &str, state: &str, ms: u64) -> CommandRun {
         CommandRun { phase: "check".into(), name: name.into(), run: "true".into(), timeout: "1h".into(), timeout_secs: 3600, state: state.into(), exit_code: Some(0), duration_ms: Some(ms), group: None }
     }
 
@@ -6525,7 +6544,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_queue_lists_every_projects_runs_running_and_waiting_with_where_each_leads_its_place_reason_and_start() {
         let st = crate::tasks::tests::state();
-        assert_eq!(whole_queue(&st).await, json!({ "ci_slots": 1, "running": [], "waiting": [] }), "nothing runs or waits");
+        assert_eq!(whole_queue(&st).await, json!({ "ci_slots": 1, "running": [], "waiting": [], "suggestion": null }), "nothing runs or waits");
         slots(&st, 2);
         for project in ["kiln", "atlas", "orbit"] {
             passed_runs(&st, project, 3, 9 * MIN, 1);
@@ -6772,6 +6791,9 @@ pub(crate) mod tests {
         fn free_memory(&self) -> Option<u64> {
             Some(self.0.lock().unwrap().free)
         }
+        fn total_memory(&self) -> Option<u64> {
+            Some(32 << 30)
+        }
         fn usage(&self, run: &mut Owned) -> Option<crate::ci_usage::Reading> {
             let (cpu, memory) = *self.0.lock().unwrap().runs.get(&run.run)?;
             Some(crate::ci_usage::Reading { cpu, memory })
@@ -6964,5 +6986,72 @@ pub(crate) mod tests {
         let used = cpu_used(&run);
         // Its 4 s, and what a busy machine adds to the commands around it; the first 2 counted twice would make 6.
         assert!((3.5..5.5).contains(&used), "{used} s: {run}");
+    }
+
+    // ---- One CI slot more or fewer, suggested (#838) ----
+
+    #[tokio::test]
+    async fn the_queue_suggests_one_more_ci_slot_with_its_numbers_until_the_user_changes_it_and_loft_never_does() {
+        const GB: u64 = 1 << 30;
+        let st = crate::tasks::tests::state();
+        measured_by(&st, Arc::new(Says::default()));
+        let mut events = st.events.subscribe();
+        for i in 0..3 {
+            let at = (chrono::Utc::now() - chrono::Duration::days(i)).to_rfc3339();
+            let usage = Usage { peak_mem_bytes: Some(4 * GB), min_free_mem_bytes: Some(20 * GB), ..Default::default() };
+            let waited = Waited { slot_ms: 24 * MIN, slot_cpu: Some(0.34), project_ms: 90 * MIN, ..Default::default() };
+            let run = CiRun { created_at: at.clone(), started_at: Some(at), usage: Some(usage), waited: Some(waited), ..line_run(&format!("run-{i}"), "kiln", "passed") };
+            save(&st, &run).unwrap();
+        }
+        let v = whole_queue(&st).await;
+        assert_eq!((&v["ci_slots"], &v["suggestion"]["ci_slots"], &v["suggestion"]["more"]["waited_ms"]), (&json!(1), &json!(2), &json!(72 * MIN)), "{v}");
+        assert!((v["suggestion"]["more"]["cpu"].as_f64().unwrap() - 0.34).abs() < 1e-9, "{v}");
+        // Only said on the card: the number stays, nothing asks for the user, nothing is told.
+        assert_eq!((st.settings.get().ci_slots, st.settings.get().ci_slots_changed_at), (1, None));
+        assert!(crate::needs_you::collect(&st).unwrap().is_empty());
+        assert!(events.try_recv().is_err());
+
+        // Another setting saved keeps it, and a client can't say when the number changed.
+        let put = async |body: Value| crate::api::put_settings(State(st.clone()), Json(body)).await.unwrap();
+        put(json!({ "idle_timeout_hours": 5, "ci_slots_changed_at": crate::db::now() })).await;
+        assert_eq!(whole_queue(&st).await["suggestion"]["ci_slots"], 2);
+        // The user takes it: it goes, and what those runs waited no longer counts, on the number before either.
+        for slots in [2, 1] {
+            put(json!({ "ci_slots": slots })).await;
+            let v = whole_queue(&st).await;
+            assert_eq!((&v["ci_slots"], &v["suggestion"]), (&json!(slots), &Value::Null), "{v}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn memory_low_with_two_ci_runs_at_once_and_a_timeout_beside_another_suggest_one_ci_slot_fewer() {
+        const GB: u64 = 1 << 30;
+        let st = crate::tasks::tests::state();
+        let says = Arc::new(Says::default());
+        measured_by(&st, says.clone());
+        says.at(0, |m| m.free = 16 * GB);
+        set_slots(&st, json!(2)).await.unwrap();
+        let (kiln, atlas) = (gated_project(&st, "kiln"), gated_project(&st, "atlas"));
+        let k = asked(&st, "kiln", &kiln).await;
+        running(&st, &k).await;
+        let a = asked(&st, "atlas", &atlas).await;
+        running(&st, &a).await;
+        // Both run, with 2 of the 32 GB free.
+        says.at(10, |m| m.free = 2 * GB);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        says.at(20, |m| m.free = 16 * GB);
+        for (project, id) in [("kiln", &k), ("atlas", &a)] {
+            open_gate(&st, project);
+            let run = finished(&st, id).await;
+            assert_eq!(run["usage"]["beside"], json!({ "min_free_mem_bytes": 2 * GB, "runs": 2 }), "{run}");
+        }
+        let v = whole_queue(&st).await;
+        assert_eq!(v["suggestion"], json!({ "ci_slots": 1, "fewer": { "memory": { "free": 0.0625, "runs": 2 }, "timed_out": 0 } }), "{v}");
+
+        // One more timed out beside another, then passed alone.
+        let first = Some(vec![took_cmd("test", "timed_out", MIN)]);
+        save(&st, &CiRun { started_at: Some(crate::db::now()), beside: true, alone: true, first, ..line_run("slow", "demo", "passed") }).unwrap();
+        assert_eq!(whole_queue(&st).await["suggestion"]["fewer"]["timed_out"], 1);
+        assert_eq!(st.settings.get().ci_slots, 2);
     }
 }

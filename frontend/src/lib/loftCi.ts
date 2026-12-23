@@ -1,6 +1,6 @@
 /** Loft CI on the web: a ticket's CI run (its `loft-ci` mark and the run under its row) and the Project page's Loft CI
  *  panel. Pure, so the marks and lines the tests check are the ones the page shows. */
-import { fmtDuration, relTime } from "./time.ts";
+import { fmtDuration, fmtSpan, relTime } from "./time.ts";
 import { projectHref } from "./projectPage.ts";
 
 /** Where a CI run waits in Loft CI's queue: its place from 1 (`in_line`, "2nd in line"), why (`wait`, with the CI
@@ -260,8 +260,36 @@ export type CiQueueRun = {
   queue?: CiQueue | null;
 };
 
+/** The CI slots Loft suggests instead, and the numbers behind it, of the last 7 days. `more`: how long CI runs waited
+ *  for a CI slot, and the CPU meanwhile (from 0 to 1). `fewer`: the least free memory with CI runs at once, as a share of
+ *  the machine's, and how many ran then (null when it didn't fall too low), and how many timed out beside another. */
+export type CiSuggestion = {
+  ci_slots: number;
+  more?: { waited_ms: number; cpu: number };
+  fewer?: { memory?: { free: number; runs: number } | null; timed_out: number };
+};
+
 /** Loft CI's whole queue, of every project: the runs running and those that wait, in the order they start. */
-export type CiQueueView = { ci_slots: number; running: CiQueueRun[]; waiting: CiQueueRun[] };
+export type CiQueueView = { ci_slots: number; running: CiQueueRun[]; waiting: CiQueueRun[]; suggestion?: CiSuggestion | null };
+
+const slotsText = (n: number) => `${n} CI slot${n === 1 ? "" : "s"}`;
+// Never rounded up: what falls under a line never reads as the line.
+const percent = (share: number) => `${Math.floor(share * 100 + 1e-9)}%`;
+
+/** A suggestion as the card says it: what to do (`head`), why (`why`, its measures in backticks), the button's words and
+ *  the tone. Only the reasons that hold are there. */
+export function suggestionText(s: CiSuggestion): { head: string; why: string; button: string; tone: "accent" | "warn" } | null {
+  const button = `Use ${slotsText(s.ci_slots)}`;
+  if (s.more)
+    return { head: `Try ${slotsText(s.ci_slots)}.`, why: `In the last 7 days, CI runs waited \`${fmtSpan(s.more.waited_ms / 1000)}\` for a CI slot with the CPU at \`${percent(s.more.cpu)}\`, and there's memory for one more.`, button, tone: "accent" };
+  if (!s.fewer) return null;
+  const { memory, timed_out } = s.fewer;
+  const why = [
+    memory && `free memory fell to \`${percent(memory.free)}\` with ${memory.runs} CI runs at once`,
+    timed_out > 0 && `${timed_out} run${timed_out === 1 ? "" : "s"} timed out beside another`,
+  ].filter(Boolean);
+  return { head: `Go back to ${slotsText(s.ci_slots)}.`, why: `In the last 7 days, ${why.join(", and ")}.`, button, tone: "warn" };
+}
 
 /** How a run of the queue is named: its project and number in mono (`ref`), and what follows. `own`: on its project's
  *  page, without the project's name. */

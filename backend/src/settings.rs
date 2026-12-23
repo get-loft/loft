@@ -75,6 +75,9 @@ pub struct Settings {
     /// How many CI runs Loft CI runs at once on this machine, its CI slots (ADR 0012, [`crate::ci_queue`]): runs of
     /// different projects run together, each project one at a time. Within [`CI_SLOTS`]; a change applies at once.
     pub ci_slots: u32,
+    /// When `ci_slots` last changed (RFC 3339): what Loft suggests of it counts from then ([`crate::ci_suggestion`]).
+    /// [`Store::save`] keeps it, whatever a client sends.
+    pub ci_slots_changed_at: Option<String>,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -135,6 +138,7 @@ impl Default for Settings {
             loft_warn_gb: 30,
             disk_writes_warn_gb: 50,
             ci_slots: 1,
+            ci_slots_changed_at: None,
             handoff_auto_approve: "low".into(),
             voice: false,
             upload_types: crate::uploads::DEFAULT_FILE_TYPES.map(String::from).to_vec(),
@@ -254,7 +258,7 @@ impl Store {
         &self.boot
     }
 
-    pub fn save(&self, s: Settings) -> Result<()> {
+    pub fn save(&self, mut s: Settings) -> Result<()> {
         // A share would be reached over the network just to check it.
         let remote = |p: &str| crate::sys::remote_or_device(p.trim());
         if remote(&s.projects_dir.to_string_lossy()) || remote(&s.backup_dir) || remote(&s.claude_bin) || remote(&s.codex_bin) {
@@ -279,6 +283,8 @@ impl Store {
         if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())).or_else(|| loft_warn_gb_refused(&s.loft_warn_gb.into())).or_else(|| ci_slots_refused(&s.ci_slots.into())) {
             bail!(why);
         }
+        let before = self.get();
+        s.ci_slots_changed_at = if s.ci_slots == before.ci_slots { before.ci_slots_changed_at } else { Some(crate::db::now()) };
         let tmp = self.path.with_extension("json.tmp");
         let _ = std::fs::remove_file(&tmp);
         // Owner-only from the first byte: it holds the GitHub token.

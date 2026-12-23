@@ -211,6 +211,20 @@ place, why and when each should start. A run opens its ticket, the final review 
 chat of the Lead that tried it. A Project page's Loft CI panel starts with that project's own runs, each at its place in
 the whole queue, and leads to the card.
 
+**One CI slot more or one fewer.** From what it measured on this machine in the last 7 days (below), Loft suggests on
+that card one CI slot more or one fewer, with the numbers behind it (`backend/src/ci_suggestion.rs`). It never changes
+the number itself: the suggestion's button does, or you do in the field. There is no notification and no Needs you item.
+
+- **One more:** CI runs waited at least 30 minutes for a CI slot, added up, with the machine's CPU under 50% meanwhile,
+  and there is memory for one more: the least that was free while runs ran, less what a typical run takes (the median of
+  the most each run that passed used, with at least 3), leaves 10% of the machine's memory. A wait for the project's own
+  run, a CI lock or a run that runs alone doesn't count: more CI slots wouldn't shorten it.
+- **One fewer,** with 2 or more: the machine's free memory fell under 10% with CI runs at once, or a run ran past a
+  timeout beside another. It wins when both hold.
+
+Changing the number, by the button or in the field, makes the suggestion go, and only what happens after that counts for
+the next (`ci_slots_changed_at` in Loft's settings). Without enough measures there is none.
+
 **A run that replaces another takes its place.** The CI run of a newer submit of a ticket, of a reviewer's commits on
 it, or of a new commit in the final Code Review replaces the run before it, and takes its place in the queue instead of
 going to the end: where that run waited, or, when it ran, first in line, so it starts as soon as a CI slot, its project
@@ -298,7 +312,8 @@ on GitHub, in the repo or in another Loft.
 
 - `usage`, once the run ended, over all its attempts: the CPU its processes used as a share of the whole machine, from 0
   to 1 (`cpu_p95`, and `cpu_avg` on average), the most memory they used at once (`peak_mem_bytes`) and the least memory
-  the machine had free meanwhile (`min_free_mem_bytes`). Loft reads them every second, sooner at the start of the run.
+  the machine had free meanwhile (`min_free_mem_bytes`), and, when other CI runs ran with it, the least while they did and
+  how many ran then (`beside`, with `min_free_mem_bytes` and `runs`). Loft reads them every second, sooner at the start of the run.
   Memory is what each process has to itself as far as the system tells, so what several share (a database's buffers)
   counts little or not at all.
 - `waited`: how long it waited in the queue for each reason (`slot_ms`, `project_ms`, `lock_ms`, and `alone_ms` for a run
@@ -401,7 +416,10 @@ when it is on GitHub.
   the order they start. Each has its `id`, `project`, what it is for (`kind`: `ticket`, `final_review`, `recipe_try` or
   `other`, one asked for through the API), the ticket's or the spec PR's `number`, the ticket's or the spec's `title`,
   where it leads (`issue_id`, its Loft issue; `url`, its page on GitHub; `agent_id` and `agent_name`, the Lead of a recipe
-  try), `started_at`, and `queue` while it waits, as in a run. The event `loft_ci` says when to read it again.
+  try), `started_at`, and `queue` while it waits, as in a run. `suggestion` is the CI slots Loft suggests instead, null
+  without one: the number (`ci_slots`) and why, `more` (`waited_ms`, and `cpu` from 0 to 1) or `fewer` (`memory`, with
+  the share left `free` and how many `runs` ran then, null when it didn't fall too low, and how many `timed_out`). The
+  event `loft_ci` says when to read it again.
 - `GET /api/loft-ci/recipe?project=<project>` says whether the base branch has a recipe (`has_recipe`), with the base
   branch and the recipe's commands, or `why` not; whether Loft CI is on (`loft_ci`) and the CI mode (`mode`), for the
   Project page's Loft CI panel; and, on without a recipe, the Lead to ask for one (`ask_lead`).
