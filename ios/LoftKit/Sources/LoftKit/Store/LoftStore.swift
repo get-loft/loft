@@ -357,6 +357,7 @@ public final class LoftStore {
         connectionTask = Task { [weak self] in
             var backoff = Backoff()
             var failures = 0
+            var firstFailure: ContinuousClock.Instant?
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
@@ -369,6 +370,7 @@ public final class LoftStore {
                     self.connection = .connected
                     backoff.reset()
                     failures = 0
+                    firstFailure = nil
                     let catchUp: Task<Void, Never>? = (try? await self.refresh()) == nil ? self.refreshUntilDone() : nil
                     defer { catchUp?.cancel() }
                     var parser = SSEParser()
@@ -381,12 +383,16 @@ public final class LoftStore {
                     let e = APIError.from(error)
                     if e == .cancelled { return }
                     failures += 1
+                    let since = firstFailure ?? .now
+                    firstFailure = since
                     Log.sync.error("connection attempt \(failures) failed: \(e.diagnostic, privacy: .public)")
-                    // One dropped stream isn't "can't reach Loft" (#1310): the first retry shows connecting, with no
-                    // Retry and writes still allowed. Requests may still work when only the stream is blocked (e.g. a
-                    // proxy buffering SSE).
+                    // A short drop isn't "can't reach Loft" (#1310): it shows connecting, with no Retry and writes still
+                    // allowed, until attempts have failed for a while. Two quick failures against a refused connection
+                    // come under a second apart, so it takes time as well as count. Requests may still work when only
+                    // the stream is blocked (e.g. a proxy buffering SSE).
                     // Already out of reach (a Retry tap, a return to the app): Retry stays until Loft answers.
-                    if failures < Self.failuresBeforeOffline, !self.connection.isReconnecting {
+                    let outOfReach = failures >= Self.failuresBeforeOffline && ContinuousClock.now - since >= self.offlineAfter
+                    if !outOfReach, !self.connection.isReconnecting {
                         self.connection = .connecting
                     } else if (try? await self.refresh()) != nil {
                         self.connection = .polling
@@ -412,8 +418,10 @@ public final class LoftStore {
         }
     }
 
-    /// Failed connection attempts in a row before Retry and the Offline composer show (#1310).
+    /// Failed connection attempts in a row, and how long since the first of them, before Retry and the Offline
+    /// composer show (#1310). Tests shorten the time.
     static let failuresBeforeOffline = 2
+    var offlineAfter: Duration = .seconds(5)
     /// How long a failed snapshot on an open stream waits before trying again; tests shorten it.
     var refreshRetryBackoff = Backoff(base: 2, cap: 30)
 

@@ -19,6 +19,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     var infoFailures = 0
     /// How many times the event stream opened (tests).
     private(set) var streamsOpened = 0
+    private(set) var streamAttempts = 0
     /// info, agents, permissions and tasks each take this long, and the most of them seen at once is kept (tests).
     var requestDelay: Duration?
     private(set) var maxInFlight = 0
@@ -2111,6 +2112,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     public func eventLines() async throws -> AsyncThrowingStream<String, Error> {
         try check()
         try locked {
+            streamAttempts += 1
             if streamFails { throw APIError.unreachable("fixture stream failed") }
             streamsOpened += 1
         }

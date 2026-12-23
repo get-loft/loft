@@ -7,6 +7,7 @@ final class FlakyNetworkTests: XCTestCase {
     private func makeStore(_ api: FixtureAPI) -> LoftStore {
         let store = LoftStore(api: api, cache: SnapshotStore(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
         store.refreshRetryBackoff = Backoff(base: 0.1, cap: 0.1)
+        store.offlineAfter = .milliseconds(800)
         return store
     }
 
@@ -107,6 +108,34 @@ final class FlakyNetworkTests: XCTestCase {
         try await wait("really out of reach", timeout: 10) { store.connection.isReconnecting }
         XCTAssertFalse(store.canWrite, "Offline once Loft can't be reached")
         XCTAssertEqual(LoftStore.failuresBeforeOffline, 2)
+        XCTAssertEqual(LoftStore(api: nil).offlineAfter, .seconds(5))
+    }
+
+    /// QA: two refused attempts come under a second apart; a short outage still mustn't flash Retry.
+    func testAShortOutageWithQuickFailuresNeverShowsRetry() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.offlineAfter = .seconds(4)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+
+        api.streamFails = true
+        api.infoFailures = 100
+        let before = api.streamAttempts
+        api.dropStream()
+        let end = Date().addingTimeInterval(8)
+        while api.streamAttempts < before + 2 && Date() < end {
+            XCTAssertFalse(store.connection.isReconnecting, "no Retry inside the outage")
+            XCTAssertTrue(store.canWrite)
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThanOrEqual(api.streamAttempts, before + 2, "three failures in a row, all quick")
+        XCTAssertEqual(store.connection, .connecting)
+
+        api.streamFails = false
+        api.infoFailures = 0
+        try await wait("back", timeout: 10) { store.connection == .connected || store.connection.isReconnecting }
+        XCTAssertEqual(store.connection, .connected, "Loft came back before the grace ran out")
     }
 
     func testNothingLoadedYetIsNotWritable() {
