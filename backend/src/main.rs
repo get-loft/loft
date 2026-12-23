@@ -44,6 +44,7 @@ mod lead_delivery;
 mod loftflow;
 mod loft_ci;
 mod ci_history;
+mod ci_output;
 mod ci_paths;
 mod ci_queue;
 mod ci_suggestion;

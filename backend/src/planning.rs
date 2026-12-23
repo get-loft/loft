@@ -3173,6 +3173,22 @@ pub(crate) mod tests {
         assert!(crate::loft_ci::parse(&own).unwrap().check.iter().all(|s| s.paths.is_empty()));
     }
 
+    #[tokio::test]
+    async fn the_leads_loft_ci_guide_explains_a_commands_outputs_and_lofts_own_recipe_has_none_yet() {
+        let st = state();
+        let a = crate::tasks::tests::agent(&st, "guide");
+        let g = mcp_call(&st, &a, "planning_guide", &json!({})).await.unwrap().unwrap();
+        for want in ["## CI output", "the QA and the Designer start the app from there instead of building it", "an older Loft doesn't know `outputs` and refuses the whole recipe"] {
+            assert!(g.contains(want), "the guide misses {want:?}");
+        }
+        let example = &g[g.find("## CI output").unwrap()..];
+        let toml = &example[example.find("```toml").unwrap() + 7..];
+        assert_eq!(crate::loft_ci::parse(&toml[..toml.find("```").unwrap()]).unwrap().check[0].outputs, ["dist"]);
+        let own = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(crate::loft_ci::RECIPE_FILE)).unwrap();
+        let own = crate::loft_ci::parse(&own).unwrap();
+        assert!(own.prepare.iter().chain(&own.check).all(|s| s.outputs.is_empty()));
+    }
+
     /// The CI mode's four values, each with what it does and its cost in Actions minutes, as the Settings page words them (#803).
     const FOUR_CI_MODES: [&str; 4] = [
         "- **Loft CI**: The CI recipe runs on your machine for each ticket. GitHub runs once, on the ready PR. Actions: 1 run per Delivery.",
@@ -15734,6 +15750,73 @@ if [ -f store.rs ]; then exit 1; fi";
         let whole = crate::loft_ci::get(&st, &delivery(&st, slug).final_loft_ci).unwrap();
         assert!(whole.id != partial.id && whole.content == partial.content && !whole.partial());
         assert_eq!(final_row(&st, slug), json!({ "kind": "final_review", "step": "final_review" }));
+    }
+
+    /// #859: what the QA's and the Designer's brief add for a ticket whose CI run keeps `app`.
+    const FROM_OUTPUT: &str = " To see the app run, don't build it: this ticket's CI run keeps what it built, its CI output (`app`). Read the code first, then `mcp__loft__ci_run` with 41 (`wait` true while it runs) gives where each file is: start the app from there, with its data in your own workspace. Build it yourself only when it says a file you need isn't there, or to run code you changed.";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tickets_ci_output_is_on_disk_for_its_reviewers_until_it_closes_and_their_briefs_start_the_app_from_it() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-output", "octo/lci-output");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe_keeping(&[("build", "cp store.rs app", &["app"])])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let (d, qa) = (delivery(&st, slug), woken(&st, &team[0]).last().unwrap().clone());
+        assert!(qa.contains(FROM_OUTPUT), "{qa}");
+        for (role, told) in [("designer", true), ("security", false), ("code_reviewer", false)] {
+            let brief = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), role).await;
+            assert_eq!(brief.contains(FROM_OUTPUT), told, "{role}: {brief}");
+        }
+        let id = ci_run_ended(&st, slug, 41).await.id;
+        let app = crate::loft_ci::output_dir(&st, &id).join("app");
+        let out = tool(&st, &team[0], "ci_run", json!({ "number": 41, "wait": true })).await.unwrap();
+        assert!(out.contains(&format!("\n- `app`: {}", app.display())), "{out}");
+        assert_eq!(std::fs::read_to_string(&app).unwrap().trim_end(), "work");
+
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+        crate::loft_ci::tests::output_goes(&st, &id).await;
+        let out = tool(&st, &team[0], "ci_run", json!({ "number": 41 })).await.unwrap();
+        assert!(out.contains("\n- `app`: deleted since. ") && !out.contains(&app.display().to_string()), "{out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_skipped_by_its_paths_keeps_no_ci_output_the_tool_says_why_and_the_briefs_stay_as_without_one() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-output-skipped", "octo/lci-output-skipped");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer", "qa"]).await;
+        let recipe = crate::loft_ci::tests::recipe(&[], &[("lint", "true", "1m")]) + &crate::loft_ci::tests::recipe_keeping(&[("build", "echo app > app", &["app"])]) + "paths = [\"web/**\"]\n";
+        let repo = loft_ci_project(&st, &fake, name, &recipe).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let id = ci_run_ended(&st, slug, 41).await.id;
+        let out = tool(&st, &team[1], "ci_run", json!({ "number": 41 })).await.unwrap();
+        assert!(out.ends_with("\n\nIts CI output:\n- `app`: none: `build` was skipped: nothing changed in `web/**`, so what Loft CI's checkout has is another commit's"), "{out}");
+        assert!(!crate::loft_ci::output_dir(&st, &id).exists());
+        let d = delivery(&st, slug);
+        for role in ["qa", "designer"] {
+            let brief = crate::delivery::review_brief(&st, &d, d.ticket(41).unwrap(), role).await;
+            assert!(!brief.contains("CI output"), "{role}: {brief}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_to_a_commands_outputs_waits_for_the_users_approval_with_its_lines_in_the_diff() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-output-asks", "octo/lci-output-asks");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("build", "echo app > app", "1m")])).await;
+        let mine = crate::loft_ci::tests::recipe_keeping(&[("build", "echo app > app", &["app", "dist/**"])]);
+        let sha = delivered_with(&fake, slug, &repo, &[("store.rs", "work\n"), (crate::loft_ci::RECIPE_FILE, &mine)]);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let run = ci_run_ended(&st, slug, 41).await;
+        assert!(!run.approved && run.outputs().is_empty(), "the base branch's recipe until then: {run:?}");
+        let items = recipe_items(&st);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0]["diff"]["text"], " [[check]]\n name = \"build\"\n run = '''echo app > app'''\n timeout = \"1m\"\n+outputs = [\"app\", \"dist/**\"]");
     }
 
     #[tokio::test(flavor = "multi_thread")]

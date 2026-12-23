@@ -129,6 +129,8 @@ timeout = "20m"
   - **`timeout`**: how long it may take, as hours, minutes and seconds: `90s`, `10m`, `1h30m`; at most `24h`. A
     command past its timeout is stopped, with every process it started.
   - **`paths`**, only on a `[[check]]` and optional: the paths it covers (see [Checks by path](#checks-by-path)).
+  - **`outputs`**, optional: the files it delivers, such as the built app, which the CI run keeps for the reviewers (see
+    [The CI output](#the-ci-output)).
 - Nothing else is allowed: an unknown key (a typo like `timout`) is an error, not ignored.
 
 Loft reads the recipe from the project's **base branch** (the `base_branch` Project setting, or the repo's default
@@ -184,6 +186,38 @@ shows the recipe as the file has it, so what it shows is what counts.
 
 A Loft from before `paths` doesn't know the key and refuses the recipe, so its Deliveries stop. Use `paths` in a project
 only once every Loft of the team is up to date. Loft's own recipe has none yet for that reason.
+
+### The CI output
+
+To see a ticket run, the QA and the Designer would build the app Loft CI already built from the same commit. A command
+can list the files it delivers instead, and the CI run keeps them:
+
+```toml
+[[check]]
+name = "build"
+run = "cargo build --locked && pnpm --dir web build"
+timeout = "20m"
+outputs = ["target/debug/app", "web/dist"]
+```
+
+- **What is kept.** Once the command passed, and before the next one runs, Loft copies each file out of its checkout into
+  a folder of that CI run, `loft-ci/outputs/<run>/`, at the same path: the project's next CI run writes over the
+  checkout. The command must leave each file as this commit's, which one a build left in place because nothing changed is.
+- **The copy** writes no data again where the file system can share it: a clone on macOS (APFS), `copy_file_range` on Linux
+  (Btrfs, XFS). Anywhere else it is a plain copy.
+- **A path** is written as one of `paths`, from the repo's root, but names what it matches: a file, or a folder with
+  everything in it (`dist` and `dist/**` are the same, and `build/*.app` is each app). An empty list, a path outside the checkout,
+  one Loft can't read and the whole checkout (`**`) are errors of the recipe. A symlink that leads outside the checkout is never
+  followed.
+- **A file that isn't there** once the command passed is told as missing, and fails nothing. So is one Loft couldn't copy.
+- **None is kept** of a command that failed or that its `paths` skipped: what the checkout has then may be another commit's.
+  A run Loft ran again keeps the second attempt's, and a cancelled one none.
+- **The same content** that reuses a green CI run has that run's CI output, while it is there.
+- **It goes** as its ticket closes or its Delivery ends (see [On disk](#on-disk)).
+
+Like `paths`, a change to `outputs` is a change to the recipe you approve, one a TOML escape changes can't be approved, and a Loft
+from before the key refuses the recipe: use it in a project only once every Loft of the team is up to date. Loft's own
+recipe has none yet for that reason.
 
 ### Loft's own recipe
 
@@ -430,18 +464,24 @@ A recipe the Lead tried counts in none of them.
 
 ## On disk
 
-Loft CI's checkout and logs are Disposable (ADR 0013): they hold no work, and Loft deletes them without asking.
+Loft CI's checkout, CI outputs and logs are Disposable (ADR 0013): they hold no work, and Loft deletes them without asking.
 
 - **The checkout** of a project stays while a Delivery of that project is under way, so its CI runs reuse the
   dependencies and builds of the ones before. When the project's last Delivery under way ends (its PR ready with a
   green CI, merged or closed), the checkout is deleted, once no CI run uses it. A CI run asked for after that makes it again.
+- **The CI output** of a CI run stays while an open ticket of a Delivery under way has that run, or its final review does,
+  and so does that of the run it replaced, which a reviewer may still have open. It is deleted, with no Check of what is
+  in it, as the ticket closes or the Delivery ends. If its run is another open ticket's too, it waits for that one.
 - **Logs** of a CI run are deleted 7 days after it ended. Its record stays: each command's result and duration, and
   whether its content is green.
 - **The daily Sweep** deletes a checkout left with no Delivery of its project under way (Loft stopped before it could),
-  never one during a Delivery, and the logs past their 7 days.
+  never one during a Delivery, each CI output no open ticket has (one of a run asked for through the API or tried by the
+  Lead), and the logs past their 7 days.
 - **Clean** (Clean all) lists each checkout as Loft's row, "Loft CI checkout of <project>", with its size: ticked when
   no Delivery of its project is under way, unticked (but deletable) during one, and locked while a CI run uses it.
-  Settings → Disk counts them as **Loft CI**.
+  Each CI output is a row too, "CI output of <project>": ticked when no open ticket has its run, unticked (but
+  deletable) when one does, and locked while its run runs. Settings → Disk counts both as **Loft CI**.
+  A file's size counts in each, also while the CI output shares its data with the checkout, so deleting it then frees less.
 - **Free disk.** A CI run doesn't start with less than 5 GB free on the disk of `loft-ci/`. As it starts, before any
   git or command, Loft first deletes the checkouts of projects with no Delivery under way and no CI run queued or
   running (nothing else: not a log, not another project's checkout), and looks again. Still under 5 GB, no command
@@ -494,8 +534,10 @@ when it is on GitHub.
   `error` saying why Loft couldn't run it), the commit (`sha`, `tree`), the `branch` the recipe came from, when it
   started and ended, `duration_ms`, and each command: its `phase` (`prepare` or `check`), `name`, `run`, `timeout`,
   `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms`, `unchanged`
-  (only on a check skipped by its paths: those paths) and `log`
-  (its last 1 MB; `log_truncated` when there was more, `log_deleted` when it went after its 7 days). A running command's log is what it printed so far. A queued
+  (only on a check skipped by its paths: those paths), `outputs` (only on a command that lists some: each `path` with the
+  `files` kept, how many `more`, the `links` left out and the `error` when Loft couldn't copy it) and `log`
+  (its last 1 MB; `log_truncated` when there was more, `log_deleted` when it went after its 7 days). A running command's log is what it printed so far. `output_dir`
+  is the folder of its CI output, null when it has none or it is gone. A queued
   run says why it waits (`wait`: `slot` when every CI slot holds a run, `project` when a run of its project runs or is
   queued before it, `lock` when a run of another project that lists its CI lock `lock` runs or is queued before it,
   `alone` when a run runs again alone or waits to, `update` when Loft restarts into an update once the runs under way
@@ -674,6 +716,8 @@ clones on the same code. They read the CI run with `mcp__loft__ci_run`:
   so. It always names the commands it searched, and those it didn't with why (skipped, waiting for its turn). A run
   that is queued has no log yet, and one whose logs were deleted (7 days after it ended) says so. It finds a test only
   when the recipe's command prints its name.
+- When a command lists `outputs`, it ends with the [CI output](#the-ci-output): the path of each file kept, or why there
+  is none (missing, its command failed or was skipped by its `paths`, deleted since).
 - Only an agent on the Delivery's team reads it: an agent of another team, or one whose projects don't have the
   Delivery, is refused.
 
@@ -686,6 +730,8 @@ Their briefs change in a project with Loft CI:
   a round for a red CI on the ready PR, it's GitHub's CI that runs the whole suite.
 - **QA**: tries the behaviour and runs only the tests it needs to check a criterion or investigate; lint, types and
   the suite it reads from the CI run.
+- **QA** and **Designer**, on a ticket whose CI run keeps a CI output: start the app from it instead of building it, and
+  build only when a file they need isn't there or to run code they changed. With none, their briefs are as before.
 - **Code reviewer**: reviews the code and reads lint, types and the suite from the CI run, per ticket and, in the final
   review, the PR's last commit's; a red one there is a finding.
 
@@ -708,7 +754,7 @@ recipe to the branch's, whole), **Approve**, **Refuse** and the spec PR.
   later change to it is asked about the same way, as a change to that one.
 - A change Loft can't ask about, because you couldn't see all of it (invisible characters, something that looks like a
   secret the card would hide, a line the branch adds with a run of 4 or more spaces or tabs inside it, which could push its end out of
-  sight; the base branch's own lines, aligned columns and all, are fine; a command's `name` or `run` that a TOML
+  sight; the base branch's own lines, aligned columns and all, are fine; a command's `name`, `run`, `paths` or `outputs` that a TOML
   escape such as `\n` or `\u007c` changes, so what runs isn't what the card shows)
   or it can't count (it isn't a valid recipe, or the branch removes the file: a branch
   can't turn Loft CI off), is refused by Loft itself; the Dev hears why in its next Change round.

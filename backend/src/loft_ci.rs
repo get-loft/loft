@@ -28,6 +28,10 @@
 //!   a Delivery. Clean all lists each checkout with its size ([`clean_items`]). A CI run doesn't start with under 5 GB
 //!   free on that disk ([`room_for`]): Loft first deletes the checkouts of projects with no Delivery under way and no CI
 //!   run queued or running, and if that isn't enough, the run is an error, the machine's failure (`low_disk`).
+//! - **The CI output** ([`crate::ci_output`]): the files a command lists in `outputs`, copied as it passes into a folder
+//!   of its run, `loft-ci/outputs/<run>/`, so a reviewer starts the app the run built. Disposable too: it goes once no
+//!   open ticket of a Delivery under way has that run ([`sweep_outputs`]), as a ticket closes or its Delivery ends, and in
+//!   the daily Sweep; Clean all lists it.
 //! - **A tried recipe** (the Lead's, before it proposes it: [`try_recipe`]) runs only once the user allowed its exact
 //!   text, and in a clone of the checkout of its own (`loft-ci/tries/<run>/`), removed when the run ends: nothing it
 //!   leaves (an ignored file among them) reaches the checkout the project's CI runs use.
@@ -50,6 +54,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, ApiResult};
+use crate::ci_output::Output;
 #[cfg(unix)]
 use crate::ci_usage::MARK_FD;
 use crate::ci_usage::{Commands, MARK, Meter, Owned, Probe, Usage, Waited};
@@ -93,6 +98,9 @@ pub struct Step {
     /// The paths a check covers ([`crate::ci_paths`]), as the recipe writes them: empty for one that always runs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// The files it delivers ([`crate::ci_output`]), as the recipe writes them: what its CI run keeps once it passed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<String>,
 }
 
 /// The recipe's file as written: unknown keys are refused, so a typo (`timout`) says so instead of being ignored.
@@ -112,6 +120,7 @@ struct StepFile {
     run: String,
     timeout: String,
     paths: Option<Vec<String>>,
+    outputs: Option<Vec<String>>,
 }
 
 /// Reads a CI recipe: Err says what's wrong with it.
@@ -150,7 +159,14 @@ pub fn parse(text: &str) -> Result<Recipe, String> {
                 if let Some((path, why)) = paths.iter().find_map(|p| Some((p, crate::ci_paths::problem(p)?))) {
                     return Err(format!("`{name}` has the path `{}`, {why}", path.escape_debug()));
                 }
-                Ok(Step { name, run: s.run, timeout, timeout_secs, paths })
+                if s.outputs.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(format!("`{name}` has an empty `outputs`: list the files it delivers, or leave `outputs` out"));
+                }
+                let outputs = s.outputs.unwrap_or_default();
+                if let Some((path, why)) = outputs.iter().find_map(|p| Some((p, crate::ci_output::problem(p)?))) {
+                    return Err(format!("`{name}` has the output `{}`, {why}", path.escape_debug()));
+                }
+                Ok(Step { name, run: s.run, timeout, timeout_secs, paths, outputs })
             })
             .collect()
     };
@@ -241,6 +257,10 @@ pub struct CiRun {
     /// for a run before Loft measured it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waited: Option<Waited>,
+    /// The run it replaced (its ticket's before a newer submit or a reviewer's commits): that one's CI output stays while
+    /// this one's does, as a reviewer may still run it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<String>,
 }
 
 /// The exit code bash gives a command it can't find.
@@ -304,6 +324,11 @@ impl CiRun {
         self.commands.iter().any(CommandRun::untouched)
     }
 
+    /// The paths of the CI output it keeps, or will once their commands pass: those of the commands it doesn't skip.
+    pub fn outputs(&self) -> Vec<&str> {
+        self.commands.iter().filter(|c| !c.untouched()).flat_map(|c| c.outputs.iter().map(|o| o.path.as_str())).collect()
+    }
+
     /// The checks it skips for their paths, in words: "1 check skipped", "every check skipped". None for a whole run.
     pub fn skipped_text(&self) -> Option<String> {
         let checks = self.commands.iter().filter(|c| c.phase == "check").count();
@@ -342,6 +367,10 @@ pub struct CommandRun {
     /// A check its run skips from the start: its paths, in which the branch changed nothing. Empty for any other.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchanged: Vec<String>,
+    /// The paths its recipe lists in `outputs`, with what the run kept of each once the command passed. Empty for a
+    /// command that lists none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outputs: Vec<Output>,
 }
 
 impl CommandRun {
@@ -935,6 +964,11 @@ fn try_dir(state: &AppState, run: &str) -> PathBuf {
 
 fn logs_dir(state: &AppState, run: &str) -> PathBuf {
     root(state).join("logs").join(run)
+}
+
+/// The folder of CI run `run`'s CI output.
+pub(crate) fn output_dir(state: &AppState, run: &str) -> PathBuf {
+    root(state).join("outputs").join(run)
 }
 
 /// Why Loft CI may not use the folder `dir`, if it may not: it is a symlink, or inside the agents' workspaces, a git
@@ -1593,7 +1627,7 @@ fn commit_recipe(read: &Read, own: Option<Vec<u8>>) -> Option<Changed> {
 }
 
 /// Why recipe `text` (one [`parse`] took) runs something it doesn't show: a command whose `name` or `run`, or one of
-/// whose `paths`, as Loft reads it, isn't what its string in the file says between the quotes. A TOML escape (`\n`,
+/// whose `paths` or `outputs`, as Loft reads it, isn't what its string in the file says between the quotes. A TOML escape (`\n`,
 /// `|`) reads as one thing on the user's card and runs as another: a second command, a `|| true`, a path that covers
 /// nothing. None when every one is verbatim.
 fn unwritten(text: &str) -> Option<String> {
@@ -1610,6 +1644,8 @@ fn unwritten(text: &str) -> Option<String> {
         run: toml::Spanned<String>,
         #[serde(default)]
         paths: Vec<toml::Spanned<String>>,
+        #[serde(default)]
+        outputs: Vec<toml::Spanned<String>>,
     }
     let file: File = toml::from_str(text).ok()?;
     // The string's own text in the file, without its quotes; a multi-line string drops a newline right after them.
@@ -1626,13 +1662,19 @@ fn unwritten(text: &str) -> Option<String> {
             "run"
         } else if !step.paths.iter().all(verbatim) {
             "paths"
+        } else if !step.outputs.iter().all(verbatim) {
+            "outputs"
         } else {
             return None;
         };
         Some(format!(
             "the `{what}` of the command `{}` isn't written in the file as Loft reads it (a TOML escape such as `\\n` or `\\u0026` changes it), so the user's card wouldn't show {}: write it out plainly, or as a '...' or '''...''' string",
             step.name.get_ref().trim().escape_debug(),
-            if what == "paths" { "what it covers" } else { "what runs" }
+            match what {
+                "paths" => "what it covers",
+                "outputs" => "what Loft keeps",
+                _ => "what runs",
+            }
         ))
     })
 }
@@ -1733,6 +1775,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
             duration_ms: None,
             group: None,
             unchanged: if skip { s.paths.clone() } else { vec![] },
+            outputs: s.outputs.iter().map(|p| Output::of(p)).collect(),
         })
         .collect();
     let run = CiRun {
@@ -1758,6 +1801,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
         low_disk: None,
         usage: None,
         waited: None,
+        replaced: Some(replaces.id).filter(|id| !id.is_empty()).map(str::to_string),
     };
     save(state, &run).map_err(|e| Refusal::Failed(e.to_string()))?;
     let (st, queued) = (state.clone(), run.clone());
@@ -1878,10 +1922,10 @@ fn delivery_under_way(state: &AppState, project: &str) -> bool {
 }
 
 /// The last Delivery under way of `project` may have ended: its Loft CI checkout goes now, or once the CI runs that
-/// use it end.
+/// use it end, and so does the CI output of its tickets.
 pub fn delivery_ended(state: &AppState, project: &str) {
     let Ok(project) = crate::repos::project_name(project) else { return };
-    if project.is_empty() || !checkout_dir(state, &project).exists() {
+    if project.is_empty() || !checkout_dir(state, &project).exists() && outputs(state).is_empty() {
         return;
     }
     state.ci.ending.lock().unwrap_or_else(|e| e.into_inner()).insert(project.clone());
@@ -1898,6 +1942,7 @@ async fn settle_checkout(state: &AppState, project: &str) {
     if !ending(state) {
         return;
     }
+    sweep_outputs(state).await;
     let dir = checkout_dir(state, project);
     let lock = state.ci.checkout_lock(&dir);
     let _git = lock.lock().await;
@@ -1908,6 +1953,79 @@ async fn settle_checkout(state: &AppState, project: &str) {
         remove_checkout(&dir);
     }
     state.ci.ending.lock().unwrap_or_else(|e| e.into_inner()).remove(project);
+}
+
+/// A ticket of a Delivery closed: the CI output of its CI runs goes now, unless another open ticket has the same run.
+pub fn ticket_closed(state: &AppState) {
+    if outputs(state).is_empty() {
+        return;
+    }
+    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        let st = state.clone();
+        rt.spawn(async move { sweep_outputs(&st).await });
+    }
+}
+
+/// The CI runs with a CI output on disk, by id.
+fn outputs(state: &AppState) -> Vec<String> {
+    let entries = std::fs::read_dir(root(state).join("outputs")).into_iter().flatten().flatten();
+    let mut ids: Vec<String> = entries.filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).filter_map(|e| e.file_name().into_string().ok()).collect();
+    ids.sort();
+    ids
+}
+
+/// The CI runs whose CI output a reviewer may need, each with whose it is ("#41", "the final review"): the run of each
+/// open ticket of a Delivery under way, that of its final review, and the runs those replaced. None when Loft can't read
+/// its Deliveries.
+fn needed_outputs(state: &AppState) -> Option<HashMap<String, String>> {
+    let mut needed = HashMap::new();
+    for d in state.db.all_deliveries().ok()?.iter().filter(|d| crate::delivery::under_way(d)) {
+        let tickets = d.tickets.iter().filter(|t| t.state != "closed").map(|t| (t.loft_ci.clone(), format!("#{}", t.number)));
+        for (id, whose) in tickets.chain([(d.final_loft_ci.clone(), "the final review".to_string())]) {
+            let mut next = Some(id).filter(|id| !id.is_empty());
+            while let Some(id) = next {
+                next = get(state, &id).and_then(|r| r.replaced).filter(|r| !needed.contains_key(r));
+                needed.entry(id).or_insert_with(|| whose.clone());
+            }
+        }
+    }
+    Some(needed)
+}
+
+/// Whether CI run `id` is queued or running in this Loft, so its CI output is still being made.
+fn under_way_now(state: &AppState, id: &str) -> bool {
+    state.ci.cancels.lock().unwrap_or_else(|e| e.into_inner()).contains_key(id)
+}
+
+/// Removes the CI output of every CI run that no open ticket has any more ([`needed_outputs`]), without looking inside
+/// it: what went, with its size, and what stays with why.
+async fn sweep_outputs(state: &AppState) -> Vec<(PathBuf, u64, Result<(), String>)> {
+    let Some(needed) = needed_outputs(state) else { return vec![] };
+    let mut out = vec![];
+    for id in outputs(state) {
+        let dir = output_dir(state, &id);
+        if let Some(whose) = needed.get(&id) {
+            out.push((dir, 0, Err(format!("{whose} is open"))));
+        } else if under_way_now(state, &id) {
+            out.push((dir, 0, Err("its CI run is running".into())));
+        } else {
+            let (bytes, gone) = remove_output(dir.clone()).await;
+            out.push((dir, bytes, gone));
+        }
+    }
+    out
+}
+
+/// Removes the CI output folder `dir`: its size, and why it (or the rest of it) stays when it couldn't.
+async fn remove_output(dir: PathBuf) -> (u64, Result<(), String>) {
+    let removed = tokio::task::spawn_blocking(move || {
+        let bytes = crate::sweep::size(&dir);
+        match std::fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => (bytes, Err(format!("couldn't remove all of it: {e}"))),
+            _ => (bytes, Ok(())),
+        }
+    });
+    removed.await.unwrap_or_else(|e| (0, Err(e.to_string())))
 }
 
 /// Each Loft CI checkout on disk, and its project when Loft can tell (a project with a Delivery, a CI run or a folder in
@@ -1931,35 +2049,64 @@ pub fn checkouts(state: &AppState) -> Vec<(PathBuf, Option<String>)> {
     found
 }
 
-/// Whether `path` is a Loft CI checkout, as [`checkouts`] lists them.
-pub fn is_checkout(state: &AppState, path: &Path) -> bool {
-    path.parent() == Some(root(state).join("checkouts").as_path())
+/// Whether `path` is a Loft CI checkout or a CI run's CI output, as [`clean_items`] lists them.
+pub fn is_listed(state: &AppState, path: &Path) -> bool {
+    ["checkouts", "outputs"].iter().any(|dir| path.parent() == Some(root(state).join(dir).as_path()))
 }
 
-/// One Loft CI checkout as Clean all lists it: its project, why Clean won't delete it now (a CI run uses it) and
-/// whether a Delivery of its project is under way (the Sweep leaves it then).
+/// `path`, one [`is_listed`], as Clean and the Sweep's log write it: `loft-ci/checkouts/<name>`.
+pub fn rel(path: &Path) -> String {
+    let name = |p: Option<&Path>| p.and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned();
+    format!("{FOLDER}/{}/{}", name(path.parent()), name(Some(path)))
+}
+
+/// One Loft CI checkout, or one CI run's CI output (`run`), as Clean all lists it: its project, why Clean won't delete it
+/// now (a CI run uses it) and what still uses it, so it starts unticked and the Sweep leaves it: a Delivery of its
+/// project under way, or the ticket whose run it is.
 pub struct Listed {
     pub path: PathBuf,
     pub project: Option<String>,
     pub blocked: Option<String>,
-    pub under_way: bool,
+    pub used_by: Option<String>,
+    pub run: Option<CiRun>,
 }
 
-/// Each Loft CI checkout on disk, as Clean all lists it.
+/// Each Loft CI checkout and CI output on disk, as Clean all lists it.
 pub fn clean_items(state: &AppState) -> Vec<Listed> {
+    let ids = outputs(state);
+    let needed = if ids.is_empty() { HashMap::new() } else { needed_outputs(state).unwrap_or_default() };
+    let kept = ids.into_iter().map(|id| {
+        let run = get(state, &id);
+        Listed {
+            path: output_dir(state, &id),
+            project: run.as_ref().map(|r| r.project.clone()),
+            blocked: under_way_now(state, &id).then(|| "its CI run is running".to_string()),
+            used_by: needed.get(&id).map(|whose| format!("CI run of {whose}, still open")),
+            run,
+        }
+    });
     checkouts(state)
         .into_iter()
         .map(|(path, project)| {
             let used = project.as_deref().is_some_and(|p| in_use(state, p));
             let under_way = project.as_deref().is_some_and(|p| delivery_under_way(state, p));
-            Listed { path, project, blocked: used.then(|| "a CI run is using it".to_string()), under_way }
+            let used_by = under_way.then(|| format!("Delivery of {} under way", project.as_deref().unwrap_or_default()));
+            Listed { path, project, blocked: used.then(|| "a CI run is using it".to_string()), used_by, run: None }
         })
+        .chain(kept)
         .collect()
 }
 
 /// Removes the Loft CI checkout `path` (Clean, or the Sweep with `sweeping`): Err says why it stays (a CI run uses it;
-/// for the Sweep, a Delivery of its project is under way too). The next CI run of its project makes it again.
+/// for the Sweep, a Delivery of its project is under way too). The next CI run of its project makes it again. Or, for
+/// Clean only, the CI output `path`, unless its CI run is running.
 pub async fn remove_listed(state: &AppState, path: &Path, sweeping: bool) -> Result<(), String> {
+    if let Some(id) = outputs(state).into_iter().find(|id| output_dir(state, id) == path) {
+        if under_way_now(state, &id) {
+            return Err("its CI run is running".into());
+        }
+        return remove_output(path.to_path_buf()).await.1;
+    }
     let Some((dir, project)) = checkouts(state).into_iter().find(|(p, _)| p == path) else { return Err("gone".into()) };
     let lock = state.ci.checkout_lock(&dir);
     let _git = lock.lock().await;
@@ -2014,17 +2161,22 @@ pub fn low_disk_text(free: u64) -> String {
 }
 
 /// The daily Sweep's part for Loft CI: each checkout left with no Delivery of its project under way and no CI run using
-/// it, and the logs of the CI runs that ended over [`LOGS_KEPT`] ago (their records stay). What it removed, and what it
+/// it, each CI output no open ticket has ([`sweep_outputs`]), and the logs of the CI runs that ended over [`LOGS_KEPT`] ago (their records stay). What it removed, and what it
 /// left with why.
 pub async fn sweep(state: &AppState, now: chrono::DateTime<chrono::Utc>) -> (Vec<crate::sweep::Line>, Vec<crate::sweep::Skip>) {
     let (mut lines, mut skipped) = (vec![], vec![]);
-    let rel = |p: &Path| format!("{FOLDER}/checkouts/{}", p.file_name().unwrap_or_default().to_string_lossy());
     for (dir, _) in checkouts(state) {
         let bytes = crate::sweep::size(&dir);
         let command = crate::sweep::rm_command(&dir);
         match remove_listed(state, &dir, true).await {
             Ok(()) => lines.push(crate::sweep::Line { agent: String::new(), rel: rel(&dir), path: dir, bytes, error: None, command, done: String::new(), anyway: None }),
             Err(why) => skipped.push(crate::sweep::Skip { agent: String::new(), rel: rel(&dir), reason: why }),
+        }
+    }
+    for (dir, bytes, gone) in sweep_outputs(state).await {
+        match gone {
+            Err(why) if bytes == 0 => skipped.push(crate::sweep::Skip { agent: String::new(), rel: rel(&dir), reason: why }),
+            gone => lines.push(crate::sweep::Line { agent: String::new(), rel: rel(&dir), command: crate::sweep::rm_command(&dir), path: dir, bytes, error: gone.err(), done: String::new(), anyway: None }),
         }
     }
     let logs = root(state).join("logs");
@@ -2294,12 +2446,49 @@ async fn execute(state: &AppState, mut run: CiRun, dir: PathBuf, remote: Remote,
     if run.tried {
         remove_checkout(&work);
     }
+    // Cancelled, it is no commit's result: another run comes, or none is needed.
+    if run.state == "cancelled" {
+        forget_outputs(state, &mut run).await;
+    }
     run.ended_at = Some(crate::db::now());
     run.duration_ms = Some(started.elapsed().as_millis() as u64);
     if let Err(e) = save(state, &run) {
         tracing::warn!("couldn't record the CI run {}: {e}", run.id);
     }
     post_later(state, &run.id);
+}
+
+/// Keeps the CI output of command `i` of `run`, which passed in `work`: a file it left out, or that Loft couldn't copy,
+/// says so in the record and fails nothing.
+async fn keep_outputs(state: &AppState, run: &mut CiRun, work: &Path, i: usize) {
+    if run.commands[i].outputs.is_empty() {
+        return;
+    }
+    let (dir, from, listed) = (output_dir(state, &run.id), work.to_path_buf(), run.commands[i].outputs.clone());
+    let made = crate::owner_only::create_dir(&dir, true).map_err(|e| format!("couldn't make {}: {e}", dir.display()));
+    // Checked once the folder exists: one on the way may be a symlink.
+    let made = made.and_then(|()| place_problem(state, &dir).map_or(Ok(()), Err));
+    let kept = match made {
+        Err(why) => Err(why),
+        Ok(()) => tokio::task::spawn_blocking(move || listed.iter().map(|o| crate::ci_output::keep(&from, &dir, &o.path)).collect::<Vec<_>>()).await.map_err(|e| e.to_string()),
+    };
+    match kept {
+        Ok(kept) => run.commands[i].outputs = kept,
+        Err(why) => run.commands[i].outputs.iter_mut().for_each(|o| o.error = Some(why.clone())),
+    }
+}
+
+/// Removes `run`'s CI output, and its record of it: what it kept isn't its result any more.
+async fn forget_outputs(state: &AppState, run: &mut CiRun) {
+    if run.commands.iter().all(|c| c.outputs.is_empty()) {
+        return;
+    }
+    if let (_, Err(why)) = remove_output(output_dir(state, &run.id)).await {
+        tracing::warn!("CI run {}: its CI output stays: {why}", run.id);
+    }
+    for o in run.commands.iter_mut().flat_map(|c| &mut c.outputs) {
+        *o = Output::of(&o.path);
+    }
 }
 
 /// `fut`, unless its CI run is cancelled first (`cancel`): then Err with why, and `fut` is dropped, which ends any git
@@ -2382,6 +2571,10 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
         if c.phase == "prepare" && outcome != "passed" {
             prepared = false;
         }
+        // Before the next command, which may write over it. Failed, what is in the checkout may be another commit's.
+        if outcome == "passed" {
+            keep_outputs(state, run, work, i).await;
+        }
     }
     // Before what they left running ends: it is the run's too.
     meter.stop().await;
@@ -2441,6 +2634,7 @@ async fn from_scratch(state: &AppState, run: &mut CiRun, dir: &Path, work: &Path
             std::fs::rename(&log, log_file(&first, i)).map_err(|e| format!("Couldn't keep {}: {e}", log.display()))?;
         }
     }
+    forget_outputs(state, run).await;
     run.first = Some(run.commands.clone());
     for c in run.commands.iter_mut().filter(|c| !c.untouched()) {
         (c.state, c.exit_code, c.started_at, c.duration_ms) = ("waiting".into(), None, None, None);
@@ -2828,6 +3022,8 @@ fn run_json(state: &AppState, run: &CiRun, logs: Option<&RunQuery>) -> Value {
     v["github_statuses"] = json!(state.db.ci_statuses(Some(&run.id), "", "").unwrap_or_default());
     v["environment"] = json!(run.environment().map(|(i, why)| json!({ "command": i, "why": why })));
     v["flaky"] = json!(run.flaky());
+    // Where its CI output is, while it is there.
+    v["output_dir"] = json!(Some(output_dir(state, &run.id)).filter(|_| !run.outputs().is_empty()).filter(|d| d.is_dir()));
     if let Some(q) = logs {
         let only: Option<Vec<usize>> = q.logs.as_deref().map(|l| l.split(',').filter_map(|i| i.trim().parse().ok()).collect());
         let past = past_its_logs(run);
@@ -3433,7 +3629,7 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
             // What the user sees on the Delivery, and that it is theirs to act on.
             let slow = pace(state, run, now).and_then(|p| Some((p.slow(now)?, &run.commands[p.command].timeout)));
             let slow = slow.map(|(text, timeout)| format!("\n\nA command is slow: {text}. Loft doesn't cancel it: it runs until it ends or reaches its timeout of {timeout}, unless the user picks Cancel and run again on the Delivery.")).unwrap_or_default();
-            format!("The CI run of {at} is running{since}{again}\n{}{slow}\n\n{call}", command_lines(state, run, READ_LOG_LINES).join("\n"))
+            format!("The CI run of {at} is running{since}{again}\n{}{slow}{}\n\n{call}", command_lines(state, run, READ_LOG_LINES).join("\n"), output_text(state, run))
         }
         "error" => format!("Loft couldn't run the CI run of {at}: {}. That isn't the code's failure: the Delivery waits for the user to fix it and Resume, and Loft runs it again.", run.error.as_deref().unwrap_or("its CI run ended in an error").trim_end_matches('.')),
         "cancelled" => format!("The CI run of {at} was cancelled: {}. A newer one replaces it once Loft asks for it.", run.error.as_deref().unwrap_or("it was stopped before it ended").trim_end_matches('.')),
@@ -3461,9 +3657,53 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
             if let Some(skipped) = run.skipped_text() {
                 text += &format!("\n\nWith {skipped} (nothing the branch changed is in the paths above), it isn't a run of the whole recipe: the final review runs every check.");
             }
-            text
+            text + &output_text(state, run)
         }
     }
+}
+
+/// What `ci_run` says of `run`'s CI output, as a paragraph of its own: where each file is, or why it isn't there. Empty
+/// when no command of the recipe lists `outputs`.
+fn output_text(state: &AppState, run: &CiRun) -> String {
+    let dir = output_dir(state, &run.id);
+    let (mut lines, mut there) = (vec![], false);
+    for c in run.commands.iter().filter(|c| !c.outputs.is_empty()) {
+        let none = match c.state.as_str() {
+            "passed" => None,
+            "waiting" | "running" => Some(format!("not yet: Loft keeps it once `{}` passes", c.name)),
+            _ if c.untouched() => Some(format!("none: `{}` was {}, so what Loft CI's checkout has is another commit's", c.name, how_it_went(run, c))),
+            "skipped" => Some(format!("none: `{}` was {}", c.name, how_it_went(run, c))),
+            _ => Some(format!("none: `{}` didn't pass, so what it left may be another commit's", c.name)),
+        };
+        for o in &c.outputs {
+            if let Some(none) = &none {
+                lines.push(format!("- `{}`: {none}", o.path));
+                continue;
+            }
+            let (kept, gone): (Vec<&String>, Vec<&String>) = o.files.iter().partition(|f| dir.join(f).symlink_metadata().is_ok());
+            there |= !kept.is_empty();
+            lines.extend(kept.iter().map(|f| format!("- `{f}`: {}", dir.join(f).display())));
+            if o.more > 0 && !kept.is_empty() {
+                lines.push(format!("- `{}`: {} more, in the same folder", o.path, o.more));
+            }
+            if o.links > 0 && !kept.is_empty() {
+                lines.push(format!("- `{}`: {} symlink{} that lead{} out of it left out", o.path, o.links, if o.links == 1 { "" } else { "s" }, if o.links == 1 { "s" } else { "" }));
+            }
+            if !gone.is_empty() {
+                lines.push(format!("- `{}`: deleted since. Loft keeps a CI output until its ticket closes, and the user can delete it in Clean", o.path));
+            }
+            match &o.error {
+                Some(why) => lines.push(format!("- `{}`: Loft couldn't keep it: {why}", o.path)),
+                None if o.files.is_empty() => lines.push(format!("- `{}`: missing: `{}` passed, but left nothing there", o.path, c.name)),
+                None => {}
+            }
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let how = if there { ", the files it built, copied for you. Start the app from there instead of building it, with its data in your own workspace, and change nothing in it" } else { "" };
+    format!("\n\nIts CI output{how}:\n{}", lines.join("\n"))
 }
 
 /// `what` with the commit `run` is of and the recipe it ran with.
@@ -3753,6 +3993,7 @@ pub(crate) mod tests {
             low_disk: None,
             usage: None,
             waited: None,
+            replaced: None,
         };
         // The queue as Loft keeps it, with nothing to start the runs: what waits_for reads.
         let entry = |id: &str, project: &str| crate::ci_queue::Entry { id: id.into(), project: project.into(), locks: vec![], alone: false };
@@ -4686,6 +4927,7 @@ pub(crate) mod tests {
                 duration_ms: None,
                 group: Some(group.clone()),
                 unchanged: vec![],
+                outputs: vec![],
             }],
             first: None,
             beside: false,
@@ -4693,6 +4935,7 @@ pub(crate) mod tests {
             low_disk: None,
             usage: None,
             waited: None,
+            replaced: None,
         };
         for (id, g) in [("gone", &gone), ("reused", &reused), ("not-leading", &not_leading)] {
             save(&st, &run(id, g)).unwrap();
@@ -5454,7 +5697,7 @@ pub(crate) mod tests {
         run.error = Some(INTERRUPTED.into());
         assert_eq!(status_of(&run, "abcdef0123", None).1, "Loft stopped before this CI run ended");
         run.state = "failed".into();
-        let command = |name: String| CommandRun { phase: "check".into(), name, run: "x".into(), timeout: "1m".into(), timeout_secs: 60, state: "failed".into(), exit_code: Some(1), started_at: None, duration_ms: None, group: None, unchanged: vec![] };
+        let command = |name: String| CommandRun { phase: "check".into(), name, run: "x".into(), timeout: "1m".into(), timeout_secs: 60, state: "failed".into(), exit_code: Some(1), started_at: None, duration_ms: None, group: None, unchanged: vec![], outputs: vec![] };
         run.commands = (0..40).map(|i| command(format!("check-{i}"))).collect();
         let (state, text) = status_of(&run, "abcdef0123", None);
         assert_eq!((state, text.chars().count()), ("failure", STATUS_DESCRIPTION));
@@ -5473,6 +5716,212 @@ pub(crate) mod tests {
             }
         }
         s
+    }
+
+    /// [`recipe`]'s text with checks, each `(name, run, outputs)`.
+    pub(crate) fn recipe_keeping(check: &[(&str, &str, &[&str])]) -> String {
+        check.iter().map(|(name, run, outputs)| format!("{}outputs = {outputs:?}\n", recipe(&[], &[(name, run, "1m")]))).collect()
+    }
+
+    /// Waits until the CI output of run `id` is gone from the disk.
+    pub(crate) async fn output_goes(st: &AppState, id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while output_dir(st, id).exists() {
+            assert!(Instant::now() < deadline, "the CI output of {id} stays");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    // ---- The CI output (#859) ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_command_lists_its_outputs_and_an_empty_list_a_path_outside_the_checkout_or_a_bad_pattern_is_an_error() {
+        let one = |outputs: &str| format!("[[prepare]]\nname = \"build\"\nrun = \"make\"\ntimeout = \"1m\"\noutputs = {outputs}\n{}", recipe(&[], &[("test", "true", "1m")]));
+        let r = parse(&one("[\"target/debug/loft\", \"dist/**\"]")).unwrap();
+        assert_eq!((r.prepare[0].outputs.as_slice(), r.check[0].outputs.len()), (["target/debug/loft".to_string(), "dist/**".to_string()].as_slice(), 0));
+        assert_eq!(parse(&recipe_keeping(&[("app", "true", &["app"])])).unwrap().check[0].outputs, ["app"], "a check too");
+        let err = |outputs: &str| parse(&one(outputs)).unwrap_err();
+        assert_eq!(err("[]"), "`build` has an empty `outputs`: list the files it delivers, or leave `outputs` out");
+        assert_eq!(err("[\"dist\", \"../other/app\"]"), "`build` has the output `../other/app`, but a path can't have `.` or `..`: write it from the repo's root");
+        assert_eq!(err("[\"/tmp/app\"]"), "`build` has the output `/tmp/app`, which starts with `/`: paths are read from the repo's root, so leave it out");
+        assert_eq!(err("[\"dist/[ab]\"]"), "`build` has the output `dist/[ab]`, but only `*`, `**` and `?` are special in a path: write `*` in place of the part with brackets or braces");
+        assert_eq!(err("[\"**\"]"), "`build` has the output `**`, which is the whole checkout: list only the files the command delivers");
+        // One a TOML escape changes can't be approved: the card would show another path.
+        assert_eq!(unwritten(&one("[\"dist\"]")), None);
+        assert!(unwritten(&one("[\"dis\\u0074\"]")).is_some_and(|w| w.contains("the `outputs` of the command `build`") && w.contains("wouldn't show what Loft keeps")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_passed_commands_outputs_are_in_the_runs_folder_and_the_same_content_points_to_them_while_they_are_there() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        // The next command writes over the app: what is kept is the build's.
+        let r = recipe_keeping(&[("build", "mkdir -p out dist/js; cp n.txt out/app; echo js > dist/js/a.js", &["out/app", "dist", "out/missing"])]) + &recipe(&[], &[("after", "echo after > out/app", "1m")]);
+        let one = repo.commit(&[(RECIPE_FILE, &r), ("n.txt", "one\n"), (".gitignore", "out/\ndist/\n")], "One");
+        let id = asked(&st, "demo", &one).await;
+        let v = finished(&st, &id).await;
+        let dir = output_dir(&st, &id);
+        assert_eq!((v["state"].as_str(), v["output_dir"].as_str()), (Some("passed"), dir.to_str()), "a missing output fails nothing: {v}");
+        assert_eq!(v["commands"][0]["outputs"], json!([{ "path": "out/app", "files": ["out/app"] }, { "path": "dist", "files": ["dist"] }, { "path": "out/missing" }]));
+        assert!(v["commands"][1]["outputs"].is_null());
+        assert_eq!(std::fs::read_to_string(dir.join("out/app")).unwrap().trim_end(), "one");
+        assert_eq!(std::fs::read_to_string(dir.join("dist/js/a.js")).unwrap(), "js\n");
+
+        // The next CI run writes over the checkout, not over it.
+        let two = repo.commit(&[("n.txt", "two\n")], "Two");
+        let other = asked(&st, "demo", &two).await;
+        finished(&st, &other).await;
+        assert_eq!(std::fs::read_to_string(output_dir(&st, &other).join("out/app")).unwrap().trim_end(), "two");
+        assert_eq!(std::fs::read_to_string(dir.join("out/app")).unwrap().trim_end(), "one");
+
+        // The same content again is that run, with where its files are, until they go.
+        let same = repo.commit(&[("n.txt", "one\n")], "One again");
+        let v = post(&st, "demo", &same).await.unwrap();
+        assert_eq!((&v["reused"], v["run"]["id"].as_str()), (&json!(true), Some(id.as_str())));
+        let at = |f: &str| format!("- `{f}`: {}", dir.join(f).display());
+        let text = read_text(&st, &get(&st, &id).unwrap(), "ticket #7");
+        has_all(&text, &["Its CI output, the files it built, copied for you. Start the app from there", &at("out/app"), &at("dist"), "- `out/missing`: missing: `build` passed, but left nothing there"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let text = read_text(&st, &get(&st, &id).unwrap(), "ticket #7");
+        assert!(text.contains("\n\nIts CI output:\n- `out/app`: deleted since. ") && !text.contains(dir.to_str().unwrap()), "{text}");
+        assert!(read(&st, &id).await["output_dir"].is_null());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recipe_with_no_outputs_keeps_nothing_and_says_nothing_of_it() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("build", "echo app > app", "1m")]))], "One");
+        let id = asked(&st, "demo", &sha).await;
+        let v = finished(&st, &id).await;
+        assert!(v["output_dir"].is_null() && v["commands"][0].get("outputs").is_none() && !root(&st).join("outputs").exists(), "{v}");
+        assert!(!read_text(&st, &get(&st, &id).unwrap(), "ticket #7").contains("output"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_command_that_fails_keeps_no_output_and_a_run_from_scratch_keeps_its_own() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let marks = crate::testdir::for_this_test("ci-output-again");
+        let m = crate::sys::bash_path(&marks);
+        // `app` counts the attempts; `flaky` fails the first; `broken` always, though it leaves a file.
+        let r = |broken: &str| {
+            recipe_keeping(&[
+                ("build", &format!("echo x >> '{m}/n'; wc -l < '{m}/n' | tr -d ' ' > app"), &["app"]),
+                ("flaky", &format!("if [ ! -f '{m}/once' ]; then touch '{m}/once'; exit 1; fi"), &["app"]),
+                ("broken", broken, &["other"]),
+            ])
+        };
+        let sha = repo.commit(&[(RECIPE_FILE, &r("echo o > other"))], "One");
+        let id = asked(&st, "demo", &sha).await;
+        let v = finished(&st, &id).await;
+        assert_eq!((v["state"].as_str(), &v["first"][0]["outputs"]), (Some("passed"), &json!([{ "path": "app" }])), "{v}");
+        assert_eq!(std::fs::read_to_string(output_dir(&st, &id).join("app")).unwrap(), "2\n", "the second attempt's");
+
+        let sha = repo.commit(&[(RECIPE_FILE, &r("echo o > other; exit 1"))], "Two");
+        let id = asked(&st, "demo", &sha).await;
+        assert_eq!(finished(&st, &id).await["state"], "failed");
+        assert!(output_dir(&st, &id).join("app").exists() && !output_dir(&st, &id).join("other").exists());
+        let text = read_text(&st, &get(&st, &id).unwrap(), "ticket #7");
+        assert!(text.contains("- `other`: none: `broken` didn't pass, so what it left may be another commit's"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cancelled_runs_output_goes_and_a_running_one_says_it_isnt_there_yet() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe_keeping(&[("build", "echo app > app", &["app"]), ("wait", &gated("gate"), &["late"])]))], "One");
+        let id = asked(&st, "demo", &sha).await;
+        until(&st, &id, "its second command", |r| r.commands[1].state == "running").await;
+        assert!(output_dir(&st, &id).join("app").exists());
+        let text = read_text(&st, &get(&st, &id).unwrap(), "ticket #7");
+        has_all(&text, &[&format!("- `app`: {}", output_dir(&st, &id).join("app").display()), "- `late`: not yet: Loft keeps it once `wait` passes"]);
+        // No ticket has it, but its run is running: neither the Sweep nor Clean takes it.
+        let (_, skipped) = sweep(&st, chrono::Utc::now()).await;
+        assert!(skipped.iter().any(|s| s.rel == format!("loft-ci/outputs/{id}") && s.reason == "its CI run is running"), "{skipped:?}");
+        assert_eq!(remove_listed(&st, &output_dir(&st, &id), false).await, Err("its CI run is running".into()));
+        assert!(cancel(&st, &id, "a test"));
+        assert_eq!(finished(&st, &id).await["state"], "cancelled");
+        assert!(!output_dir(&st, &id).exists());
+    }
+
+    /// A CI run of `project` recorded green, with `app` in its CI output, that replaced `replaced`.
+    fn kept(st: &AppState, id: &str, project: &str, replaced: Option<&str>) {
+        let c = CommandRun { outputs: vec![Output { files: vec!["app".into()], ..Output::of("app") }], ..took_cmd("build", "passed", 0) };
+        save(st, &CiRun { commands: vec![c], replaced: replaced.map(Into::into), ..line_run(id, project, "passed") }).unwrap();
+        put(&output_dir(st, id), "app", "app\n");
+        // A git repo in it, with work nobody pushed: no Check is run on it.
+        put(&output_dir(st, id), "app.git/HEAD", "ref: refs/heads/main\n");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_output_goes_as_its_ticket_closes_or_its_delivery_ends_and_one_an_open_ticket_has_stays() {
+        let st = crate::tasks::tests::state();
+        for (id, project, replaced) in [("old", "kiln", None), ("new", "kiln", Some("old")), ("other", "kiln", None), ("both", "kiln", None), ("final", "pond", None), ("theirs", "pond", None)] {
+            kept(&st, id, project, replaced);
+        }
+        // #41 (its run before too) and #42 in one Delivery, #42's run also #43's; another project's in its final review.
+        let mut d = ticket_on(&st, "kiln", 400, 500, 41, "new");
+        for (n, run) in [(42, "other"), (43, "both"), (44, "both")] {
+            let mut t = d.tickets[0].clone();
+            (t.number, t.loft_ci) = (n, run.into());
+            d.tickets.push(t);
+        }
+        st.db.save_delivery(&d).unwrap();
+        let mut p = ticket_on(&st, "pond", 600, 700, 61, "theirs");
+        (p.state, p.final_loft_ci) = ("final_review".into(), "final".into());
+        st.db.save_delivery(&p).unwrap();
+        let there = || outputs(&st);
+        let close = |repo: &str, spec: i64, n: i64| crate::delivery::update(&st, repo, spec, |d| d.ticket_mut(n).unwrap().state = "closed".into()).unwrap();
+
+        close("octo/kiln", 400, 42);
+        output_goes(&st, "other").await;
+        assert_eq!(there(), ["both", "final", "new", "old", "theirs"], "only the closed ticket's");
+        close("octo/kiln", 400, 43);
+        close("octo/pond", 600, 61);
+        output_goes(&st, "theirs").await;
+        assert_eq!(there(), ["both", "final", "new", "old"], "#44 has the same run, still open");
+        close("octo/kiln", 400, 41);
+        output_goes(&st, "new").await;
+        output_goes(&st, "old").await;
+        // The Deliveries end: the rest goes.
+        crate::delivery::update(&st, "octo/kiln", 400, |d| d.state = "settled".into()).unwrap();
+        output_goes(&st, "both").await;
+        assert_eq!(there(), ["final"]);
+        crate::delivery::update(&st, "octo/pond", 600, |d| d.state = "settled".into()).unwrap();
+        output_goes(&st, "final").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweep_deletes_the_outputs_no_open_ticket_has_without_a_check() {
+        let st = crate::tasks::tests::state();
+        kept(&st, "left", "kiln", None);
+        kept(&st, "open", "kiln", None);
+        // No record names it.
+        put(&output_dir(&st, "stray"), "app", "app\n");
+        ticket_on(&st, "kiln", 400, 500, 41, "open");
+        let (lines, skipped) = sweep(&st, chrono::Utc::now()).await;
+        let went: Vec<(&str, bool, Option<&str>)> = lines.iter().map(|l| (l.rel.as_str(), l.bytes > 0, l.error.as_deref())).collect();
+        assert_eq!(went, [("loft-ci/outputs/left", true, None), ("loft-ci/outputs/stray", true, None)]);
+        assert_eq!(skipped.iter().map(|s| (s.rel.as_str(), s.reason.as_str())).collect::<Vec<_>>(), [("loft-ci/outputs/open", "#41 is open")]);
+        assert_eq!(outputs(&st), ["open"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_symlink_planted_for_the_outputs_folder_never_has_loft_copy_into_a_workspace() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let planted = st.cfg.storage_dir.join("planted");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::create_dir_all(root(&st)).unwrap();
+        std::os::unix::fs::symlink(&planted, root(&st).join("outputs")).unwrap();
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe_keeping(&[("build", "echo app > app", &["app"])]))], "One");
+        let id = asked(&st, "demo", &sha).await;
+        let v = finished(&st, &id).await;
+        assert_eq!(v["state"], "passed");
+        assert!(v["commands"][0]["outputs"][0]["error"].as_str().unwrap().contains("is inside the agents' workspaces"), "{v}");
+        assert!(!planted.join(&id).join("app").exists());
     }
 
     /// Commits on the branch checked out what `change` did in the work folder, and pushes it.
@@ -7196,12 +7645,13 @@ pub(crate) mod tests {
             low_disk: None,
             usage: None,
             waited: None,
+            replaced: None,
         }
     }
 
     /// A command of a recorded CI run that took `ms`.
     pub(crate) fn took_cmd(name: &str, state: &str, ms: u64) -> CommandRun {
-        CommandRun { phase: "check".into(), name: name.into(), run: "true".into(), timeout: "1h".into(), timeout_secs: 3600, state: state.into(), exit_code: Some(0), started_at: None, duration_ms: Some(ms), group: None, unchanged: vec![] }
+        CommandRun { phase: "check".into(), name: name.into(), run: "true".into(), timeout: "1h".into(), timeout_secs: 3600, state: state.into(), exit_code: Some(0), started_at: None, duration_ms: Some(ms), group: None, unchanged: vec![], outputs: vec![] }
     }
 
     /// `n` CI runs of `project` that passed `days` ago, each in `ms` (its one command `test` too).

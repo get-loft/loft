@@ -949,8 +949,9 @@ export type CleanItem = {
    * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
    * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked.
    * "loft_ci": Loft CI's checkout of a project, in Clean all only, owned by no agent: unticked while a Delivery of its
-   * project is under way, locked while a CI run uses it. */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci";
+   * project is under way, locked while a CI run uses it. "ci_output": the files a CI run built and kept for the
+   * reviewers, in Clean all only, owned by no agent: unticked while its ticket is open, locked while the CI run runs. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci" | "ci_output";
   bytes: number;
   changed: string;
   command: string;

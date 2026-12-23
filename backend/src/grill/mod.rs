@@ -2484,6 +2484,21 @@ A `[[check]]` can list the `paths` it covers, so a ticket's CI run skips it when
 
 Like any change to the recipe, `paths` count only once the user approves them.
 
+## CI output
+A command can list the files it delivers in `outputs`, such as the built app. Once it passed, Loft copies them into a folder of that CI run, and the QA and the Designer start the app from there instead of building it:
+
+   ```toml
+   [[check]]
+   name = "build"
+   run = "pnpm build"
+   timeout = "10m"
+   outputs = ["dist"]
+   ```
+
+1. Propose `outputs` when a command of the recipe already builds the app the reviewers run, and only when every Loft of the team is up to date: an older Loft doesn't know `outputs` and refuses the whole recipe. List only what running the app needs, never a whole build folder (`target`, `node_modules`).
+2. A path is written like one of `paths`, from the repo's root, and names a file or a whole folder. An empty list, a path outside the checkout and `**` alone are refused.
+3. The command must leave each file as this commit's: one a cached build leaves in place is fine, one from an older build isn't.
+
 ## CI locks
 With more than one CI slot, Loft runs CI runs of different projects at once, so a check that uses something the whole machine shares (a fixed port, a database or a server already running, a simulator) can meet another project's CI run using it.
 1. Prefer a service each CI run isolates: a port the command picks free (port `0`) or reads from its environment, a database it creates in a folder or under a name of its own, started and stopped in its own command (with its `trap`). Then the runs share nothing and still run together.

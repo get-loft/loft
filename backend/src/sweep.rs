@@ -82,7 +82,8 @@
 //! Loft CI's checkouts ([`crate::loft_ci`]) live outside the workspaces too, in Loft's data folder. They are Disposable:
 //! Clean all lists each as Loft's row with its size, ticked unless a Delivery of its project is under way, and locked
 //! while a CI run uses it. A sweep of all agents removes one with no Delivery of its project under way and no CI run
-//! using it, never one during a Delivery, and the CI runs' logs that ended over 7 days ago.
+//! using it, never one during a Delivery, and the CI runs' logs that ended over 7 days ago. Each CI run's CI output is a
+//! row too, ticked unless its ticket is open, and goes in the same sweep once it isn't.
 //!
 //! Neither follows a symlink or removes anything outside the agent's own workspace in `agent-local-storage/`,
 //! so Loft's own checkout stays; on Windows a junction counts as a symlink, and a file in use is left, with the rest
@@ -234,7 +235,8 @@ pub struct Item {
     /// "device" (the agent's Simulator device, on the Mac: deleting it erases its data, and `path` is its folder),
     /// "transcripts" (the agent's sessions but its current one: `path` is its transcripts folder, which stays) or
     /// "other_loft" (another Loft's data folder on this machine, whose `agent` is empty: Clean all only, never ticked)
-    /// or "loft_ci" (Loft CI's checkout of a project, whose `agent` is empty: Clean all only, [`loft_ci_item`]).
+    /// or "loft_ci" (Loft CI's checkout of a project) or "ci_output" (the files a CI run kept), whose `agent` is empty:
+    /// Clean all only, [`loft_ci_item`].
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -882,27 +884,35 @@ fn clean_other_loft(lofts: &Path, mine: &Path, path: PathBuf, log: &mut Log) {
     log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new(), anyway: None });
 }
 
-/// What Clean all shows for Loft CI's checkout of a project: owned by no agent, Disposable (ADR 0013), so ticked
-/// unless a Delivery of its project is under way (the next CI run would only make it again); locked while a CI run
-/// uses it. Blocking.
+/// What Clean all shows for Loft CI's checkout of a project, or a CI run's CI output: owned by no agent, Disposable (ADR
+/// 0013), so ticked unless a Delivery of its project is under way (the next CI run would only make it again), or the
+/// ticket whose run it is is open; locked while a CI run uses it. Blocking.
 fn loft_ci_item(l: crate::loft_ci::Listed) -> Item {
-    let rel = format!("loft-ci/checkouts/{}", l.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
-    let mut i = item("", rel, l.path);
+    let mut i = item("", crate::loft_ci::rel(&l.path), l.path.clone());
     let of = l.project.as_deref().map_or_else(|| "a project this Loft no longer has".to_string(), |p| p.to_string());
-    (i.kind, i.warning) = ("loft_ci", String::new());
-    i.name = format!("Loft CI checkout of {of}");
-    i.note = "Loft CI's own clone, where it runs the CI recipe. The next CI run makes it again.".into();
-    match (l.blocked, l.under_way) {
+    i.warning = String::new();
+    if l.path.parent().is_some_and(|p| p.ends_with("outputs")) {
+        i.kind = "ci_output";
+        i.name = format!("CI output of {of}");
+        let of = l.run.map(|r| format!(" of commit {}", r.sha.chars().take(7).collect::<String>())).unwrap_or_default();
+        i.note = format!("The files the CI run{of} built, kept for the reviewers. A new CI run builds them again.");
+    } else {
+        i.kind = "loft_ci";
+        i.name = format!("Loft CI checkout of {of}");
+        i.note = "Loft CI's own clone, where it runs the CI recipe. The next CI run makes it again.".into();
+    }
+    match (l.blocked, l.used_by) {
         (Some(why), _) => (i.blocked, i.ticked) = (why, false),
-        (None, true) => (i.label, i.ticked) = (format!("Delivery of {of} under way"), false),
-        (None, false) => i.ticked = true,
+        (None, Some(what)) => (i.label, i.ticked) = (what, false),
+        (None, None) => i.ticked = true,
     }
     i
 }
 
-/// Removes into `log` Loft CI's checkout the user ticked in Clean all, unless a CI run uses it now. Blocking.
+/// Removes into `log` Loft CI's checkout, or a CI run's CI output, the user ticked in Clean all, unless a CI run uses it
+/// now. Blocking.
 fn clean_loft_ci(st: &AppState, rt: &tokio::runtime::Handle, path: PathBuf, log: &mut Log) {
-    let rel = format!("loft-ci/checkouts/{}", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
+    let rel = crate::loft_ci::rel(&path);
     let (bytes, command) = (size(&path), rm_command(&path));
     match rt.block_on(crate::loft_ci::remove_listed(st, &path, false)) {
         Ok(()) => log.push(Line { agent: String::new(), path, rel, bytes, error: None, command, done: String::new(), anyway: None }),
@@ -1062,9 +1072,9 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                 show(&st, &log);
                 continue;
             }
-            if crate::loft_ci::is_checkout(&st, &path) {
+            if crate::loft_ci::is_listed(&st, &path) {
                 if b.agent.is_some() {
-                    log.skipped.push(skip("", &format!("loft-ci/checkouts/{}", path.file_name().unwrap_or_default().to_string_lossy()), "not in this agent's workspace"));
+                    log.skipped.push(skip("", &crate::loft_ci::rel(&path), "not in this agent's workspace"));
                 } else {
                     clean_loft_ci(&st, &rt, path, &mut log);
                 }
@@ -1293,7 +1303,8 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         // After the clones: a removed clone's entries go with it.
         sweep_derived(derived_root(&st).as_deref(), storage, only.as_deref(), &busy, SystemTime::now(), idle, &mut log, &show);
         sweep_mockups(&st, &leftovers, || rt.block_on(crate::design::leftovers(&st)), &mut log, &show);
-        // Loft CI's checkouts no Delivery uses (never one during a Delivery), and its CI runs' logs over a week old.
+        // Loft CI's checkouts no Delivery uses (never one during a Delivery), the CI outputs no open ticket has, and its CI
+        // runs' logs over a week old.
         if only.is_none() {
             let (lines, skipped) = rt.block_on(crate::loft_ci::sweep(&st, chrono::Utc::now()));
             log.skipped.extend(skipped);
@@ -1362,7 +1373,7 @@ pub fn loft_warn(s: &crate::settings::Settings) -> u64 {
 
 /// Settings → Disk's categories of what Loft keeps on disk, in the order a tie keeps: the agents' Simulator devices
 /// (the Mac only), clones and worktrees, `scratch/`, transcripts, the embedding models, other Lofts' data, Xcode's
-/// DerivedData of agents' builds (the Mac only), build output, Loft CI's checkouts, and `notes/` with `uploads/`.
+/// DerivedData of agents' builds (the Mac only), build output, Loft CI's checkouts and CI outputs, and `notes/` with `uploads/`.
 pub const CATEGORIES: [&str; 10] = ["devices", "clones", "scratch", "transcripts", "models", "other_lofts", "derived", "build", "loft_ci", "notes"];
 
 /// What Loft keeps on disk: each category's bytes, biggest first, which add up to `total_bytes`.
@@ -1404,7 +1415,7 @@ pub(crate) fn category(i: &Item) -> &'static str {
         "transcripts" => "transcripts",
         "derived" => "derived",
         "other_loft" => "other_lofts",
-        "loft_ci" => "loft_ci",
+        "loft_ci" | "ci_output" => "loft_ci",
         "mockups" => "",
         _ if i.rel.starts_with("scratch/") => "scratch",
         "clone" | "worktree" => "clones",
@@ -8219,6 +8230,42 @@ mod tests {
         ];
         want.sort();
         assert_eq!(rows.iter().map(|(r, c)| (r.as_str(), *c)).collect::<Vec<_>>(), want);
+    }
+
+    /// #859: a CI run's CI output is a row of Clean all with its size, in Loft CI's category, unticked while its ticket is
+    /// open, and Delete removes it whatever it holds; Clean of one agent can't.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn clean_and_settings_disk_list_a_ci_runs_output_with_its_size_and_delete_removes_it() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Kiln Dev");
+        let folder = |id: &str| {
+            let dir = crate::loft_ci::output_dir(&st, id);
+            fs::create_dir_all(dir.join("app/.git")).unwrap();
+            fs::write(dir.join("app/run"), vec![b'x'; 60_000]).unwrap();
+            st.db.save_ci_run(id, "kiln", id, "passed", "", &serde_json::to_string(&crate::loft_ci::tests::line_run(id, "kiln", "passed")).unwrap()).unwrap();
+            dir
+        };
+        let (left, open) = (folder("left"), folder("open"));
+        let mut d: crate::db::Delivery = serde_json::from_value(serde_json::json!({ "repo": "octo/kiln", "project": "kiln", "spec": 400, "state": "running", "created_at": "" })).unwrap();
+        let mut t = crate::db::DeliveryTicket::new(41, "Store", vec![], "review");
+        t.loft_ci = "open".into();
+        d.tickets = vec![t];
+        st.db.save_delivery(&d).unwrap();
+
+        let rows: Vec<Item> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "ci_output").collect();
+        let shown: Vec<_> = rows.iter().map(|i| (i.rel.as_str(), i.name.as_str(), i.category, i.ticked, i.label.as_str(), i.blocked.as_str())).collect();
+        assert_eq!(shown, [("loft-ci/outputs/left", "CI output of kiln", "loft_ci", true, "", ""), ("loft-ci/outputs/open", "CI output of kiln", "loft_ci", false, "CI run of #41, still open", "")]);
+        assert!(rows.iter().all(|i| i.bytes >= 60_000 && i.agent.is_empty() && i.warning.is_empty()), "{rows:?}");
+        assert!(preview_of(&st, Some(&a.id)).await.iter().all(|i| i.kind != "ci_output"), "Clean all only");
+        let axum::Json(v) = super::sizes(axum::extract::State(st.clone())).await.ok().unwrap();
+        let ci = v["loft"]["categories"].as_array().unwrap().iter().find(|c| c["key"] == "loft_ci").unwrap()["bytes"].as_u64();
+        assert_eq!(ci, Some(rows.iter().map(|i| i.bytes).sum()));
+
+        let log = clean_paths(&st, Some(&a.id), vec![left.clone()]).await;
+        assert_eq!((log.removed, log.skipped[0].reason.as_str()), (0, "not in this agent's workspace"));
+        let log = clean_paths(&st, None, vec![left.clone(), open.clone()]).await;
+        assert_eq!((log.removed, log.failed, log.skipped.len()), (2, 0, 0), "{log:?}");
+        assert!(log.freed_bytes >= 120_000 && !left.exists() && !open.exists());
     }
 
     /// #726: off the Mac, Loft's total has no Simulator devices' nor DerivedData's category, and still adds up.

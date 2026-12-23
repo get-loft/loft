@@ -215,7 +215,7 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
 /// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. An ended one keeps no spec mockups and no
 /// design: also one attached while it ended, and, when it is reopened, one it kept from a build before this rule. One
 /// that pauses or stops being under way cancels its tickets' CI runs, and the last of its project to stop being under
-/// way has Loft CI's checkout of it removed.
+/// way has Loft CI's checkout of it removed. A ticket that closes has the CI output of its CI runs removed.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
     let saved = locked(repo, spec, || {
         let mut d = state.db.get_delivery(repo, spec).ok()??;
@@ -224,6 +224,8 @@ pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Deliv
         let (was_on, was_paused) = (under_way(&d), d.state == "paused");
         let cant = |d: &Delivery| d.tickets.iter().filter(|t| !t.loft_ci_error.is_empty()).map(|t| t.number).collect::<Vec<_>>();
         let had = cant(&d);
+        let closed = |d: &Delivery| d.tickets.iter().filter(|t| t.state == "closed").count();
+        let were_closed = closed(&d);
         let asked = d.questions.clone();
         f(&mut d);
         // A question goes once its step moved on (its call came, another agent has it, the Delivery ended).
@@ -246,9 +248,10 @@ pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Deliv
         state.db.save_delivery(&d).ok()?;
         let stopped = was_on && !under_way(&d);
         let halted = stopped || !was_paused && d.state == "paused";
-        Some((d, now, stopped, halted, asked))
+        let ticket_closed = closed(&d) > were_closed;
+        Some((d, now, stopped, halted, asked, ticket_closed))
     });
-    let (d, now, stopped, halted, asked) = saved?;
+    let (d, now, stopped, halted, asked, ticket_closed) = saved?;
     if d.questions != asked {
         show_questions(state, &d, &asked);
     }
@@ -261,6 +264,9 @@ pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Deliv
     }
     if stopped {
         crate::loft_ci::delivery_ended(state, &d.project);
+    }
+    if ticket_closed {
+        crate::loft_ci::ticket_closed(state);
     }
     changed(state, &d);
     Some(d)
@@ -3192,7 +3198,7 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
             ticket_arg(d, t)
         )
     };
-    let (who, job) = match role {
+    let (who, mut job) = match role {
         "qa" if has_loft_ci(t) => ("QA", format!("Test that they deliver the ticket's acceptance criteria: try the behaviour the ticket changes, and run only the tests you need to check a criterion or investigate. {}", ci_run())),
         "qa" => ("QA", "Test that they deliver the ticket's acceptance criteria: run the tests and try the behaviour the ticket changes.".to_string()),
         "code_reviewer" if has_loft_ci(t) => ("Code reviewer", format!("Review the code: correctness, edge cases, and whether it fits the code around it. You still review the whole spec PR once every ticket is closed. {}", ci_run())),
@@ -3200,6 +3206,9 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
         "designer" => ("Designer", "This is a UI ticket: run the app on the branch (a web server on your own ports, or your own Simulator), screenshot each screen and state the ticket changes, and compare them with the ticket, its `## UI` section and the spec mockups when the UI grill left them: layout, states, copy and the components reused. Keep the screenshots in your workspace, never in the repo, and say in your notes what differs and where.".to_string()),
         _ => ("Security", "Check them for security problems an attacker could really use, tracing each input to where it's used. No speculative findings.".to_string()),
     };
+    if matches!(role, "qa" | "designer") {
+        job += &output_brief(state, d, t);
+    }
     format!(
         "[Loft Delivery: {about}] This is not a message from the user. You are {who} on this Delivery: review ticket {ticket}, submitted as {commits} on the {bname} `{branch}`{place}{pr}.\n\
          - Pull the branch and read the ticket and only these commits. {job}\n\
@@ -3235,6 +3244,21 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
             "designer" => "run the app and screenshot it",
             _ => "check its security",
         }, &ticket_arg(d, t)),
+    )
+}
+
+/// What the QA's and the Designer's brief on ticket `t` add when its CI run keeps a CI output: start the app from there.
+/// Empty when it keeps none (no Loft CI, no `outputs` in the recipe, or their commands skipped).
+fn output_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
+    let run = Some(t.loft_ci.as_str()).filter(|id| !id.is_empty()).and_then(|id| crate::loft_ci::get(state, id));
+    let outputs: Vec<String> = run.iter().flat_map(|r| r.outputs()).map(|p| format!("`{p}`")).collect();
+    if outputs.is_empty() {
+        return String::new();
+    }
+    format!(
+        " To see the app run, don't build it: this ticket's CI run keeps what it built, its CI output ({}). Read the code first, then `mcp__loft__ci_run` with {} (`wait` true while it runs) gives where each file is: start the app from there, with its data in your own workspace. Build it yourself only when it says a file you need isn't there, or to run code you changed.",
+        outputs.join(", "),
+        ticket_arg(d, t)
     )
 }
 
@@ -3285,7 +3309,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "verdict", "notes"] }
     }), json!({
         "name": "ci_run",
-        "description": "On a Delivery whose project has Loft CI (a CI recipe, `loft-ci.toml`): read the CI run Loft CI made of a ticket's last submitted commit or, with the spec PR's number in the final Code Review, of the PR's last commit. Loft, never an agent, runs the recipe (lint, type checks, the test suite) and records each CI run, so read its result here instead of running them again yourself. It answers with the run's state, each command's result and the end of the log of each that failed, or says that the run is still queued or running. To know whether a test ran on that commit and how it ended, give its name as `search`: it answers with the lines of the log that match instead, of every command, those that passed too. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed: it says which and why. The final review's runs every check. Only the agents of the Delivery's team read its CI runs.",
+        "description": "On a Delivery whose project has Loft CI (a CI recipe, `loft-ci.toml`): read the CI run Loft CI made of a ticket's last submitted commit or, with the spec PR's number in the final Code Review, of the PR's last commit. Loft, never an agent, runs the recipe (lint, type checks, the test suite) and records each CI run, so read its result here instead of running them again yourself. It answers with the run's state, each command's result and the end of the log of each that failed, or says that the run is still queued or running. To know whether a test ran on that commit and how it ended, give its name as `search`: it answers with the lines of the log that match instead, of every command, those that passed too. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed: it says which and why. The final review's runs every check. When a command of the recipe lists the files it delivers (`outputs`, such as the built app), it says where the CI run kept each, its CI output: start the app from there instead of building it. Only the agents of the Delivery's team read its CI runs.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number; for the final Code Review, the spec PR's number." },
             "wait": { "type": "boolean", "description": "true to wait up to 10 minutes for a queued or running CI run to end before answering." },

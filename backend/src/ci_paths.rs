@@ -33,10 +33,13 @@ pub fn covers(pattern: &str, file: &str) -> bool {
         names.push("**");
     }
     let file: Vec<&str> = file.split('/').collect();
-    wild(&names, &file, |n| *n == "**", |n, f| {
-        let (n, f): (Vec<char>, Vec<char>) = (n.chars().collect(), f.chars().collect());
-        wild(&n, &f, |c| *c == '*', |c, x| *c == '?' || c == x)
-    })
+    wild(&names, &file, |n| *n == "**", |n, f| matches(n, f))
+}
+
+/// Whether `name`, one name of a pattern (never `**`), matches `text`, one name of a path.
+pub fn matches(name: &str, text: &str) -> bool {
+    let (n, t): (Vec<char>, Vec<char>) = (name.chars().collect(), text.chars().collect());
+    wild(&n, &t, |c| *c == '*', |c, x| *c == '?' || c == x)
 }
 
 /// Whether `pattern` matches all of `text`, item by item (`same`), its items that are `any` standing for any number of
