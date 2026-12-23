@@ -189,7 +189,7 @@ A process started by one of an agent's runs, including servers it left running i
 _Avoid_: Agent job, child process
 
 **Checkout guard**:
-The part of Loft's Bash hook (`loft kill-guard`) that asks the user before an agent's command changes one of the user's own project checkouts: a git write or a build in a folder outside the agent's workspace. It follows a literal `cd`, `pushd` and `popd` and the folder options git and the build tools take, and asks when it can't tell the folder. It catches honest mistakes, not an agent set on evading it.
+The part of Loft's Bash hook (`loft kill-guard`) that asks the user before an agent's command changes one of the user's own project checkouts: a git write or a build in a folder outside the agent's workspace. It follows a literal `cd`, `pushd` and `popd` and the folder options git and the build tools take, and asks when it can't tell the folder. A program kept in a variable (`$T commit`) is read as the command the same line set it to; when Loft can't tell, the hook refuses it in the agent's workspace, telling the agent to write the program literally, and asks the user anywhere else. It catches honest mistakes, not an agent set on evading it.
 _Avoid_: Kill guard (that is the hook's check on kills), repo lock
 
 **Port range**:
