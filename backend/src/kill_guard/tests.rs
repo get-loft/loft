@@ -3072,6 +3072,21 @@ fn a_program_from_a_variable_is_refused_in_the_workspace_and_asks_anywhere_else(
         "P=--prefix=/nowhere/dev/loft; X=fd; $X -x npm install $P",
         "P=--prefix=/nowhere/dev/loft; X=xargs; ls | $X npm install $P",
         "M=git; $M clone x $K",
+        "M=git; $M --attr-source log -c $K=/nowhere/dev/loft checkout .",
+        // A command that may set the program's variable by a name another one, or a number, gives it.
+        "N=M; M=ls; read $N; $M status",
+        "M=ls; N=M; read $N; $M status",
+        "M0=ls; true; read M$?; $M0 status",
+        "M0=ls; true; read \"M$?\"; $M0 status",
+        "MM=ls; N=M; read M$N; $MM status",
+        "M=ls; N=xM; read \"$N[2]\"; $M status",
+        "M=ls; W=/x/M; read $W:t; $M status",
+        "M=ls; read $(echo M)\"?\"; $M status",
+        "M=M; read $M; $M status",
+        "M='printf -v M git'; $M; $M status",
+        "M='uv M=git'; export $M; $M status",
+        "uv=/opt/bin/uv uv=ls; $uv status",
+        "uv=/opt/bin/uv X=uv; $uv status",
         // A function a trap, or zsh itself, runs sets the variable (Security's round 1).
         "M=ls; f() { M=git; }; trap f DEBUG; $M status",
         "M=ls; trap f DEBUG; f() { M=git; }; $M status",
@@ -3142,6 +3157,18 @@ fn a_program_from_a_variable_the_command_set_is_followed() {
         "M=git; $M rev-list \"$REF\"",
         "M=git; $M -c core.pager=cat reset --hard \"$REF\"",
         "M=git; cleanup() { rm -f x; }; trap cleanup EXIT; $M status",
+        // Printing the exit status or the command between two runs (Code review's round 1).
+        "M=\"uv run python x.py\"; echo \"run $M\"; $M a",
+        "M=\"uv run python x.py\"; $M a; echo \"exit $?\"; $M b",
+        "M=\"uv run python x.py\"; $M a; echo $?; ${=M} b; echo \"$$ $#\"; ${=M} c",
+        "G=\"git -C /nowhere/dev/loft\"; $G log; echo \"---$?\"; $G status",
+        // A variable named after its program, used once and twice in a row.
+        "python=.venv/bin/python; $python -m pytest",
+        "python=.venv/bin/python; $python -m pytest; $python x.py",
+        "uv=/opt/bin/uv; $uv run x.py; $uv run y.py",
+        "cargo=$HOME/.cargo/bin/cargo; $cargo test; $cargo build",
+        "git=git; $git status; echo \"$git: $?\"; $git log",
+        "python='uv run python'; ${=python} a; ${=python} b",
         "D=/nowhere/dev/loft/agent-local-storage/abc/loft; M=pnpm; $M -C $D install",
         "D=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { D=x; }; M='uv run x.py'; $M \"$1\"",
     ] {
@@ -3156,6 +3183,10 @@ fn a_program_from_a_variable_the_command_set_is_followed() {
         "M=echo; $M 'git -C /nowhere/dev/loft reset --hard' | bash",
         "f() { git -C /nowhere/dev/loft reset --hard; }; M=f; $M",
         "D=/nowhere/dev/loft; M=pnpm; $M -C $D install",
+        "git=git; $git status; $git -C /nowhere/dev/loft reset --hard",
+        // `--attr-source` takes a value, as `--namespace` does.
+        "git --attr-source HEAD -C /nowhere/dev/loft reset --hard",
+        "git --namespace x -C /nowhere/dev/loft reset --hard",
     ] {
         assert_eq!(asks(cmd, CLONE).map(real), user, "should ask about the checkout: {cmd}");
         assert!(!too_complex(cmd), "should ask as a change to the checkout: {cmd}");

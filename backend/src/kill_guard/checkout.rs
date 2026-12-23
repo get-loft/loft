@@ -31,6 +31,13 @@ impl Change {
 
 /// Package manager commands that build or install into the folder they run in.
 pub(super) const PM_CHANGES: &[&str] = &["install", "i", "ci", "add", "remove", "rm", "uninstall", "update", "up", "build"];
+/// Git's options before the subcommand whose value is the next word.
+pub(super) const GIT_VALUED: &[&str] = &["-C", "-c", "--work-tree", "--git-dir", "--namespace", "--config-env", "--super-prefix", "--attr-source"];
+/// Builtins, besides those `literal_program` refuses, that set a variable one of their words names (`printf -v M x`).
+const SETTERS: &[&str] = &[
+    "printf", "print", "let", "getopts", "mapfile", "readarray", "wait", "integer", "float", "private", "nameref", "vared", "zparseopts",
+    "zformat", "zregexparse", "zstat", "stat", "strftime", "sysread", "sysopen", "zsocket", "zselect", "zpty", "zcurses", "ztie", "pcre_match",
+];
 /// cargo commands that write into the folder (`target/`, `Cargo.lock`).
 pub(super) const CARGO_CHANGES: &[&str] = &["build", "b", "run", "r", "test", "t", "check", "c", "clean", "update", "install", "add", "remove"];
 
@@ -177,17 +184,28 @@ impl Dirs {
     /// Follows the variables `cmd` sets, before it runs. One it surely sets (`sure`) to a literal folder (`W=/x/clone`,
     /// `export W=~/x`), named nowhere else in the command so far, is known from then on; a later command that names it
     /// (`read W`, `W=y`, `X='W=1'`) makes it unknown again. A command that may set a variable the guard can't name leaves
-    /// none known, for good: one that expands anything but a known variable or `$HOME` (`read $N`, `$(…)`, `'$W'`), has
-    /// a glob (`read ?`), sets `IFS` (the shell would split `$W`) or sources a file (`blur`).
-    pub(super) fn note(&mut self, cmd: &Cmd, sure: bool) {
+    /// none known, for good: one that expands anything `names_in` can't read (`read $N`, `$(…)`, `'$W'`), has
+    /// a glob (`read ?`), sets `IFS` (the shell would split `$W`) or sources a file (`blur`). `cmd` is as written, and
+    /// `followed` the same with its program put in (`with_program`), when it was.
+    pub(super) fn note(&mut self, cmd: &Cmd, followed: Option<&Cmd>, sure: bool) {
+        // Whether it surely sets no variable its words name: `echo`, or a program a variable held that is no such builtin.
+        let sets_none = match unwrap(&followed.unwrap_or(cmd).words, &mut false) {
+            Run::Words([name, ..]) => name == "echo" || (followed.is_some() && !matches!(name.as_str(), "eval" | "trap") && !SETTERS.contains(&name.as_str())),
+            _ => false,
+        };
         let mut used = vec![];
         let mut blurs = false;
         for (i, w) in cmd.words.iter().enumerate() {
             blurs |= (w.contains('$') && !cmd.plain[i]) || (hides(w, cmd.live[i]) && !matches!(w.as_str(), "[" | "]"));
-            blurs |= !self.names_in(w, &mut used);
+            // Once for each word: a value may have its variable's name too (`uv=/opt/bin/uv`).
+            let mut names = vec![];
+            blurs |= !self.names_in(w, sets_none, &mut names);
+            names.sort();
+            names.dedup();
+            used.extend(names);
         }
         for t in cmd.targets.iter().chain([&cmd.expands]) {
-            blurs |= !self.names_in(t, &mut used);
+            blurs |= !self.names_in(t, sets_none, &mut used);
         }
         if blurs || used.iter().any(|n| n == "IFS") {
             self.blur();
@@ -220,14 +238,17 @@ impl Dirs {
         self.programs.clear();
     }
 
-    /// Adds the names `text` has to `used`, but those it reads (`$W`, `${W}`). False when it expands anything but a
-    /// known variable or `$HOME`.
-    pub(super) fn names_in(&self, text: &str, used: &mut Vec<String>) -> bool {
+    /// Adds the names `text` has to `used`, but those it reads (`$W`, `${W}`). A known program it reads adds the names in
+    /// its value (`N=M; read $N`), without its own when the command sets none (`sets_none`: `uv=uv; echo $uv`). False
+    /// when it expands anything but a known variable, `$HOME` or a number (`$?`).
+    pub(super) fn names_in(&self, text: &str, sets_none: bool, used: &mut Vec<String>) -> bool {
         let mut rest = text;
         while let Some(at) = rest.find(|c: char| starts_name(c) || matches!(c, '$' | '`')) {
             rest = &rest[at..];
+            let before = &text[..text.len() - rest.len()];
             let read = rest.strip_prefix('$');
-            let braced = read.and_then(|r| r.strip_prefix('{'));
+            // `${=W}` is zsh's `$W` split at blanks.
+            let braced = read.and_then(|r| r.strip_prefix('{')).map(|r| r.strip_prefix('=').unwrap_or(r));
             let name_end = |r: &str| r.find(|c: char| !starts_name(c)).unwrap_or(r.len());
             let (name, after) = match (read, braced) {
                 (_, Some(r)) => match r.split_once('}') {
@@ -235,12 +256,13 @@ impl Dirs {
                     _ => return false,
                 },
                 (Some(r), None) if r.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') => r.split_at(name_end(r)),
+                // The shell's numbers name no variable.
+                (Some(r), None) if r.starts_with(['?', '#', '$', '!']) => ("", &r[1..]),
                 (Some(_), None) => return false,
                 _ if rest.starts_with('`') => return false,
                 _ => {
                     let (n, a) = rest.split_at(name_end(rest));
                     // The `C` of `git -C <path>` is an option, never the variable `C`.
-                    let before = &text[..text.len() - rest.len()];
                     let option = n == "C" && before.strip_suffix('-').is_some_and(|b| b.is_empty() || b.ends_with(char::is_whitespace)) && (a.is_empty() || a.starts_with(char::is_whitespace));
                     if !option {
                         used.push(n.to_string());
@@ -249,8 +271,27 @@ impl Dirs {
                     continue;
                 }
             };
-            if name != "HOME" && !self.vars.iter().any(|(n, _)| n == name) {
+            // zsh reads a part of the value (`$W:t`, `$W[2]`), which may be any name.
+            if braced.is_none() && !name.is_empty() && (after.starts_with('[') || after.strip_prefix(':').is_some_and(|a| a.starts_with(|c: char| c.is_ascii_alphabetic()))) {
                 return false;
+            }
+            if name != "HOME" && !self.vars.iter().any(|(n, _)| n == name) {
+                // The shell joins it to what it touches, into another name (`read M$?`, `read M$N`).
+                if before.ends_with(starts_name) || after.starts_with(|c: char| starts_name(c) || matches!(c, '$' | '`')) {
+                    return false;
+                }
+                if !name.is_empty() {
+                    let Some((_, value)) = self.programs.iter().find(|(n, _)| n == name) else { return false };
+                    let work = self.work.get() + value.len();
+                    if work > MAX_WORK {
+                        return false;
+                    }
+                    self.work.set(work);
+                    // A literal value: it reads no variable but `$HOME`.
+                    let mut names = vec![];
+                    self.names_in(value, sets_none, &mut names);
+                    used.extend(names.into_iter().filter(|n| !sets_none || n != name));
+                }
             }
             rest = after;
         }
@@ -342,7 +383,7 @@ impl Dirs {
             // Git's own options come before its subcommand, some with a value in the next word.
             let mut sub = 0;
             while let Some(o) = args.get(sub).filter(|a| a.starts_with('-')) {
-                sub += if matches!(o.as_str(), "-C" | "-c" | "--work-tree" | "--git-dir" | "--namespace" | "--config-env" | "--super-prefix") { 2 } else { 1 };
+                sub += if GIT_VALUED.contains(&o.as_str()) { 2 } else { 1 };
             }
             if args.get(sub).is_some_and(|s| PLAIN.contains(&s.as_str()) || git_reads(s, &[])) {
                 return cmd.words[..cmd.words.len() - args.len() + sub].iter().any(unread);
@@ -612,12 +653,13 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
         // (`a && cd $W`): not in a loop or a function's body, which may run after a later command changed it.
         let follow = !cmd.later && !dirs.later;
         // The shell reads the program's variable before the command runs: before `note`.
-        if let Some(c) = follow.then(|| dirs.with_program(cmd)).flatten() {
+        let followed = follow.then(|| dirs.with_program(cmd)).flatten();
+        let sure = !cmd.maybe && !dirs.unsure && !piped(cmds, cmd);
+        dirs.note(cmd, followed.as_ref(), sure);
+        if let Some(c) = followed {
             read.to_mut()[i] = c;
         }
         let (cmds, cmd) = (&*read, &read[i]);
-        let sure = !cmd.maybe && !dirs.unsure && !piped(cmds, cmd);
-        dirs.note(cmd, sure);
         let all = &cmd.words;
         // `export GIT_DIR=x`, `declare -x GIT_DIR=x`, `GIT_DIR=x;`, also past keywords and wrappers (`{ export …`,
         // `then GIT_DIR=x`, `builtin export …`): later git commands use that folder.
@@ -1542,7 +1584,7 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
         i += 1;
         let a = a.as_str();
         let value = |o: &str| a.strip_prefix(o).and_then(|r| r.strip_prefix('='));
-        let takes_value = matches!(a, "-C" | "--work-tree" | "--git-dir" | "-c" | "--namespace" | "--config-env" | "--super-prefix");
+        let takes_value = GIT_VALUED.contains(&a);
         // A variable, a substitution, a glob or braces in a folder option: the shell tells git where, the guard can't.
         let dir_option = matches!(a, "-C" | "--work-tree" | "--git-dir");
         let dir_value = if dir_option { args.get(i).map(|(d, live)| (d.as_str(), *live)) } else { value("--work-tree").or(value("--git-dir")).map(|d| (d, args[i - 1].1)) };
@@ -1607,7 +1649,7 @@ pub(super) fn git_changes(outer: &mut Dirs, vars: &[&String], args: &[String], l
                 *lost = true;
                 return give_up(&dirs, &hidden, None, lost);
             }
-            "--namespace" | "--config-env" | "--super-prefix" => i += 1,
+            _ if takes_value => i += 1,
             o if o.starts_with('-') => {}
             sub => break sub,
         }
@@ -1678,7 +1720,7 @@ pub(super) fn named_folders(dirs: &Dirs, vars: &[&String], args: &[String]) -> V
         match a {
             "-C" | "--work-tree" | "--git-dir" => values.extend(it.next()),
             "-c" => values.extend(it.next().and_then(|c| c.split_once('=')).filter(|(k, _)| k.eq_ignore_ascii_case("core.worktree")).map(|(_, v)| v)),
-            "--namespace" | "--config-env" | "--super-prefix" => drop(it.next()),
+            _ if GIT_VALUED.contains(&a) => drop(it.next()),
             _ => match a.strip_prefix("--work-tree=").or(a.strip_prefix("--git-dir=")) {
                 Some(v) => values.push(v),
                 None if a.starts_with('-') || expands(a) => {}
