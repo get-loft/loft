@@ -2012,7 +2012,7 @@ pub(crate) fn stalled_reason(state: &AppState, d: &Delivery) -> String {
             _ => format!("the review of {}", tag(d, t)),
         }).collect::<Vec<_>>()),
     };
-    format!("{why}. Stopped at: {what}.")
+    format!("{why}. Stopped at: {}", sentence(&what))
 }
 
 /// The most of a command's log a Delivery stalled by Loft CI shows in Needs you, whose text is short.
