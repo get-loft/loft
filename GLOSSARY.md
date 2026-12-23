@@ -108,6 +108,10 @@ _Avoid_: Workflow (that is a GitHub Actions workflow), pipeline, script
 One execution of a project's CI recipe by the Loft CI, recorded for one exact content of the code rather than for a commit, so the same content is never run twice; one that skipped a check by its paths doesn't count as a full one, and the final Code Review's always runs the whole recipe. A Loft runs as many at once as it has CI slots, at most one per project and never two whose projects share a CI lock; the others are queued, oldest first. One a newer submit of its ticket replaced, or whose Delivery paused or ended, is cancelled with every process it started; the run that replaces it takes its place in the queue, or is the next to start when it was already running. A check that fails for the code is run again once from scratch (the build removed), at most once per content; a run that fails for the machine (a prepare command, a command the machine doesn't have, a timeout) isn't, and stalls its Delivery for the user instead of opening a Change round, except that a timeout beside another CI run is run again once, alone, first. Its logs go 7 days after it ended, its record stays. The Dev and every reviewer read a ticket's CI run (or, in the final review, the PR's last commit's) with `ci_run` instead of running its tests again: a reviewer waits for it and searches its log for the tests it wants, and compiles only to run code it changed itself. Only the Delivery's team reads it.
 _Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
 
+**CI output**:
+The files a CI recipe says one of its commands delivers, such as a built app, that the Loft CI copies out of its checkout when that command ran in a CI run and keeps for that run, so a reviewer starts the app the CI run built instead of compiling it. A run that skipped the command keeps none. It is Disposable: it goes when its ticket closes, when the Delivery ends and in the Sweep.
+_Avoid_: Artifact (that is GitHub Actions'), build output (that is a workspace's)
+
 **CI slot**:
 Room for one CI run on the machine Loft runs on. How many there are is a setting of the Loft, not of a project: 1 until the user changes it, with effect at once. Loft measures each CI run and suggests one more or one fewer, and never changes the number itself.
 _Avoid_: Worker, runner, concurrency, turn
@@ -355,7 +359,7 @@ The part of build output that only speeds up the next build of the same tree, su
 _Avoid_: Incremental (alone), temp build
 
 **Disposable**:
-Something on disk that holds no work and can be made again: a `scratch/` entry, build output, the data of an agent's Simulator device, Loft CI's checkout. What is Disposable is decided by where it is, never by looking inside it, so Loft deletes it without a Check. Clones and worktrees are an agent's work and never Disposable; `notes/` and chat uploads are kept.
+Something on disk that holds no work and can be made again: a `scratch/` entry, build output, the data of an agent's Simulator device, Loft CI's checkout, a CI run's CI output. What is Disposable is decided by where it is, never by looking inside it, so Loft deletes it without a Check. Clones and worktrees are an agent's work and never Disposable; `notes/` and chat uploads are kept.
 _Avoid_: Throwaway, temp, junk
 
 **Sweep**:
