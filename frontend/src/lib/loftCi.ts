@@ -60,6 +60,8 @@ export type CiCommand = {
   log_deleted?: boolean;
   /** Its usual time in the project, null without one. */
   usual_ms?: number | null;
+  /** A check its run skips: its paths, in which the branch changed nothing. */
+  unchanged?: string[];
 };
 
 /** A CI run with its commands and their logs. */
@@ -88,7 +90,13 @@ export type CiRun = Omit<CiRunBrief, "flaky" | "environment" | "reused" | "commi
 };
 
 /** A step of the recipe on the base branch (`GET /api/loft-ci/recipe`). */
-export type RecipeStep = { name: string; run: string; timeout: string };
+export type RecipeStep = {
+  name: string;
+  run: string;
+  timeout: string;
+  /** The paths a check covers: absent for one that always runs. */
+  paths?: string[];
+};
 
 /** The project's Loft CI as its Project page shows it: whether its base branch has a CI recipe, and that recipe (or
  *  what's wrong with it); whether Loft CI is on, and the CI mode the next Delivery starts with. On without a recipe,
@@ -206,6 +214,19 @@ export function slowCommand(run: Pick<CiRunBrief, "state" | "pace"> | null | und
 
 export const short = (sha: string | null | undefined) => (sha ?? "").slice(0, 7);
 
+/** Why a CI run skips a check from the start, "nothing changed in backend/**, Cargo.lock": null for any other command,
+ *  one skipped by a failed prepare command or a cancel too. */
+export const skippedWhy = (c: CiCommand): string | null => (c.unchanged?.length ? `nothing changed in ${c.unchanged.join(", ")}` : null);
+
+/** The checks a CI run skips by their paths, in words: "1 check skipped", "every check skipped". Null when it runs them
+ *  all. */
+export function skippedChecks(run: Pick<CiRun, "commands">): string | null {
+  const checks = run.commands.filter((c) => c.phase === "check");
+  const n = checks.filter(skippedWhy).length;
+  if (!n) return null;
+  return n === checks.length ? "every check skipped" : `${n} check${n === 1 ? "" : "s"} skipped`;
+}
+
 /** The top line of an open CI run: its state word and tone, then its commit, how long it took and when it ended
  *  (`failed · a41c9e2 · 3m 48s · 6m ago`). Running, the time runs since it started. */
 export function runHead(run: CiRun, brief: CiRunBrief | null | undefined, now = Date.now()): { word: string; tone: Tone | "live" | "plain"; rest: string } {
@@ -222,7 +243,7 @@ export function runHead(run: CiRun, brief: CiRunBrief | null | undefined, now = 
     case "running":
       return { word: `running · ${fmtDuration(since(run.started_at, now))}`, tone: "live", rest: commit };
     case "passed": {
-      const r = done(run.flaky?.length ? "passed · flaky" : "passed", run.flaky?.length ? "warn" : "good");
+      const r = done(["passed", run.flaky?.length && "flaky", skippedChecks(run)].filter(Boolean).join(" · "), run.flaky?.length ? "warn" : "good");
       return brief?.reused ? reusedRest(r) : r;
     }
     case "failed":
@@ -276,16 +297,29 @@ export function openedCommand(run: CiRun): number | null {
   return null;
 }
 
-/** A command's mark: ✓, ✗, the live dot while it runs, or an empty ring for one that hasn't run. */
-export function commandMark(c: CiCommand): "pass" | "fail" | "live" | "ring" {
+/** The line of an open green CI run that skipped checks by their paths: where they run. Beside its note
+ *  (`runNote`), which says how it got green. Null for any other run. */
+export function skippedNote(run: CiRun): string | null {
+  const skipped = run.state === "passed" ? skippedChecks(run) : null;
+  if (!skipped) return null;
+  const all = "The final review runs every check.";
+  return skipped.startsWith("every") ? `Nothing this branch changed is in a path the checks cover. ${all}` : all;
+}
+
+/** A command's mark: ✓, ✗, the live dot while it runs, a dash for a check skipped by its paths, or an empty ring for one
+ *  that hasn't run. */
+export function commandMark(c: CiCommand): "pass" | "fail" | "live" | "dash" | "ring" {
+  if (skippedWhy(c)) return "dash";
   if (c.state === "passed") return "pass";
   if (c.state === "failed" || c.state === "timed_out") return "fail";
   if (c.state === "running") return "live";
   return "ring";
 }
 
-/** The time beside a command: what it took, or, while it runs, how long it has run. */
+/** The time beside a command: what it took, or, while it runs, how long it has run; "skipped" for a check skipped by its
+ *  paths. */
 export function commandTime(c: CiCommand, now = Date.now()): string {
+  if (skippedWhy(c)) return "skipped";
   if (c.state === "running") return c.started_at ? fmtDuration(since(c.started_at, now)) : "";
   if (c.duration_ms != null && commandMark(c) !== "ring") return fmtDuration(c.duration_ms);
   return c.state === "timed_out" ? "timed out" : "";

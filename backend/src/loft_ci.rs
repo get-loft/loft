@@ -5,6 +5,9 @@
 //!   `base_branch` Project setting, else the repo's default branch): `[[prepare]]` commands (install dependencies,
 //!   start services) apart from `[[check]]` commands (lint, types, tests), each with a `name`, the `run` it runs and a
 //!   `timeout`. A project without the file has no Loft CI. docs/loft-ci.md documents the format.
+//! - **A check's `paths`** ([`crate::ci_paths`]) are the files it covers. A ticket's CI run skips it when no file its whole
+//!   branch changed, against the base branch, is in them ([`untouched`]); the final review's, and any other run, runs the
+//!   whole recipe. A run that skipped one ([`CiRun::partial`]) never counts as a run of the checks it skipped.
 //! - **The checkout** is Loft's own clone of the project, in `loft-ci/checkouts/` next to the agents' workspaces
 //!   folder: never inside the user's projects or an agent's workspace ([`place_problem`]). It is fetched from the
 //!   project folder's `origin` (with Loft's GitHub token for a GitHub repo, or from the Test-Loft kit's local remotes
@@ -87,6 +90,9 @@ pub struct Step {
     /// As the recipe writes it (`10m`).
     pub timeout: String,
     pub timeout_secs: u64,
+    /// The paths a check covers ([`crate::ci_paths`]), as the recipe writes them: empty for one that always runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
 }
 
 /// The recipe's file as written: unknown keys are refused, so a typo (`timout`) says so instead of being ignored.
@@ -105,6 +111,7 @@ struct StepFile {
     name: String,
     run: String,
     timeout: String,
+    paths: Option<Vec<String>>,
 }
 
 /// Reads a CI recipe: Err says what's wrong with it.
@@ -133,7 +140,17 @@ pub fn parse(text: &str) -> Result<Recipe, String> {
                 if timeout_secs > MAX_TIMEOUT {
                     return Err(format!("`{name}` has the timeout `{timeout}`, over the 24h a command may take"));
                 }
-                Ok(Step { name, run: s.run, timeout, timeout_secs })
+                if s.paths.is_some() && phase == "prepare" {
+                    return Err(format!("`{name}` is a `[[prepare]]` command, which always runs: only a `[[check]]` can have `paths`"));
+                }
+                if s.paths.as_ref().is_some_and(Vec::is_empty) {
+                    return Err(format!("`{name}` has an empty `paths`: list the paths it covers, or leave `paths` out for a check that always runs"));
+                }
+                let paths = s.paths.unwrap_or_default();
+                if let Some((path, why)) = paths.iter().find_map(|p| Some((p, crate::ci_paths::problem(p)?))) {
+                    return Err(format!("`{name}` has the path `{}`, {why}", path.escape_debug()));
+                }
+                Ok(Step { name, run: s.run, timeout, timeout_secs, paths })
             })
             .collect()
     };
@@ -276,6 +293,27 @@ impl CiRun {
         let first = self.first.as_deref().filter(|_| self.state == "passed").unwrap_or_default();
         first.iter().filter(|c| c.phase == "check" && c.state == "failed").map(|c| c.name.as_str()).collect()
     }
+
+    /// The checks it skips because its branch changed nothing in their paths.
+    pub fn untouched(&self) -> Vec<&str> {
+        self.commands.iter().filter(|c| c.untouched()).map(|c| c.name.as_str()).collect()
+    }
+
+    /// Whether it skips a check for its paths: green, it isn't a green run of the whole recipe.
+    pub fn partial(&self) -> bool {
+        self.commands.iter().any(CommandRun::untouched)
+    }
+
+    /// The checks it skips for their paths, in words: "1 check skipped", "every check skipped". None for a whole run.
+    pub fn skipped_text(&self) -> Option<String> {
+        let checks = self.commands.iter().filter(|c| c.phase == "check").count();
+        match self.untouched().len() {
+            0 => None,
+            n if n == checks => Some("every check skipped".into()),
+            1 => Some("1 check skipped".into()),
+            n => Some(format!("{n} checks skipped")),
+        }
+    }
 }
 
 /// One command of a CI run.
@@ -288,7 +326,8 @@ pub struct CommandRun {
     pub timeout: String,
     pub timeout_secs: u64,
     /// `waiting`, `running`, `passed`, `failed`, `timed_out`, `cancelled` (its run was cancelled while it ran) or
-    /// `skipped` (a prepare command failed before it, or the run was cancelled).
+    /// `skipped` (a prepare command failed before it, the run was cancelled, or nothing changed in its paths:
+    /// `unchanged`).
     pub state: String,
     pub exit_code: Option<i32>,
     /// When it started. None before it did, and for a run before Loft recorded it.
@@ -300,6 +339,16 @@ pub struct CommandRun {
     /// Loft that holds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<Group>,
+    /// A check its run skips from the start: its paths, in which the branch changed nothing. Empty for any other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchanged: Vec<String>,
+}
+
+impl CommandRun {
+    /// Its run skips it because the branch changed nothing in its paths.
+    pub fn untouched(&self) -> bool {
+        !self.unchanged.is_empty()
+    }
 }
 
 /// A command's process group, as a Loft that started again finds it: its number, which is its first process's PID (the
@@ -472,7 +521,7 @@ fn tell_line_in(state: &AppState, now: chrono::DateTime<chrono::Utc>, every: Dur
         }
         q.running.clone()
     };
-    let next = running.iter().filter_map(|e| left(state, &e.id, usual_time(state, &e.project, now), now)).min();
+    let next = running.iter().filter_map(|e| left(state, &e.id, usual_time(state, &e.project, is_partial(state, &e.id), now), now)).min();
     Some(next.map_or(every, |ms| every.min(Duration::from_millis(ms))))
 }
 
@@ -569,7 +618,7 @@ const USUAL_DAYS: i64 = 30;
 /// What a CI run took, for its project's usual time: from its start, after its wait in line, to its end. For one Loft
 /// ran again (from scratch, or alone after a timeout), its second attempt's commands only.
 fn took_for_usual(run: &CiRun) -> Option<u64> {
-    if run.first.is_some() { run.commands.iter().map(|c| c.duration_ms).sum() } else { run.duration_ms }
+    if run.first.is_some() { run.commands.iter().filter(|c| !c.untouched()).map(|c| c.duration_ms).sum() } else { run.duration_ms }
 }
 
 /// [`USUAL_DAYS`] before `now`.
@@ -585,9 +634,10 @@ fn passed_lately(state: &AppState, project: &str, now: chrono::DateTime<chrono::
 }
 
 /// `project`'s usual time for a CI run: the median of those that passed in the last 30 days, with at least 3
-/// ([`crate::ci_queue::usual`]). None without enough of them.
-pub fn usual_time(state: &AppState, project: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
-    crate::ci_queue::usual(passed_lately(state, project, now).iter().filter_map(took_for_usual).collect())
+/// ([`crate::ci_queue::usual`]). None without enough of them. The runs that skipped a check for its paths (`partial`)
+/// and the whole ones each have their own.
+pub fn usual_time(state: &AppState, project: &str, partial: bool, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
+    crate::ci_queue::usual(passed_lately(state, project, now).iter().filter(|r| r.partial() == partial).filter_map(took_for_usual).collect())
 }
 
 /// The usual time of each command of `project`'s CI recipe, by name, by the same rule: the median of its times in the
@@ -658,7 +708,12 @@ pub fn about(ms: u64) -> String {
     format!("about {} min", ms.div_ceil(60_000).max(1))
 }
 
-/// How many milliseconds CI run `id`, running, still should take at `now`, its project's usual time being `usual`: None
+/// Whether CI run `id` skips a check for its paths ([`CiRun::partial`]).
+fn is_partial(state: &AppState, id: &str) -> bool {
+    get(state, id).is_some_and(|r| r.partial())
+}
+
+/// How many milliseconds CI run `id`, running, still should take at `now`, the usual time of one like it being `usual`: None
 /// without one, or past it, when it may end any moment or much later.
 fn left(state: &AppState, id: &str, usual: Option<u64>, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
     let since = chrono::DateTime::parse_from_rfc3339(&get(state, id)?.started_at?).ok()?;
@@ -708,8 +763,8 @@ struct Line {
     waiting: Vec<crate::ci_queue::Entry>,
     /// Why each run that waits does.
     waits: Vec<(String, crate::ci_queue::Wait)>,
-    /// The runs running, each with the time it still should take, and those that wait, each with its project's usual
-    /// time: read at most once for all the estimates.
+    /// The runs running, each with the time it still should take, and those that wait, each with the usual time of its
+    /// project's runs like it ([`usual_time`]): read at most once for all the estimates.
     timed: std::cell::OnceCell<(Timed, Timed)>,
 }
 
@@ -729,10 +784,13 @@ impl Line {
     /// In how many milliseconds waiting run `id` should start at `now` ([`crate::ci_queue::starts_in`]).
     fn starts_in(&self, state: &AppState, id: &str, now: chrono::DateTime<chrono::Utc>) -> Option<u64> {
         let (running, waiting) = self.timed.get_or_init(|| {
-            let mut usual: HashMap<String, Option<u64>> = HashMap::new();
-            let mut usual_of = |p: &str| *usual.entry(p.to_string()).or_insert_with(|| usual_time(state, p, now));
-            let running = self.running.iter().map(|e| (e.clone(), left(state, &e.id, usual_of(&e.project), now))).collect();
-            let waiting = self.waiting.iter().map(|e| (e.clone(), usual_of(&e.project))).collect();
+            let mut usual: HashMap<(String, bool), Option<u64>> = HashMap::new();
+            let mut usual_of = |e: &crate::ci_queue::Entry| {
+                let partial = is_partial(state, &e.id);
+                *usual.entry((e.project.clone(), partial)).or_insert_with(|| usual_time(state, &e.project, partial, now))
+            };
+            let running = self.running.iter().map(|e| (e.clone(), left(state, &e.id, usual_of(e), now))).collect();
+            let waiting = self.waiting.iter().map(|e| (e.clone(), usual_of(e))).collect();
             (running, waiting)
         });
         crate::ci_queue::starts_in(self.slots, running, waiting, id)
@@ -1163,6 +1221,8 @@ struct Read {
     approved: bool,
     text: String,
     recipe: Recipe,
+    /// The checks the run skips, by name: the branch changed nothing in their paths ([`untouched`]).
+    skip: Vec<String>,
 }
 
 /// Fetches Loft's checkout of `project` (making it the first time) and reads the recipe on its base branch. A
@@ -1230,7 +1290,7 @@ async fn read_held(state: &AppState, project: &str, remote: Remote, dir: PathBuf
     }
     .await;
     match read {
-        Ok((branch, base, on_base, text, recipe, approved)) => Ok(Read { dir, remote, branch, base, on_base, proposed: proposed.is_some(), tried_by: None, approved, text, recipe }),
+        Ok((branch, base, on_base, text, recipe, approved)) => Ok(Read { dir, remote, branch, base, on_base, proposed: proposed.is_some(), tried_by: None, approved, text, recipe, skip: vec![] }),
         Err(e) => {
             // Without a recipe, any checkout goes, also one an earlier read left: unless a CI run queued before the
             // recipe was removed uses it.
@@ -1347,11 +1407,11 @@ fn content_key(tree: &str, recipe: &str) -> String {
     Sha256::digest(format!("{tree}\n{recipe}")).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A CI run for commit `sha` of `project`: a green one already recorded for the same content (`reused`), one of it
+/// A CI run of the whole recipe for commit `sha` of `project`: a green one already recorded for the same content (`reused`), one of it
 /// that is queued or running, or a new one, queued to run in its turn. The commit shows it on GitHub as the "Loft CI"
 /// status, on the repo `on_github` (a Delivery's), else on the project's `origin` when that is on GitHub.
 pub async fn request(state: &AppState, project: &str, sha: &str, on_github: Option<&str>) -> Result<(CiRun, bool), Refusal> {
-    request_in(state, project, sha, on_github, &[], None, None, Replaces::run("")).await.map(|(run, reused, _)| (run, reused))
+    request_in(state, project, sha, on_github, &[], None, None, Replaces::run(""), true).await.map(|(run, reused, _)| (run, reused))
 }
 
 /// The CI recipe a commit has when it differs from its base branch's: a change a branch made, which counts only once
@@ -1405,9 +1465,10 @@ impl<'a> Replaces<'a> {
 /// differs from it and its version is one of `approved` (the changes the user approved for that Delivery). A commit whose
 /// recipe differs from the base branch's comes back with the change, approved or not. `first`, the first recipe the
 /// user approved for that Delivery (#783), stands in for the base branch's when it has none. A new CI run that replaces
-/// run `replaces` (the ticket's, or the final review's, before this commit) takes its place in the queue.
+/// run `replaces` (the ticket's, or the final review's, before this commit) takes its place in the queue. Unless it runs
+/// the `whole` recipe, it skips the checks whose paths the branch changed nothing in ([`untouched`]).
 #[allow(clippy::too_many_arguments)]
-pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String], first: Option<&str>, base: Option<&str>, replaces: Replaces<'_>) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
+pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: Option<&str>, approved: &[String], first: Option<&str>, base: Option<&str>, replaces: Replaces<'_>, whole: bool) -> Result<(CiRun, bool, Option<Changed>), Refusal> {
     let sha = sha.trim();
     if sha.len() < 7 || sha.len() > 64 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(Refusal::Bad(format!("`{sha}` isn't a commit SHA.")));
@@ -1421,12 +1482,53 @@ pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: O
         read.recipe = parse(&c.text).map_err(|e| Refusal::Invalid(format!("{RECIPE_FILE} on `{}` isn't a valid CI recipe: {e}", short(&commit))))?;
         (read.text, read.approved) = (c.text.clone(), true);
     }
+    // A branch whose recipe isn't the base branch's runs every check, whichever of the two the run uses.
+    if !whole && changed.is_none() {
+        read.skip = untouched(state, &read, &commit).await;
+    }
     let repo = on_github.map(str::to_string).or_else(|| read.remote.slug.clone());
     let (run, reused) = start(state, read, project, commit.clone(), tree, replaces).await?;
     if let Some(repo) = repo {
         show(state, &repo, &commit, &run);
     }
     Ok((run, reused, changed))
+}
+
+/// The checks of `read`'s recipe that the CI run of `commit` skips, by name: those with paths, when the files its whole
+/// branch changed ([`branch_files`]) are all outside them. None when the branch changed the recipe, or when Loft can't
+/// tell what it changed.
+async fn untouched(state: &AppState, read: &Read, commit: &str) -> Vec<String> {
+    if read.recipe.check.iter().all(|s| s.paths.is_empty()) {
+        return vec![];
+    }
+    let files = match branch_files(state, read, commit).await {
+        Ok(files) => files,
+        Err(why) => {
+            tracing::warn!("loft ci: {} runs every check on {}: couldn't compare it with `{}`: {why}", read.remote.project, short(commit), read.branch);
+            return vec![];
+        }
+    };
+    if files.iter().any(|f| f == RECIPE_FILE) {
+        return vec![];
+    }
+    let covered = |s: &Step| s.paths.iter().any(|p| files.iter().any(|f| crate::ci_paths::covers(p, f)));
+    read.recipe.check.iter().filter(|s| !s.paths.is_empty() && !covered(s)).map(|s| s.name.clone()).collect()
+}
+
+/// The files `commit`'s whole branch changed: those that differ between it and the commit it left the base branch at (or
+/// last merged of it), a deleted one too, and a renamed one by both its paths. Err when there's no such one commit, or
+/// the base branch has `commit` already, so there's no branch to compare.
+async fn branch_files(state: &AppState, read: &Read, commit: &str) -> Result<Vec<String>, String> {
+    let lock = state.ci.checkout_lock(&read.dir);
+    let _git = lock.lock().await;
+    let bases = git(&read.dir, &read.remote, &["merge-base", "--all", &read.base, commit]).await.map_err(|e| if e.is_empty() { "they share no history".into() } else { e })?;
+    let from = match bases.lines().collect::<Vec<_>>()[..] {
+        [one] if one == commit => return Err("it is on the base branch already".into()),
+        [one] => one.to_string(),
+        _ => return Err("they share more than one last commit".into()),
+    };
+    let out = git_raw(&read.dir, &["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", &from, commit]).await?;
+    Ok(out.split(|b| *b == 0).filter(|f| !f.is_empty()).map(|f| String::from_utf8_lossy(f).into_owned()).collect())
 }
 
 /// Commit `sha` fetched into `read`'s checkout: its full SHA, its tree and its own recipe's bytes (None without one).
@@ -1489,9 +1591,10 @@ fn commit_recipe(read: &Read, own: Option<Vec<u8>>) -> Option<Changed> {
     Some(Changed { text, base: read.text.clone(), branch: read.branch.clone(), problem })
 }
 
-/// Why recipe `text` (one [`parse`] took) runs something it doesn't show: a command whose `name` or `run`, as Loft
-/// reads it, isn't what its string in the file says between the quotes. A TOML escape (`\n`, `|`) reads as one
-/// thing on the user's card and runs as another: a second command, a `|| true`. None when every one is verbatim.
+/// Why recipe `text` (one [`parse`] took) runs something it doesn't show: a command whose `name` or `run`, or one of
+/// whose `paths`, as Loft reads it, isn't what its string in the file says between the quotes. A TOML escape (`\n`,
+/// `|`) reads as one thing on the user's card and runs as another: a second command, a `|| true`, a path that covers
+/// nothing. None when every one is verbatim.
 fn unwritten(text: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct File {
@@ -1504,6 +1607,8 @@ fn unwritten(text: &str) -> Option<String> {
     struct Step {
         name: toml::Spanned<String>,
         run: toml::Spanned<String>,
+        #[serde(default)]
+        paths: Vec<toml::Spanned<String>>,
     }
     let file: File = toml::from_str(text).ok()?;
     // The string's own text in the file, without its quotes; a multi-line string drops a newline right after them.
@@ -1518,12 +1623,15 @@ fn unwritten(text: &str) -> Option<String> {
             "name"
         } else if !verbatim(&step.run) {
             "run"
+        } else if !step.paths.iter().all(verbatim) {
+            "paths"
         } else {
             return None;
         };
         Some(format!(
-            "the `{what}` of the command `{}` isn't written in the file as Loft reads it (a TOML escape such as `\\n` or `\\u0026` changes it), so the user's card wouldn't show what runs: write it out plainly, or as a '...' or '''...''' string",
-            step.name.get_ref().trim().escape_debug()
+            "the `{what}` of the command `{}` isn't written in the file as Loft reads it (a TOML escape such as `\\n` or `\\u0026` changes it), so the user's card wouldn't show {}: write it out plainly, or as a '...' or '''...''' string",
+            step.name.get_ref().trim().escape_debug(),
+            if what == "paths" { "what it covers" } else { "what runs" }
         ))
     })
 }
@@ -1599,7 +1707,7 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
     let content = content_key(&tree, &read.text);
     let _record = state.ci.record.lock().await;
     // Run again, the one it replaces still runs: it isn't its own run.
-    if let Some(found) = recorded(state, &project, &content)?.filter(|(run, reused)| *reused || !(replaces.again && run.id == replaces.id)) {
+    if let Some(found) = recorded(state, &project, &content, &read.skip)?.filter(|(run, reused)| *reused || !(replaces.again && run.id == replaces.id)) {
         return Ok(found);
     }
     // A tried recipe nobody reviewed yet holds a CI slot, and its project's turn, no longer than TRY_COMMAND_MAX a
@@ -1611,17 +1719,19 @@ async fn start(state: &AppState, read: Read, project: String, commit: String, tr
     let commands = [("prepare", &read.recipe.prepare), ("check", &read.recipe.check)]
         .into_iter()
         .flat_map(|(phase, steps)| steps.iter().map(move |s| (phase, s)))
-        .map(|(phase, s)| CommandRun {
+        .map(|(phase, s)| (phase, s, phase == "check" && read.skip.contains(&s.name)))
+        .map(|(phase, s, skip)| CommandRun {
             phase: phase.into(),
             name: s.name.clone(),
             run: s.run.clone(),
             timeout: cap(s).0,
             timeout_secs: cap(s).1,
-            state: "waiting".into(),
+            state: if skip { "skipped" } else { "waiting" }.into(),
             exit_code: None,
             started_at: None,
             duration_ms: None,
             group: None,
+            unchanged: if skip { s.paths.clone() } else { vec![] },
         })
         .collect();
     let run = CiRun {
@@ -1738,12 +1848,13 @@ fn end_cancelled(state: &AppState, mut run: CiRun, why: &str) {
     post_later(state, &run.id);
 }
 
-/// The CI run `content` of `project` already has: a green one (`reused`), or one queued or running.
-fn recorded(state: &AppState, project: &str, content: &str) -> Result<Option<(CiRun, bool)>, Refusal> {
-    if let Some(run) = load(state.db.ci_run_for(project, content, &["passed"]))? {
-        return Ok(Some((run, true)));
-    }
-    Ok(load(state.db.ci_run_for(project, content, &["queued", "running"]))?.map(|run| (run, false)))
+/// The CI run `content` of `project` already has: a green one (`reused`), or one queued or running, the newest. Only one
+/// that runs every check but those of `skip`: a run that skips another for its paths says nothing of it.
+fn recorded(state: &AppState, project: &str, content: &str, skip: &[String]) -> Result<Option<(CiRun, bool)>, Refusal> {
+    let rows = state.db.ci_runs_for(project, content).map_err(|e| Refusal::Failed(e.to_string()))?;
+    let runs: Vec<CiRun> = rows.iter().rev().filter_map(|r| serde_json::from_str(r).ok()).filter(|r: &CiRun| r.untouched().iter().all(|n| skip.iter().any(|s| s == n))).collect();
+    let green = runs.iter().find(|r| r.state == "passed").map(|r| (r.clone(), true));
+    Ok(green.or_else(|| runs.into_iter().find(|r| matches!(r.state.as_str(), "queued" | "running")).map(|r| (r, false))))
 }
 
 /// Removes Loft's checkout `dir` of `project`, which has no recipe on its base branch, unless a CI run needs it.
@@ -1983,7 +2094,7 @@ pub async fn try_recipe(state: &AppState, lead: &crate::db::Agent, project: &str
             kept = read.on_base;
             let (commit, tree) = fetch_commit(&read.dir, &read.remote, &read.base.clone()).await?;
             if !allowed {
-                return Ok(recorded(state, &project, &content_key(&tree, text))?.ok_or(read.branch));
+                return Ok(recorded(state, &project, &content_key(&tree, text), &[])?.ok_or(read.branch));
             }
             // The Lead's earlier try is moot now: it stops, rather than hold its project's turn this one waits for.
             cancel_tried(state, &project, &content_key(&tree, text));
@@ -2222,6 +2333,10 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
     // Each command's processes, for Disk writes: kept while what it left running may write.
     let mut working = vec![];
     for i in 0..run.commands.len() {
+        // Skipped from the start, whatever becomes of the others.
+        if run.commands[i].untouched() {
+            continue;
+        }
         // Prepare commands come first: once one failed, nothing after it runs; once the run is cancelled, nothing.
         let stopped = cancel.borrow().clone();
         if !prepared || stopped.is_some() {
@@ -2280,7 +2395,7 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
             run.error = Some(why);
             "cancelled"
         }
-        None if run.commands.iter().all(|c| c.state == "passed") => "passed",
+        None if run.commands.iter().all(|c| c.state == "passed" || c.untouched()) => "passed",
         None => "failed",
     }
     .into();
@@ -2289,15 +2404,16 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
 /// Whether Loft runs the failed `run` once more from scratch: a check failed for the code (not the machine:
 /// [`CiRun::environment`]), and no CI run of its content ran again before to its end, so a content is run again at
 /// most once. One stopped while it ran again (cancelled, or Loft stopped), or that failed for the machine then, doesn't
-/// count: it gave no result about the code. A tried
+/// count: it gave no result about the code. Nor does one that skipped a check that failed now, for its paths. A tried
 /// recipe's run isn't run again: the Lead reads its result as it is.
 fn retries(state: &AppState, run: &CiRun) -> bool {
     if run.tried || run.state != "failed" || run.first.is_some() || run.environment().is_some() {
         return false;
     }
     let runs = state.db.ci_runs_for(&run.project, &run.content).unwrap_or_default();
+    let ran_what_failed = |r: &CiRun| run.commands.iter().filter(|c| c.state == "failed").all(|c| !r.untouched().contains(&c.name.as_str()));
     // A run again alone for a timeout wasn't run again from scratch.
-    !runs.iter().filter_map(|r| serde_json::from_str::<CiRun>(r).ok()).any(|r| r.first.is_some() && !r.timed_out_first() && matches!(r.state.as_str(), "passed" | "failed") && r.environment().is_none())
+    !runs.iter().filter_map(|r| serde_json::from_str::<CiRun>(r).ok()).any(|r| r.first.is_some() && ran_what_failed(&r) && !r.timed_out_first() && matches!(r.state.as_str(), "passed" | "failed") && r.environment().is_none())
 }
 
 /// Whether Loft runs the failed `run` once more, alone, for a command past its timeout: it ran beside another CI run,
@@ -2325,7 +2441,7 @@ async fn from_scratch(state: &AppState, run: &mut CiRun, dir: &Path, work: &Path
         }
     }
     run.first = Some(run.commands.clone());
-    for c in &mut run.commands {
+    for c in run.commands.iter_mut().filter(|c| !c.untouched()) {
         (c.state, c.exit_code, c.started_at, c.duration_ms) = ("waiting".into(), None, None, None);
     }
     run.state = "running".into();
@@ -3146,6 +3262,10 @@ fn status_of(run: &CiRun, sha: &str, position: Option<usize>) -> (&'static str, 
         _ if run.low_disk.is_some() => ("error", "Couldn't run on this machine: too little free disk".to_string()),
         _ => ("error", "Loft couldn't run the CI recipe: the Delivery in Loft says why".to_string()),
     };
+    let text = match run.skipped_text().filter(|_| run.state == "passed") {
+        Some(skipped) => format!("{text}, {skipped}"),
+        None => text,
+    };
     // A commit whose content another one's run already had.
     let text = if run.sha == sha { text } else { format!("{text}, on the same code as {}", &run.sha[..7.min(run.sha.len())]) };
     if text.chars().count() <= STATUS_DESCRIPTION {
@@ -3244,6 +3364,7 @@ fn command_lines(state: &AppState, run: &CiRun, log_lines: usize) -> Vec<String>
             let how = match c.state.as_str() {
                 "passed" => format!("passed in {}", took(c.duration_ms.unwrap_or(0))),
                 "timed_out" => format!("ran past its timeout of {}", c.timeout),
+                "skipped" if c.untouched() => format!("skipped: nothing changed in {}", c.unchanged.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ")),
                 "skipped" if run.state == "cancelled" => "skipped: the CI run was cancelled".to_string(),
                 "skipped" => "skipped: a prepare command before it failed".to_string(),
                 "waiting" => "waiting for its turn".to_string(),
@@ -3324,6 +3445,9 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
                 text += &format!("\n\nIt passed only when Loft ran the recipe again from scratch, the build removed: {names} failed the first time (flaky).");
             } else if state_ == "failed" && run.first.is_some() {
                 text += "\n\nIt failed again when Loft ran the recipe again from scratch, the build removed.";
+            }
+            if let Some(skipped) = run.skipped_text() {
+                text += &format!("\n\nWith {skipped} (nothing the branch changed is in the paths above), it isn't a run of the whole recipe: the final review runs every check.");
             }
             text
         }
@@ -3494,6 +3618,14 @@ pub(crate) mod tests {
         assert_eq!(check(&twice), "two commands are named `test`: each needs a name of its own");
         assert_eq!(check("[[check]]\nname = \" \"\nrun = \"x\"\ntimeout = \"1m\"\n"), "a `[[check]]` command has an empty `name`");
         assert_eq!(check("[[check]]\nname = \"t\"\nrun = \"\"\ntimeout = \"1m\"\n"), "`t` has an empty `run`");
+        // Paths: only a check has them, at least one, each one Loft can read.
+        let paths = |paths: &str| check(&format!("{one}timeout = \"1m\"\npaths = {paths}\n"));
+        assert_eq!(paths("[]"), "`test` has an empty `paths`: list the paths it covers, or leave `paths` out for a check that always runs");
+        assert_eq!(paths("[\"web/**\", \"/backend/**\"]"), "`test` has the path `/backend/**`, which starts with `/`: paths are read from the repo's root, so leave it out");
+        assert_eq!(paths("[\"backend/\"]"), "`test` has the path `backend/`, which ends with `/`: write `backend/**` for everything in the folder");
+        assert!(paths("\"backend/**\"").contains("expected a sequence"), "{}", paths("\"backend/**\""));
+        let prepare = format!("[[prepare]]\nname = \"install\"\nrun = \"true\"\ntimeout = \"1m\"\npaths = [\"web/**\"]\n{one}timeout = \"1m\"\n");
+        assert_eq!(check(&prepare), "`install` is a `[[prepare]]` command, which always runs: only a `[[check]]` can have `paths`");
         let syntax = check("[[check]\nname = \"t\"\n");
         assert!(syntax.contains("line 1"), "a TOML error names where it is: {syntax}");
     }
@@ -3762,12 +3894,12 @@ pub(crate) mod tests {
         repo.commit(&[(RECIPE_FILE, &base)], "Recipe");
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let same = repo.commit(&[("a.txt", "a\n")], "Work");
-        let (_, _, changed) = request_in(&st, "demo", &same, None, &[], None, None, Replaces::run("")).await.unwrap();
+        let (_, _, changed) = request_in(&st, "demo", &same, None, &[], None, None, Replaces::run(""), false).await.unwrap();
         assert_eq!(changed, None, "the base branch's recipe: nothing changed");
 
         let mine = recipe(&[], &[("mine", "true", "1m")]);
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "My recipe");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, Replaces::run("")).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, Replaces::run(""), false).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.base.as_str(), changed.branch.as_str(), changed.problem.as_deref()), (mine.as_str(), base.as_str(), "main", None));
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "not approved: the base branch's");
@@ -3775,12 +3907,12 @@ pub(crate) mod tests {
         assert_eq!(run["state"], "passed");
 
         // Approved, the same commit runs its own recipe: other content, so a run of its own.
-        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, Replaces::run("")).await.unwrap();
+        let (run, reused, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, Replaces::run(""), false).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved, reused), ("mine", true, false));
         assert_eq!(finished(&st, &run.id).await["approved"], true);
         // Another version isn't the one approved.
         let other = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("other", "true", "1m")]))], "Another recipe");
-        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()], None, None, Replaces::run("")).await.unwrap();
+        let (run, _, again) = request_in(&st, "demo", &other, None, &[changed.version()], None, None, Replaces::run(""), false).await.unwrap();
         assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false));
         assert_ne!(again.unwrap().version(), changed.version());
 
@@ -3795,13 +3927,13 @@ pub(crate) mod tests {
             ("[[check]]\nname = \"t\\u0065st\"\nrun = \"true\"\ntimeout = \"1m\"\n", "the `name` of the command `test` isn't written"),
         ] {
             let sha = repo.commit(&[(RECIPE_FILE, text)], "Bad recipe");
-            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None, None, Replaces::run("")).await.unwrap();
+            let (run, _, changed) = request_in(&st, "demo", &sha, None, &[recipe_version(text)], None, None, Replaces::run(""), false).await.unwrap();
             assert!(changed.unwrap().problem.unwrap().starts_with(why), "{text}");
             assert_eq!((run.commands[0].name.as_str(), run.approved), ("base", false), "never its own, even with its version listed");
         }
         std::fs::remove_file(repo.work.join(RECIPE_FILE)).unwrap();
         let gone = repo.commit(&[], "No recipe");
-        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")], None, None, Replaces::run("")).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &gone, None, &[recipe_version("")], None, None, Replaces::run(""), false).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), ("", Some("the branch removes loft-ci.toml, and a Delivery's branch can't turn Loft CI off")));
         assert_eq!(run.commands[0].name, "base");
@@ -3834,6 +3966,11 @@ pub(crate) mod tests {
         }
         let text = "[[check]]\nname = \"\\u0074\"\nrun = \"true\"\ntimeout = \"1m\"\n";
         assert!(check(text).unwrap().starts_with("the `name` of the command `t` "), "{text}");
+        // A check's paths too: one reads as `backend/**` on the card, and covers something else.
+        let paths = |paths: &str| check(&format!("[[check]]\nname = \"t\"\nrun = \"true\"\ntimeout = \"1m\"\npaths = {paths}\n"));
+        assert_eq!(paths("[\"backend/**\", 'Cargo.lock',\n  '''docs/*.md''']"), None);
+        let why = paths("[\"web/**\", \"\\u0062ackend/**\"]").unwrap();
+        assert!(why.starts_with("the `paths` of the command `t` isn't written in the file as Loft reads it") && why.contains("wouldn't show what it covers"), "{why}");
     }
 
     /// #710: the user's own column-aligned lines on the base branch don't stop a change elsewhere in the recipe from
@@ -3847,12 +3984,12 @@ pub(crate) mod tests {
         sh(&repo.work, &["checkout", "-q", "-b", "spec/1-x"]);
         let mine = base.replace("\"1m\"", "\"2m\"");
         let sha = repo.commit(&[(RECIPE_FILE, &mine)], "A longer timeout");
-        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, Replaces::run("")).await.unwrap();
+        let (run, _, changed) = request_in(&st, "demo", &sha, None, &[], None, None, Replaces::run(""), false).await.unwrap();
         let changed = changed.unwrap();
         assert_eq!((changed.text.as_str(), changed.problem.as_deref()), (mine.as_str(), None), "asked about");
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("1m", false));
         finished(&st, &run.id).await;
-        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, Replaces::run("")).await.unwrap();
+        let (run, _, _) = request_in(&st, "demo", &sha, None, &[changed.version()], None, None, Replaces::run(""), false).await.unwrap();
         assert_eq!((run.commands[0].timeout.as_str(), run.approved), ("2m", true), "approved, it runs");
     }
 
@@ -4362,6 +4499,7 @@ pub(crate) mod tests {
                 started_at: None,
                 duration_ms: None,
                 group: Some(group.clone()),
+                unchanged: vec![],
             }],
             first: None,
             beside: false,
@@ -5130,11 +5268,222 @@ pub(crate) mod tests {
         run.error = Some(INTERRUPTED.into());
         assert_eq!(status_of(&run, "abcdef0123", None).1, "Loft stopped before this CI run ended");
         run.state = "failed".into();
-        let command = |name: String| CommandRun { phase: "check".into(), name, run: "x".into(), timeout: "1m".into(), timeout_secs: 60, state: "failed".into(), exit_code: Some(1), started_at: None, duration_ms: None, group: None };
+        let command = |name: String| CommandRun { phase: "check".into(), name, run: "x".into(), timeout: "1m".into(), timeout_secs: 60, state: "failed".into(), exit_code: Some(1), started_at: None, duration_ms: None, group: None, unchanged: vec![] };
         run.commands = (0..40).map(|i| command(format!("check-{i}"))).collect();
         let (state, text) = status_of(&run, "abcdef0123", None);
         assert_eq!((state, text.chars().count()), ("failure", STATUS_DESCRIPTION));
         assert!(text.starts_with("Failed: check-0, check-1") && text.ends_with('…'), "{text}");
+    }
+
+    // ---- Checks by path (#843) ----
+
+    /// [`recipe`]'s text with checks, each `(name, run, paths)`: no `paths` for an empty one.
+    pub(crate) fn recipe_by_path(prepare: &[(&str, &str)], check: &[(&str, &str, &[&str])]) -> String {
+        let mut s = recipe(prepare, &[]);
+        for (name, run, paths) in check {
+            s += &recipe(&[], &[(name, run, "1m")]);
+            if !paths.is_empty() {
+                s += &format!("paths = {paths:?}\n");
+            }
+        }
+        s
+    }
+
+    /// Commits on the branch checked out what `change` did in the work folder, and pushes it.
+    fn commit_after(repo: &Repo, message: &str, change: impl FnOnce(&Path)) -> String {
+        change(&repo.work);
+        repo.commit(&[], message)
+    }
+
+    /// A file at `path`, its folders made.
+    fn put(work: &Path, path: &str, text: &str) {
+        let to = work.join(path);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        std::fs::write(to, text).unwrap();
+    }
+
+    /// The CI run of ticket commit `sha`, or of the `whole` recipe, once it ended.
+    async fn ran(st: &AppState, sha: &str, whole: bool) -> CiRun {
+        let (run, _, _) = request_in(st, "demo", sha, None, &[], None, None, Replaces::run(""), whole).await.unwrap();
+        finished(st, &run.id).await;
+        get(st, &run.id).unwrap()
+    }
+
+    /// Each command of `run` that isn't a prepare one, with its state.
+    fn checks(run: &CiRun) -> Vec<(&str, &str)> {
+        run.commands.iter().filter(|c| c.phase == "check").map(|c| (c.name.as_str(), c.state.as_str())).collect()
+    }
+
+    /// A project whose recipe has `lint` with no paths, `web` for `web/**` and `backend` for `backend/**` and
+    /// `Cargo.lock`, on a branch `ticket` off `main`.
+    fn by_path(st: &AppState) -> Repo {
+        let repo = Repo::new(st, "demo");
+        put(&repo.work, "backend/a.rs", "a\n");
+        put(&repo.work, "web/a.ts", "a\n");
+        let r = recipe_by_path(&[("install", "true")], &[("lint", "true", &[]), ("web", "true", &["web/**"]), ("backend", "true", &["backend/**", "Cargo.lock"])]);
+        repo.commit(&[(RECIPE_FILE, &r)], "Recipe");
+        sh(&repo.work, &["checkout", "-q", "-b", "ticket"]);
+        repo
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tickets_run_skips_a_check_whose_paths_the_whole_branch_didnt_touch_counting_deleted_and_renamed_files() {
+        let st = crate::tasks::tests::state();
+        let repo = by_path(&st);
+        let web = commit_after(&repo, "Web", |w| put(w, "web/b.ts", "b\n"));
+        let run = ran(&st, &web, false).await;
+        assert_eq!((run.state.as_str(), checks(&run)), ("passed", vec![("lint", "passed"), ("web", "passed"), ("backend", "skipped")]));
+        assert_eq!((run.commands[0].state.as_str(), run.commands[3].unchanged.clone()), ("passed", vec!["backend/**".to_string(), "Cargo.lock".into()]), "prepare always runs, and the skipped check says why");
+
+        // The backend changed in this commit: the next ones, that only touch the docs, run its check too.
+        let backend = commit_after(&repo, "Backend", |w| put(w, "backend/b.rs", "b\n"));
+        assert!(!ran(&st, &backend, false).await.partial());
+        let docs = commit_after(&repo, "Docs", |w| put(w, "docs/x.md", "x\n"));
+        assert_eq!(checks(&ran(&st, &docs, false).await), [("lint", "passed"), ("web", "passed"), ("backend", "passed")], "the whole branch counts");
+
+        // A file moved out of the web, and one deleted from the backend: each counts where it was.
+        for (branch, change, covered) in [("moved", ["mv", "web/a.ts", "elsewhere.ts"].as_slice(), ["web"]), ("deleted", &["rm", "-q", "backend/a.rs"], ["backend"])] {
+            sh(&repo.work, &["checkout", "-q", "-b", branch, "main"]);
+            sh(&repo.work, change);
+            let run = ran(&st, &repo.commit(&[], branch), false).await;
+            let ran: Vec<&str> = checks(&run).into_iter().filter(|(_, s)| *s == "passed").map(|(n, _)| n).collect();
+            assert_eq!(ran, ["lint", covered[0]], "{branch}");
+        }
+        // Moved into it, the new path counts.
+        sh(&repo.work, &["checkout", "-q", "-b", "into", "main"]);
+        sh(&repo.work, &["mv", "README.md", "backend/README.md"]);
+        assert_eq!(ran(&st, &repo.commit(&[], "into"), false).await.untouched(), ["web"]);
+
+        // What the base branch changed since, merged in or not, isn't the branch's.
+        sh(&repo.work, &["checkout", "-q", "main"]);
+        commit_after(&repo, "Base moves", |w| put(w, "backend/base.rs", "x\n"));
+        sh(&repo.work, &["checkout", "-q", "-b", "behind", &web]);
+        let behind = commit_after(&repo, "More web", |w| put(w, "web/c.ts", "c\n"));
+        assert_eq!(ran(&st, &behind, false).await.untouched(), ["backend"]);
+        sh(&repo.work, &["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-edit", "main"]);
+        assert_eq!(ran(&st, &repo.commit(&[], "After the merge"), false).await.untouched(), ["backend"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_check_runs_when_the_branch_changed_the_recipe_or_loft_cant_compare_it() {
+        let st = crate::tasks::tests::state();
+        let repo = by_path(&st);
+        let all = [("lint", "passed"), ("web", "passed"), ("backend", "passed")];
+        // The recipe changed on the branch, though the run uses the base branch's.
+        let text = std::fs::read_to_string(repo.work.join(RECIPE_FILE)).unwrap();
+        let changed = repo.commit(&[(RECIPE_FILE, &format!("{text}# more\n")), ("notes.md", "x\n")], "Recipe");
+        assert_eq!(checks(&ran(&st, &changed, false).await), all);
+        // A branch that shares no commit with the base.
+        sh(&repo.work, &["checkout", "-q", "--orphan", "alone"]);
+        let alone = repo.commit(&[(RECIPE_FILE, &text), ("alone.md", "x\n")], "Alone");
+        assert_eq!(checks(&ran(&st, &alone, false).await), all);
+        // A commit the base branch has already: there's no branch to compare.
+        sh(&repo.work, &["checkout", "-q", "main"]);
+        let on_base = repo.commit(&[("base.md", "x\n")], "On the base");
+        assert_eq!(checks(&ran(&st, &on_base, false).await), all);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_whose_checks_are_all_skipped_prepares_and_is_green_and_says_so_everywhere() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        repo.commit(&[(RECIPE_FILE, &recipe_by_path(&[("install", "echo ready")], &[("web", "exit 1", &["web/**"]), ("backend", "exit 1", &["backend/**", "Cargo.lock"])]))], "Recipe");
+        sh(&repo.work, &["checkout", "-q", "-b", "ticket"]);
+        let docs = repo.commit(&[("notes.md", "x\n")], "Docs");
+        let run = ran(&st, &docs, false).await;
+        assert_eq!((run.state.as_str(), run.commands[0].state.as_str(), checks(&run)), ("passed", "passed", vec![("web", "skipped"), ("backend", "skipped")]));
+        // The API: each skipped check with its paths.
+        let v = read(&st, &run.id).await;
+        assert_eq!((&v["commands"][2]["state"], &v["commands"][2]["unchanged"]), (&json!("skipped"), &json!(["backend/**", "Cargo.lock"])));
+        assert!(v["commands"][0].get("unchanged").is_none());
+        // The agents' tool, and GitHub.
+        let text = read_text(&st, &run, "ticket #7");
+        assert!(text.contains("\n- check `web`: skipped: nothing changed in `web/**`\n- check `backend`: skipped: nothing changed in `backend/**`, `Cargo.lock`\n"), "{text}");
+        assert!(text.ends_with("With every check skipped (nothing the branch changed is in the paths above), it isn't a run of the whole recipe: the final review runs every check."), "{text}");
+        let (state, text) = status_of(&run, &run.sha, None);
+        assert!(state == "success" && text.ends_with(", every check skipped"), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_green_run_with_a_skipped_check_never_stands_for_the_whole_recipe_nor_for_a_run_that_needs_that_check() {
+        let st = crate::tasks::tests::state();
+        let repo = by_path(&st);
+        let sha = commit_after(&repo, "Web", |w| put(w, "web/b.ts", "b\n"));
+        let request = |sha: String, whole: bool| {
+            let st = st.clone();
+            async move { request_in(&st, "demo", &sha, None, &[], None, None, Replaces::run(""), whole).await.unwrap() }
+        };
+        let partial = ran(&st, &sha, false).await;
+        assert_eq!(partial.untouched(), ["backend"]);
+        let (again, reused, _) = request(sha.clone(), false).await;
+        assert_eq!((again.id.as_str(), reused), (partial.id.as_str(), true), "the same ticket's content reuses it");
+
+        // The same tree on a branch whose base had the web already, and not the backend: there it's the backend's check
+        // that must run, so the run that skipped it doesn't count.
+        let tree = sh(&repo.work, &["rev-parse", &format!("{sha}^{{tree}}")]);
+        sh(&repo.work, &["checkout", "-q", "-b", "other-base", "main"]);
+        sh(&repo.work, &["rm", "-q", "backend/a.rs"]);
+        put(&repo.work, "web/b.ts", "b\n");
+        repo.commit(&[], "Another base");
+        let twin = sh(&repo.work, &["-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", &tree, "-p", "HEAD", "-m", "Twin"]);
+        sh(&repo.work, &["push", "-q", "origin", &format!("{twin}:refs/heads/twin")]);
+        let (other, reused, _) = request_in(&st, "demo", &twin, None, &[], None, Some("other-base"), Replaces::run(""), false).await.unwrap();
+        assert!(!reused && other.id != partial.id && other.content == partial.content);
+        assert_eq!(other.untouched(), ["web"]);
+        finished(&st, &other.id).await;
+
+        // The whole recipe runs, and then stands for both.
+        let (whole, reused, _) = request(sha.clone(), true).await;
+        assert!(!reused && !whole.partial() && whole.id != partial.id);
+        finished(&st, &whole.id).await;
+        for w in [true, false] {
+            let (r, reused, _) = request(sha.clone(), w).await;
+            assert_eq!((r.id.as_str(), reused), (whole.id.as_str(), true), "whole: {w}");
+        }
+        // Asked for through the API, no final review follows: the whole recipe too.
+        assert_eq!(post(&st, "demo", &sha).await.unwrap()["run"]["id"], json!(whole.id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_check_beside_a_skipped_one_runs_again_from_scratch_and_the_skipped_one_stays_skipped() {
+        let st = crate::tasks::tests::state();
+        let repo = Repo::new(&st, "demo");
+        let dir = crate::testdir::for_this_test("ci-path-scratch");
+        let lines = |n: &str| std::fs::read_to_string(dir.join(n)).map(|s| s.lines().count()).unwrap_or(0);
+        let count = |n: &str| format!("echo ran >> '{}'\nexit 1", crate::sys::bash_path(&dir.join(n)));
+        repo.commit(&[(RECIPE_FILE, &recipe_by_path(&[], &[("web", &count("web"), &["web/**"]), ("backend", &count("backend"), &["backend/**"])]))], "Recipe");
+        sh(&repo.work, &["checkout", "-q", "-b", "ticket"]);
+        let sha = commit_after(&repo, "Web", |w| put(w, "web/b.ts", "b\n"));
+        let run = ran(&st, &sha, false).await;
+        assert_eq!((run.state.as_str(), run.first.is_some(), checks(&run)), ("failed", true, vec![("web", "failed"), ("backend", "skipped")]));
+        assert_eq!((lines("web"), lines("backend")), (2, 0));
+        // The whole run's backend check never ran on this content: its failure gets its own run from scratch.
+        assert!(ran(&st, &sha, true).await.first.is_some());
+        assert_eq!((lines("web"), lines("backend")), (4, 2));
+    }
+
+    #[test]
+    fn whole_runs_and_those_that_skip_a_check_have_usual_times_of_their_own() {
+        let st = crate::tasks::tests::state();
+        let skipped = || CommandRun { unchanged: vec!["backend/**".into()], duration_ms: None, ..took_cmd("backend", "skipped", 0) };
+        let partial = |id: String, state: &str| CiRun { duration_ms: Some(2 * MIN), commands: vec![took_cmd("web", "passed", 2 * MIN), skipped()], ..line_run(&id, "demo", state) };
+        passed_runs(&st, "demo", 3, 9 * MIN, 1);
+        let now = chrono::Utc::now();
+        assert_eq!((usual_time(&st, "demo", false, now), usual_time(&st, "demo", true, now)), (Some(9 * MIN), None));
+        for i in 0..2 {
+            save(&st, &partial(format!("partial-{i}"), "passed")).unwrap();
+        }
+        // One run again from scratch: its second attempt's commands, the skipped one aside.
+        save(&st, &CiRun { first: Some(vec![]), duration_ms: Some(40 * MIN), ..partial("partial-2".into(), "passed") }).unwrap();
+        assert_eq!((usual_time(&st, "demo", false, now), usual_time(&st, "demo", true, now)), (Some(9 * MIN), Some(2 * MIN)));
+
+        // The estimate takes the time of the run ahead's own kind.
+        line_up(&st, &[("ahead", "demo", &[])], &[("mine", "kiln", &[])]);
+        let now = chrono::DateTime::parse_from_rfc3339(get(&st, "ahead").unwrap().started_at.as_deref().unwrap()).unwrap().to_utc();
+        let place = || in_line(&st, &get(&st, "mine").unwrap(), now).unwrap().place_and_start(now);
+        assert_eq!(place(), "next in line, starts in about 9 min");
+        save(&st, &CiRun { started_at: Some(now.to_rfc3339()), ..partial("ahead".into(), "running") }).unwrap();
+        assert_eq!(place(), "next in line, starts in about 2 min");
     }
 
     // ---- The machine's failure, and a failure run again from scratch (#709) ----
@@ -6599,7 +6948,7 @@ pub(crate) mod tests {
 
     /// A command of a recorded CI run that took `ms`.
     pub(crate) fn took_cmd(name: &str, state: &str, ms: u64) -> CommandRun {
-        CommandRun { phase: "check".into(), name: name.into(), run: "true".into(), timeout: "1h".into(), timeout_secs: 3600, state: state.into(), exit_code: Some(0), started_at: None, duration_ms: Some(ms), group: None }
+        CommandRun { phase: "check".into(), name: name.into(), run: "true".into(), timeout: "1h".into(), timeout_secs: 3600, state: state.into(), exit_code: Some(0), started_at: None, duration_ms: Some(ms), group: None, unchanged: vec![] }
     }
 
     /// `n` CI runs of `project` that passed `days` ago, each in `ms` (its one command `test` too).
@@ -6787,7 +7136,7 @@ pub(crate) mod tests {
         for r in [waited, twice("twice-1", 4)] {
             save(&st, &r).unwrap();
         }
-        assert_eq!(usual_time(&st, "demo", now), None, "only 2 runs");
+        assert_eq!(usual_time(&st, "demo", false, now), None, "only 2 runs");
         save(&st, &twice("twice-2", 5)).unwrap();
         // Neither failed runs, nor a Lead's tries, nor runs of another project count: enough of each to move the median.
         for i in 0..4 {
@@ -6796,7 +7145,7 @@ pub(crate) mod tests {
             save(&st, &CiRun { tried: true, ..long("try", "demo", "passed") }).unwrap();
             save(&st, &CiRun { commands: vec![], ..long("other", "kiln", "passed") }).unwrap();
         }
-        assert_eq!(usual_time(&st, "demo", now), Some(9 * MIN));
+        assert_eq!(usual_time(&st, "demo", false, now), Some(9 * MIN));
         // Each command's usual time, by the same rule.
         assert_eq!(usual_commands(&st, "demo", now), [("lint".to_string(), 4 * MIN), ("test".to_string(), 5 * MIN)].into());
         assert!(usual_commands(&st, "kiln", now).is_empty());

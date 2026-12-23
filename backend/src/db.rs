@@ -3226,15 +3226,7 @@ impl Db {
         Ok(c.query_row("SELECT data FROM ci_runs WHERE id = ?1", [id], |r| r.get(0)).optional()?)
     }
 
-    /// The newest CI run of `project` for `content` in one of `states`, as JSON.
-    pub fn ci_run_for(&self, project: &str, content: &str, states: &[&str]) -> Result<Option<String>> {
-        let c = self.0.lock().unwrap();
-        let states = serde_json::to_string(states)?;
-        let sql = "SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 AND state IN (SELECT value FROM json_each(?3)) ORDER BY created_at DESC, rowid DESC LIMIT 1";
-        Ok(c.query_row(sql, params![project, content, states], |r| r.get(0)).optional()?)
-    }
-
-    /// Every CI run of `project` for `content`, as JSON.
+    /// Every CI run of `project` for `content`, as JSON, oldest first.
     pub fn ci_runs_for(&self, project: &str, content: &str) -> Result<Vec<String>> {
         let c = self.0.lock().unwrap();
         let mut st = c.prepare("SELECT data FROM ci_runs WHERE project = ?1 AND content = ?2 ORDER BY created_at, rowid")?;

@@ -2440,7 +2440,7 @@ Loft CI runs a project's checks itself, on the machine Loft runs on, from its **
 ## The first CI recipe
 When the user asks for Loft CI on a project (in chat, or with Ask for a recipe on its project page):
 1. Read the repo's `.github/workflows/` and the scripts its jobs call (`package.json` scripts, a `Makefile`, `scripts/`): the commands that check the code on a pull request (lint, types, tests, a build that tests need), and the ones that prepare the machine for them (install dependencies, start a database or another service). Leave out deploys, releases, scheduled jobs, jobs only another operating system runs, and steps that need the repo's secrets.
-2. Write `loft-ci.toml`: `[[prepare]]` commands first, then `[[check]]` commands (at least one). Each has a unique `name`, the `run` script (bash, from the repo's root, stopping at its first line that fails; several lines are fine) and a `timeout` (`90s`, `10m`, `1h30m`) with room above what the job takes on GitHub. No other key is allowed. A command that starts a service (a database, a server) stops it in a `trap ... EXIT` it sets just before starting it (`trap 'pg_ctl -D "$db" stop -m fast || true' EXIT`): when Loft cancels the CI run or the command runs past its timeout, it sends SIGTERM, lets that trap run for up to 10 seconds, and then kills the command, and a service in a session of its own (`pg_ctl start`) that no trap stops runs on with no owner. Put the trap in the command's own `run`, not in a script that `make` or `npm` calls: both pass SIGTERM on to the process they started, which then gets it twice, and the second can cut the trap short (a script called directly, `bash scripts/ci.sh`, runs its trap to the end). The trap runs when its command ends too, so start the service in the command that uses it; one that a prepare command starts for the checks after it runs in the background (`server &`), never as a daemon, and Loft stops it as the run ends.
+2. Write `loft-ci.toml`: `[[prepare]]` commands first, then `[[check]]` commands (at least one). Each has a unique `name`, the `run` script (bash, from the repo's root, stopping at its first line that fails; several lines are fine) and a `timeout` (`90s`, `10m`, `1h30m`) with room above what the job takes on GitHub. A `[[check]]` can also have `paths` (see Checks by path below). No other key is allowed. A command that starts a service (a database, a server) stops it in a `trap ... EXIT` it sets just before starting it (`trap 'pg_ctl -D "$db" stop -m fast || true' EXIT`): when Loft cancels the CI run or the command runs past its timeout, it sends SIGTERM, lets that trap run for up to 10 seconds, and then kills the command, and a service in a session of its own (`pg_ctl start`) that no trap stops runs on with no owner. Put the trap in the command's own `run`, not in a script that `make` or `npm` calls: both pass SIGTERM on to the process they started, which then gets it twice, and the second can cut the trap short (a script called directly, `bash scripts/ci.sh`, runs its trap to the end). The trap runs when its command ends too, so start the service in the command that uses it; one that a prepare command starts for the checks after it runs in the background (`server &`), never as a daemon, and Loft stops it as the run ends.
 
    ```toml
    [[prepare]]
@@ -2464,6 +2464,25 @@ When a Delivery starts in a project on GitHub that turned Loft CI on (its `loft_
 2. Instead of a PR of its own, commit only `loft-ci.toml` on the spec branch (a commit ending with `Refs #<spec>`), push it, and call `mcp__loft__propose_ci_recipe` with the spec. Loft asks the user to approve it in Needs you; approved, the Delivery's tickets submitted after that get CI runs, and the recipe reaches the base branch when the spec PR merges.
 3. When you can't make one that passes, commit nothing and call `mcp__loft__propose_ci_recipe` with the spec and `none`, saying why: the Delivery goes on with the CI on GitHub.
 4. Either way, hand out the ready tickets right after: they don't wait for the user's approval.
+
+## Checks by path
+A `[[check]]` can list the `paths` it covers, so a ticket's CI run skips it when no file the whole branch changed, compared with its base, is in them (a deleted file counts, and a renamed one by both its paths):
+
+   ```toml
+   [[check]]
+   name = "backend"
+   run = "cargo test --locked"
+   timeout = "45m"
+   paths = ["backend/**", "Cargo.lock"]
+   ```
+
+1. Propose `paths` for a slow check only one part of the repo can break, and only when every Loft of the team is up to date: an older Loft doesn't know `paths` and refuses the whole recipe, so its Deliveries stop. Ask the user before you add the first one.
+2. List everything that can break the check, not only its folder: lock files, shared code, its config, the scripts it calls. When in doubt, leave `paths` out: a check without them always runs.
+3. A path is read from the repo's root: `*` is any characters in a name, `?` is one, `**` alone between `/` is any folders. `backend/**` is everything in `backend`, `**/*.sql` every `.sql` file, and a plain `Cargo.lock` that one file (or everything in the folder of that name). Brackets, braces, `!`, a `/` at the start or the end, and an empty list are refused, and so is a path a TOML escape changes.
+4. `[[prepare]]` commands always run and can't have `paths`. Every check runs when the branch changes `loft-ci.toml`, when Loft can't compare the branch with its base, and in a Delivery with no final Code Review.
+5. The final review always runs every check, so a path the list misses is found there. A CI run that skipped a check never counts as a green run of the whole recipe.
+
+Like any change to the recipe, `paths` count only once the user approves them.
 
 ## CI locks
 With more than one CI slot, Loft runs CI runs of different projects at once, so a check that uses something the whole machine shares (a fixed port, a database or a server already running, a simulator) can meet another project's CI run using it.

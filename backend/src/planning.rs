@@ -3138,6 +3138,29 @@ pub(crate) mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_leads_loft_ci_guide_explains_a_checks_paths_and_that_an_older_loft_refuses_the_recipe() {
+        let st = state();
+        let a = crate::tasks::tests::agent(&st, "guide");
+        let g = mcp_call(&st, &a, "planning_guide", &json!({})).await.unwrap().unwrap();
+        for want in [
+            "## Checks by path",
+            "paths = [\"backend/**\", \"Cargo.lock\"]",
+            "only when every Loft of the team is up to date: an older Loft doesn't know `paths` and refuses the whole recipe",
+            "List everything that can break the check, not only its folder",
+            "The final review always runs every check",
+        ] {
+            assert!(g.contains(want), "the guide misses {want:?}");
+        }
+        // The guide's own example is a recipe Loft reads.
+        let example = &g[g.find("## Checks by path").unwrap()..];
+        let toml = &example[example.find("```toml").unwrap() + 7..];
+        assert_eq!(crate::loft_ci::parse(&toml[..toml.find("```").unwrap()]).unwrap().check[0].paths, ["backend/**", "Cargo.lock"]);
+        // Loft's own recipe has no paths until the team's Lofts are up to date.
+        let own = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(crate::loft_ci::RECIPE_FILE)).unwrap();
+        assert!(crate::loft_ci::parse(&own).unwrap().check.iter().all(|s| s.paths.is_empty()));
+    }
+
     /// The CI mode's four values, each with what it does and its cost in Actions minutes, as the Settings page words them (#803).
     const FOUR_CI_MODES: [&str; 4] = [
         "- **Loft CI**: The CI recipe runs on your machine for each ticket. GitHub runs once, on the ready PR. Actions: 1 run per Delivery.",
@@ -15448,8 +15471,9 @@ pub(crate) mod tests {
         let brief = crate::delivery::dev_brief(&st, &d, d.ticket(41).unwrap()).await;
         for want in [
             "resolve any conflicts and run the tests your change touches (Loft CI runs the whole suite), then pull the branch again",
-            "- This project has Loft CI: on each submit Loft runs its CI recipe (`loft-ci.toml`: its lint, type checks and whole test suite) on your last commit, so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with 41 shows your ticket's last CI run whenever you need it. Loft's git hooks end each commit you make on `spec/40-rounds` with `skip-checks: true`, so GitHub runs no workflow on it before the PR is ready: leave it in, and if Loft refuses a push for a commit without it, add it as the refusal says.\n",
+            "- This project has Loft CI: on each submit Loft runs its CI recipe (`loft-ci.toml`: its lint, type checks and whole test suite) on your last commit, so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with 41 shows your ticket's last CI run whenever you need it. Loft's git hooks end each commit you make on `spec/40-rounds` with `skip-checks: true`, so GitHub runs no workflow on it before the PR is ready: leave it in, and if Loft refuses a push for a commit without it, add it as the refusal says. ",
             "- When the commits are on GitHub and the tests you ran for what you built pass, call `mcp__loft__submit_ticket`",
+            SKIPS,
         ] {
             assert!(brief.contains(want), "missing {want:?} in {brief}");
         }
@@ -15458,7 +15482,7 @@ pub(crate) mod tests {
         // QA and the Code reviewer read lint, types and the suite from the CI run.
         let sha = delivered(&fake, slug, &repo, "store.rs");
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
-        let read = "Loft CI runs this project's CI recipe (its lint, type checks and whole test suite) on these commits: read that CI run with `mcp__loft__ci_run` with 41 (`wait` true while it runs) instead of running them yourself. A red one already goes back to the Dev with its log, so don't ask for that again.";
+        let read = "Loft CI runs this project's CI recipe (its lint, type checks and whole test suite) on these commits: read that CI run with `mcp__loft__ci_run` with 41 (`wait` true while it runs) instead of running them yourself. A red one already goes back to the Dev with its log, so don't ask for that again. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed, and says so; the final review's runs every check.";
         let qa = woken(&st, &team[0]).last().unwrap().clone();
         assert!(qa.contains(&format!("Test that they deliver the ticket's acceptance criteria: try the behaviour the ticket changes, and run only the tests you need to check a criterion or investigate. {read}")), "{qa}");
         assert!(!qa.contains("run the tests and try"), "{qa}");
@@ -15474,12 +15498,15 @@ pub(crate) mod tests {
         crate::delivery::follow_all(&st).await;
         let round = woken(&st, &dev).last().unwrap().clone();
         assert!(round.contains("asked for changes on ticket #41") && round.contains("run the tests your change touches (Loft CI runs the whole suite)"), "{round}");
-        assert!(round.contains(NO_WHOLE_SUITE), "{round}");
+        assert!(round.contains(NO_WHOLE_SUITE) && round.contains(SKIPS), "{round}");
         // A submit refused for a branch behind its base says the same.
         behind_main(&st, &fake, slug);
         let err = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": ["feed1234"] })).await.unwrap_err();
         assert!(err.contains("resolve any conflicts, run the tests your change touches (Loft CI runs the whole suite), push, then submit again."), "{err}");
     }
+
+    /// #843: what each brief of a ticket with a CI run says of the checks it may skip.
+    const SKIPS: &str = "A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed, and says so; the final review's runs every check.\n";
 
     /// #852: the line of the Dev's Change round and final round wakes in a project with Loft CI.
     const NO_WHOLE_SUITE: &str = "\n- Don't run the whole suite before you submit: Loft CI runs it. Run only the tests your change touches.\n";
@@ -15550,6 +15577,72 @@ pub(crate) mod tests {
         assert!(round.contains("asked for changes on ticket #41") && round.contains(&no_ci_wait("submit")), "the Change round: {round}");
     }
 
+    /// A recipe whose `api` check covers `api.rs` and whose `store` check covers `store.rs`.
+    fn two_by_path() -> String {
+        crate::loft_ci::tests::recipe_by_path(&[], &[("store", "true", &["store.rs"]), ("api", "true", &["api.rs"])])
+    }
+
+    /// #843: with the last ticket's commit as the PR's last, both have the same content.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tickets_run_skips_checks_by_path_and_the_final_reviews_runs_them_all_on_the_same_content() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-paths", "octo/lci-paths");
+        let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &two_by_path()).await;
+        let run_of = |n: i64| crate::loft_ci::get(&st, &delivery(&st, slug).ticket(n).unwrap().loft_ci).unwrap();
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        ci_run_ended(&st, slug, 41).await;
+        assert_eq!((run_of(41).state.as_str(), run_of(41).untouched()), ("passed", vec!["api"]));
+        let out = tool(&st, &dev, "ci_run", json!({ "number": 41 })).await.unwrap();
+        assert!(out.contains("- check `api`: skipped: nothing changed in `api.rs`"), "{out}");
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(standing(&st, slug, 41).0, "closed", "a green partial run closes the ticket");
+
+        // The next ticket touches neither: the store changed on the branch before it, so its check still runs.
+        let docs = delivered(&fake, slug, &repo, "docs.md");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": [docs] })).await.unwrap();
+        ci_run_ended(&st, slug, 42).await;
+        let partial = run_of(42);
+        assert_eq!((partial.state.as_str(), partial.untouched()), ("passed", vec!["api"]));
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": docs } }));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(delivery(&st, slug).state, "final_review");
+        let out = tool(&st, &team[0], "ci_run", json!({ "number": 500, "wait": true })).await.unwrap();
+        assert!(out.contains("- check `store`: passed in ") && out.contains("- check `api`: passed in ") && !out.contains("skipped"), "{out}");
+        let whole = crate::loft_ci::get(&st, &delivery(&st, slug).final_loft_ci).unwrap();
+        assert!(whole.id != partial.id && whole.content == partial.content && !whole.partial());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_standalone_tickets_final_review_runs_every_check_and_with_no_final_review_its_own_run_does() {
+        for (name, roles, skipped) in [("lci-paths-solo", ["code_reviewer"], vec!["api"]), ("lci-paths-none", ["qa"], vec![])] {
+            let (fake, st) = (fake_github(), state());
+            let slug = format!("octo/{name}");
+            let (dev, team) = building_both(&st, &fake, name, &roles).await;
+            let repo = loft_ci_project(&st, &fake, name, &two_by_path()).await;
+            // A standalone ticket's Delivery: #41 alone.
+            crate::delivery::update(&st, &slug, 40, |d| {
+                d.standalone = true;
+                d.tickets.retain(|t| t.number == 41);
+            })
+            .unwrap();
+            let sha = delivered(&fake, &slug, &repo, "store.rs");
+            tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+            ci_run_ended(&st, &slug, 41).await;
+            let own = crate::loft_ci::get(&st, &delivery(&st, &slug).ticket(41).unwrap().loft_ci).unwrap();
+            assert_eq!((own.state.as_str(), own.untouched()), ("passed", skipped.clone()), "{name}");
+            if skipped.is_empty() {
+                continue;
+            }
+            fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": sha } }));
+            crate::delivery::update(&st, &slug, 40, |d| d.state = "final_review".into()).unwrap();
+            let out = tool(&st, &team[0], "ci_run", json!({ "number": 500, "wait": true })).await.unwrap();
+            assert!(out.contains("- check `store`: passed in ") && out.contains("- check `api`: passed in "), "{out}");
+            assert_ne!(delivery(&st, &slug).final_loft_ci, own.id);
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_final_code_review_gets_the_ci_run_of_the_spec_prs_last_commit() {
         let (fake, st) = (fake_github(), state());
@@ -15574,7 +15667,7 @@ pub(crate) mod tests {
         // The Code reviewer's brief sends it to the CI run, and Loft already asked for it.
         let w = woken(&st, cr);
         assert_eq!(w.len(), 1);
-        assert!(w[0].contains("- This project has Loft CI: Loft runs its CI recipe (its lint, type checks and whole test suite) on the spec PR's last commit for this review. Read that CI run with `mcp__loft__ci_run` with 500 (`wait` true while it runs) instead of running them yourself; a red one is a finding, with the end of its log.\n"), "{}", w[0]);
+        assert!(w[0].contains("- This project has Loft CI: Loft runs its CI recipe (its lint, type checks and whole test suite) on the spec PR's last commit for this review. Read that CI run with `mcp__loft__ci_run` with 500 (`wait` true while it runs) instead of running them yourself; a red one is a finding, with the end of its log. It runs every check, also those the tickets' CI runs skipped by their `paths`: wait for its result before you pass.\n"), "{}", w[0]);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         while !st.db.ci_runs_in(&["queued", "running", "passed"]).unwrap().iter().any(|r| r.contains(&head)) {
             assert!(std::time::Instant::now() < deadline, "Loft never asked for the CI run of the PR's last commit");

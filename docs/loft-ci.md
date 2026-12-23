@@ -37,8 +37,8 @@ the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
    a pull request and those that prepare the machine for them.
 2. Tries it with `mcp__loft__try_ci_recipe`. Every `run` in a recipe runs as you, so Loft first shows you the whole
    recipe (**Lena wants to try a Loft CI recipe**) and runs it only once you allow it. Each new recipe is asked about;
-   there's no Always allow. A recipe with invisible characters, something that looks like a secret, or a `name` or
-   `run` a TOML escape (`\n`, `\u007c`) changes is refused before you're asked, since the card wouldn't show what runs. Allowed, Loft runs it as a CI run on the head of the
+   there's no Always allow. A recipe with invisible characters, something that looks like a secret, or a `name`, `run` or
+   path a TOML escape (`\n`, `\u007c`) changes is refused before you're asked, since the card wouldn't show what runs. Allowed, Loft runs it as a CI run on the head of the
    base branch, with that recipe in place of the branch's, and answers with each command's result and the end of the
    log of each that failed (its last 40 lines, at most 8 KB). The run is recorded like any other (`tried: true`), so
    the same recipe on the same code isn't run (or asked about) again while that run is queued, running or green: a
@@ -126,6 +126,7 @@ timeout = "20m"
     line that fails.
   - **`timeout`**: how long it may take, as hours, minutes and seconds: `90s`, `10m`, `1h30m`; at most `24h`. A
     command past its timeout is stopped, with every process it started.
+  - **`paths`**, only on a `[[check]]` and optional: the paths it covers (see [Checks by path](#checks-by-path)).
 - Nothing else is allowed: an unknown key (a typo like `timout`) is an error, not ignored.
 
 Loft reads the recipe from the project's **base branch** (the `base_branch` Project setting, or the repo's default
@@ -133,6 +134,50 @@ branch), never from the commit it checks, so a branch can't change the checks it
 you approve it (see [A change to the recipe](#a-change-to-the-recipe)). A recipe that isn't
 valid TOML, misses a key or has a bad value is refused with what is wrong: `loft-ci.toml on `main` isn't a valid CI
 recipe: `test` has the timeout `ten minutes`, which isn't a duration like `90s`, `10m` or `1h30m``.
+
+### Checks by path
+
+A check can list the paths it covers, so a change to one part of the repo doesn't run the checks of another:
+
+```toml
+[[check]]
+name = "backend"
+run = "cargo test --locked"
+timeout = "45m"
+paths = ["backend/**", "Cargo.lock"]
+```
+
+- **A ticket's CI run skips the check** when no file its branch changed is in its paths. It compares the whole branch
+  with its base, not only the ticket's commits: once a ticket changed the backend, the backend's check runs on every
+  ticket after it. A deleted file counts, and a renamed one counts by both its paths. What the base changed meanwhile,
+  merged into the branch or not, doesn't.
+- **What always runs:** the prepare commands, and a check without `paths`. Every check runs when the branch changed
+  `loft-ci.toml` (or has another one than its base), when Loft couldn't compare the branch with its base, and in a
+  Delivery with no final Code Review, since nothing would run the skipped checks after it.
+- **The final review runs the whole recipe**, a standalone ticket's too, even when a ticket's green run has the same
+  content: a list of paths can miss one. So does a run asked for through the API, and a recipe the Lead tries.
+- **A green run that skipped a check** closes its ticket like any other, but never counts as a run of the whole recipe,
+  nor for a run in which one of those checks has to run. A run whose checks are all skipped still prepares, and is green.
+- The open CI run shows each skipped check in its place with why ("nothing changed in backend/**"), and says so at the
+  top ("passed · 1 check skipped"). `ci_run` tells the agents the same, and the status on GitHub says how many.
+
+A path is read from the repo's root, by its exact letters:
+
+| Path | Covers |
+|---|---|
+| `backend/**` | everything in `backend`, at any depth |
+| `backend/*` | the files right in `backend` |
+| `**/*.sql` | every `.sql` file, those at the root too |
+| `v?/api/**` | everything in `v1/api`, `v2/api` and so on: `?` is any one character but `/` |
+| `Cargo.lock` | that file, or everything in the folder of that name |
+
+`**` stands alone between `/`. Anything Loft could read otherwise than you meant is an error of the recipe that says why:
+an empty list, `paths` on a `[[prepare]]`, brackets or braces, a `!` or a `/` at the start, a `/` at the end, `.` or `..`,
+a `\`, or a space around a path. A path that a TOML escape changes can't be approved, like a `name` or a `run`: the card
+shows the recipe as the file has it, so what it shows is what counts.
+
+A Loft from before `paths` doesn't know the key and refuses the recipe, so its Deliveries stop. Use `paths` in a project
+only once every Loft of the team is up to date. Loft's own recipe has none yet for that reason.
 
 ### Loft's own recipe
 
@@ -204,7 +249,8 @@ and ticket is ahead of it, or which final review or Lead's recipe try: "Waits fo
 atlas #88 is running." It also says when it should start ("starts in about 9 min"): Loft plays the queue forward with
 the same pass that starts the runs, each run taking its project's **usual time**, the median of its CI runs that passed
 in the last 30 days, counted from their start (the wait in line doesn't count) and, for a run Loft ran again from
-scratch or alone, only from its second attempt. A project with fewer than 3 such runs has none. When a run running or
+scratch or alone, only from its second attempt. Runs that skipped a check by its paths and runs of the whole recipe each
+have their own. A project with fewer than 3 such runs has none. When a run running or
 ahead of it has no usual time, or one running already ran past it, or it waits for a run that runs alone or for Loft's update, only the
 place shows. Each command has a usual time by the same rule. The ticket's row, its open CI run and its Delivery's
 state line (which the iPhone and Mac show too) say all that and follow the queue live, the agents read it with
@@ -405,7 +451,8 @@ Loft CI's checkout and logs are Disposable (ADR 0013): they hold no work, and Lo
 
 **The same content never runs twice.** A CI run is recorded for its content, a hash of the commit's tree and the
 recipe's text, not for the commit. Asking for a commit whose content already has a green CI run returns that run
-(`reused`), even when it came from another commit (a merge, a rebase, an empty commit). A red one runs again. Asking
+(`reused`), even when it came from another commit (a merge, a rebase, an empty commit), unless it skipped a check that
+has to run now ([Checks by path](#checks-by-path)). A red one runs again. Asking
 for content that is queued or running returns that run.
 
 ## The "Loft CI" status on GitHub
@@ -415,7 +462,8 @@ colleagues see it on the PR: pending while the run waits its turn or runs, then 
 failed (`Failed: test, lint`). A run that failed for the machine is an error that names the command
 (`Couldn't run on this machine: install failed`, `… slow timed out`, `… too little free disk`), and one Loft couldn't run is an error that says
 only that: never a path or a log of your machine. A run that passed from scratch says so (`Passed in 2m 3s, on a
-second run from scratch`). A commit whose content already has a green CI run gets the green status at once, without
+second run from scratch`), and so does one that skipped checks by their paths (`Passed in 1m 52s, 1 check skipped`). A
+commit whose content already has a green CI run gets the green status at once, without
 running again. One run again alone after a timeout says that (`Waiting to run again alone`, `Passed in 2m 3s, on a
 second run alone after a timeout`). A run that waits in Loft CI's queue says its place (`Waiting for its turn, 2nd in
 line`), posted again each time it moves: never who is ahead, which may be another project, nor when it should start.
@@ -439,7 +487,8 @@ when it is on GitHub.
 - `GET /api/loft-ci/runs/<id>` is the run: its `state` (`queued`, `running`, `passed`, `failed`, or `error` with an
   `error` saying why Loft couldn't run it), the commit (`sha`, `tree`), the `branch` the recipe came from, when it
   started and ended, `duration_ms`, and each command: its `phase` (`prepare` or `check`), `name`, `run`, `timeout`,
-  `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms` and `log`
+  `state` (`waiting`, `running`, `passed`, `failed`, `timed_out` or `skipped`), `exit_code`, `duration_ms`, `unchanged`
+  (only on a check skipped by its paths: those paths) and `log`
   (its last 1 MB; `log_truncated` when there was more, `log_deleted` when it went after its 7 days). A running command's log is what it printed so far. A queued
   run says why it waits (`wait`: `slot` when every CI slot holds a run, `project` when a run of its project runs or is
   queued before it, `lock` when a run of another project that lists its CI lock `lock` runs or is queued before it,
@@ -475,7 +524,7 @@ when it is on GitHub.
   the share left `free` and how many `runs` ran then, null when it didn't fall too low, and how many `timed_out`). The
   event `loft_ci` says when to read it again.
 - `GET /api/loft-ci/recipe?project=<project>` says whether the base branch has a recipe (`has_recipe`), with the base
-  branch and the recipe's commands, or `why` not; whether Loft CI is on (`loft_ci`) and the CI mode (`mode`), for the
+  branch and the recipe's commands (a check with its `paths` when it has some), or `why` not; whether Loft CI is on (`loft_ci`) and the CI mode (`mode`), for the
   Project page's Loft CI panel; and, on without a recipe, the Lead to ask for one (`ask_lead`).
 - `GET /api/loft-ci/history?project=<project>` is the last 30 days of the project's CI runs, for the same panel: how many
   (`runs`), the time lost, the flaky checks and the usual times ([The last 30 days](#the-last-30-days)). A recipe the
@@ -492,7 +541,7 @@ repo's CI on GitHub, ticket by ticket:
 
 - Each submit of a ticket asks for a CI run of the commit it delivers (its last), at once, while its reviewers review
   it. A reviewer's commits with its verdict get a CI run of their own. Content that already has a green CI run reuses
-  it.
+  it. These runs can skip a check by its paths ([Checks by path](#checks-by-path)); the final Code Review's never does.
 - The ticket closes once its reviewers passed and its CI run is green. When only the CI run is left, the Delivery
   shows the ticket as **waiting for Loft CI**, with no agent on it.
 - A red CI run is Loft CI's part of the ticket's Change round, in the one list the Dev gets with the reviewers' notes:

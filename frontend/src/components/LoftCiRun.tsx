@@ -7,7 +7,7 @@ import { useNow } from "../lib/useNow";
 import { useRunAgain } from "../lib/useRunAgain";
 import { ActionButton } from "./ActionButton";
 import { ErrorLine } from "./Callout";
-import { ciMark, commandMark, commandTime, isErrorLine, logTail, openedCommand, runHead, runNote, slowCommand, waitLine, type CiCommand, type CiRun, type CiRunBrief, type Tone } from "../lib/loftCi";
+import { ciMark, commandMark, commandTime, isErrorLine, logTail, openedCommand, runHead, runNote, skippedNote, skippedWhy, slowCommand, waitLine, type CiCommand, type CiRun, type CiRunBrief, type Tone } from "../lib/loftCi";
 
 const TONE: Record<Tone, string> = { muted: "text-fg-3", good: "text-good", bad: "text-bad", warn: "text-warn" };
 
@@ -178,6 +178,7 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
 
   const head = runHead(run, brief, now);
   const note = runNote(run, brief, now);
+  const skipped = skippedNote(run);
   const groups = (["prepare", "check"] as const).map((phase) => ({ phase, rows: run.commands.map((c, i) => ({ c, i })).filter(({ c }) => c.phase === phase) })).filter((g) => g.rows.length);
   return (
     <div data-loft-ci-run={run.state}>
@@ -206,6 +207,7 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
           <span className="min-w-0 [overflow-wrap:anywhere]"><CiText text={note.text} /></span>
         </div>
       )}
+      {skipped && <p className="mt-1 text-[12px] text-fg-3" data-loft-ci-skipped>{skipped}</p>}
       <LoftCiSlowLine run={run} open className="mt-1.5" />
       {failed && <div className="mt-1 text-[12px] text-bad">Couldn't read the CI run again: {failed}</div>}
       {groups.map((g) => (
@@ -214,7 +216,7 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
           <ul className="grid grid-cols-[minmax(0,1fr)] gap-0.5">
             {g.rows.map(({ c, i }) => (
               <li key={i} className="min-w-0">
-                <CommandRow c={c} time={commandTime(c, now)} slow={slow?.command === i} open={isOpen(i)} onToggle={() => toggle(i)} />
+                {skippedWhy(c) ? <SkippedRow c={c} why={skippedWhy(c)!} time={commandTime(c, now)} /> : <CommandRow c={c} time={commandTime(c, now)} slow={slow?.command === i} open={isOpen(i)} onToggle={() => toggle(i)} />}
                 {isOpen(i) && <CommandLog c={c} live={c.state === "running"} />}
               </li>
             ))}
@@ -225,12 +227,28 @@ export function LoftCiRunPanel({ id, brief }: { id: string; brief: CiRunBrief | 
   );
 }
 
+/** A command's row: its mark, name, command, time and arrow. The command has no column on a phone. */
+const COMMAND_ROW = "grid w-full grid-cols-[18px_minmax(0,1fr)_auto_14px] items-center gap-x-2 rounded-xl px-2 py-1.5 text-left text-[12.5px] @min-[521px]:grid-cols-[18px_118px_minmax(0,1fr)_auto_14px]";
+
+/** A check its run skipped by its paths, in its place in the list: a dash, its name in `{colors.fg-3}`, why in place of the
+ *  command, under the name on a phone, and "skipped" for its time. It has no log to open. */
+function SkippedRow({ c, why, time }: { c: CiCommand; why: string; time: string }) {
+  return (
+    <div className={cx(COMMAND_ROW, "text-fg-3")} data-loft-ci-command={c.name} data-loft-ci-command-skipped>
+      <span className="text-center" aria-hidden>–</span>
+      <span className="truncate" title={c.name}>{c.name}</span>
+      <span className="font-mono text-[11.5px] [overflow-wrap:anywhere] col-span-2 col-start-2 row-start-2 @min-[521px]:col-auto @min-[521px]:row-auto">{why}</span>
+      <span className="font-mono text-[11px]">{time}</span>
+    </div>
+  );
+}
+
 function CommandRow({ c, time, slow, open, onToggle }: { c: CiCommand; time: string; slow: boolean; open: boolean; onToggle: () => void }) {
   const mark = commandMark(c);
   return (
     <button
       type="button"
-      className={cx("grid w-full grid-cols-[18px_minmax(0,1fr)_auto_14px] items-center gap-2 rounded-xl px-2 py-1.5 text-left text-[12.5px] hover:bg-white/[0.04] @min-[521px]:grid-cols-[18px_70px_minmax(0,1fr)_auto_14px]", open && "bg-white/[0.025]")}
+      className={cx(COMMAND_ROW, "hover:bg-white/[0.04]", open && "bg-white/[0.025]")}
       aria-expanded={open}
       onClick={onToggle}
       data-loft-ci-command={c.name}

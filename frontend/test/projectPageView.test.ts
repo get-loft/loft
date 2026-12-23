@@ -124,9 +124,15 @@ test("the Loft CI panel shows it on, the recipe that counts with each command's 
   assert.match(text, /Prepare/i);
   assert.deepEqual([...panel.querySelectorAll("[data-loft-ci-step]")].map((r) => [...r.children].map((c) => c.textContent)), [["install", "pnpm install --frozen-lockfile", "–", "10m"], ["lint", "pnpm lint", "–", "5m"], ["test", "pnpm test", "–", "20m"]]);
   assert.equal(panel.querySelector("[data-ci-mode-line]")?.textContent, "CI mode: Loft CI. GitHub runs once, on the ready PR. Change");
+  assert.equal(panel.querySelector("[data-loft-ci-paths]"), null, "checks that always run have no second line");
   const change = [...panel.querySelectorAll("a")].find((a) => a.textContent === "Change")!;
   assert.equal(change.getAttribute("href"), "/projects/harbor/settings/delivery", "Change opens Project settings › Delivery");
   assert.equal(panel.querySelectorAll("input, [role=switch]").length, 0, "no toggle on the panel");
+
+  // A check with paths says them on a second line, whole.
+  answer = { ...recipe, check: [recipe.check[0], { ...recipe.check[1], paths: ["backend/**", "Cargo.lock"] }] };
+  const byPath = loftCiPanel(await render("/projects/harbor", (api) => (api.loftCiRecipe = () => Promise.resolve(answer))));
+  assert.deepEqual([...byPath.querySelectorAll("[data-loft-ci-paths]")].map((e) => [e.closest("[data-loft-ci-step]")!.getAttribute("data-loft-ci-step"), e.textContent]), [["test", "only for backend/**, Cargo.lock"]]);
 
   // Waiting for GitHub's CI on every ticket too; and a recipe that isn't valid says what's wrong in place of its commands.
   answer = { ...recipe, mode: "loft_ci_and_github" };

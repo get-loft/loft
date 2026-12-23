@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { ciMark, commandMark, commandTime, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, slowCommand, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief, parseSlots, queueHref, queueName, queueOf, suggestionText, type CiQueueRun, lostParts } from "../src/lib/loftCi.ts";
+import { ciMark, commandMark, commandTime, skippedNote, skippedWhy, isErrorLine, logTail, openedCommand, placeText, runHead, runNote, slowCommand, startsIn, waitLine, type CiCommand, type CiQueue, type CiRun, type CiRunBrief, parseSlots, queueHref, queueName, queueOf, suggestionText, type CiQueueRun, lostParts } from "../src/lib/loftCi.ts";
 import { finalReviewRow, ticketsOf, type DeliverySummary } from "../src/lib/specViews.ts";
 import type { Task } from "../src/lib/api.ts";
 
@@ -36,6 +36,27 @@ test("an open CI run's top line says its state, commit, duration and when", () =
   assert.deepEqual(runHead(run({ state: "running", started_at: "2026-12-15T11:58:48Z", sha: "b7d03f1aa" }), null, NOW), { word: "running · 1m 12s", tone: "live", rest: "b7d03f1" });
   assert.deepEqual(runHead(run({ state: "queued", sha: "e02c5a8bb" }), null, NOW), { word: "queued", tone: "muted", rest: "e02c5a8" });
   assert.equal(runHead(run({ state: "failed", environment: { command: 0, why: "x" } }), null, NOW).word, "can't run");
+});
+
+test("a CI run says which checks it skipped by their paths and why, and that the final review runs them all", () => {
+  const skipped = (name: string, ...unchanged: string[]) => cmd(name, "skipped", { unchanged });
+  const one = run({ duration_ms: 112_000, ended_at: "2026-12-15T11:54:00Z", commands: [cmd("install", "passed", { phase: "prepare" }), cmd("web tests", "passed"), skipped("backend tests", "backend/**", "Cargo.lock")] });
+  assert.deepEqual(runHead(one, null, NOW), { word: "passed · 1 check skipped", tone: "good", rest: "a41c9e2 · 1m 52s · 6m ago" });
+  assert.equal(skippedNote(one), "The final review runs every check.");
+  const c = one.commands[2];
+  assert.deepEqual([commandMark(c), skippedWhy(c), commandTime(c, NOW)], ["dash", "nothing changed in backend/**, Cargo.lock", "skipped"]);
+  const all = run({ commands: [cmd("install", "passed", { phase: "prepare" }), skipped("web tests", "web/**"), skipped("backend tests", "backend/**")] });
+  assert.equal(runHead(all, null, NOW).word, "passed · every check skipped");
+  assert.equal(skippedNote(all), "Nothing this branch changed is in a path the checks cover. The final review runs every check.");
+  assert.equal(runHead(run({ commands: [cmd("lint", "passed"), skipped("a", "a"), skipped("b", "b")] }), null, NOW).word, "passed · 2 checks skipped");
+  assert.equal(runHead({ ...one, flaky: ["web tests"] }, null, NOW).word, "passed · flaky · 1 check skipped");
+  // The ticket's mark stays a pass.
+  assert.equal(ciMark(brief({ state: "passed" }), null, NOW)?.text, "loft-ci ✓");
+  // One skipped by a failed prepare command or a cancel is as before.
+  const cut = cmd("lint", "skipped");
+  assert.deepEqual([commandMark(cut), skippedWhy(cut), commandTime(cut, NOW)], ["ring", null, ""]);
+  assert.equal(skippedNote(run({ state: "failed", commands: [cmd("lint", "failed"), skipped("a", "a")] })), null);
+  assert.equal(skippedNote(run({ commands: [cmd("lint", "passed")] })), null);
 });
 
 test("a CI run reused from another commit with the same content says so, and leads with the ticket's commit", () => {

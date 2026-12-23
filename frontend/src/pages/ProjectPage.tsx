@@ -413,7 +413,7 @@ function InvalidRecipe({ why }: { why: string }) {
 
 /** The project's Loft CI: first its CI runs in Loft CI's queue, live, with a link to the whole queue on Settings › This
  *  Mac (at the panel's foot when it has none there). Then one of three states. On: the CI recipe on its base branch, its commands under PREPARE and
- *  CHECK with their usual times and timeouts (what's wrong with it, in their place, when it isn't valid). Waiting for a
+ *  CHECK with their usual times and timeouts, and the paths a check covers (what's wrong with it, in their place, when it isn't valid). Waiting for a
  *  recipe: what that means, and the button that asks the Lead for one. Off: that Loft runs no recipe, turned on in the CI
  *  mode. Then the last 30 days, whatever the state, and the project's CI mode and what it does, with Change to Project
  *  settings › Delivery. */
@@ -456,6 +456,7 @@ function LoftCiPanel({ index, project, read }: { index: number; project: string;
                     {/* Blank until it's read: a dash says there's none. */}
                     <span className={cx("text-right font-mono text-[10.5px] whitespace-nowrap tabular-nums", usual?.[s.name] == null && "text-fg-3")}>{usual && (usual[s.name] == null ? "–" : fmtSpan(usual[s.name] / 1000))}</span>
                     <span className="text-right font-mono text-[10.5px] whitespace-nowrap text-fg-3">{s.timeout}</span>
+                    {s.paths && s.paths.length > 0 && <span className="col-span-3 col-start-2 -mt-1.5 text-[12px] text-fg-3" data-loft-ci-paths>only for <span className="font-mono text-[11px] [overflow-wrap:anywhere]">{s.paths.join(", ")}</span></span>}
                   </div>
                 ))}
               </div>

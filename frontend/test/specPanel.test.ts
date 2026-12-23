@@ -316,6 +316,26 @@ test("a CI run's panel shows the run it's for: an answer about the run before co
   }
 });
 
+test("a check skipped by its paths shows why in place of its command and opens no log (#843)", async () => {
+  const { LoftCiRunPanel } = await vite.ssrLoadModule("/src/components/LoftCiRun.tsx");
+  const cmd = (name: string, state: string, o: object = {}) => ({ phase: "check", name, run: `run ${name}`, timeout: "1m", state, duration_ms: state === "passed" ? 1000 : null, log: "", ...o });
+  ciRuns.paths = { id: "paths", project: "loft", state: "passed", sha: "a41c9e2ffff", duration_ms: 112_000, commands: [cmd("web tests", "passed"), cmd("backend tests", "skipped", { unchanged: ["backend/**"] })] };
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  try {
+    await act(() => root.render(h(LoftCiRunPanel as any, { id: "paths", brief: null })));
+    await settle();
+    assert.match(div.textContent!, /passed · 1 check skipped/);
+    assert.equal(div.querySelector("[data-loft-ci-skipped]")!.textContent, "The final review runs every check.");
+    const row = div.querySelector('[data-loft-ci-command="backend tests"]')!;
+    assert.deepEqual([...row.children].map((c) => c.textContent), ["–", "backend tests", "nothing changed in backend/**", "skipped"]);
+    assert.equal(row.closest("li")!.querySelector("button"), null, "nothing to open");
+    assert.ok(div.querySelector('button[data-loft-ci-command="web tests"]'), "one that ran still opens");
+  } finally {
+    act(() => root.unmount());
+  }
+});
+
 test("a slow command warns under its ticket with Cancel and run again; open, both move to the top of the run; a click cancels at once, refused it says why (#840)", async () => {
   owner = { owner: "octo-me", owner_is_you: true };
   const ago = (s: number) => new Date(Date.now() - s * 1000).toISOString();
