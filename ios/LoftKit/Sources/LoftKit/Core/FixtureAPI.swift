@@ -20,6 +20,8 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// How many times the event stream opened (tests).
     private(set) var streamsOpened = 0
     private(set) var streamAttempts = 0
+    /// The event stream never answers, as on a blackholed link (tests).
+    var streamHangs = false
     /// info, agents, permissions and tasks each take this long, and the most of them seen at once is kept (tests).
     var requestDelay: Duration?
     private(set) var maxInFlight = 0
@@ -2114,8 +2116,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         try locked {
             streamAttempts += 1
             if streamFails { throw APIError.unreachable("fixture stream failed") }
-            streamsOpened += 1
         }
+        // A link that swallows packets: the request never answers.
+        if streamHangs { try await Task.sleep(for: .seconds(3600)) }
+        locked { streamsOpened += 1 }
         // A stream that stays open, like a quiet server.
         return AsyncThrowingStream { c in
             locked { live = c }

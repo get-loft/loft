@@ -361,7 +361,7 @@ public final class LoftStore {
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
-                    let lines = try await api.eventLines()
+                    let lines = try await self.openStream(api)
                     self.answered = true
                     // The stream is open, so nothing after this point is missed. There is no replay of
                     // what happened while disconnected, so load a fresh snapshot rather than trust the cache.
@@ -394,10 +394,10 @@ public final class LoftStore {
                     let outOfReach = failures >= Self.failuresBeforeOffline && ContinuousClock.now - since >= self.offlineAfter
                     if !outOfReach, !self.connection.isReconnecting {
                         self.connection = .connecting
-                    } else if (try? await self.refresh()) != nil {
-                        self.connection = .polling
                     } else {
-                        self.connection = .reconnecting(attempt: failures, error: e)
+                        // Retry first: on a dead link the refresh below can hang for its whole timeout.
+                        if self.connection != .polling { self.connection = .reconnecting(attempt: failures, error: e) }
+                        self.connection = (try? await self.refresh()) != nil ? .polling : .reconnecting(attempt: failures, error: e)
                     }
                     try? await Task.sleep(for: .seconds(backoff.next()))
                 }
@@ -415,6 +415,23 @@ public final class LoftStore {
             try? await Task.sleep(for: grace)
             guard !Task.isCancelled else { return }
             self?.connectingIsSlow = true
+        }
+    }
+
+    /// How long opening the event stream may take: on a link that swallows packets the request would otherwise wait
+    /// out the stream's idle timeout, and Retry would take two of them to show (#1310). Tests shorten it.
+    var streamOpenTimeout: Duration = .seconds(10)
+
+    private func openStream(_ api: LoftAPI) async throws -> AsyncThrowingStream<String, Error> {
+        let limit = streamOpenTimeout
+        return try await withThrowingTaskGroup(of: AsyncThrowingStream<String, Error>?.self) { g in
+            g.addTask { try await api.eventLines() }
+            g.addTask { try await Task.sleep(for: limit); return nil }
+            defer { g.cancelAll() }
+            guard let first = try await g.next(), let lines = first else {
+                throw APIError.unreachable("Loft didn't open the event stream in time")
+            }
+            return lines
         }
     }
 

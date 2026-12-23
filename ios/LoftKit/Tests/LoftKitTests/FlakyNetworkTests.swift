@@ -215,6 +215,21 @@ final class FlakyNetworkTests: XCTestCase {
         }
     }
 
+    /// Review: on a link that swallows packets the stream never opens; Retry still shows, and writes stop.
+    func testABlackholedLinkReachesRetry() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.streamOpenTimeout = .milliseconds(300)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+
+        api.streamHangs = true
+        api.requestDelay = .seconds(60)  // plain requests hang too
+        api.dropStream()
+        try await wait("Retry on a dead link", timeout: 5) { store.connection.isReconnecting }
+        XCTAssertFalse(store.canWrite)
+    }
+
     func testRefreshAsksInParallel() async throws {
         let api = FixtureAPI()
         api.requestDelay = .milliseconds(200)
@@ -225,7 +240,8 @@ final class FlakyNetworkTests: XCTestCase {
 
     func testTimeoutsSuitALossyLink() {
         XCTAssertGreaterThan(LiveLoftAPI.requestTimeout, 15, "a slow request isn't failed at 15 s")
-        XCTAssertGreaterThan(LiveLoftAPI.streamIdleTimeout, 30, "just over two 15 s keep-alives")
-        XCTAssertLessThanOrEqual(LiveLoftAPI.streamIdleTimeout, 35)
+        XCTAssertGreaterThan(LiveLoftAPI.streamIdleTimeout, 15, "longer than one keep-alive")
+        XCTAssertLessThanOrEqual(LiveLoftAPI.streamIdleTimeout, 20)
+        XCTAssertEqual(LoftStore(api: nil).streamOpenTimeout, .seconds(10), "20 s of silence + 10 s to open: Retry by 30 s")
     }
 }
