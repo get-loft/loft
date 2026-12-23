@@ -33,12 +33,12 @@ export function overLine(w: NonNullable<DiskWrites>, total: number): boolean {
   return !w.wear && w.line_gb > 0 && total > w.line_gb * 1e9;
 }
 
-/** The years the drive would last: "4.2 years", "more than 84 years". Never rounded up, so "more than" holds and what
- * warns never reads as the 5 it is under (as the Needs you item says it, disk_writes.rs). */
+/** The years the drive would last, as a row's value: "4.2 years", "More than 84 years". Never rounded up, so "more
+ * than" holds and what warns never reads as the 5 it is under (as the Needs you item says it, disk_writes.rs). */
 export function yearsText({ years, at_least }: NonNullable<SsdWear["projection"]>): string {
-  if (years <= 0) return "past its rated life";
-  if (years < 0.1) return "under 0.1 years";
-  return `${at_least ? "more than " : ""}${years < 10 ? (Math.floor(years * 10) / 10).toFixed(1) : Math.floor(years)} years`;
+  if (years <= 0) return "Past its rated life";
+  if (years < 0.1) return "Under 0.1 years";
+  return `${at_least ? "More than " : ""}${years < 10 ? (Math.floor(years * 10) / 10).toFixed(1) : Math.floor(years)} years`;
 }
 
 /** The days a rate is of: "last 7 days", "last day". */

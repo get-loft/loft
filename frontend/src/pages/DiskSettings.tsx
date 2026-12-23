@@ -172,8 +172,9 @@ function WritesBreakdown({ w }: { w: NonNullable<DiskWrites> }) {
 }
 
 /** "SSD wear" (#856): the years left of the drive's rated life at the last days' rate, and under them what it says of
- * itself and that rate. "Not available" where Loft can't read it. */
-function WearRow({ wear }: { wear: SsdWear | null }) {
+ * itself and that rate. "Not available" where Loft can't read it: Needs you warns there by the day's line, unless it is
+ * off (`lineGb` 0). */
+function WearRow({ wear, lineGb }: { wear: SsdWear | null; lineGb: number }) {
   const p = wear?.projection;
   const value = !wear ? "Not available" : !p ? "Projection after a day of readings" : (
     <span className={p.years < wear.warn_years ? "text-warn" : "text-fg"}>
@@ -185,7 +186,7 @@ function WearRow({ wear }: { wear: SsdWear | null }) {
     { key: "written", name: "Written since new", value: fmtBytes(wear.written) },
     ...(p ? [{ key: "rate", name: `Written a day, ${rateDays(p.days)}`, value: fmtBytes(p.bytes_per_day) }] : []),
   ] : [];
-  const note = !wear ? "Loft can't read this disk's own health record, so Needs you warns by the day's total instead." : p && p.days < 7 ? "Loft has less than 7 days of Disk writes yet: the projection goes by the days it has." : null;
+  const note = !wear ? `Loft can't read this disk's own health record${lineGb > 0 ? ", so Needs you warns by the day's total instead" : ""}.` : p && p.days < 7 ? "Loft has less than 7 days of Disk writes yet: the projection goes by the days it has." : null;
   return (
     <Row label="SSD wear" help={`What the drive's own health record says, read on macOS only for now, and how long its rated life would last at the rate of Disk writes of the last 7 days. The rated life is an estimate: what was written since new over the percentage used. While that is 0%, Loft takes a low guess and says "more than". A drive can outlive its rated life. Under ${wear?.warn_years ?? 5} years, Needs you warns.`} value={value}>
       {rows.length > 0 && (
@@ -261,7 +262,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
         <Row label="Loft uses" value={s && <span className="font-mono text-fg">{fmtBytes(s.loft.total_bytes)}</span>} error={sErr}>
           {s && !sErr && <LoftUses categories={diskCategories(s.loft)} />}
         </Row>
-        {writes && <div id="ssd-wear" className="scroll-mt-20"><WearRow wear={writes.wear} /></div>}
+        {writes && <div id="ssd-wear" className="scroll-mt-20"><WearRow wear={writes.wear} lineGb={writes.line_gb} /></div>}
         {writes && (
           <div id="disk-writes" className="scroll-mt-20">
             <Row label="Disk writes" help="Everything written to the disk Loft's data is on, by every program, from the system's own counter. Writes are what wear an SSD out. The total is exact. The parts are approximate: every few seconds Loft reads the processes it, its agents and Loft CI started, so what one wrote just before it ended can end up in Not attributed. So does what a service outside Loft writes, like a local database." value={<DayTotal w={writes} className="text-fg" />}>

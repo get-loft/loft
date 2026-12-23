@@ -165,17 +165,17 @@ test("the warning's line follows Loft's total in the cleanup settings, half the 
   bad.unmount();
 });
 
-test("the years left are never rounded up, and at 0 % they are \"more than\"", () => {
+test("the years left are never rounded up, and at 0 % they are \"More than\"", () => {
   const text = (years: number, at_least = false) => lib.yearsText({ years, at_least, bytes_per_day: 1, days: 7 });
-  assert.deepEqual([4.99, 5, 9.99, 84.9, 0.04, 0].map((y) => text(y)), ["4.9 years", "5.0 years", "9.9 years", "84 years", "under 0.1 years", "past its rated life"]);
-  assert.equal(text(84.9, true), "more than 84 years");
+  assert.deepEqual([4.99, 5, 9.99, 84.9, 0.04, 0].map((y) => text(y)), ["4.9 years", "5.0 years", "9.9 years", "84 years", "Under 0.1 years", "Past its rated life"]);
+  assert.equal(text(84.9, true), "More than 84 years");
   assert.deepEqual([1, 3].map(lib.rateDays), ["last day", "last 3 days"]);
 });
 
 test("SSD wear shows the years left at the 7 days' rate with the drive's two numbers, and the line of a day is gone", async () => {
   const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
-  const show = async (wear: typeof WRITES.wear, more = {}) => {
-    api.diskWrites = async () => ({ ...WRITES, wear });
+  const show = async (wear: typeof WRITES.wear, more = {}, line_gb = WRITES.line_gb) => {
+    api.diskWrites = async () => ({ ...WRITES, wear, line_gb });
     const r = await render(h(DiskSettings, { ...props, ...more }));
     await unfold(r.div);
     const row = r.div.querySelector('#ssd-wear [data-disk-row="SSD wear"]')!;
@@ -195,7 +195,7 @@ test("SSD wear shows the years left at the 7 days' rate with the drive's two num
   under.unmount();
 
   const fresh = await show({ ...WEAR, used_percent: 0, projection: { years: 84.7, at_least: true, bytes_per_day: 71e9, days: 3 } });
-  assert.match(fresh.row.textContent!, /more than 84 years left/);
+  assert.match(fresh.row.textContent!, /More than 84 years left/);
   assert.equal(fresh.row.querySelector(".text-warn"), null);
   assert.equal(fresh.rows[0], "Rated life used0%");
   assert.equal(fresh.rows[2], "Written a day, last 3 days71 GB");
@@ -212,6 +212,18 @@ test("SSD wear shows the years left at the 7 days' rate with the drive's two num
   assert.deepEqual(none.rows, []);
   assert.equal(hasLine(none.div), true, "the line of a day still counts");
   none.unmount();
+
+  // The line at 0 is off: Needs you warns about nothing, and the row doesn't say it does.
+  const off = await show(null, {}, 0);
+  assert.match(off.row.textContent!, /Not available.*Loft can't read this disk's own health record\.$/);
+  assert.doesNotMatch(off.row.textContent!, /by the day's total/);
+  assert.equal(hasLine(off.div), true, "the line can be turned on again");
+  off.unmount();
+
+  const past = await show({ ...WEAR, projection: { ...WEAR.projection, years: 0 } });
+  assert.match(past.row.textContent!, /Past its rated life/);
+  assert.doesNotMatch(past.row.textContent!, /life left/);
+  past.unmount();
 });
 
 test("Needs you tags a drive wearing out Disk, and Open SSD wear is its primary action", async () => {
