@@ -210,8 +210,8 @@ pub struct Runtime {
     /// What Loft keeps on disk by category, as sweep::measure_total last measured: Needs you shows `loft_big` once its
     /// total passes Settings → Disk's `loft_warn_gb`
     pub loft_disk: Option<crate::sweep::LoftDisk>,
-    /// What Loft and its agents wrote to disk, by minute for the last 24 h (disk_writes.rs): Needs you shows
-    /// `disk_writes` while it spikes
+    /// What was written to the disk in the last 8 days, with Loft's and its agents' parts (disk_writes.rs): Needs you
+    /// shows `disk_writes` on a day whose total passes Settings → Disk's `disk_writes_day_gb`
     pub disk_writes: crate::disk_writes::Monitor,
     /// How many cleans and sweeps have ended; `total_after`, how many had when the kept `loft_disk`'s measure began.
     /// Behind, `GET /api/workspaces` waits for a new total rather than show one from before a removal (sweep::total)

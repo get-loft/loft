@@ -20,9 +20,12 @@ scripts/test-loft.sh down <folder>
 - **--no-build**: use the backend already built. Without it, `up` runs `cargo build` for this checkout first. `LOFT_BIN`
   names another binary.
 
-`up` prints the addresses and returns once Loft answers. `down` stops every process `up` started (Loft, the fake
-GitHub, Vite) and the ones they started (agent runs), and fails if one is left. `up` marks the folder with a
-`test-loft` file and refuses a folder that has files but no mark; `down` refuses, stopping nothing, a folder without
+`up` prints the addresses and returns once the Loft it started answers. When another process has the port, even one
+that took it while `up` was running, `up` stops what it started and fails with `port <port> is taken`: run it again on
+another port.
+
+`down` stops every process `up` started (Loft, the fake GitHub, Vite) and the ones they started (agent runs), and
+fails if one is left. `up` marks the folder with a `test-loft` file and refuses a folder that has files but no mark; `down` refuses, stopping nothing, a folder without
 the mark, such as a typo or the parent of a test Loft. The folder stays: `up` again carries on with the same data, and
 deleting the folder starts over. Two test Lofts in different folders and ports
 run side by side. Mac and Linux.
@@ -151,4 +154,5 @@ git never gets the token for it: the token only goes to github.com.
 The kit's own test, `backend/tests/test_loft_kit.rs`, brings a test Loft up, checks it answers, keeps its files
 in its folder and talks only to the fakes, runs Loft CI on a sample project from its local remote, delivers a ticket of
 the sample spec up to its QA verdict on the spec PR, and brings it down with no process left
-(`cargo test --test test_loft_kit` in `backend/`).
+(`cargo test --test test_loft_kit` in `backend/`). A test whose port another process takes tries again on another, five
+at most.

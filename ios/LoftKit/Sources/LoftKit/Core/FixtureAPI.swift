@@ -1878,7 +1878,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         }
     }
 
-    public func addTaskComment(id: String, text: String, clientId: String, github: Bool?) async throws {
+    public func addTaskComment(id: String, text: String, clientId: String, github: Bool?, question: String?) async throws {
         try check()
         locked {
             let mirrored = taskList.first { $0.id == id }?.github != nil && github != false

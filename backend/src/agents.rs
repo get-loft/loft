@@ -677,9 +677,9 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 - Keep that one clone per project and reuse it for every ticket and review: make a branch per ticket in it, and to check a PR run `git fetch origin pull/<N>/head` and `git checkout --detach <sha>` (the SHA your verdict names). Never clone a project again for a ticket or a review while that clone exists; if it's gone (Loft deletes a clone or worktree once no file in it has changed for {clone_days} and nothing in it is uncommitted, unpushed or stashed), clone the project again first and carry on. Never name a folder after a PR. If you need two branches at once, `git worktree add` from your own clone.
 - Run git only inside your clone (`git -C {ws}/<repo>`), never from the workspace root; if the clone is missing, clone it first, in a command of its own: run git on the new clone in the next command, not in the same one (`git clone x t && git -C t …` asks the user, because the guard can't know yet what the clone brought).
 - Write git commands, and every `cd` before a change (a git command, a build, an install), with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
-- Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command: the checkout guard asks for those.
+- Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command: the checkout guard refuses those in your workspace, and asks the user anywhere else.
 - Before each new branch, `git fetch origin` and create it from the remote: `git switch -c <branch> origin/<base>`, where `<base>` is the branch named in the ticket's `## Branch` section, or otherwise the default branch (`origin/HEAD`, whether it's `main` or `master`). Before each build or review round, `git fetch origin` and `git pull --ff-only` on your branch. Never build a ticket on a local default branch you haven't fetched.
-- Before you submit a ticket, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, re-run the tests, then push. Loft refuses a submission whose branch is behind its base.
+- Before you submit a ticket, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, {merge_tests}, then push. Loft refuses a submission whose branch is behind its base.
 - If your clone's `origin` isn't the project's GitHub remote (`git remote get-url origin`), `git remote set-url origin <the project's GitHub URL>` before fetching.
 - Leave the project's `pr-assets` branch (images for PRs) out of every clone: clone with `git clone --single-branch <url> <clone>` (a plain clone would download it all), then, in the next command, `git -C <clone> config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`, `git -C <clone> config --add remote.origin.fetch '^refs/heads/pr-assets'` and `git -C <clone> fetch origin`. In a clone you already have whose `git -C <clone> config --get-all remote.origin.fetch` lacks `^refs/heads/pr-assets`, add it the same way, then `git -C <clone> update-ref -d refs/remotes/origin/pr-assets`. Never fetch, check out or push `pr-assets` from a clone.
 - Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone: one new file each, in a folder per PR (`pr<N>/`), with `base64 < <image> | tr -d '\n' > <image>.b64` and `gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`, then link `https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`. Loft creates that branch when a Delivery starts; never create it, or any other ref through GitHub's API, yourself. If it isn't there, post no image and don't ask for one: describe in your verdict or your submit (or in your reply, outside a Delivery) what the user should check by hand, and carry on: a missing image never holds a ticket.
@@ -726,6 +726,7 @@ You have persistent memory that survives across conversations and session resets
 Be concise in chat. Lead with the answer or the result. When you finish a task, say what you did and where the output lives."#,
         name = a.name,
         team = team_lines(a),
+        merge_tests = merge_tests(state, a),
         subagents = subagents,
         grill = crate::grill::prompt_section(),
         messaging = if state.settings.get().messaging_rules { MESSAGING_RULES } else { "" },
@@ -749,6 +750,19 @@ Be concise in chat. Lead with the answer or the result. When you finish a task, 
 /// A path as the prompt shows it: with forward slashes on Windows (see [`crate::sys::forward_slashes`]).
 fn shown(p: &Path) -> String {
     crate::sys::forward_slashes(p)
+}
+
+/// What the Workspace's rule on merging the base says to run after it: the tests, or only those the change touches in
+/// its projects with Loft CI, which runs the whole suite (#852).
+fn merge_tests(state: &AppState, a: &Agent) -> String {
+    let on: Vec<String> = a.projects.iter().filter(|p| crate::loft_ci::known_on(state, p)).map(|p| format!("`{p}`")).collect();
+    if on.is_empty() {
+        "re-run the tests".into()
+    } else if on.len() == a.projects.len() {
+        "run the tests your change touches (Loft CI runs the whole suite)".into()
+    } else {
+        format!("re-run the tests (in {}, only the tests your change touches: Loft CI runs the whole suite there)", crate::delivery::list_of(&on))
+    }
 }
 
 /// The Workspace lines naming its group and projects, main first; none when it has neither.
@@ -3326,6 +3340,37 @@ pub(crate) mod tests {
             assert!(p.contains(key), "{key}");
         }
         assert!(!p.contains("git branch -D") && !p.contains("git worktree remove --force"));
+    }
+
+    #[tokio::test]
+    async fn the_prompts_merge_rule_runs_only_the_tests_a_change_touches_in_projects_with_loft_ci() {
+        let st = crate::tasks::tests::state();
+        let mut a = crate::tasks::tests::agent(&st, "Worker");
+        let rule = |a: &Agent| system_prompt(&st, a).lines().find(|l| l.starts_with("- Before you submit a ticket,")).unwrap().to_string();
+        let today = "resolve any conflicts, re-run the tests, then push. Loft refuses";
+        let touched = "resolve any conflicts, run the tests your change touches (Loft CI runs the whole suite), then push. Loft refuses";
+        // No project, one Loft hasn't read yet, and one without a recipe: as before Loft CI.
+        assert!(rule(&a).contains(today), "{}", rule(&a));
+        let recipe = crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")]);
+        crate::loft_ci::tests::Repo::new(&st, "with-ci").commit(&[(crate::loft_ci::RECIPE_FILE, &recipe)], "Recipe");
+        crate::loft_ci::tests::Repo::new(&st, "without-ci");
+        a.projects = vec!["with-ci".into()];
+        assert!(rule(&a).contains(today), "{}", rule(&a));
+        a.projects = vec!["without-ci".into()];
+        assert_eq!(crate::loft_ci::has_recipe(&st, "without-ci").await, Ok(false));
+        assert!(rule(&a).contains(today) && !rule(&a).contains("Loft CI"), "{}", rule(&a));
+
+        // With Loft CI, only the tests the change touches.
+        a.projects = vec!["with-ci".into()];
+        assert_eq!(crate::loft_ci::has_recipe(&st, "with-ci").await, Ok(true));
+        assert!(rule(&a).contains(touched) && !rule(&a).contains("re-run the tests"), "{}", rule(&a));
+        // With both, the rule says where.
+        a.projects = vec!["without-ci".into(), "with-ci".into()];
+        assert!(rule(&a).contains("resolve any conflicts, re-run the tests (in `with-ci`, only the tests your change touches: Loft CI runs the whole suite there), then push."), "{}", rule(&a));
+        // Turned off in its Project settings: as before.
+        a.projects = vec!["with-ci".into()];
+        crate::project_settings::set(&st, "with-ci", "loft_ci", &json!("off"), None).unwrap();
+        assert!(rule(&a).contains(today), "{}", rule(&a));
     }
 
     #[test]

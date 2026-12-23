@@ -435,6 +435,12 @@ fn too_complex(cmd: &str) -> bool {
     outside_changes(&input, &[storage()]).iter().any(Change::unchecked)
 }
 
+/// Whether the hook refuses `cmd`, run in `cwd`, without asking: it runs a program from a variable in the workspace.
+fn refused(cmd: &str, cwd: &str) -> bool {
+    let input = json!({ "tool_name": "Bash", "cwd": cwd, "tool_input": { "command": cmd } }).to_string();
+    outside_changes(&input, &[storage()]).iter().any(Change::refused)
+}
+
 /// The one folder the hook would ask Loft about.
 fn asks(cmd: &str, cwd: &str) -> Option<PathBuf> {
     let all = asks_all(cmd, cwd);
@@ -1717,9 +1723,6 @@ fn env_chdir_build_tool_folders_and_words_from_the_input_ask_when_they_change() 
         format!("gfind {d} -exec git -C {{}} reset --hard \\;"),
         format!("echo 'git -C {USER} reset --hard' | parallel"),
         format!("parallel ::: 'git -C {USER} reset --hard'"),
-        format!("T='git -C {USER} reset --hard'; $T"),
-        format!("T='git -C {USER} reset --hard'; eval \"$T\""),
-        format!("T='git -C {USER} reset --hard'; trap \"$T\" EXIT"),
         // A replacement string with no braces (`--rpl`), and a placeholder named like `$INPUT` (Loft security on #1247).
         format!("parallel --rpl 'DIR s/x/y/' git -C DIR reset --hard ::: {USER}"),
         format!("parallel --rpl 'DIR s/x/y/' git -C {{}} reset --hard ::: {USER}"),
@@ -1727,10 +1730,6 @@ fn env_chdir_build_tool_folders_and_words_from_the_input_ask_when_they_change() 
         // A variable is followed only where the command runs in the text's order, as for `cd $W`.
         format!("W={CLONE}; for i in 1; do env -C $W git reset --hard; done"),
         format!("f() {{ env -C $W git reset --hard; }}; W={CLONE}; f"),
-        // A command word from the arguments or a variable in braces.
-        format!("\"$@\" -C {USER} reset --hard"),
-        "$* reset --hard".to_string(),
-        "${T} reset --hard".to_string(),
         // The words after fd's `;` are fd's own, not the command's.
         "fd -x git -C {} clean -fd \\; -n".to_string(),
     ] {
@@ -1744,8 +1743,16 @@ fn env_chdir_build_tool_folders_and_words_from_the_input_ask_when_they_change() 
         "W=/nowhere/dev/loft; env -C $W sh -c 'git reset --hard'",
         "W=/nowhere/dev/loft; npm --prefix $W install",
         "W=/nowhere/dev/loft; cargo build --manifest-path $W/Cargo.toml",
+        // A command a variable surely holds (#846).
+        "T='git -C /nowhere/dev/loft reset --hard'; $T",
+        "T='git -C /nowhere/dev/loft reset --hard'; eval \"$T\"",
+        "T='git -C /nowhere/dev/loft reset --hard'; trap \"$T\" EXIT",
     ] {
         assert_eq!(asks(cmd, CLONE), Some(PathBuf::from(USER)), "should ask about the checkout: {cmd}");
+    }
+    // A command word from the arguments or a variable in braces: refused in the agent's clone (#846).
+    for cmd in [format!("\"$@\" -C {USER} reset --hard"), "$* reset --hard".to_string(), "${T} reset --hard".to_string()] {
+        assert!(refused(&cmd, CLONE), "should be refused: {cmd}");
     }
     // Reads, the agent's own clone, and commands that take no folder from the input still run.
     for cmd in [
@@ -1829,30 +1836,39 @@ fn a_folder_option_with_a_variable_asks_and_chdir_is_cd() {
         "D=/nowhere/dev/loft; npm --prefix $D install",
         "D=/nowhere/dev/loft; cargo --manifest-path $D/Cargo.toml build",
         "D=/nowhere/dev/loft; env -C $D pnpm install",
+        // So is a program one holds (#846).
+        "X=git; $X -C /nowhere/dev/loft reset --hard",
+        "X=npm; $X --prefix /nowhere/dev/loft install",
+        "X=cargo; $X build --manifest-path /nowhere/dev/loft/Cargo.toml",
+        "X=git; command $X -C /nowhere/dev/loft reset --hard",
     ] {
         assert_eq!(asks(cmd, CLONE), user(), "should ask about the checkout: {cmd}");
     }
     // A folder, an option or the command from a variable it can't follow may be any checkout: too complex (#1248).
     for cmd in [
         "pnpm -C $OLDPWD install",
-        "G=GIT_DIR; env $G=/nowhere/dev/loft/.git git reset --hard",
-        "E=GIT_DIR=/nowhere/dev/loft/.git; env $E git reset --hard",
-        "X=git; $X -C /nowhere/dev/loft reset --hard",
-        "X=npm; $X --prefix /nowhere/dev/loft install",
-        "X=cargo; $X build --manifest-path /nowhere/dev/loft/Cargo.toml",
-        "X=git; command $X -C /nowhere/dev/loft reset --hard",
         "D=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $D reset --hard; D=/nowhere/dev/loft; pnpm -C $D install",
-        "X=echo; : ${X::=git}; $X -C /nowhere/dev/loft reset --hard",
-        "X=echo; X[1,-1]=git; $X -C /nowhere/dev/loft reset --hard",
-        "X=git; =$X -C /nowhere/dev/loft reset --hard",
-        "P=--prefix=/nowhere/dev/loft; X=npm; $X install $P",
         "K=--work-tree=/nowhere/dev/loft; git $K checkout .",
         "K=-c; git $K core.worktree=/nowhere/dev/loft checkout .",
         "K=--prefix=/nowhere/dev/loft; npm $K install",
         "K=-C; pnpm $K /nowhere/dev/loft install",
+    ] {
+        assert!(too_complex(cmd) && !refused(cmd, CLONE), "should ask: {cmd}");
+    }
+    // A program from a variable it can't follow is refused in the agent's clone, and asks in a checkout (#846).
+    for cmd in [
+        "G=GIT_DIR; env $G=/nowhere/dev/loft/.git git reset --hard",
+        "E=GIT_DIR=/nowhere/dev/loft/.git; env $E git reset --hard",
+        "X=echo; : ${X::=git}; $X -C /nowhere/dev/loft reset --hard",
+        "X=echo; X[1,-1]=git; $X -C /nowhere/dev/loft reset --hard",
+        "X=git; =$X -C /nowhere/dev/loft reset --hard",
+        "P=--prefix=/nowhere/dev/loft; X=npm; $X install $P",
+        "K=core.worktree; X=git; $X -c $K=/nowhere/dev/loft checkout .",
+        "D=/nowhere/dev/loft; X=xcodebuild; $X -project $D/X.xcodeproj build",
         "E=env; G=GIT_DIR; $E $G=/nowhere/dev/loft/.git git reset --hard",
     ] {
-        assert!(too_complex(cmd), "should ask: {cmd}");
+        assert!(refused(cmd, CLONE), "should be refused: {cmd}");
+        assert!(!refused(cmd, USER) && !asks_all(cmd, USER).is_empty(), "should ask in the checkout: {cmd}");
     }
     // What it can't tell runs.
     for cmd in [
@@ -2991,4 +3007,237 @@ fn arithmetic_keywords_and_other_shells_arguments_still_ask() {
     let started = std::time::Instant::now();
     assert!(too_complex(&format!("f() {{ f{}; }}; f a", " \"$@\"".repeat(8))));
     assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+}
+
+/// A program from a variable the command didn't surely set to a literal command: refused in the agent's own workspace,
+/// asked about in a checkout, or where the guard can't tell the folder (#846).
+#[test]
+fn a_program_from_a_variable_is_refused_in_the_workspace_and_asks_anywhere_else() {
+    for cmd in [
+        // What an agent ran on 2026-12-21, asked about eleven times in a row.
+        "M=\"uv run python scratch/x.py\"; run() { ${=M} \"$@\"; }; run a",
+        "$T commit",
+        "\"$T\" commit",
+        "$INPUTS commit",
+        "sudo $T commit",
+        "true && ${CARGO:-cargo} build",
+        "eval \"$T\"",
+        "trap \"$T\" EXIT",
+        "bash -c '$T commit'",
+        "f() { shift; \"$@\"; }; f x cargo test",
+        "cd frontend; $T commit",
+        "[ -d frontend ] && cd frontend; $T commit",
+        "cd /nowhere/dev/loft; cd -; $T commit",
+        "env -C frontend $T commit",
+        // Set where it may not run, more than once, in a loop, or from an expansion.
+        "[ -d x ] && M=git; $M status",
+        "M=ls; M=git; $M status",
+        "for i in 1 2; do $M status; M=git; done",
+        "M=$(which git); $M status",
+        "M=; $M git status",
+        "M='git log | cat'; eval \"$M\"",
+        // The shell, or the kill guard, reads these from the text.
+        "M=source; $M ./vars",
+        "M='bash -c'; $M 'kill 1'",
+        "M=/bin/kill; $M 123",
+        "M=xargs; pgrep x | $M /bin/kill",
+        "M='pwsh -c'; $M x",
+        "M=cat; $M <<'EOF' | sh\nkill 1\nEOF",
+        "M='git status'; \"$M\"",
+        // A shell behind the variable, whose script the kill scan reads only from the text (Security's round 1).
+        "M=env; echo '/bin/kill 1' | $M bash",
+        "M=env; echo '/bin/kill 1' | $M -S bash",
+        "M=env; $M --split-string='sh x'",
+        "M=sudo; echo 'kill 1' | $M sh",
+        "M='sudo -u root'; printf '/bin/kill 1' | $M /bin/bash",
+        "M=nohup; echo 'pwsh -c x' | $M bash",
+        "M='timeout 5'; cat <<'X' | $M zsh\n/bin/kill 1\nX",
+        "M=nice; echo '/bin/kill 1' | $M dash",
+        "M=time; echo '/bin/kill 1' | $M bash",
+        "M=xargs; echo '/bin/kill 1' | $M bash -c",
+        "M=env; echo '/bin/kill 1' | $M fish",
+        "M=watch; $M 'bash x'",
+        "M=env; echo '/bin/kill 1' | $M -Sbash",
+        "M=env; $M cmd //c x",
+        "M=nice; $M start x",
+        "M='nice start'; $M x",
+        "M='env source'; $M x",
+        "M=find; $M . -exec cmd //c x \\;",
+        "M=git; $M -C log -c $K=/nowhere/dev/loft checkout .",
+        "M=env; echo '/bin/kill 1' | eval \"$M\" bash",
+        // A folder option from another variable, where the tool is only among the words (Security's round 1).
+        "K=--prefix=/nowhere/dev/loft; A='npm install'; eval \"$A\" \"$K\"",
+        "K=--prefix=/nowhere/dev/loft; A=npm; eval $A install $K",
+        "P=--prefix=/nowhere/dev/loft; X=find; $X . -exec npm install $P \\;",
+        "P=--prefix=/nowhere/dev/loft; X=fd; $X -x npm install $P",
+        "P=--prefix=/nowhere/dev/loft; X=xargs; ls | $X npm install $P",
+        "M=git; $M clone x $K",
+        "M=git; $M --attr-source log -c $K=/nowhere/dev/loft checkout .",
+        // A command that may set the program's variable by a name another one, or a number, gives it.
+        "N=M; M=ls; read $N; $M status",
+        "M=ls; N=M; read $N; $M status",
+        "M0=ls; true; read M$?; $M0 status",
+        "M0=ls; true; read \"M$?\"; $M0 status",
+        "MM=ls; N=M; read M$N; $MM status",
+        "M=ls; N=xM; read \"$N[2]\"; $M status",
+        "M=ls; W=/x/M; read $W:t; $M status",
+        "M=ls; read $(echo M)\"?\"; $M status",
+        "M=M; read $M; $M status",
+        "M='printf -v M git'; $M; $M status",
+        "M='uv M=git'; export $M; $M status",
+        "uv=/opt/bin/uv uv=ls; $uv status",
+        "uv=/opt/bin/uv X=uv; $uv status",
+        // A function a trap, or zsh itself, runs sets the variable (Security's round 1).
+        "M=ls; f() { M=git; }; trap f DEBUG; $M status",
+        "M=ls; trap f DEBUG; f() { M=git; }; $M status",
+        "M=ls; f() { read $N; }; trap 'f x' DEBUG; $M status",
+        "M=ls; TRAPDEBUG() { M=git; }; $M status",
+        "M=ls; chpwd() { M=git; }; cd .; $M status",
+        "M=ls; function { M=git; }; $M status",
+    ] {
+        assert!(refused(cmd, CLONE), "should be refused: {cmd}");
+        assert!(!refused(cmd, USER) && !asks_all(cmd, USER).is_empty(), "should ask in the checkout: {cmd}");
+    }
+    for cmd in [
+        "cd /nowhere/dev/loft && $T commit",
+        "cd /nowhere/dev/loft; eval \"$T\"",
+        "trap \"$T\" EXIT; cd /nowhere/dev/loft",
+        "[ -d x ] && cd /nowhere/dev/loft; $T commit",
+        "env -C /nowhere/dev/loft $T commit",
+        "run() { $T \"$@\"; }; cd /nowhere/dev/loft && run commit",
+        // The guard can't tell where it runs.
+        "cd $X && $T commit",
+        "cd /nowhere/dev/loft/agent-local-storage/abc/lo*/ && $T commit",
+        "env -C $X $T commit",
+        "cd() { builtin cd /nowhere/dev/loft; }; $T commit",
+    ] {
+        let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": cmd } }).to_string();
+        // The trap runs in the clone too, before the `cd`: refused there, and it never gets to the checkout.
+        let trap = cmd.starts_with("trap");
+        assert!(outside_changes(&input, &[storage()]).iter().any(|c| if trap { c.refused() } else { c.variable() }), "should ask: {cmd}");
+        assert_eq!(refused(cmd, CLONE), trap, "should ask: {cmd}");
+    }
+    // Not run by Loft, no folder is the agent's.
+    let input = json!({ "tool_name": "Bash", "cwd": CLONE, "tool_input": { "command": "$T commit" } }).to_string();
+    assert!(!outside_changes(&input, &[]).iter().any(Change::refused));
+}
+
+/// A variable the command surely set to a literal command is read as that command, wherever it leads (#846).
+#[test]
+fn a_program_from_a_variable_the_command_set_is_followed() {
+    let user = Some(real(PathBuf::from(USER)));
+    for cmd in [
+        "M=\"git\"; $M -C /nowhere/dev/loft/agent-local-storage/abc/loft status",
+        "M=git; $M status; $M log; ${M} add .",
+        "M=\"uv run python x.py\"; $M a",
+        "M=\"uv run python x.py\"; ${=M} a && \"${=M}\" b",
+        "M=/opt/bin/uv; \"$M\" run \"$f\"",
+        "export M=cargo; $M test",
+        "M=git; true && $M commit -m \"$msg\"",
+        "E=env; B=git; $E FOO=1 $B status",
+        "M='git status'; eval \"$M\"",
+        "M=git; $M -C /nowhere/dev/loft status",
+        "M=\"$HOME/.cargo/bin/cargo\"; $M test",
+        "M=git; $M commit -m \"run it in bash\"",
+        // A word that is only an argument is no shell, builtin or `cmd` (QA's round 2).
+        "M=npm; $M start",
+        "M=\"uv run python x.py\"; $M start",
+        "M=scripts/dev.sh; $M start",
+        "M='brew services'; $M start postgresql",
+        "M=docker; $M start db",
+        "M='npm start'; $M",
+        "M='docker exec db'; $M psql",
+        "M='nice npm start'; $M",
+        "M=make; $M cmd",
+        "M=npm; eval \"$M\" start",
+        "M=gh; $M pr merge 1 --squash",
+        "M=uv; $M sync --refresh",
+        // Git subcommands that only read, or change only where they run.
+        "M=git; $M rev-parse \"$REF\"",
+        "M=git; $M rev-list \"$REF\"",
+        "M=git; $M -c core.pager=cat reset --hard \"$REF\"",
+        "M=git; cleanup() { rm -f x; }; trap cleanup EXIT; $M status",
+        // Printing the exit status or the command between two runs (Code review's round 1).
+        "M=\"uv run python x.py\"; echo \"run $M\"; $M a",
+        "M=\"uv run python x.py\"; $M a; echo \"exit $?\"; $M b",
+        "M=\"uv run python x.py\"; $M a; echo $?; ${=M} b; echo \"$$ $#\"; ${=M} c",
+        "G=\"git -C /nowhere/dev/loft\"; $G log; echo \"---$?\"; $G status",
+        // A variable named after its program, used once and twice in a row.
+        "python=.venv/bin/python; $python -m pytest",
+        "python=.venv/bin/python; $python -m pytest; $python x.py",
+        "uv=/opt/bin/uv; $uv run x.py; $uv run y.py",
+        "cargo=$HOME/.cargo/bin/cargo; $cargo test; $cargo build",
+        "git=git; $git status; echo \"$git: $?\"; $git log",
+        "python='uv run python'; ${=python} a; ${=python} b",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; M=pnpm; $M -C $D install",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { D=x; }; M='uv run x.py'; $M \"$1\"",
+    ] {
+        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+    for cmd in [
+        "M=\"git\"; $M -C /nowhere/dev/loft commit -m x",
+        "M=\"git -C /nowhere/dev/loft\"; ${=M} commit -m x",
+        "M=git; cd /nowhere/dev/loft && $M commit -m x",
+        "E=env; B=git; $E FOO=1 $B -C /nowhere/dev/loft commit",
+        "M=/usr/bin/git; $M -C /nowhere/dev/loft commit",
+        "M=echo; $M 'git -C /nowhere/dev/loft reset --hard' | bash",
+        "f() { git -C /nowhere/dev/loft reset --hard; }; M=f; $M",
+        "D=/nowhere/dev/loft; M=pnpm; $M -C $D install",
+        "git=git; $git status; $git -C /nowhere/dev/loft reset --hard",
+        // `--attr-source` takes a value, as `--namespace` does.
+        "git --attr-source HEAD -C /nowhere/dev/loft reset --hard",
+        "git --namespace x -C /nowhere/dev/loft reset --hard",
+    ] {
+        assert_eq!(asks(cmd, CLONE).map(real), user, "should ask about the checkout: {cmd}");
+        assert!(!too_complex(cmd), "should ask as a change to the checkout: {cmd}");
+    }
+}
+
+/// A folder a function a trap runs may set isn't known after it: `cd $W` asks as one Loft can't follow (Security's round 1).
+#[test]
+fn a_folder_a_traps_function_sets_is_not_followed() {
+    let clone = "/nowhere/dev/loft/agent-local-storage/abc/loft";
+    assert!(too_complex(&format!("W={clone}; f() {{ W=/nowhere/dev/loft; }}; trap f DEBUG; cd $W && git reset --hard")));
+    assert!(asks_all(&format!("W={clone}; f() {{ echo done; }}; trap f EXIT; cd $W && git reset --hard"), CLONE).is_empty());
+}
+
+/// The `C` of `git -C <path>` is an option, not the variable `C` (#846).
+#[test]
+fn git_s_folder_option_is_never_read_as_a_variable() {
+    for cmd in [
+        "git -C /nowhere/dev/loft/agent-local-storage/abc/loft commit -m x",
+        "C=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C $C commit -m x; git -C $C push",
+        "C=/nowhere/dev/loft/agent-local-storage/abc/loft; git -C /nowhere/dev/loft status; cd $C && git pull",
+    ] {
+        assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
+    }
+    assert_eq!(asks("C=/nowhere/dev/loft; git -C $C reset --hard", CLONE).map(real), Some(real(PathBuf::from(USER))));
+    // A command that may set `C` still makes it unknown.
+    assert!(too_complex("C=/nowhere/dev/loft/agent-local-storage/abc/loft; read C; git -C $C reset --hard"));
+}
+
+/// The ask for a program from a variable says so, an Allow comes back with the hint to write it literally, and a Deny
+/// says it too (#846).
+#[tokio::test(flavor = "multi_thread")]
+async fn loft_says_the_program_is_in_a_variable_and_hints_to_write_it_literally() {
+    use axum::extract::{Path as P, State};
+    let st = crate::tasks::tests::state();
+    let a = crate::tasks::tests::agent(&st, "Web QA");
+    let folder = crate::sys::canonical(st.settings.get().projects_dir).unwrap().join("loft");
+    let pending = || st.db.list_permissions(Some(&a.id)).unwrap().into_iter().filter(|p| p.status == "pending").collect::<Vec<_>>();
+    for (command, decision) in [(format!("{VARIABLE}: $T commit"), "allow_once"), (format!("{VARIABLE}: $T commit"), "deny"), ("git pull".to_string(), "allow_once")] {
+        let (state, id) = (st.clone(), a.id.clone());
+        let req = GuardRequest { changes: vec![Change { folder: folder.clone(), command: command.clone() }], unwatched: None };
+        let asking = tokio::spawn(async move { handle(State(state), P(id), axum::Json(req)).await.0 });
+        crate::agents::tests::until("a permission request", 60, || pending().len() == 1).await;
+        let req = pending().remove(0);
+        let variable = command.starts_with(VARIABLE);
+        assert_eq!(req.reason.contains("Web QA runs a program kept in a variable, which Loft can't check"), variable, "{}", req.reason);
+        assert!(!req.reason.contains("a folder Loft can't follow") && !req.reason.contains("$T") && req.reason.ends_with('.'), "{}", req.reason);
+        crate::agents::decide(&st, &req.id, decision, None, None, None).unwrap();
+        let v = asking.await.unwrap();
+        assert_eq!(v["allow"], decision == "allow_once");
+        let said = if decision == "deny" { &v["message"] } else { &v["hint"] };
+        assert_eq!(said.as_str().is_some_and(|s| s.contains("write the program literally")), variable, "{v}");
+    }
 }

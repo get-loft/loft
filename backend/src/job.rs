@@ -221,6 +221,15 @@ fn resume(process: &Handle) -> std::io::Result<()> {
 /// CI run ends, so what the command left running (a server a prepare command started) serves the commands after it.
 pub struct Tree(Arc<Handle>);
 
+/// The processes of a [`Tree`]'s job, read without holding the job: none once the tree is gone.
+pub struct Watch(Weak<Handle>);
+
+impl Watch {
+    pub fn pids(&self) -> Vec<u32> {
+        self.0.upgrade().map(|job| process_ids(&job)).unwrap_or_default()
+    }
+}
+
 impl Tree {
     /// Puts the suspended `child` (started with [`CREATION_FLAGS`]) in a new job, then lets it run, on a blocking
     /// thread. On an error the child has been ended (the caller still waits on it).
@@ -251,6 +260,10 @@ impl Tree {
     /// What reads the job's use of the machine, for as long as the tree is held.
     pub fn gauge(&self) -> Gauge {
         Gauge(Arc::downgrade(&self.0))
+    }
+
+    pub fn watch(&self) -> Watch {
+        Watch(Arc::downgrade(&self.0))
     }
 
     /// Ends every process in the job.
@@ -492,7 +505,7 @@ fn tree(root: u32, root_at: u64, procs: &[(u32, u32, u64)]) -> Vec<u32> {
 }
 
 /// Every process's PID and its parent's.
-fn parents() -> Vec<(u32, u32)> {
+pub fn parents() -> Vec<(u32, u32)> {
     snapshot().into_iter().map(|e| (e.th32ProcessID, e.th32ParentProcessID)).collect()
 }
 

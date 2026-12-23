@@ -21,6 +21,7 @@ mod file_search;
 mod folders;
 mod follow_ups;
 mod devices;
+mod disk_counters;
 mod disk_writes;
 mod git_check;
 mod git_gc;
@@ -416,8 +417,8 @@ async fn serve() -> anyhow::Result<()> {
         tokio::spawn(updater::updater(state.clone(), root.clone()));
     }
     tokio::spawn(system::sampler(state.clone()));
-    // Disk writes are read from macOS's counters only: elsewhere nothing reads them, and the apps hide them.
-    if api::ON_MAC {
+    // A hosted machine's disk isn't the user's to spare: nothing reads its writes there, and the apps hide them.
+    if !hosted::on() {
         tokio::spawn(disk_writes::sampler(state.clone()));
     }
     tokio::spawn(grill::sweeper(state.clone()));
@@ -436,6 +437,7 @@ async fn serve() -> anyhow::Result<()> {
     tokio::spawn(delivery::ci_poller(state.clone()));
     tokio::spawn(loft_ci::status_poller(state.clone()));
     tokio::spawn(loft_ci::line_teller(state.clone()));
+    tokio::spawn(loft_ci::read_known(state.clone()));
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));

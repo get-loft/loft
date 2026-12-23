@@ -69,9 +69,10 @@ pub struct Settings {
     /// Gigabytes Loft's total on disk passes for a warning in Needs you ([`crate::sweep::measure_total`]); within
     /// [`LOFT_WARN_GB`]. Nothing is removed for it.
     pub loft_warn_gb: u32,
-    /// Gigabytes Loft and its agents write in 24 h past which Needs you warns ([`crate::disk_writes`]); 0 turns the
-    /// warning off. Within [`DISK_WRITES_WARN_GB`].
-    pub disk_writes_warn_gb: u32,
+    /// Gigabytes written to the disk in a day, by every program, past which Needs you warns ([`crate::disk_writes`]);
+    /// 0 turns the warning off, None is half the disk's size. Within [`DISK_WRITES_DAY_GB`]. (The `disk_writes_warn_gb`
+    /// saved before #854 counted only Loft and its agents: it is ignored.)
+    pub disk_writes_day_gb: Option<u32>,
     /// How many CI runs Loft CI runs at once on this machine, its CI slots (ADR 0012, [`crate::ci_queue`]): runs of
     /// different projects run together, each project one at a time. Within [`CI_SLOTS`]; a change applies at once.
     pub ci_slots: u32,
@@ -136,7 +137,7 @@ impl Default for Settings {
             transcript_days: 14,
             notes_warn_mb: 500,
             loft_warn_gb: 30,
-            disk_writes_warn_gb: 50,
+            disk_writes_day_gb: None,
             ci_slots: 1,
             ci_slots_changed_at: None,
             handoff_auto_approve: "low".into(),
@@ -196,13 +197,14 @@ pub fn loft_warn_gb_refused(v: &serde_json::Value) -> Option<String> {
     (!ok).then(|| format!("Loft's total warning must be a whole number of GB from {} to {}", LOFT_WARN_GB.start(), LOFT_WARN_GB.end()))
 }
 
-/// The gigabytes Settings → Disk accepts for `disk_writes_warn_gb`: 0 (off) up to 100 TB.
-pub const DISK_WRITES_WARN_GB: std::ops::RangeInclusive<u32> = 0..=100_000;
+/// The gigabytes Settings → Disk accepts for `disk_writes_day_gb`: 0 (off) up to 100 TB.
+pub const DISK_WRITES_DAY_GB: std::ops::RangeInclusive<u32> = 0..=100_000;
 
-/// Why a value for `disk_writes_warn_gb` is refused: anything but a whole number in [`DISK_WRITES_WARN_GB`].
-pub fn disk_writes_warn_gb_refused(v: &serde_json::Value) -> Option<String> {
-    let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| DISK_WRITES_WARN_GB.contains(&n));
-    (!ok).then(|| format!("The disk writes warning must be a whole number of GB from {} (off) to {}", DISK_WRITES_WARN_GB.start(), DISK_WRITES_WARN_GB.end()))
+/// Why a value for `disk_writes_day_gb` is refused: anything but null (half the disk's size) or a whole number in
+/// [`DISK_WRITES_DAY_GB`].
+pub fn disk_writes_day_gb_refused(v: &serde_json::Value) -> Option<String> {
+    let ok = v.is_null() || v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| DISK_WRITES_DAY_GB.contains(&n));
+    (!ok).then(|| format!("The disk writes warning must be a whole number of GB from {} (off) to {}", DISK_WRITES_DAY_GB.start(), DISK_WRITES_DAY_GB.end()))
 }
 
 /// The CI slots Settings accepts for `ci_slots`: at least 1.

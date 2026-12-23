@@ -320,6 +320,8 @@ export type Task = {
   completed_at: string | null;
   /** A Follow-up's record (an issue labelled `follow-up`): its severity, who found it and where. Absent on other issues. */
   follow_up?: FollowUp;
+  /** Blocked by a question an agent on its Delivery's step asked you (`by`): a reply is the answer, and goes to that agent. */
+  asked?: { by: string; item: string; status: TaskStatus };
 };
 
 /** A Follow-up found again: by which agent (its name then and its role), on which ticket (0: none numbered), and when. */
@@ -855,8 +857,8 @@ export type Settings = {
   notes_warn_mb: number;
   /** GB Loft's total on disk passes for a warning in Needs you; nothing is deleted for it: 30 by default. */
   loft_warn_gb: number;
-  /** GB Loft and its agents write in 24 h past which Needs you warns; 0 turns the warning off: 50 by default. Missing from older servers. */
-  disk_writes_warn_gb?: number;
+  /** GB written to the disk in a day, by every program, past which Needs you warns; 0 turns the warning off, null is half the disk's size (the default). Missing from older servers. */
+  disk_writes_day_gb?: number | null;
   /** How many CI runs Loft CI runs at once on this machine, one of each project: a whole number from 1 to 64, 1 by default. Missing from older servers. */
   ci_slots?: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
@@ -876,14 +878,29 @@ export type BackupStatus = {
   icloud: string | null;
 };
 
-/** What Loft's own process and its agents' processes wrote to disk, from macOS's counters (#1271): today, and the last
- * 24 hours with the top agents and the whole disk Loft's data is on. `since`: when the history starts, as it is kept in
- * memory only. The server says null on Linux and Windows, where it isn't read. */
+/** What was written to the disk Loft's data is on, by every program, from the system's own counter (#854): the last 24
+ * hours with the parts of Loft, its agents and each project's Loft CI (the one that wrote most first), and each of the last 7 days, the newest first. `since`: when the history
+ * starts. `line_gb`: the day's total past which Needs you warns (0 is off) where `wear` can't be read, `default_line_gb`
+ * half the disk's size. The server says null where it can't read the counter. */
 export type DiskWrites = {
   since: string | null;
-  today: { loft: number; agents: number };
-  day: { loft: number; agents: number; top: { id: string; name: string | null; bytes: number }[]; disk: number | null };
+  day: { total: number; loft: number; agents: number; top: { id: string; name: string | null; bytes: number }[]; loft_ci: { project: string; bytes: number }[]; unattributed: number };
+  /** `date`: the server's calendar day, "2026-12-20". */
+  days: { date: string; total: number; loft: number; agents: number; loft_ci: number; unattributed: number }[];
+  line_gb: number;
+  default_line_gb: number;
+  wear: SsdWear | null;
 } | null;
+
+/** What the drive says of its own life (#856): the percentage of its rated life used and the bytes written since it was
+ * new; and how many years it would last at the rate of the last `days` days (7, or fewer in a new history; null until
+ * there is one), `at_least` those while its gauge says 0 %. Under `warn_years`, Needs you warns. */
+export type SsdWear = {
+  used_percent: number;
+  written: number;
+  projection: { years: number; at_least: boolean; bytes_per_day: number; days: number } | null;
+  warn_years: number;
+};
 
 /** Every agent's workspace size, whether it is busy, how many processes it left running, and the disk's free space. */
 export type WorkspaceSizes = {
@@ -1405,8 +1422,8 @@ export const api = {
   taskComments: (id: string) => req<TaskComment[]>("GET", `/issues/${id}/comments?limit=200`),
   /** `send`: deliver to the task's agent (else a private note); `github`: post it on the mirrored issue too, after approval;
    * `reopen`: run a finished task again with it (a failed one always runs again); `agent_id`: on a task with nobody on it,
-   * hand it to this agent. */
-  commentTask: (id: string, text: string, opts: { send: boolean; github: boolean; reopen: boolean; agent_id?: string }) =>
+   * hand it to this agent; `question`: the question it answers (`Task.asked.item`), refused once that one isn't open. */
+  commentTask: (id: string, text: string, opts: { send: boolean; github: boolean; reopen: boolean; agent_id?: string; question?: string }) =>
     req<{ comment: TaskComment | null; queued?: boolean; delivered_to?: string | null; task?: Task }>("POST", `/issues/${id}/comments`, {
       text,
       client_id: newId(),

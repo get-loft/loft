@@ -449,7 +449,7 @@ pub(crate) async fn private_projects_within(state: &AppState, a: &Agent, wait: D
         // Out of time, `is_on`'s own fallback: what Loft last could tell.
         let loft_ci = match tokio::time::timeout_at(deadline, crate::loft_ci::is_on(state, &p)).await {
             Ok(on) => on.unwrap_or(false),
-            Err(_) => crate::project_settings::loft_ci_saved(state, &p) != Some(false) && state.ci.known_recipe(&p).unwrap_or(false),
+            Err(_) => crate::loft_ci::known_on(state, &p),
         };
         // Turned on by the user with no recipe (or none Loft can tell): Loft CI waits for its recipe there.
         let waiting = !loft_ci && crate::project_settings::loft_ci_saved(state, &p) == Some(true);
