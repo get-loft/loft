@@ -433,6 +433,21 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
+/// Makes `at` a symlink to the folder `target`, for tests: on Windows a junction, which needs no right and Loft treats
+/// as one.
+#[cfg(test)]
+pub fn link(target: &Path, at: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, at).unwrap();
+    #[cfg(windows)]
+    {
+        // mklink reads a `/` in a path as an option, so the paths go with backslashes.
+        let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let out = command("cmd").args(["/c", "mklink", "/J"]).arg(back(at)).arg(back(target)).output().unwrap();
+        assert!(out.status.success(), "mklink: {}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
 /// What keeps `cmd.exe` from running a program in the folder it starts in before PATH's: npm's `claude.cmd` runs a
 /// bare `node`, and from an agent's workspace a `node.cmd` a cloned repo holds would run instead, outside the
 /// permission prompt, the hook and Loft's kill. Windows only.

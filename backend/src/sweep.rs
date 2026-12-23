@@ -7168,7 +7168,7 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
 
         fn junction(link: &Path, target: &Path) {
-            crate::testdir::link(target, link);
+            crate::sys::link(target, link);
         }
 
         fn read_only(p: &Path) {
@@ -8280,7 +8280,7 @@ mod tests {
                 fs::write(target.join("kiln/unpushed"), "work").unwrap();
                 let root = crate::loft_ci::root(&st);
                 fs::create_dir_all(&root).unwrap();
-                crate::testdir::link(&target, &root.join(folder));
+                crate::sys::link(&target, &root.join(folder));
 
                 let rows = preview_of(&st, None).await;
                 assert!(rows.iter().all(|i| i.category != "loft_ci"), "{rows:?}");

@@ -6051,7 +6051,7 @@ pub(crate) mod tests {
         });
         let theirs = theirs.collect();
         std::fs::create_dir_all(at.parent().unwrap()).unwrap();
-        crate::testdir::link(&target, &at);
+        crate::sys::link(&target, &at);
         (at, theirs)
     }
 
@@ -6134,7 +6134,7 @@ pub(crate) mod tests {
                 std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
                 std::fs::write(&theirs, "work\n").unwrap();
                 std::fs::rename(&at, at.with_file_name("away")).unwrap();
-                crate::testdir::link(&elsewhere, &at);
+                crate::sys::link(&elsewhere, &at);
 
                 let why = Err(format!("{} is a symlink", at.display()));
                 assert_eq!(remove_folder(&st, &listed[0]), why);
@@ -6195,7 +6195,7 @@ pub(crate) mod tests {
         assert_eq!(all_go(&st).await, want);
 
         let (real, links) = (crate::testdir::for_this_test("ci-data"), crate::testdir::for_this_test("ci-links"));
-        crate::testdir::link(&real, &links.join("data"));
+        crate::sys::link(&real, &links.join("data"));
         let c = st.cfg.clone();
         st.cfg = Arc::new(crate::state::Config { port: c.port, root: c.root.clone(), storage_dir: links.join("data/agents"), xcrun: c.xcrun.clone(), xcode: c.xcode.clone(), derived_data: c.derived_data.clone(), simulator: c.simulator, transcripts: c.transcripts.clone(), lofts: c.lofts.clone() });
         assert_eq!(root(&st), links.join("data").join(FOLDER));
@@ -6221,7 +6221,7 @@ pub(crate) mod tests {
         // One in the place of a run's logs, beside those that go.
         let mine = crate::testdir::for_this_test("ci-mine");
         put(&mine, "keep", "work\n");
-        crate::testdir::link(&mine, &root(&st).join("logs/mine"));
+        crate::sys::link(&mine, &root(&st).join("logs/mine"));
 
         let (lines, skipped) = sweep(&st, chrono::Utc::now() + chrono::Duration::days(8)).await;
         assert_eq!(lines.iter().map(|l| (l.rel.as_str(), l.error.as_deref())).collect::<Vec<_>>(), [("loft-ci/outputs/left", None), ("loft-ci/logs", None)]);

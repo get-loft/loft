@@ -1,4 +1,5 @@
 //! The one place tests make temp folders: removed when dropped, even when the test panics.
+//! The tests in `tests/` include this file on its own, so it uses nothing else of the crate.
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, Once};
@@ -51,19 +52,6 @@ pub fn for_this_test(name: &str) -> PathBuf {
     let path = dir.0.clone();
     KEPT.with(|k| k.borrow_mut().dirs.push(dir));
     path
-}
-
-/// Makes `at` a symlink to the folder `target`: on Windows a junction, which needs no right and Loft treats as one.
-pub fn link(target: &Path, at: &Path) {
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target, at).unwrap();
-    #[cfg(windows)]
-    {
-        // mklink reads a `/` in a path as an option, so the paths go with backslashes.
-        let back = |p: &Path| p.to_string_lossy().replace('/', "\\");
-        let out = crate::sys::command("cmd").args(["/c", "mklink", "/J"]).arg(back(at)).arg(back(target)).output().unwrap();
-        assert!(out.status.success(), "mklink: {}", String::from_utf8_lossy(&out.stderr));
-    }
 }
 
 /// Runs `end` once this test's thread ends, whether the test passed or panicked, before its folders go: for helpers
@@ -190,6 +178,15 @@ mod tests {
         .unwrap();
         assert_eq!(*seen.lock().unwrap(), Some(true), "it ran, with the folder still there");
         assert!(!dir.exists());
+    }
+
+    /// A use behind `#[cfg(windows)]` would only fail to build there.
+    #[test]
+    fn this_file_uses_nothing_else_of_the_crate_on_any_system() {
+        // A Windows checkout may have CRLF.
+        let text = include_str!("testdir.rs").replace("\r\n", "\n");
+        let code = text.split_once("\n#[cfg(test)]\n").unwrap().0;
+        assert!(!code.contains("crate::"), "tests/ can't build it");
     }
 
     #[test]
