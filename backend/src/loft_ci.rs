@@ -709,7 +709,7 @@ pub fn about(ms: u64) -> String {
 }
 
 /// Whether CI run `id` skips a check for its paths ([`CiRun::partial`]).
-fn is_partial(state: &AppState, id: &str) -> bool {
+pub(crate) fn is_partial(state: &AppState, id: &str) -> bool {
     get(state, id).is_some_and(|r| r.partial())
 }
 
@@ -5381,6 +5381,38 @@ pub(crate) mod tests {
         sh(&repo.work, &["checkout", "-q", "main"]);
         let on_base = repo.commit(&[("base.md", "x\n")], "On the base");
         assert_eq!(checks(&ran(&st, &on_base, false).await), all);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_check_runs_when_the_base_branchs_recipe_moved_on_or_the_branch_left_it_at_more_than_one_commit() {
+        let st = crate::tasks::tests::state();
+        let repo = by_path(&st);
+        let all = [("lint", "passed"), ("web", "passed"), ("backend", "passed")];
+        let git = |args: &[&str]| sh(&repo.work, &[&["-c", "user.name=t", "-c", "user.email=t@t"], args].concat());
+        let web = commit_after(&repo, "Web", |w| put(w, "web/b.ts", "b\n"));
+        assert_eq!(ran(&st, &web, false).await.untouched(), ["backend"]);
+
+        // Criss-cross: the branch and its base each merged the other's commit, so they share two last commits.
+        sh(&repo.work, &["checkout", "-q", "main"]);
+        let base = commit_after(&repo, "Base", |w| put(w, "base.md", "x\n"));
+        git(&["merge", "-q", "--no-edit", &web]);
+        sh(&repo.work, &["push", "-q", "origin", "main"]);
+        sh(&repo.work, &["checkout", "-q", "ticket"]);
+        git(&["merge", "-q", "--no-edit", &base]);
+        let crossed = commit_after(&repo, "Docs", |w| put(w, "docs/x.md", "x\n"));
+        assert_eq!(sh(&repo.work, &["merge-base", "--all", "main", &crossed]).lines().count(), 2);
+        assert_eq!(checks(&ran(&st, &crossed, false).await), all);
+
+        // The base branch's recipe changes after the branch left it: the branch, which never touched it, has another one.
+        sh(&repo.work, &["checkout", "-q", "-b", "behind", "main"]);
+        let docs = commit_after(&repo, "More docs", |w| put(w, "docs/y.md", "y\n"));
+        assert_eq!(ran(&st, &docs, false).await.untouched(), ["web", "backend"]);
+        let text = std::fs::read_to_string(repo.work.join(RECIPE_FILE)).unwrap();
+        sh(&repo.work, &["checkout", "-q", "main"]);
+        repo.commit(&[(RECIPE_FILE, &format!("{text}# more\n"))], "The base's recipe");
+        sh(&repo.work, &["checkout", "-q", "behind"]);
+        let later = commit_after(&repo, "Even more docs", |w| put(w, "docs/z.md", "z\n"));
+        assert_eq!(checks(&ran(&st, &later, false).await), all);
     }
 
     #[tokio::test(flavor = "multi_thread")]

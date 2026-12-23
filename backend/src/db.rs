@@ -220,6 +220,10 @@ pub struct Delivery {
     /// pause and end cancel it with the tickets' runs, and a newer round's run cancels the one before. Empty until then.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub final_loft_ci: String,
+    /// Why Loft couldn't run that CI run with no final Code Review left to read it, so the Delivery stalled for the user
+    /// (`loft_ci`): Resume asks for it again. Empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub final_loft_ci_error: String,
     /// While a job of the CI Loft follows sits queued with none running: since when (RFC 3339), the later of when it
     /// queued and when the CI last moved, or when Resume gave it another `CI_QUEUE_MINUTES`. Empty otherwise.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -3033,6 +3037,7 @@ impl Db {
                 recipe_step_why: String::new(),
                 ci_mode: None,
                 final_loft_ci: String::new(),
+                final_loft_ci_error: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),
