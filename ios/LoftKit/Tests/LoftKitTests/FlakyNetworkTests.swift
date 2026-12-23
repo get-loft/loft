@@ -237,6 +237,69 @@ final class FlakyNetworkTests: XCTestCase {
         XCTAssertTrue(store.canWrite)
     }
 
+    /// Review: Retry shows when the plain request is slow, and the request still counts once it answers.
+    func testASlowProbeShowsRetryThenPolls() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.probeGrace = .milliseconds(300)
+        store.streamOpenTimeout = .milliseconds(300)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+
+        api.streamHangs = true
+        api.requestDelay = .milliseconds(1500)
+        api.dropStream()
+        try await wait("Retry while the request is slow", timeout: 5) { store.connection.isReconnecting }
+        try await wait("polling once it answers", timeout: 5) { store.connection == .polling }
+        XCTAssertTrue(store.canWrite)
+    }
+
+    /// Already polling: a slow but working request doesn't flash Retry on the next round.
+    func testPollingStaysPollingWhileTheCheckIsSlow() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.connectBackoff = Backoff(base: 0.2, cap: 0.2)
+        store.probeGrace = .milliseconds(300)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+
+        api.streamFails = true
+        api.dropStream()
+        try await wait("polling") { store.connection == .polling }
+        api.requestDelay = .milliseconds(1000)
+        let calls = api.infoCalls
+        let end = Date().addingTimeInterval(6)
+        while api.infoCalls < calls + 3 && Date() < end {
+            XCTAssertFalse(store.connection.isReconnecting, "polling doesn't flash Retry")
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThanOrEqual(api.infoCalls, calls + 3, "slow checks ran")
+        XCTAssertEqual(store.connection, .polling)
+    }
+
+    /// Leaving the app during a slow check: neither its Retry timer nor its answer changes the state afterwards.
+    func testLeavingDuringTheCheckChangesNothingLater() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.probeGrace = .milliseconds(500)
+        store.streamOpenTimeout = .milliseconds(200)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+
+        api.streamHangs = true
+        api.requestDelay = .seconds(2)
+        let calls = api.infoCalls
+        api.dropStream()
+        try await wait("the check started", timeout: 5) { api.infoCalls > calls }
+        store.deactivate()
+        XCTAssertEqual(store.connection, .connecting)
+        let end = Date().addingTimeInterval(2.5)
+        while Date() < end {
+            XCTAssertEqual(store.connection, .connecting, "nothing from the cancelled check lands")
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     /// Review: an outage Loft recovered from doesn't count towards the next one's grace.
     func testAnEarlierOutageDoesNotShortenTheNextGrace() async throws {
         let api = FixtureAPI()

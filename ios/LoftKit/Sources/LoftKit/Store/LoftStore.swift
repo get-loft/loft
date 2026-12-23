@@ -355,7 +355,7 @@ public final class LoftStore {
     private func startConnection() {
         guard let api else { return }
         connectionTask = Task { [weak self] in
-            var backoff = Backoff()
+            var backoff = self?.connectBackoff ?? Backoff()
             var failures = 0
             var firstFailure: ContinuousClock.Instant?
             while !Task.isCancelled {
@@ -397,11 +397,11 @@ public final class LoftStore {
                     } else {
                         // A plain request answering means polling, with no Retry. On a dead link it can hang for its
                         // whole timeout, so Retry shows if it hasn't answered within `probeGrace`, and it carries on.
-                        let grace = self.probeGrace
+                        let grace = self.probeGrace, attempt = failures
                         let slow = Task { [weak self] in
                             try? await Task.sleep(for: grace)
                             guard !Task.isCancelled, let self, self.connection != .polling else { return }
-                            self.connection = .reconnecting(attempt: failures, error: e)
+                            self.connection = .reconnecting(attempt: attempt, error: e)
                         }
                         defer { slow.cancel() }
                         let ok = (try? await api.info()) != nil
@@ -435,6 +435,9 @@ public final class LoftStore {
     /// How long opening the event stream may take: on a link that swallows packets the request would otherwise wait
     /// out the stream's idle timeout, and Retry would take two of them to show (#1310). Tests shorten it.
     var streamOpenTimeout: Duration = .seconds(10)
+
+    /// The wait between connection attempts; tests shorten it.
+    var connectBackoff = Backoff()
 
     /// How long the polling check (one plain request) may take before Retry shows (#1310). Tests shorten it.
     var probeGrace: Duration = .seconds(5)

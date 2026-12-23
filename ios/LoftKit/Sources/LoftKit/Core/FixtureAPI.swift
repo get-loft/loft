@@ -25,6 +25,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
     /// info, agents, permissions and tasks each take this long, and the most of them seen at once is kept (tests).
     var requestDelay: Duration?
     private(set) var maxInFlight = 0
+    private(set) var infoCalls = 0
     private var inFlight = 0
 
     private func slow() async {
@@ -780,6 +781,7 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     public func info() async throws -> ServerInfo {
         try check()
+        locked { infoCalls += 1 }
         await slow()
         try locked {
             guard infoFailures > 0 else { return }
