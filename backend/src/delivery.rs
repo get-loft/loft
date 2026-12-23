@@ -3285,10 +3285,11 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "verdict", "notes"] }
     }), json!({
         "name": "ci_run",
-        "description": "On a Delivery whose project has Loft CI (a CI recipe, `loft-ci.toml`): read the CI run Loft CI made of a ticket's last submitted commit or, with the spec PR's number in the final Code Review, of the PR's last commit. Loft, never an agent, runs the recipe (lint, type checks, the test suite) and records each CI run, so read its result here instead of running them again yourself. It answers with the run's state, each command's result and the end of the log of each that failed, or says that the run is still queued or running. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed: it says which and why. The final review's runs every check. Only the agents of the Delivery's team read its CI runs.",
+        "description": "On a Delivery whose project has Loft CI (a CI recipe, `loft-ci.toml`): read the CI run Loft CI made of a ticket's last submitted commit or, with the spec PR's number in the final Code Review, of the PR's last commit. Loft, never an agent, runs the recipe (lint, type checks, the test suite) and records each CI run, so read its result here instead of running them again yourself. It answers with the run's state, each command's result and the end of the log of each that failed, or says that the run is still queued or running. To know whether a test ran on that commit and how it ended, give its name as `search`: it answers with the lines of the log that match instead, of every command, those that passed too. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed: it says which and why. The final review's runs every check. Only the agents of the Delivery's team read its CI runs.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number; for the final Code Review, the spec PR's number." },
-            "wait": { "type": "boolean", "description": "true to wait up to 10 minutes for a queued or running CI run to end before answering." }
+            "wait": { "type": "boolean", "description": "true to wait up to 10 minutes for a queued or running CI run to end before answering." },
+            "search": { "type": "string", "description": "A text to find in the CI run's log, like a test's name: a piece of one line, upper or lower case alike, not a pattern. The answer is the lines that match, each with its command's name (50 at most, and it says when there are more), or that nothing matches and which commands it searched. On a running CI run it searches what the commands wrote so far; with `wait`, it searches once the run ends." }
         }, "required": ["number"] }
     }), json!({
         "name": "propose_ci_recipe",
@@ -3790,10 +3791,12 @@ const CI_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60)
 
 /// `ci_run`: the CI run of the ticket `number` names (its last submit's) or, for the number of a spec PR (or a
 /// standalone ticket in its final review), of the PR's last commit, as text. Only an agent on the Delivery's team
-/// reads it ([`in_team`]). With `wait`, waits up to `wait` for a queued or running one to end.
+/// reads it ([`in_team`]). With `wait`, waits up to `wait` for a queued or running one to end. With `search`, the lines of
+/// its log that match instead.
 async fn ci_run(state: &AppState, me: &crate::db::Agent, args: &Value, wait: std::time::Duration) -> Result<String, String> {
     use std::time::{Duration, Instant};
     let num = number_of(&args["number"]).ok_or("number is required: the ticket's GitHub issue number (85), or the spec PR's for the final Code Review")?;
+    let search = crate::loft_ci::Search::of(&args["search"])?;
     let (_, hit) = named(state, me, &num, &name_of(&num)).await?;
     let Some((d, n, fin)) = hit else {
         return Err(format!("{} isn't a ticket or spec PR of a Delivery in your projects ({}), so Loft has no CI run of it for you.", name_of(&num), my_projects(me).join(", ")));
@@ -3848,7 +3851,10 @@ async fn ci_run(state: &AppState, me: &crate::db::Agent, args: &Value, wait: std
         tokio::time::sleep(Duration::from_millis(200)).await;
         run = crate::loft_ci::get(state, &run.id).unwrap_or(run);
     }
-    Ok(crate::loft_ci::read_text(state, &run, &what))
+    Ok(match search {
+        Some(s) => crate::loft_ci::search_text(state, &run, &what, &s).await,
+        None => crate::loft_ci::read_text(state, &run, &what),
+    })
 }
 
 /// Loft CI's run of the last commit of `d`'s spec PR, for its final Code Review: of the whole recipe, whatever the

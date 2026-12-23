@@ -124,6 +124,8 @@ timeout = "20m"
   - **`run`**: the script it runs, one line or several. It runs in bash (Git Bash on Windows) from the root of the
     repo, as `bash --noprofile --norc -eo pipefail`, the way a GitHub Actions `run` step does: it stops at its first
     line that fails.
+    A command that runs tests should print each test's name with its result (`go test -v`, `pytest -v`,
+    `jest --verbose`; `cargo test` already does), so the agents can [search the CI run](#the-agents-read-the-ci-run) for one.
   - **`timeout`**: how long it may take, as hours, minutes and seconds: `90s`, `10m`, `1h30m`; at most `24h`. A
     command past its timeout is stopped, with every process it started.
   - **`paths`**, only on a `[[check]]` and optional: the paths it covers (see [Checks by path](#checks-by-path)).
@@ -664,6 +666,14 @@ clones on the same code. They read the CI run with `mcp__loft__ci_run`:
   last 100 lines (at most 8 KB) of the log of each command that failed; a run that failed for the machine, or passed
   only from scratch (flaky), says so. A run still `queued` (with its place in line, why it waits, who is ahead and,
   when it can be told, when it should start) or `running` (with each command so far) says that; `wait: true` waits up to 10 minutes for it to end.
+- With `search`, a text like a test's name, it answers with the lines of the log that match instead, so nobody builds the
+  commit again to see whether a test ran and how it ended. It searches the whole log of every command: those that
+  passed, those that failed, the first attempt of a run Loft ran again, and what a running one wrote so far (`wait: true`
+  searches once the run ends). The text is a piece of one line, upper or lower case alike. Each line comes with its
+  command's name, 50 lines at most, and the answer says how many match when there are more. When nothing does, it says
+  so. It always names the commands it searched, and those it didn't with why (skipped, waiting for its turn). A run
+  that is queued has no log yet, and one whose logs were deleted (7 days after it ended) says so. It finds a test only
+  when the recipe's command prints its name.
 - Only an agent on the Delivery's team reads it: an agent of another team, or one whose projects don't have the
   Delivery, is refused.
 

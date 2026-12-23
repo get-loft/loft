@@ -3126,6 +3126,14 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn the_leads_loft_ci_guide_asks_for_test_commands_that_print_each_tests_name() {
+        let st = state();
+        let a = crate::tasks::tests::agent(&st, "guide");
+        let g = mcp_call(&st, &a, "planning_guide", &json!({})).await.unwrap().unwrap();
+        assert!(g.contains("A command that runs tests prints the name of each test with its result, the ones that pass too: the reviewers search the CI run's log for a test (`mcp__loft__ci_run` with `search`)"), "{g}");
+    }
+
+    #[tokio::test]
     async fn the_leads_loft_ci_guide_prefers_a_service_each_ci_run_isolates_and_a_ci_lock_only_when_that_isnt_possible() {
         let st = state();
         let a = crate::tasks::tests::agent(&st, "guide");
@@ -15455,12 +15463,118 @@ pub(crate) mod tests {
         // without_a_ci_recipe_….)
         let other = grouped(&st, "Other QA", "Other", name, "qa");
         let stranger = busy(&st, "Stranger", "elsewhere", "qa");
-        for a in [&other, &stranger] {
-            let v = crate::mcp::call_tool(&st, &a.id, "ci_run", json!({ "number": 41 })).await;
+        for (a, args) in [&other, &stranger].into_iter().flat_map(|a| [(a, json!({ "number": 41 })), (a, json!({ "number": 41, "search": "output" }))]) {
+            let v = crate::mcp::call_tool(&st, &a.id, "ci_run", args).await;
             let text = v["content"][0]["text"].as_str().unwrap();
             assert!(v["isError"] == true && text.starts_with("#41 isn't a ticket or spec PR of a Delivery in your projects"), "{v}");
             assert!(!text.contains("boom") && !text.contains(&sha[..7]), "{text}");
         }
+        assert!(tool(&st, &qa, "ci_run", json!({ "number": 41, "search": "output" })).await.unwrap().contains("\n- `test`: boom-output\n"), "the team searches it");
+    }
+
+    /// A check command that prints each test's name, as `cargo test` does: on a commit that has `store.rs` (a
+    /// ticket's), one fails, far before the end of its log.
+    const NAMES_TESTS: &str = "echo 'test store::saves_offline ... ok'
+if [ -f store.rs ]; then echo 'test store::loads_again ... FAILED'; fi
+for i in $(seq 400); do echo \"test filler::number_$i ... ok\"; done
+if [ -f store.rs ]; then exit 1; fi";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_in_a_ci_run_gives_the_lines_that_match_of_every_command_or_says_none_do() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-search", "octo/lci-search");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        let recipe = crate::loft_ci::tests::recipe(&[("deps", "echo 'installed store::deps'")], &[("web", "echo 'web: Store::Saves_offline passes'", "1m"), ("unit", NAMES_TESTS, "1m")]);
+        let repo = loft_ci_project(&st, &fake, name, &recipe).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let run = ci_run_ended(&st, slug, 41).await;
+        assert_eq!((run.state.as_str(), run.first.is_some()), ("failed", true), "red, and red again from scratch");
+        let search = async |text: &str| tool(&st, qa, "ci_run", json!({ "number": 41, "search": text })).await.unwrap();
+        let searched = "\n\nSearched the log of `deps` (first attempt), `web` (first attempt), `unit` (first attempt), `deps`, `web`, `unit`.";
+
+        // A test that passed: in the check that failed and in one that passed, each attempt of the run.
+        let out = search("store::saves_offline").await;
+        assert!(out.starts_with(&format!("The CI run of ticket #41 on `{}`, with the CI recipe on `main` failed in ", &sha[..7])), "{out}");
+        assert!(out.ends_with(&format!(". 4 lines of its log match `store::saves_offline`:\n- `web` (first attempt): web: Store::Saves_offline passes\n- `unit` (first attempt): test store::saves_offline ... ok\n- `web`: web: Store::Saves_offline passes\n- `unit`: test store::saves_offline ... ok{searched}")), "{out}");
+
+        // One that failed, which the end of the log doesn't reach.
+        let plain = tool(&st, qa, "ci_run", json!({ "number": 41 })).await.unwrap();
+        assert!(plain.contains("number_400 ... ok") && !plain.contains("loads_again"), "{plain}");
+        let out = search("loads_again").await;
+        assert!(out.contains("\n- `unit`: test store::loads_again ... FAILED\n"), "{out}");
+
+        // Nothing matches: it says so, and where it looked.
+        let out = search("store::never_written").await;
+        assert!(out.ends_with(&format!(". Nothing in its log matches `store::never_written`.{searched}")), "{out}");
+
+        // Too many: the first 50, and how many there are.
+        let out = search("filler::").await;
+        assert!(out.contains(". 800 lines of its log match `filler::`. Only the first 50 are below: search for a longer text to get fewer.\n- `unit` (first attempt): test filler::number_1 ... ok\n"), "{out}");
+        assert_eq!(out.matches("test filler::").count(), 50, "{out}");
+        assert!(out.contains("\n\nLines that match in each command: `unit` (first attempt) 400, `unit` 400.\n"), "{out}");
+
+        // Without a text to search for, the answer is the one it always was.
+        for none in [json!(null), json!(""), json!("  ")] {
+            assert_eq!(tool(&st, qa, "ci_run", json!({ "number": 41, "search": none })).await.unwrap(), plain);
+        }
+
+        // 8 days after it ended, the Sweep deleted its logs.
+        let mut old = run.clone();
+        old.ended_at = Some((chrono::Utc::now() - chrono::Duration::days(8)).to_rfc3339());
+        st.db.save_ci_run(&old.id, &old.project, &old.content, &old.state, &old.created_at, &serde_json::to_string(&old).unwrap()).unwrap();
+        crate::loft_ci::sweep(&st, chrono::Utc::now()).await;
+        let out = search("store::saves_offline").await;
+        assert!(out.ends_with(". Its logs were deleted, so there is nothing to search: Loft keeps a CI run's logs for 7 days after it ended. Each command's result stays: call `mcp__loft__ci_run` without `search`."), "{out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_search_says_a_queued_ci_run_hasnt_started_reads_what_a_running_one_wrote_and_with_wait_searches_once_it_ended() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-search-live", "octo/lci-search-live");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let qa = &team[0];
+        let live = format!("echo 'test early ... ok'\n{}\necho 'test late ... ok'", gated());
+        let recipe = crate::loft_ci::tests::recipe(&[], &[("unit", &live, "2m"), ("after", "echo 'test after ... ok'", "1m")]);
+        let repo = loft_ci_project(&st, &fake, name, &recipe).await;
+        let gate = crate::loft_ci::checkout_dir(&st, name).join("gate");
+
+        // Queued, behind another CI run of the project: as without a search, and that there's nothing to search yet.
+        let base = crate::loft_ci::tests::sh(&repo.work, &["rev-parse", "main"]).trim().to_string();
+        let (before, _) = crate::loft_ci::request(&st, name, &base, None).await.unwrap();
+        runs_a_command(&st, &before.id).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let queued = tool(&st, qa, "ci_run", json!({ "number": 41 })).await.unwrap();
+        assert!(queued.contains(" is queued, next in line. "), "{queued}");
+        let out = tool(&st, qa, "ci_run", json!({ "number": 41, "search": "early" })).await.unwrap();
+        assert_eq!(out, format!("{queued} It hasn't started, so it has no log to search yet."));
+
+        // Running: what it wrote so far, that it still runs, and the command that hasn't started.
+        std::fs::write(&gate, "").unwrap();
+        let id = delivery(&st, slug).ticket(41).unwrap().loft_ci.clone();
+        runs_a_command(&st, &id).await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        let out = loop {
+            let out = tool(&st, qa, "ci_run", json!({ "number": 41, "search": "test " })).await.unwrap();
+            if out.contains("test early") {
+                break out;
+            }
+            assert!(std::time::Instant::now() < deadline, "{out}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(out.contains(" is still running for ") && out.contains(". 1 line of its log matches `test`:\n- `unit`: test early ... ok\n\nSearched the log of `unit`. Not searched: `after` (waiting for its turn).\n\nThat is what its commands wrote so far: call `mcp__loft__ci_run` again"), "{out}");
+        let out = tool(&st, qa, "ci_run", json!({ "number": 41, "search": "late" })).await.unwrap();
+        assert!(out.contains(" is still running for ") && out.contains(". Nothing in its log matches `late`."), "{out}");
+
+        // With `wait`, it searches once the run ended.
+        let (out, ()) = tokio::join!(tool(&st, qa, "ci_run", json!({ "number": 41, "search": "test ", "wait": true })), async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            std::fs::write(&gate, "").unwrap();
+        });
+        let out = out.unwrap();
+        assert!(out.contains(" passed in ") && out.ends_with(". 3 lines of its log match `test`:\n- `unit`: test early ... ok\n- `unit`: test late ... ok\n- `after`: test after ... ok\n\nSearched the log of `unit`, `after`."), "{out}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -15856,7 +15970,7 @@ pub(crate) mod tests {
         let (name, slug) = ("lci-final", "octo/lci-final");
         let (dev, team) = building_both(&st, &fake, name, &["code_reviewer"]).await;
         let cr = &team[0];
-        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "echo 'test api::reads ... ok'", "1m")])).await;
         let sha = delivered(&fake, slug, &repo, "store.rs");
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
         ci_run_ended(&st, slug, 41).await;
@@ -15885,6 +15999,10 @@ pub(crate) mod tests {
         let out = tool(&st, cr, "ci_run", json!({ "number": 500, "wait": true })).await.unwrap();
         assert!(out.starts_with(&format!("The CI run of the spec PR #500's last commit on `{}`, with the CI recipe on `main` passed in ", &head[..7])), "{out}");
         assert!(out.contains("\n- check `test`: passed in "), "{out}");
+        // And searches its log.
+        let out = tool(&st, cr, "ci_run", json!({ "number": 500, "search": "api::reads" })).await.unwrap();
+        assert!(out.starts_with(&format!("The CI run of the spec PR #500's last commit on `{}`, with the CI recipe on `main` passed in ", &head[..7])), "{out}");
+        assert!(out.ends_with(". 1 line of its log matches `api::reads`:\n- `test`: test api::reads ... ok\n\nSearched the log of `test`."), "{out}");
         let runs: Vec<crate::loft_ci::CiRun> = st.db.ci_runs_in(&["passed"]).unwrap().iter().map(|r| serde_json::from_str(r).unwrap()).filter(|r: &crate::loft_ci::CiRun| r.sha == head).collect();
         assert_eq!(runs.len(), 1, "one CI run of the PR's last commit");
         assert_eq!(delivery(&st, slug).final_loft_ci, runs[0].id, "the Delivery keeps it");

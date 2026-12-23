@@ -2762,6 +2762,9 @@ async fn run_command(
 const LOG_MAX: u64 = 32 * 1024 * 1024;
 const LOG_CHECK: Duration = Duration::from_secs(2);
 
+/// How the line that [`cap_log`] leaves at the start of a log it cut begins.
+const LOG_CUT: &str = "[Loft CI cut the first ";
+
 /// Cuts the log at `path` once it is over `max`: its last `keep` bytes stay, after a line saying how much went. The
 /// command appends to it, so what it writes next lands after the tail.
 fn cap_log(path: &Path, max: u64, keep: u64) {
@@ -2778,7 +2781,7 @@ fn cap_log(path: &Path, max: u64, keep: u64) {
     let gone = len - keep;
     if f.set_len(0).is_ok() && f.seek(SeekFrom::Start(0)).is_ok() {
         let mb = |n: u64| format!("{} MB", n.div_ceil(1024 * 1024));
-        let _ = writeln!(f, "[Loft CI cut the first {} of this log here: it keeps the last {} once a log is over {}.]", mb(gone), mb(keep), mb(max));
+        let _ = writeln!(f, "{LOG_CUT}{} of this log here: it keeps the last {} once a log is over {}.]", mb(gone), mb(keep), mb(max));
         let _ = f.write_all(&tail);
     }
 }
@@ -2812,6 +2815,12 @@ pub fn log_tail(state: &AppState, id: &str, i: usize, lines: usize) -> String {
     format!("… cut\n{}", &tail[at..])
 }
 
+/// Whether `run` ended over [`LOGS_KEPT`] ago, so a log of it that isn't there was deleted for its age.
+fn past_its_logs(run: &CiRun) -> bool {
+    let ended = run.ended_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
+    ended.is_some_and(|t| (chrono::Utc::now() - t.to_utc()).to_std().is_ok_and(|d| d >= LOGS_KEPT))
+}
+
 /// A CI run as the API shows it: with each command's log when `logs`, `log_deleted` on one whose log went after
 /// [`LOGS_KEPT`].
 fn run_json(state: &AppState, run: &CiRun, logs: Option<&RunQuery>) -> Value {
@@ -2821,8 +2830,7 @@ fn run_json(state: &AppState, run: &CiRun, logs: Option<&RunQuery>) -> Value {
     v["flaky"] = json!(run.flaky());
     if let Some(q) = logs {
         let only: Option<Vec<usize>> = q.logs.as_deref().map(|l| l.split(',').filter_map(|i| i.trim().parse().ok()).collect());
-        let ended = run.ended_at.as_deref().and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok());
-        let past = ended.is_some_and(|t| (chrono::Utc::now() - t.to_utc()).to_std().is_ok_and(|d| d >= LOGS_KEPT));
+        let past = past_its_logs(run);
         for (key, logs, all) in [("commands", logs_dir(state, &run.id), only.is_none()), ("first", logs_dir(state, &run.id).join("first"), q.first)] {
             for (i, c) in v[key].as_array_mut().into_iter().flatten().enumerate() {
                 if !all && (key == "first" || !only.as_ref().is_some_and(|o| o.contains(&i))) {
@@ -3363,24 +3371,28 @@ fn command_lines(state: &AppState, run: &CiRun, log_lines: usize) -> Vec<String>
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let how = match c.state.as_str() {
-                "passed" => format!("passed in {}", took(c.duration_ms.unwrap_or(0))),
-                "timed_out" => format!("ran past its timeout of {}", c.timeout),
-                "skipped" if c.untouched() => format!("skipped: nothing changed in {}", c.unchanged.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ")),
-                "skipped" if run.state == "cancelled" => "skipped: the CI run was cancelled".to_string(),
-                "skipped" => "skipped: a prepare command before it failed".to_string(),
-                "waiting" => "waiting for its turn".to_string(),
-                "running" => "running".to_string(),
-                "cancelled" => "stopped: the CI run was cancelled".to_string(),
-                _ => format!("failed{} in {}", c.exit_code.map(|e| format!(" (exit {e})")).unwrap_or_default(), took(c.duration_ms.unwrap_or(0))),
-            };
-            let mut line = format!("- {} `{}`: {how}", c.phase, c.name);
+            let mut line = format!("- {} `{}`: {}", c.phase, c.name, how_it_went(run, c));
             if matches!(c.state.as_str(), "failed" | "timed_out") {
                 line += &format!("\n  The end of its log:\n```\n{}\n```", log_tail(state, &run.id, i, log_lines));
             }
             line
         })
         .collect()
+}
+
+/// How command `c` of `run` went, or where it stands: "passed in 12s", "waiting for its turn".
+fn how_it_went(run: &CiRun, c: &CommandRun) -> String {
+    match c.state.as_str() {
+        "passed" => format!("passed in {}", took(c.duration_ms.unwrap_or(0))),
+        "timed_out" => format!("ran past its timeout of {}", c.timeout),
+        "skipped" if c.untouched() => format!("skipped: nothing changed in {}", c.unchanged.iter().map(|p| format!("`{p}`")).collect::<Vec<_>>().join(", ")),
+        "skipped" if run.state == "cancelled" => "skipped: the CI run was cancelled".to_string(),
+        "skipped" => "skipped: a prepare command before it failed".to_string(),
+        "waiting" => "waiting for its turn".to_string(),
+        "running" => "running".to_string(),
+        "cancelled" => "stopped: the CI run was cancelled".to_string(),
+        _ => format!("failed{} in {}", c.exit_code.map(|e| format!(" (exit {e})")).unwrap_or_default(), took(c.duration_ms.unwrap_or(0))),
+    }
 }
 
 // ---- the agents reading a CI run --------------------------------------------
@@ -3391,8 +3403,7 @@ const READ_LOG_LINES: usize = 100;
 /// What `ci_run` answers about `run`, the CI run of `what` ("ticket #7", "the spec PR #12's last commit"): its state,
 /// each command's result and the end of the log of each that failed; while it's queued or running, that it is.
 pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
-    let recipe = if run.approved { "the CI recipe change the user approved".to_string() } else { format!("the CI recipe on `{}`", run.branch) };
-    let at = format!("{what} on `{}`, with {recipe}", short(&run.sha));
+    let at = what_ran(run, what);
     let call = "Call `mcp__loft__ci_run` again for its result (`wait` true waits up to 10 minutes for it).";
     match run.state.as_str() {
         "queued" => {
@@ -3405,8 +3416,7 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
             }
         }
         "running" => {
-            let since = run.started_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|s| (chrono::Utc::now() - s.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64);
-            let since = since.map(|ms| format!(" for {}", took(ms))).unwrap_or_default();
+            let since = running_for(run);
             let now = chrono::Utc::now();
             // Waiting to run again alone: its place in line, and why.
             let alone = match in_line(state, run, now) {
@@ -3454,6 +3464,180 @@ pub fn read_text(state: &AppState, run: &CiRun, what: &str) -> String {
             text
         }
     }
+}
+
+/// `what` with the commit `run` is of and the recipe it ran with.
+fn what_ran(run: &CiRun, what: &str) -> String {
+    let recipe = if run.approved { "the CI recipe change the user approved".to_string() } else { format!("the CI recipe on `{}`", run.branch) };
+    format!("{what} on `{}`, with {recipe}", short(&run.sha))
+}
+
+/// " for 3m 12s": how long the running `run` has run.
+fn running_for(run: &CiRun) -> String {
+    let since = run.started_at.as_deref().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|s| (chrono::Utc::now() - s.with_timezone(&chrono::Utc)).num_milliseconds().max(0) as u64);
+    since.map(|ms| format!(" for {}", took(ms))).unwrap_or_default()
+}
+
+/// The most lines a search of `ci_run` gives, and the most bytes of each: a long test name and its result fit.
+const SEARCH_LINES: usize = 50;
+const SEARCH_LINE: usize = 500;
+
+/// How much of a line longer than [`SEARCH_LINE`] a search shows before what matched, at least.
+const SEARCH_BEFORE: usize = 100;
+
+/// The `search` of `ci_run`: a text to find in the lines of a CI run's log, upper or lower case alike.
+#[derive(Clone)]
+pub struct Search {
+    text: String,
+    lower: String,
+}
+
+impl Search {
+    /// Reads the tool's argument: None when it has none, or an empty one.
+    pub fn of(arg: &Value) -> Result<Option<Search>, String> {
+        let text = match arg {
+            Value::Null => return Ok(None),
+            Value::String(s) => s.trim(),
+            _ => return Err("search is a text: a piece of a line of the log, like a test's name".into()),
+        };
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if text.contains('\n') {
+            return Err("search is one line: the log is searched line by line".into());
+        }
+        Ok(Some(Search { text: text.to_string(), lower: text.to_lowercase() }))
+    }
+}
+
+/// What a [`Search`] found in the log of one command.
+#[derive(Debug, Default, PartialEq)]
+struct Found {
+    /// The lines that match, [`SEARCH_LINES`] at most, and how many do.
+    lines: Vec<String>,
+    total: usize,
+    /// Loft had cut the start of the log ([`cap_log`]).
+    cut: bool,
+}
+
+/// Searches the whole log at `path`, line by line, without its terminal colours.
+fn search_log(path: &Path, search: &Search) -> std::io::Result<Found> {
+    use std::io::BufRead;
+    let mut log = std::io::BufReader::new(std::fs::File::open(path)?);
+    let (mut found, mut bytes, mut first) = (Found::default(), vec![], true);
+    while log.read_until(b'\n', &mut bytes)? > 0 {
+        let line = crate::voice::plain(&String::from_utf8_lossy(&bytes));
+        let line = line.trim_end();
+        if std::mem::take(&mut first) && line.starts_with(LOG_CUT) {
+            found.cut = true;
+        } else if let Some(at) = line.to_lowercase().find(&search.lower) {
+            found.total += 1;
+            if found.lines.len() < SEARCH_LINES {
+                found.lines.push(around(line, at));
+            }
+        }
+        bytes.clear();
+    }
+    Ok(found)
+}
+
+/// `line`, or, when it is over [`SEARCH_LINE`], that much of it with what is at byte `at`, "…" where it was cut.
+fn around(line: &str, at: usize) -> String {
+    if line.len() <= SEARCH_LINE {
+        return line.trim_start().to_string();
+    }
+    let mut from = at.saturating_sub(SEARCH_BEFORE).min(line.len() - SEARCH_LINE);
+    while !line.is_char_boundary(from) {
+        from -= 1;
+    }
+    let mut to = from + SEARCH_LINE;
+    while !line.is_char_boundary(to) {
+        to -= 1;
+    }
+    let (before, after) = (if from > 0 { "…" } else { "" }, if to < line.len() { "…" } else { "" });
+    format!("{before}{}{after}", &line[from..to])
+}
+
+/// What a [`Search`] found in a CI run's logs: each log searched with the command's name, and each command with none to
+/// search with why.
+type Searched = (Vec<(String, Found)>, Vec<String>);
+
+/// Searches the log of each command of `run`, those of its first attempt too when Loft ran it again.
+fn search_logs(logs: &Path, run: &CiRun, search: &Search) -> Searched {
+    let (mut searched, mut not) = (vec![], vec![]);
+    for (i, c) in run.first.iter().flatten().enumerate() {
+        if let Ok(found) = search_log(&log_file(&logs.join("first"), i), search) {
+            searched.push((format!("`{}` (first attempt)", c.name), found));
+        }
+    }
+    for (i, c) in run.commands.iter().enumerate() {
+        match search_log(&log_file(logs, i), search) {
+            Ok(found) => searched.push((format!("`{}`", c.name), found)),
+            // Just started: it wrote nothing yet.
+            Err(_) if c.state == "running" => searched.push((format!("`{}`", c.name), Found::default())),
+            Err(_) if matches!(c.state.as_str(), "waiting" | "skipped") => not.push(format!("`{}` ({})", c.name, how_it_went(run, c))),
+            Err(_) => not.push(format!("`{}` (Loft couldn't read its log)", c.name)),
+        }
+    }
+    (searched, not)
+}
+
+/// What `ci_run` answers with a `search` about `run`, the CI run of `what` (as in [`read_text`]): the lines of its log
+/// that match, of every command, passed ones too, each with the command's name; of a running one, what it wrote so far.
+pub async fn search_text(state: &AppState, run: &CiRun, what: &str, search: &Search) -> String {
+    if run.state == "queued" {
+        return format!("{} It hasn't started, so it has no log to search yet.", read_text(state, run, what));
+    }
+    let mut run = run.clone();
+    let (searched, not) = loop {
+        let (logs, r, s) = (logs_dir(state, &run.id), run.clone(), search.clone());
+        let found = tokio::task::spawn_blocking(move || search_logs(&logs, &r, &s)).await.unwrap_or_default();
+        // Run again meanwhile, its logs moved to `first/`: searched where they are now. It happens once a run.
+        match get(state, &run.id) {
+            Some(now) if now.first.is_some() != run.first.is_some() => run = now,
+            _ => break found,
+        }
+    };
+    let at = what_ran(&run, what);
+    let mut text = match run.state.as_str() {
+        "running" => format!("The CI run of {at} is still running{}.", running_for(&run)),
+        "error" | "cancelled" => read_text(state, &run, what),
+        state_ => format!("The CI run of {at} {state_} in {}.", took(run.duration_ms.unwrap_or(0))),
+    };
+    let ran = run.commands.iter().any(|c| !matches!(c.state.as_str(), "waiting" | "skipped"));
+    if searched.is_empty() && ran && past_its_logs(&run) {
+        return text + &format!(" Its logs were deleted, so there is nothing to search: Loft keeps a CI run's logs for {} days after it ended. Each command's result stays: call `mcp__loft__ci_run` without `search`.", LOGS_KEPT.as_secs() / (24 * 60 * 60));
+    }
+    let total: usize = searched.iter().map(|(_, f)| f.total).sum();
+    text += &match total {
+        _ if searched.is_empty() => " It has no log to search.".to_string(),
+        0 => format!(" Nothing in its log matches `{}`.", search.text),
+        1 => format!(" 1 line of its log matches `{}`:", search.text),
+        n if n > SEARCH_LINES => format!(" {n} lines of its log match `{}`. Only the first {SEARCH_LINES} are below: search for a longer text to get fewer.", search.text),
+        n => format!(" {n} lines of its log match `{}`:", search.text),
+    };
+    for (name, line) in searched.iter().flat_map(|(name, f)| f.lines.iter().map(move |l| (name, l))).take(SEARCH_LINES) {
+        text += &format!("\n- {name}: {line}");
+    }
+    if total > SEARCH_LINES {
+        let each: Vec<String> = searched.iter().filter(|(_, f)| f.total > 0).map(|(name, f)| format!("{name} {}", f.total)).collect();
+        text += &format!("\n\nLines that match in each command: {}.", each.join(", "));
+    }
+    let names = |of: &[&(String, Found)]| of.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+    if !searched.is_empty() {
+        text += &format!("\n\nSearched the log of {}.", names(&searched.iter().collect::<Vec<_>>()));
+    }
+    if !not.is_empty() {
+        text += &format!("{}Not searched: {}.", if searched.is_empty() { "\n\n" } else { " " }, not.join(", "));
+    }
+    let cut: Vec<_> = searched.iter().filter(|(_, f)| f.cut).collect();
+    if !cut.is_empty() {
+        text += &format!(" Loft had cut the start of the log of {}, too long to keep: only its end was searched.", names(&cut));
+    }
+    if run.state == "running" {
+        text += "\n\nThat is what its commands wrote so far: call `mcp__loft__ci_run` again with the same `search` for the rest (`wait` true waits up to 10 minutes for the CI run to end, then searches).";
+    }
+    text
 }
 
 /// " It should start in about 9 min." for a waiting run with an estimate (one not gone by), else nothing.
@@ -5754,6 +5938,41 @@ pub(crate) mod tests {
         assert_eq!(logs(&read(None).await), [Some("linted\n".to_string()), Some("tested\n".to_string())], "every log by default");
         assert_eq!(logs(&read(Some("1")).await), [None, Some("tested\n".to_string())]);
         assert_eq!(logs(&read(Some("")).await), [None, None]);
+    }
+
+    #[test]
+    fn a_search_reads_the_whole_log_without_its_colours_and_shows_a_long_line_around_what_matched() {
+        let dir = crate::testdir::for_this_test("ci-search");
+        let log = dir.join("0.log");
+        let find = |text: &str| search_log(&log, &Search::of(&json!(text)).unwrap().unwrap()).unwrap();
+        // Past what the API and the end of a log give, in colours, with bytes that aren't text, and no line end yet.
+        let mut bytes = b"\x1b[32mtest\x1b[0m Store::Saves ... \x1b[32mok\x1b[0m\r\n\xff\xfe\n".to_vec();
+        bytes.extend(format!("{}\n", "x".repeat(99)).repeat(30_000).bytes());
+        bytes.extend(b"test last");
+        std::fs::write(&log, &bytes).unwrap();
+        assert!(bytes.len() as u64 > LOG_TAIL);
+        assert_eq!(find("  test store::saves "), Found { lines: vec!["test Store::Saves ... ok".into()], total: 1, cut: false });
+        assert_eq!(find("TEST LAST").lines, ["test last"]);
+        assert_eq!(find("st.*").total, 0, "not a pattern");
+        let many = find("xxx");
+        assert_eq!((many.total, many.lines.len()), (30_000, SEARCH_LINES));
+
+        // A long line, cut where a character isn't split.
+        std::fs::write(&log, format!("{} the test ... ok {}", "é".repeat(2_000), "é".repeat(2_000))).unwrap();
+        let line = &find("the test").lines[0];
+        assert!(line.starts_with("…é") && line.contains(" the test ... ok ") && line.ends_with("é…") && line.len() <= SEARCH_LINE + 2 * "…".len(), "{line}");
+        std::fs::write(&log, format!("the test{} end", "é".repeat(2_000))).unwrap();
+        assert!(find("the test").lines[0].starts_with("the testé"));
+        assert!(find("end").lines[0].ends_with("é end"));
+
+        // A log Loft cut: it says so, and Loft's own line isn't a match.
+        std::fs::write(&log, format!("{}\nthe Loft end\n", "y".repeat(3_000_000))).unwrap();
+        cap_log(&log, 2_000_000, 1_000);
+        assert_eq!(find("loft"), Found { lines: vec!["the Loft end".into()], total: 1, cut: true });
+
+        // The argument: none, empty, or one Loft can't search for.
+        assert!(Search::of(&Value::Null).unwrap().is_none() && Search::of(&json!(" ")).unwrap().is_none());
+        assert!(Search::of(&json!(7)).is_err() && Search::of(&json!("a\nb")).is_err());
     }
 
     #[test]

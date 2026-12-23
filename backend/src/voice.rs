@@ -494,7 +494,7 @@ fn first_line(s: &str) -> &str {
 }
 
 /// `s` without terminal colour codes or other control characters, keeping its lines; a tab becomes a space.
-fn plain(s: &str) -> String {
+pub(crate) fn plain(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
