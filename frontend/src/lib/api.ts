@@ -314,6 +314,8 @@ export type Task = {
   completed_at: string | null;
   /** A Follow-up's record (an issue labelled `follow-up`): its severity, who found it and where. Absent on other issues. */
   follow_up?: FollowUp;
+  /** Blocked by a question an agent on its Delivery's step asked you (`by`): a reply is the answer, and goes to that agent. */
+  asked?: { by: string; item: string; status: TaskStatus };
 };
 
 /** A Follow-up found again: by which agent (its name then and its role), on which ticket (0: none numbered), and when. */

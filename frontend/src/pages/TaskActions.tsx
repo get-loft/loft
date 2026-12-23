@@ -729,19 +729,21 @@ function RunDialog({ task: t, agents, onClose }: { task: Task; agents: Agent[]; 
 }
 
 /** A blocked or failed issue: why it stopped, up front, and Send to… to hand it to an agent again (another one, or
- *  the same one once the block is cleared). */
+ *  the same one once the block is cleared). One an agent on its Delivery's step asked you about shows the question:
+ *  the comment box below answers it. */
 export function StuckCard({ task: t, agents }: { task: Task; agents: Agent[] }) {
   const [sending, setSending] = useState(false);
-  const agent = agents.find((a) => a.id === t.agent_id);
+  const agent = agents.find((a) => a.id === (t.asked?.by ?? t.agent_id));
   const failed = t.status === "failed";
   return (
     <section className={cx("rounded-2xl border p-4", failed ? "border-bad/30 bg-bad/[0.06]" : "border-warn/30 bg-warn/[0.06]")}>
       <div className="flex flex-wrap items-start gap-3">
         <div className="min-w-0 flex-1 max-sm:basis-full">
-          <div className="text-[14px] text-fg">{failed ? "Failed" : "Blocked"}{agent ? ` · ${agent.name}` : ""}</div>
+          <div className="text-[14px] text-fg">{t.asked ? `${agent?.name ?? "An agent"} asks you` : `${failed ? "Failed" : "Blocked"}${agent ? ` · ${agent.name}` : ""}`}</div>
           <div className="mt-1 whitespace-pre-wrap break-words text-[13px] text-fg-2">{t.error.trim() || "No reason given."}</div>
+          {t.asked && <div className="mt-1.5 text-[12.5px] text-fg-3">Its Delivery waits for your answer: reply below{agent ? `, and ${agent.name} carries on with it` : ""}.</div>}
         </div>
-        {!isSpec(t) && (
+        {!isSpec(t) && !t.asked && (
           <button className="btn-primary" onClick={() => setSending(true)} title="Hand it to an agent again, with this reason">
             <UserRoundPlus className="size-3.5" /> Send to…
           </button>
@@ -831,7 +833,7 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
     await comment.run(async () => {
       const sending = !!agent && send;
       const posting = !!t.github && github;
-      const r = await api.commentTask(t.id, v, { send: sending, github: posting, reopen: sending && rerun, agent_id: onIt ? undefined : agent?.id });
+      const r = await api.commentTask(t.id, v, { send: sending, github: posting, reopen: sending && rerun, agent_id: onIt && !t.asked ? undefined : agent?.id });
       setText("");
       setReopen(false);
       setPicked("");

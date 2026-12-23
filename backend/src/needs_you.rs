@@ -509,11 +509,49 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     by_rounds.extend(state.db.deliveries_in_state("needs_human").map_err(e)?);
     by_rounds.retain(crate::delivery::waits_for_user);
 
+    // What the agents on Deliveries' steps asked you (#862): one item a question, whose answer wakes the agent that asked on
+    // its step. The Loft issue each one blocks isn't listed again below.
+    let mut asked_on: HashSet<String> = HashSet::new();
+    for d in state.db.all_deliveries().map_err(e)? {
+        for q in d.questions.iter().filter(|q| q.open()) {
+            let Some(t) = crate::delivery::question_issue(state, &d, q) else { continue };
+            asked_on.insert(t.id.clone());
+            let id = crate::delivery::question_item_id(&d, q);
+            let who = who_name(&q.agent);
+            items.push(Item {
+                kind: "task_blocked",
+                urgency: 2,
+                agent: name(&q.agent),
+                task_id: Some(t.id.clone()),
+                title: text(&t.title, MAX_TITLE),
+                reason: text(&format!("{who} asks: {}", first_line(&q.text)), MAX_REASON),
+                text: text(&q.text, MAX_TEXT),
+                created_at: q.at.clone(),
+                links: vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })],
+                actions: vec![
+                    // It stays in Loft: posting it on GitHub would need an approval of its own.
+                    action("answer", "Reply", "POST", format!("/api/tasks/{}/comments", t.id), json!({ "text": "", "send": true, "github": false, "agent_id": q.agent })),
+                    open_task(&t.id),
+                    dismiss(&id),
+                ],
+                push: (format!("{who} asks you something"), t.title.clone()),
+                project: Some(d.project.clone()).filter(|p| !p.is_empty()),
+                pr: None,
+                loftflow: None,
+                command: None,
+                tool: None,
+                severity: None,
+                diff: None,
+                id,
+            });
+        }
+    }
+
     // Tasks waiting for you, blocked or failed. A blocked or failed one whose GitHub issue was closed is settled
     // there: it waits on nobody.
     let closed_on_github = |t: &Task| t.github.as_ref().is_some_and(|g| g.state == "closed");
     for t in &tasks {
-        if matches!(t.status.as_str(), "blocked" | "failed") && closed_on_github(t) {
+        if matches!(t.status.as_str(), "blocked" | "failed") && closed_on_github(t) || t.status == "blocked" && asked_on.contains(&t.id) {
             continue;
         }
         let (urgency, reason) = match t.status.as_str() {

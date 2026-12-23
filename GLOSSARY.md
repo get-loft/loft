@@ -81,8 +81,8 @@ A Delivery waiting on a step no agent is working on: the run woken for it ended,
 _Avoid_: Stuck, failed, paused
 
 **Waiting** (ticket):
-A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue closes or another agent answers. Its Delivery keeps running and shows "waiting on …" with the reason, not a stall. Loft wakes the Dev on it when that issue closes or that agent messages it, and the Dev may take another ready ticket meanwhile.
-_Avoid_: Blocked (a ticket's blockers are set when it's published), parked
+A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue closes or another agent answers. Its Delivery keeps running and shows "waiting on …" with the reason, not a stall. Loft wakes the Dev on it when that issue closes or that agent messages it, and the Dev may take another ready ticket meanwhile. A ticket can also wait for the user's answer: whoever is on its step (the Dev, or a reviewer in review or in the final round) asked the user a question with `update_issue` (`blocked`, the question in `error`). It's in Needs you, the Delivery shows "waiting for your answer to …", and the answer wakes that agent on the step.
+_Avoid_: Blocked (a ticket's blockers are set when it's published; `blocked` is only the status its Loft issue shows while a question is open), parked
 
 **Waiting for CI** (ticket):
 A ticket in review whose reviewers have all passed, so only its CI is left: its CI on GitHub, its CI run in a project with Loft CI, or both. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails, after re-running the failed jobs on GitHub once. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled, and as waiting for Loft CI when only its CI run is left.

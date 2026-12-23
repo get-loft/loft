@@ -68,6 +68,10 @@ pub struct Delivery {
     /// The question the stalling run ended with, when its reply asked the user to decide something.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stall_ask: Option<StallAsk>,
+    /// What the agents on its steps asked the user (`update_issue`, `blocked`), at most one per step: that step waits for
+    /// the answer instead of stalling. An answered one stays until its step ends, for a Resume to hand the answer over.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<Question>,
     /// The Lead's resumes of the last day (ADR 0006), for the brakes: how many in the hour and the day, and
     /// whether the same stall came right back. Kept across stalls.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -522,6 +526,44 @@ pub struct StallAsk {
     pub text: String,
 }
 
+/// The `wait_for` of a ticket whose Dev asked the user something: no agent has this id (they are UUIDs).
+pub const WAIT_USER: &str = "user";
+
+/// A question the agent on a Delivery's step asked the user, and the answer once it came.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    /// The ticket whose step it's on; none for the final review and its fixes.
+    #[serde(default)]
+    pub ticket: Option<i64>,
+    /// "dev" (building it, or the final fixes) or the reviewing role.
+    pub role: String,
+    pub agent: String,
+    /// The step's Change round (the final review's with no ticket): the question goes when it moves on.
+    pub round: u32,
+    pub text: String,
+    /// When it was asked (RFC 3339): a new question is a new Needs you item.
+    pub at: String,
+    /// The user's answer; empty while the step waits for it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub answer: String,
+}
+
+impl Question {
+    pub fn open(&self) -> bool {
+        self.answer.is_empty()
+    }
+}
+
+/// While a Delivery's question blocks a Loft issue ([`Question`]): who asked, its Needs you item, and the status the issue
+/// goes back to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Asked {
+    pub by: String,
+    pub item: String,
+    pub status: String,
+}
+
 fn is_zero(n: &usize) -> bool {
     *n == 0
 }
@@ -635,7 +677,7 @@ pub struct DeliveryTicket {
     pub notes: String,
     /// What a "started" ticket waits on, after its Dev called `wait_ticket`: an issue as `owner/repo#N`, or an
     /// agent's id. Empty while it's being built. Loft wakes the Dev when that issue closes or that agent
-    /// messages it.
+    /// messages it. Or [`WAIT_USER`], after its Dev asked the user something ([`Question`]), until the answer.
     #[serde(default)]
     pub wait_for: String,
     /// Why it waits, in the Dev's words.
@@ -713,7 +755,7 @@ impl DeliveryTicket {
         DeliveryTicket { number, title: title.into(), blocked_by, state: state.into(), ..Default::default() }
     }
 
-    /// Being built: started, and its Dev isn't waiting on an issue or an agent.
+    /// Being built: started, and its Dev isn't waiting on an issue, an agent or the user's answer.
     pub fn building(&self) -> bool {
         self.state == "started" && self.wait_for.is_empty()
     }
@@ -1208,6 +1250,8 @@ pub struct Task {
     pub was_on_github: bool,
     /// A Follow-up's record (an issue labelled `follow-up`, spec #733): its severity and where it was found.
     pub follow_up: Option<FollowUp>,
+    /// Blocked by a question an agent on its Delivery's step asked the user: who the user's answer goes to.
+    pub asked: Option<Asked>,
 }
 
 /// What a Follow-up keeps besides its issue: how much it hurts, and who found it on which ticket of which Delivery.
@@ -1384,7 +1428,7 @@ impl Task {
 impl Serialize for Task {
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut m = s.serialize_struct("Task", 28)?;
+        let mut m = s.serialize_struct("Task", 29)?;
         m.serialize_field("id", &self.id)?;
         m.serialize_field("title", &self.title)?;
         m.serialize_field("description", &self.description)?;
@@ -1411,6 +1455,9 @@ impl Serialize for Task {
         m.serialize_field("was_on_github", &self.was_on_github)?;
         if self.follow_up.is_some() {
             m.serialize_field("follow_up", &self.follow_up)?;
+        }
+        if self.asked.is_some() {
+            m.serialize_field("asked", &self.asked)?;
         }
         m.end()
     }
@@ -2942,6 +2989,7 @@ impl Db {
                 stalled_at: String::new(),
                 stalled_on: vec![],
                 stall_ask: None,
+                questions: vec![],
                 lead_resumes: vec![],
                 brake: String::new(),
                 auto_resumes: vec![],

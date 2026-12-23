@@ -55,7 +55,7 @@ prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[r
 |---|---|---|---|
 | `permission` | 3 | A permission prompt is pending | approve, approve_always, deny, open |
 | `task_approval` | 3 | Issue in `waiting_approval` | answer, open, dismiss |
-| `task_blocked` | 2 | Issue `blocked` (reason = its error). A Follow-up whose Lead asks the user something after Start delivery reads "<Lead> asks: <question>" instead, and its answer goes back to the Lead | resume (when a Delivery ticket or final review blocked it after too many Change rounds), answer, open, dismiss |
+| `task_blocked` | 2 | Issue `blocked` (reason = its error). A Follow-up whose Lead asks the user something after Start delivery reads "<Lead> asks: <question>" instead, and its answer goes back to the Lead. So does a question from an agent on a Delivery's step (the Dev, a reviewer): one item per question (`id` starts with `asks:`), with the asker in `agent`, the question in `text` and "<agent> asks you something" in the push. Its answer wakes that agent on the step | resume (when a Delivery ticket or final review blocked it after too many Change rounds), answer, open, dismiss |
 | `question` | 2 | An idle agent's last reply ends with a question and you haven't written since (last 7 days). Like an Unread reply, only a reply in a run you started (your message, a schedule or Run now) counts, not one in a run another agent started; and only your own message answers it, not another agent's | answer, open, dismiss |
 | `grill_round` | 2 (1 if paused) | An interview round waits for your answers: one item per round, its questions in `text` | open |
 | `stuck` | 2 | A run waits on background work, or has had no output, for ≥ 10 min. The reason ends "Restart keeps queued messages." | restart, open, dismiss |
@@ -87,6 +87,8 @@ prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[r
 { "kind": "answer", "label": "Answer", "method": "POST", "path": "/api/agents/<id>/messages",
   "body": { "text": "", "meta": { "grill": { "role": "answer", "session_id": "…", "question_id": "…" } } } }
 { "kind": "answer", "label": "Reply on the issue", "method": "POST", "path": "/api/tasks/<id>/comments", "body": { "text": "", "send": true } }
+// On a question from an agent on a Delivery's step, `agent_id` says whose question it answers:
+{ "kind": "answer", "label": "Reply", "method": "POST", "path": "/api/tasks/<id>/comments", "body": { "text": "", "send": true, "github": false, "agent_id": "<agent>" } }
 // The reply goes to the issue's agent and hands the turn back: blocked or waiting_approval moves to in_progress,
 // failed runs again with the reply. The item clears at once. When the item has no `agent`, ask which agent to
 // send it to and add `"agent_id"` (the agent takes the issue); without one the reply is kept as a private note and

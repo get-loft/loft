@@ -150,7 +150,7 @@ fn is_github_login(s: &str) -> bool {
     !s.is_empty() && s.len() <= 39 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !s.starts_with('-') && !s.ends_with('-') && !s.contains("--")
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
@@ -400,6 +400,9 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
     }
     if is_closed(&t) {
         return Err(ApiError(StatusCode::CONFLICT, format!("This task is {}. Reopen it before running it again.", t.status)));
+    }
+    if t.asked.is_some() {
+        return Err(ApiError(StatusCode::CONFLICT, "Its Delivery waits for your answer to a question on this issue: reply to it instead.".into()));
     }
     refuse_spec(&t)?;
     let agent_id = agent_id.map(str::to_string).or(t.agent_id.clone()).ok_or_else(|| bad("Pick an agent to run this task."))?;
@@ -846,8 +849,13 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
         return Ok((StatusCode::OK, Json(json!({ "comment": found.first(), "duplicate": true }))));
     }
     let mut agent = t.agent_id.as_deref().and_then(|a| state.db.get_agent(a).ok().flatten());
+    // An agent on a Delivery's step asked the user something here: a reply is the answer, and goes to that agent.
+    let question = if b.send { crate::delivery::question_on(&state, &t, b.agent_id.as_deref()) } else { None };
+    if let Some((_, q)) = &question {
+        agent = state.db.get_agent(&q.agent)?;
+    }
     // Nobody on the issue: a picked agent takes it, as a hand-off does.
-    if let (None, true, Some(id)) = (&agent, b.send, &b.agent_id) {
+    if let (None, None, true, Some(id)) = (&question, &agent, b.send, &b.agent_id) {
         agent = Some(state.db.get_agent(id)?.ok_or_else(|| bad("unknown agent_id"))?);
     }
     // Answering a failed issue runs it again, so it has one clear action.
@@ -885,6 +893,21 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
         meta["to_agent"] = json!(a.id);
     }
     let c = log(&state, &t, "user", "comment", text, meta).ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "couldn't save the comment".into()))?;
+    // The chat keeps what you wrote, as a task row (title, then your comment); the agent's prompt adds
+    // how to answer. Queued behind a running run like any message.
+    let row = |a: &Agent| agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
+    if let Some((d, q)) = &question {
+        let queued = agent.as_ref().is_some_and(|a| is_running(&state, &a.id));
+        let before_wake = || {
+            if let Some(a) = &agent {
+                row(a);
+            }
+        };
+        let taken = Box::pin(crate::delivery::answered(&state, d, q, text, before_wake)).await;
+        let to = agent.as_ref().filter(|_| taken).map(|a| a.id.clone());
+        deliver_mentions(&state, &t, &c, &who, to.as_deref());
+        return Ok((StatusCode::CREATED, Json(json!({ "comment": c, "queued": queued && taken, "delivered_to": to }))));
+    }
     let prompt = comment_prompt(&t, text);
     let mut t = t;
     let mut queued = false;
@@ -913,8 +936,6 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
     deliver_mentions(&state, &t, &c, &who, deliver.then_some(t.agent_id.as_deref()).flatten());
     if let (true, Some(a)) = (deliver, &agent) {
         queued = is_running(&state, &a.id);
-        // The chat keeps what you wrote, as a task row (title, then your comment); the agent's prompt adds
-        // how to answer. Queued behind a running run like any message.
         agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
         agents::wake_for_user(&state, &a.id, prompt);
     }
@@ -1092,7 +1113,7 @@ pub fn link(id: &str) -> String {
 /// The Loft issue id in `id`: the id itself, or its link, a path that is exactly `/issues/<id>` (relative or on any
 /// host). A GitHub issue's (`owner/repo/issues/5`) is no Loft issue's: it stays as it is and finds none. Lowercase,
 /// as Loft stores its ids (UUIDs) and as the web and iOS match them.
-fn id_of(id: &str) -> String {
+pub(crate) fn id_of(id: &str) -> String {
     let id = id.trim();
     let path = match id.split_once("://") {
         Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => rest.find('/').map_or("", |i| &rest[i..]),
@@ -1136,9 +1157,9 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "update_issue",
-            "description": "Report progress on a Loft issue assigned to you (or that you created). `status`: in_progress | blocked | waiting_approval | done | failed. Add a short `note` for progress, a `summary` when done, an `error` when failed or blocked.",
+            "description": "Report progress on a Loft issue assigned to you (or that you created). `status`: in_progress | blocked | waiting_approval | done | failed. Add a short `note` for progress, a `summary` when done, an `error` when failed or blocked. On the step you're on in a Delivery it asks the user a question: `status` `blocked` with the question in `error`, and nothing else. Loft puts it in Needs you and wakes you on the step with the answer, so end your run after calling it.",
             "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "string" },
+                "id": { "type": ["string", "integer"], "description": "The Loft issue's id. On a Delivery, what your brief gives: the ticket's GitHub issue number, or the PR's in the final round." },
                 "status": { "type": "string", "enum": AGENT_STATUSES },
                 "note": { "type": "string" },
                 "summary": { "type": "string" },

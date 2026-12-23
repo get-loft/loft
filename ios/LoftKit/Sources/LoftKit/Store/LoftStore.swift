@@ -548,8 +548,9 @@ public final class LoftStore {
                                           target: ["screen": "task", "task_id": t.id])
                 case .failed: notifier.post(.taskOutcome, title: "Issue failed", body: t.title, whenActive: isActive,
                                             itemId: NeedsYouKey.task(t.id, "failed"), target: ["screen": "task", "task_id": t.id])
-                case .blocked: notifier.post(.taskOutcome, title: "Issue blocked", body: t.title, whenActive: isActive,
-                                             itemId: NeedsYouKey.task(t.id, "blocked"), target: ["screen": "task", "task_id": t.id])
+                // An agent's question to you has a Needs you item of its own, named as the push names it.
+                case .blocked: notifier.post(.taskOutcome, title: t.asked.map { "\(agent($0.by)?.name ?? "An agent") asks you something" } ?? "Issue blocked", body: t.title, whenActive: isActive,
+                                             itemId: t.asked?.item ?? NeedsYouKey.task(t.id, "blocked"), target: ["screen": "task", "task_id": t.id])
                 default: break
                 }
             }
