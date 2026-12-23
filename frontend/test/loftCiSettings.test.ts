@@ -303,3 +303,26 @@ test("a suggestion that couldn't be applied says why under the field and stays",
   assert.deepEqual([b.button.disabled, b.button.classList.contains("animate-breathe"), c.input().value], [false, false, "1"]);
   c.unmount();
 });
+
+test("the CI slots changed, by the button or in the field, leave nothing unsaved on the page", async (t) => {
+  t.after(() => (suggested = null));
+  slots = 1;
+  line = { running: [], waiting: [] };
+  suggested = MORE;
+  const c = await render();
+  // As the server answers: with when the number changed, which it keeps itself.
+  api.saveCiSlots = async (n: number) => {
+    slots = n;
+    const v = settings();
+    return { ...v, settings: { ...v.settings, ci_slots_changed_at: new Date().toISOString() } };
+  };
+  await act(async () => box(c.card())!.button.click());
+  await flush();
+  assert.equal(c.input().value, "2");
+  assert.equal(c.bar(), false, "no Save bar after the button");
+  await c.type("3");
+  await c.enter();
+  assert.equal(c.input().value, "3");
+  assert.equal(c.bar(), false, "nor after the field");
+  c.unmount();
+});
