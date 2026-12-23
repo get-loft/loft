@@ -3733,13 +3733,15 @@ pub struct Search {
 }
 
 impl Search {
-    /// Reads the tool's argument: None when it has none, or an empty one.
+    /// Reads the tool's argument, as [`search_log`] reads a line (a tab is a space there): None when it has none, or an
+    /// empty one.
     pub fn of(arg: &Value) -> Result<Option<Search>, String> {
         let text = match arg {
             Value::Null => return Ok(None),
-            Value::String(s) => s.trim(),
+            Value::String(s) => crate::voice::plain(s),
             _ => return Err("search is a text: a piece of a line of the log, like a test's name".into()),
         };
+        let text = text.trim();
         if text.is_empty() {
             return Ok(None);
         }
@@ -6405,6 +6407,12 @@ pub(crate) mod tests {
         assert_eq!(find("st.*").total, 0, "not a pattern");
         let many = find("xxx");
         assert_eq!((many.total, many.lines.len()), (30_000, SEARCH_LINES));
+
+        // A line copied from the log with its tabs, as `go test` writes them.
+        std::fs::write(&log, "FAIL\tgithub.com/octo/demo/orders\t0.012s\n").unwrap();
+        for text in ["FAIL\tgithub.com/octo/demo/orders\t0.012s", "fail github.com/octo/demo/orders 0.012s"] {
+            assert_eq!(find(text).lines, ["FAIL github.com/octo/demo/orders 0.012s"], "{text:?}");
+        }
 
         // A long line, cut where a character isn't split.
         std::fs::write(&log, format!("{} the test ... ok {}", "é".repeat(2_000), "é".repeat(2_000))).unwrap();
