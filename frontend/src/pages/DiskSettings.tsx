@@ -9,6 +9,7 @@ import { CleanLogView } from "../components/CleanLog";
 import { DayTotal } from "../components/DiskWritesRow";
 import { errorText } from "../lib/useAction";
 import { BUILD_OUTPUT_DAYS, DISK_WRITES_DAY_GB, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, daysText, diskWritesDayGbError, fmtBytes, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
+import { projectHref } from "../lib/projectPage";
 import { dateLabel, dayLabel, overLine } from "../lib/diskWrites";
 import { cleanOwner, diskCategories, followLog, sizesAge, type DiskCategory } from "../lib/clean";
 import { usePoll } from "../hooks/usePoll";
@@ -115,7 +116,7 @@ function LoftUses({ categories }: { categories: DiskCategory[] }) {
 }
 
 /** "Disk writes"' breakdown (#1271, #854): the last 24 h by Loft itself, its agents (the top ones under them, each
- * leading to its chat, and the others together) and the rest, which add up to the disk's total; then each of the last 7
+ * leading to its chat, and the others together), each project's Loft CI (leading to its page) and the rest, which add up to the disk's total; then each of the last 7
  * days' total, marked when it passed the warning. */
 function WritesBreakdown({ w }: { w: NonNullable<DiskWrites> }) {
   const others = w.day.agents - w.day.top.reduce((t, a) => t + a.bytes, 0);
@@ -124,13 +125,14 @@ function WritesBreakdown({ w }: { w: NonNullable<DiskWrites> }) {
     { key: "agents", name: "Agents", bytes: w.day.agents },
     ...w.day.top.map((a) => ({ key: a.id, name: a.name ?? "A deleted agent", bytes: a.bytes, to: a.name ? `/agents/${a.id}` : undefined, agent: true })),
     ...(others > 0 ? [{ key: "others", name: "Other agents", bytes: others, agent: true }] : []),
+    ...w.day.loft_ci.map((c) => ({ key: `ci:${c.project}`, name: `Loft CI · ${c.project}`, bytes: c.bytes, to: projectHref(c.project) })),
     { key: "unattributed", name: "Not attributed · other programs, swap", bytes: w.day.unattributed },
   ];
   const now = new Date();
   const grid = "grid grid-cols-[minmax(0,1fr)_72px] items-center gap-2.5 rounded-lg px-1.5 py-[5px] text-[13px]";
   return (
     <div className="mt-1.5">
-      <div className="text-[12px] text-fg-3">{dayLabel(w, now)}</div>
+      <div className="text-[12px] text-fg-3">{dayLabel(w, now)} · the parts are approximate</div>
       <ul className="-mx-1.5 mt-1">
         {rows.map((r) => {
           const line = (
@@ -227,7 +229,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
         </Row>
         {writes && (
           <div id="disk-writes" className="scroll-mt-20">
-            <Row label="Disk writes" help="Everything written to the disk Loft's data is on, by every program, from the system's own counter. Writes are what wear an SSD out. The total is exact. The parts are approximate: Loft reads its own and its agents' processes once a minute, so what a short one wrote can end up in Not attributed." value={<DayTotal w={writes} className="text-fg" />}>
+            <Row label="Disk writes" help="Everything written to the disk Loft's data is on, by every program, from the system's own counter. Writes are what wear an SSD out. The total is exact. The parts are approximate: every few seconds Loft reads the processes it, its agents and Loft CI started, so what one wrote just before it ended can end up in Not attributed. So does what a service outside Loft writes, like a local database." value={<DayTotal w={writes} className="text-fg" />}>
               <WritesBreakdown w={writes} />
             </Row>
           </div>

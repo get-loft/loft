@@ -246,6 +246,10 @@ Loft CI's checkout and logs are Disposable (ADR 0013): they hold no work, and Lo
 - **Clean** (Clean all) lists each checkout as Loft's row, "Loft CI checkout of <project>", with its size: ticked when
   no Delivery of its project is under way, unticked (but deletable) during one, and locked while a CI run uses it.
   Settings → Disk counts them as **Loft CI**.
+- **What a CI run writes** to the disk (its commands, what they start, and the git that readies the checkout) counts in
+  Settings → Disk's **Disk writes** as "Loft CI" of its project, over the last 24 hours. It's approximate: Loft reads
+  the processes every 2 seconds. A service that runs outside Loft, like a database your machine always runs, counts as
+  not attributed even when a check uses it.
 
 **The same content never runs twice.** A CI run is recorded for its content, a hash of the commit's tree and the
 recipe's text, not for the commit. Asking for a commit whose content already has a green CI run returns that run

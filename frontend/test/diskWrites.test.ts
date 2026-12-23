@@ -33,8 +33,8 @@ const at = (h: number, m = 0) => new Date(2026, 11, 20, h, m);
 const WRITES = {
   // An hour before the real clock: the components render with it, so "since …" holds on any date.
   since: new Date(Date.now() - 3600_000).toISOString(),
-  day: { total: 96e9, loft: 3.4e9, agents: 21e9, top: [{ id: "a1", name: "Kiln Dev", bytes: 12e9 }, { id: "a2", name: null, bytes: 5e9 }, { id: "a3", name: "Kiln QA", bytes: 3e9 }], unattributed: 71.6e9 },
-  days: [{ date: "2026-12-20", total: 90e9, loft: 3e9, agents: 20e9, unattributed: 67e9 }, { date: "2026-12-19", total: 312e9, loft: 5e9, agents: 200e9, unattributed: 107e9 }],
+  day: { total: 96e9, loft: 3.4e9, agents: 21e9, top: [{ id: "a1", name: "Kiln Dev", bytes: 12e9 }, { id: "a2", name: null, bytes: 5e9 }, { id: "a3", name: "Kiln QA", bytes: 3e9 }], loft_ci: [{ project: "loft", bytes: 8e9 }, { project: "work/kiln", bytes: 1.6e9 }], unattributed: 62e9 },
+  days: [{ date: "2026-12-20", total: 90e9, loft: 3e9, agents: 20e9, loft_ci: 9e9, unattributed: 58e9 }, { date: "2026-12-19", total: 312e9, loft: 5e9, agents: 200e9, loft_ci: 40e9, unattributed: 67e9 }],
   line_gb: 250,
   default_line_gb: 250,
 };
@@ -81,7 +81,7 @@ test("the This Mac menu's line leads to the breakdown, and there is none where t
 const props = { idleHours: 4, onIdleHours() {}, buildDays: 3, savedBuildDays: 3, onBuildDays() {}, cloneDays: 7, savedCloneDays: 7, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {}, loftGb: 30, onLoftGb() {}, writesGb: null, savedWritesGb: null, onWritesGb() {} };
 const unfold = (div: Element) => act(async () => [...div.querySelectorAll("button")].find((b) => b.textContent === "Automatic cleanup settings")!.click());
 
-test("Settings → Disk breaks the disk's total down: Loft itself, the agents, the top ones to their chats, and the rest not attributed", async () => {
+test("Settings → Disk breaks the disk's total down: Loft itself, the agents, the top ones to their chats, Loft CI by project, and the rest not attributed", async () => {
   api.diskWrites = async () => WRITES;
   const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
   const { div, unmount } = await render(h(DiskSettings, props));
@@ -96,10 +96,14 @@ test("Settings → Disk breaks the disk's total down: Loft itself, the agents, t
     ["a2", "A deleted agent5.0 GB", null],
     ["a3", "Kiln QA3.0 GB", "/agents/a3"],
     ["others", "Other agents1.0 GB", null],
-    ["unattributed", "Not attributed · other programs, swap72 GB", null],
+    ["ci:loft", "Loft CI · loft8.0 GB", "/projects/loft"],
+    ["ci:work/kiln", "Loft CI · work/kiln1.6 GB", "/projects/work%2Fkiln"],
+    ["unattributed", "Not attributed · other programs, swap62 GB", null],
   ]);
   const names = [...row.querySelectorAll("[data-writes-row] .truncate")].map((n) => n.getAttribute("title"));
-  assert.deepEqual(names, ["Loft itself", "Agents", "Kiln Dev", "A deleted agent", "Kiln QA", "Other agents", "Not attributed · other programs, swap"], "a cut-off name shows in full on hover");
+  assert.deepEqual(names, ["Loft itself", "Agents", "Kiln Dev", "A deleted agent", "Kiln QA", "Other agents", "Loft CI · loft", "Loft CI · work/kiln", "Not attributed · other programs, swap"], "a cut-off name shows in full on hover");
+  assert.ok(row.querySelector('[data-writes-row="ci:loft"] .truncate')!.classList.contains("text-fg"), "beside Loft and the agents, not under them");
+  assert.match(row.textContent!, / · the parts are approximate/);
   const days = [...row.querySelectorAll("[data-writes-day]")].map((d) => d.textContent!);
   assert.equal(days.length, 2);
   assert.match(days[0], /90 GB$/);

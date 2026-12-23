@@ -1864,10 +1864,17 @@ fn disk_writes_item(state: &AppState) -> Option<Item> {
     // Under the line (the usual case on each tick) it returns here, before any agent is read.
     let (day, w, line) = crate::disk_writes::over(state)?;
     let title = format!("{} written to the disk today", size_text(w.total));
-    let reason = format!("Over the {} warning in Settings → Disk. Loft {}, agents {}, not attributed {}.", size_text(line), size_text(w.loft), size_text(w.agents_total()), size_text(w.unattributed()));
+    let ci: Vec<String> = w.projects().into_iter().map(|(project, b)| format!("{project} {}", size_text(b))).collect();
+    let with = |ci: String| format!("Over the {} warning in Settings → Disk. Loft {}, agents {}{ci}, not attributed {}.", size_text(line), size_text(w.loft), size_text(w.agents_total()), size_text(w.unattributed()));
+    // By project where they fit: the text has them all.
+    let reason = match ci.len() {
+        0 => with(String::new()),
+        _ => Some(with(format!(", Loft CI ({})", ci.join(", ")))).filter(|r| r.chars().count() <= MAX_REASON).unwrap_or_else(|| with(format!(", Loft CI {}", size_text(w.loft_ci_total())))),
+    };
     let names = crate::disk_writes::names(state);
     let top: Vec<String> = w.top().into_iter().take(3).map(|(id, b)| format!("{} ({})", names.get(id).map_or("a deleted agent", String::as_str), size_text(b))).collect();
     let most = if top.is_empty() { String::new() } else { format!(" The agents that wrote most: {}.", top.join(", ")) };
+    let by_project = if ci.is_empty() { String::new() } else { format!(" Loft CI by project: {}.", ci.join(", ")) };
     let path = "/settings/mac#disk-writes";
     let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| path.to_string(), |web| format!("{web}{path}"));
     let id = format!("{ITEM}:{day}");
@@ -1880,7 +1887,7 @@ fn disk_writes_item(state: &AppState) -> Option<Item> {
         push: (title.clone(), reason.clone()),
         title: text(&title, MAX_TITLE),
         reason: text(&reason, MAX_REASON),
-        text: text(&format!("Disk writes are what wear an SSD out. The total counts every program on this machine.{most} Loft stops nothing for this warning: tickets and CI runs start as usual."), MAX_TEXT),
+        text: text(&format!("Disk writes are what wear an SSD out. The total counts every program on this machine.{most}{by_project} Loft stops nothing for this warning: tickets and CI runs start as usual."), MAX_TEXT),
         created_at: Utc::now().to_rfc3339(),
         links: vec![],
         actions,
@@ -2960,10 +2967,13 @@ mod tests {
         let st = state();
         let dev = agent(&st, "Kiln Dev");
         let at = |h: i64| chrono::Local.with_ymd_and_hms(2026, 12, 20, 0, 0, 0).unwrap() + chrono::Duration::hours(h);
+        let by_ci = std::cell::Cell::new((0, 0));
         let read = |disk: u64, loft: u64, by_dev: u64| Reading {
             procs: vec![
                 Proc { pid: 1, io: Io { start: 1, written: loft * GB, parent: 0 }, owner: Owner::Loft },
                 Proc { pid: 2, io: Io { start: 1, written: by_dev * GB, parent: 0 }, owner: Owner::Agent(dev.id.clone()) },
+                Proc { pid: 3, io: Io { start: 1, written: by_ci.get().0 * GB, parent: 0 }, owner: Owner::LoftCi("loft".into()) },
+                Proc { pid: 4, io: Io { start: 1, written: by_ci.get().1 * GB, parent: 0 }, owner: Owner::LoftCi("kiln".into()) },
             ],
             disk: Some(Disk { name: "SSD".into(), size: Some(500 * GB), written: disk * GB, booted: None, boot: None }),
             adds_children: false,
@@ -2973,11 +2983,13 @@ mod tests {
         record(&st, at(10), read(1_249, 2, 60));
         assert!(warned(&st).is_empty(), "249 GB is under half of the 500 GB disk");
 
+        by_ci.set((40, 5));
         record(&st, at(11), read(1_312, 3, 210));
         let w = warned(&st);
         assert_eq!(w.len(), 1);
         assert_eq!((w[0].id.as_str(), w[0].title.as_str(), w[0].urgency), ("disk_writes:2026-12-20", "312 GB written to the disk today", 1));
-        assert_eq!(w[0].reason, "Over the 250 GB warning in Settings → Disk. Loft 3.0 GB, agents 210 GB, not attributed 99 GB.");
+        assert_eq!(w[0].reason, "Over the 250 GB warning in Settings → Disk. Loft 3.0 GB, agents 210 GB, Loft CI (loft 40 GB, kiln 5.0 GB), not attributed 54 GB.");
+        assert!(w[0].text.contains("Loft CI by project: loft 40 GB, kiln 5.0 GB."), "{}", w[0].text);
         assert!(w[0].text.contains("The agents that wrote most: Kiln Dev (210 GB)."), "{}", w[0].text);
         assert_eq!((w[0].actions[0]["label"].as_str(), w[0].actions[1]["kind"].as_str()), (Some("Open breakdown"), Some("dismiss")));
         assert!(w[0].actions[0]["target"]["url"].as_str().unwrap().ends_with("/settings/mac#disk-writes"));

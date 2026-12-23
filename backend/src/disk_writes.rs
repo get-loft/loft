@@ -3,11 +3,14 @@
 //! nothing showed it.
 //!
 //! The number is the whole disk's, whatever program wrote it, from the system's own counter (disk_counters.rs), and it
-//! is exact. Its parts are Loft's own process, the processes in the agents' sessions (processes.rs; on Windows, in
-//! their jobs), and the rest as not attributed. The parts are approximate: once a minute Loft reads each process's
-//! bytes written since it started and counts the difference from the reading before (one seen for the first time counts
-//! its whole total), so a process that starts and exits between two readings is missed. The first reading only sets the
-//! baseline.
+//! is exact. Its parts are Loft (its process and those it starts), the agents (the processes in their sessions,
+//! processes.rs; on Windows, in their jobs), the Loft CI of each project (the processes of its CI runs' commands and of
+//! the git that readies its checkout, loft_ci.rs), and the rest as not attributed: a service that runs outside Loft,
+//! like a local database, is there whoever uses it. A process counts for whoever started it ([`owners`]).
+//!
+//! The parts are approximate: every [`INTERVAL`] Loft reads each process's bytes written since it started and counts
+//! the difference from the reading before (one seen for the first time counts its whole total), so what a process
+//! writes after the last reading before it exits is missed. The first reading only sets the baseline.
 //!
 //! The history is a total per 5 minutes for the last 8 days, by which a day and the last 24 hours are added up. It is
 //! saved every 5 minutes with the disk's counter as last read, so it outlives a restart, and what was written while
@@ -15,6 +18,9 @@
 //! only warns.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::Json;
@@ -23,10 +29,13 @@ use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::disk_counters::{self, Disk, Io};
+use crate::disk_counters::{self, Disk, Io, Row};
+use crate::loft_ci::Root;
 use crate::state::AppState;
 
-pub const INTERVAL: Duration = Duration::from_secs(60);
+/// Short enough to see most of what a build or a test of a few seconds writes. Loft reads this often idle too, so a
+/// reading must stay cheap: it opens no file it doesn't need, and starts no process.
+pub const INTERVAL: Duration = Duration::from_secs(2);
 /// The seconds each total of the history covers: every time zone's midnight falls between two of them.
 const SLOT: i64 = 5 * 60;
 /// The totals in 24 hours.
@@ -40,11 +49,12 @@ const TOP_AGENTS: usize = 5;
 /// The line for a disk whose size the system doesn't say, in GB: half of a 500 GB one.
 const LINE_GB: u32 = 250;
 
-/// Who wrote: Loft's own process, or an agent's (by id).
+/// Who wrote: Loft, an agent (by id) or the Loft CI of a project (by name).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Owner {
     Loft,
     Agent(String),
+    LoftCi(String),
 }
 
 /// One process's counter, and who it works for.
@@ -86,6 +96,8 @@ pub struct Writes {
     pub total: u64,
     pub loft: u64,
     pub agents: BTreeMap<String, u64>,
+    /// By project.
+    pub loft_ci: BTreeMap<String, u64>,
 }
 
 impl Writes {
@@ -93,14 +105,32 @@ impl Writes {
         self.agents.values().sum()
     }
 
+    pub fn loft_ci_total(&self) -> u64 {
+        self.loft_ci.values().sum()
+    }
+
+    /// What Loft can tell the writer of.
+    fn parts(&self) -> u64 {
+        self.loft + self.agents_total() + self.loft_ci_total()
+    }
+
     /// What no part accounts for: other programs, services outside Loft, swap.
     pub fn unattributed(&self) -> u64 {
-        self.total.saturating_sub(self.loft + self.agents_total())
+        self.total.saturating_sub(self.parts())
     }
 
     /// Every agent that wrote, most first.
     pub fn top(&self) -> Vec<(&str, u64)> {
-        let mut top: Vec<(&str, u64)> = self.agents.iter().filter(|a| *a.1 > 0).map(|(id, b)| (id.as_str(), *b)).collect();
+        Self::most(&self.agents)
+    }
+
+    /// Every project whose Loft CI wrote, most first.
+    pub fn projects(&self) -> Vec<(&str, u64)> {
+        Self::most(&self.loft_ci)
+    }
+
+    fn most(part: &BTreeMap<String, u64>) -> Vec<(&str, u64)> {
+        let mut top: Vec<(&str, u64)> = part.iter().filter(|a| *a.1 > 0).map(|(id, b)| (id.as_str(), *b)).collect();
         top.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         top
     }
@@ -113,14 +143,17 @@ impl Writes {
             for (id, b) in &s.agents {
                 *w.agents.entry(id.clone()).or_default() += b;
             }
+            for (project, b) in &s.loft_ci {
+                *w.loft_ci.entry(project.clone()).or_default() += b;
+            }
         }
         // The total is the exact number. The parts can pass it (Linux counts a write before it reaches the disk, Windows
         // what a process sent anywhere): then they share it.
-        let parts = w.loft + w.agents_total();
+        let parts = w.parts();
         if parts > w.total {
             let share = |b: u64| (b as u128 * w.total as u128 / parts as u128) as u64;
             w.loft = share(w.loft);
-            w.agents.values_mut().for_each(|b| *b = share(*b));
+            w.agents.values_mut().chain(w.loft_ci.values_mut()).for_each(|b| *b = share(*b));
         }
         w
     }
@@ -129,7 +162,7 @@ impl Writes {
 #[derive(Default)]
 pub struct Monitor {
     /// The last reading's processes, by (pid, start).
-    procs: HashMap<(i32, u64), Io>,
+    procs: HashMap<(i32, u64), Proc>,
     /// Whether the processes were read since Loft started: the first reading is their baseline.
     read: bool,
     last: Option<Last>,
@@ -172,6 +205,7 @@ impl Monitor {
             match owner {
                 Owner::Loft => self.spread(from, to, bytes, |w| &mut w.loft),
                 Owner::Agent(id) => self.spread(from, to, bytes, |w| w.agents.entry(id.clone()).or_default()),
+                Owner::LoftCi(project) => self.spread(from, to, bytes, |w| w.loft_ci.entry(project.clone()).or_default()),
             }
         }
         let first = first_kept(to);
@@ -181,7 +215,7 @@ impl Monitor {
 
     /// What each process wrote since the reading before, by owner.
     fn processes_wrote(&mut self, procs: Vec<Proc>, adds_children: bool) -> Vec<(Owner, u64)> {
-        let now: HashMap<(i32, u64), Io> = procs.iter().map(|p| ((p.pid, p.io.start), p.io)).collect();
+        let now: HashMap<(i32, u64), Proc> = procs.iter().map(|p| ((p.pid, p.io.start), p.clone())).collect();
         let before = std::mem::replace(&mut self.procs, now);
         if !std::mem::replace(&mut self.read, true) {
             return vec![];
@@ -191,7 +225,7 @@ impl Monitor {
         let mut counted = HashMap::<i32, u64>::new();
         if adds_children {
             let running: BTreeSet<i32> = self.procs.keys().map(|k| k.0).collect();
-            let ended: HashMap<i32, Io> = before.iter().filter(|(k, _)| !self.procs.contains_key(k)).map(|(k, io)| (k.0, *io)).collect();
+            let ended: HashMap<i32, Io> = before.iter().filter(|(k, _)| !self.procs.contains_key(k)).map(|(k, p)| (k.0, p.io)).collect();
             for io in ended.values() {
                 let mut above = io.parent;
                 // At most as many steps as there are processes: a reused pid could make them a circle.
@@ -203,7 +237,7 @@ impl Monitor {
             }
         }
         let wrote = |p: Proc| {
-            let known = before.get(&(p.pid, p.io.start)).map_or(0, |b| b.written) + counted.get(&p.pid).unwrap_or(&0);
+            let known = before.get(&(p.pid, p.io.start)).map_or(0, |b| b.io.written) + counted.get(&p.pid).unwrap_or(&0);
             (p.owner, p.io.written.saturating_sub(known))
         };
         procs.into_iter().map(wrote).filter(|w| w.1 > 0).collect()
@@ -224,6 +258,11 @@ impl Monitor {
             *part(self.slots.entry(slot).or_default()) += by((slot + 1) * SLOT) - by(slot * SLOT);
             self.changed.insert(slot);
         }
+    }
+
+    /// The last reading's processes that work for an agent or Loft CI, by pid: when each started, and for whom.
+    pub fn known(&self) -> HashMap<i32, (u64, Owner)> {
+        self.procs.values().filter(|p| p.owner != Owner::Loft).map(|p| (p.pid, (p.io.start, p.owner.clone()))).collect()
     }
 
     /// When the last reading was taken.
@@ -301,17 +340,20 @@ pub fn over(state: &AppState) -> Option<(NaiveDate, Writes, u64)> {
     (w.total > line).then_some((day, w, line))
 }
 
-/// Reads the counters once a minute, from where the Loft before this one left the history.
+/// Reads the counters every [`INTERVAL`], from where the Loft before this one left the history.
 pub async fn sampler(state: AppState) {
     match Monitor::load(&state.db) {
         Ok(m) => state.rt.lock().unwrap().disk_writes = m,
         Err(e) => tracing::warn!("couldn't read the disk writes history, starting a new one: {e:#}"),
     }
     let mut tick = tokio::time::interval(INTERVAL);
+    // One reading after a stall counts all of it: no burst of the ones missed.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
         let (storage, dir) = (state.cfg.storage_dir.clone(), state.settings.dir().to_path_buf());
-        let Ok(reading) = tokio::task::spawn_blocking(move || read(&storage, &dir)).await else { continue };
+        let known = state.rt.lock().unwrap().disk_writes.known();
+        let Ok(reading) = tokio::task::spawn_blocking(move || read(&storage, &dir, &known)).await else { continue };
         record(&state, Local::now(), reading);
     }
 }
@@ -353,37 +395,136 @@ fn view(state: &AppState, now: DateTime<Local>) -> Value {
     let Some(last) = &m.last else { return Value::Null };
     let day = m.day(now);
     let top: Vec<Value> = day.top().into_iter().take(TOP_AGENTS).map(|(id, b)| json!({ "id": id, "name": names.get(id), "bytes": b })).collect();
-    let days: Vec<Value> = m.days().into_iter().take(SHOWN_DAYS).map(|(d, w)| json!({ "date": d.to_string(), "total": w.total, "loft": w.loft, "agents": w.agents_total(), "unattributed": w.unattributed() })).collect();
+    let loft_ci: Vec<Value> = day.projects().into_iter().map(|(project, b)| json!({ "project": project, "bytes": b })).collect();
+    let days: Vec<Value> = m.days().into_iter().take(SHOWN_DAYS).map(|(d, w)| json!({ "date": d.to_string(), "total": w.total, "loft": w.loft, "agents": w.agents_total(), "loft_ci": w.loft_ci_total(), "unattributed": w.unattributed() })).collect();
     json!({
         "since": Local.timestamp_opt(last.since, 0).single().map(|s| s.to_rfc3339()),
-        "day": { "total": day.total, "loft": day.loft, "agents": day.agents_total(), "top": top, "unattributed": day.unattributed() },
+        "day": { "total": day.total, "loft": day.loft, "agents": day.agents_total(), "top": top, "loft_ci": loft_ci, "unattributed": day.unattributed() },
         "days": days,
         "line_gb": settings.disk_writes_day_gb.unwrap_or_else(|| default_line_gb(last.size)),
         "default_line_gb": default_line_gb(last.size),
     })
 }
 
-/// The disk under `data`, Loft's process, and the agents' processes.
-fn read(storage: &std::path::Path, data: &std::path::Path) -> Reading {
+/// The disk under `data`, and the processes that work for Loft, an agent or Loft CI. `known`: whom those of the reading
+/// before worked for ([`Monitor::known`]).
+pub(crate) fn read(storage: &Path, data: &Path, known: &HashMap<i32, (u64, Owner)>) -> Reading {
     let me = std::process::id() as i32;
-    let mut owners = agents_processes(storage);
-    owners.retain(|p| p.0 != me);
-    owners.push((me, Owner::Loft));
-    let procs = owners.into_iter().filter_map(|(pid, owner)| Some(Proc { pid, io: disk_counters::process(pid)?, owner })).collect();
+    let starts = starts(storage);
+    // One that left its parent and its session (a daemon) still works for whom it did.
+    let before = |pid: i32| known.get(&pid).filter(|k| disk_counters::process(pid).is_some_and(|io| io.start == k.0)).map(|k| k.1.clone());
+    let own = |r: &Row| if r.pid == me { Some(Owner::Loft) } else { starts.of(r).or_else(|| before(r.pid)) };
+    let procs = owners(&disk_counters::table(), own, is_child).into_iter().filter_map(|(pid, owner)| Some(Proc { pid, io: disk_counters::process(pid)?, owner })).collect();
     Reading { procs, disk: disk_counters::disk(data), adds_children: disk_counters::PARENT_ADDS_CHILDREN }
 }
 
-/// The processes in the agents' recorded sessions.
-#[cfg(unix)]
-fn agents_processes(storage: &std::path::Path) -> Vec<(i32, Owner)> {
-    let sessions = crate::processes::session_owners(storage);
-    disk_counters::processes().into_iter().filter_map(|pid| Some((pid, Owner::Agent(sessions.get(&unsafe { libc::getsid(pid) })?.clone())))).collect()
+/// Whom each process works for: whoever `own` says, else whom its parent works for, as long as the parent the table
+/// gives really is (`is_child`, asked of a process and its parent). Those that work for no one are left out.
+fn owners(table: &[Row], own: impl Fn(&Row) -> Option<Owner>, is_child: impl Fn(i32, i32) -> bool) -> Vec<(i32, Owner)> {
+    let rows: HashMap<i32, &Row> = table.iter().map(|r| (r.pid, r)).collect();
+    let mut found = HashMap::<i32, Option<Owner>>::new();
+    for r in table {
+        // Up to the first process whose owner is known, then down again.
+        let (mut path, mut at, mut above) = (vec![], Some(r), None);
+        let mut owner = None;
+        while let Some(r) = at.filter(|r| !path.contains(&r.pid)) {
+            if let Some(o) = found.get(&r.pid) {
+                (owner, above) = (o.clone(), Some(r.pid));
+                break;
+            }
+            path.push(r.pid);
+            owner = own(r);
+            if owner.is_some() {
+                break;
+            }
+            at = rows.get(&r.parent).copied();
+        }
+        for pid in path.into_iter().rev() {
+            if owner.is_some() && above.is_some_and(|up| !is_child(pid, up)) {
+                owner = None;
+            }
+            found.insert(pid, owner.clone());
+            above = Some(pid);
+        }
+    }
+    found.into_iter().filter_map(|(pid, o)| Some((pid, o?))).collect()
 }
 
-/// The processes in the agents' jobs.
+/// On Unix a process's parent runs, or it has another.
+#[cfg(unix)]
+fn is_child(_: i32, _: i32) -> bool {
+    true
+}
+
+/// Windows keeps the number of a parent that ended, which a newer process may have by now.
 #[cfg(windows)]
-fn agents_processes(storage: &std::path::Path) -> Vec<(i32, Owner)> {
-    crate::job::agents(storage).into_iter().flat_map(|id| crate::job::pids(storage, &id).into_iter().map(move |pid| (pid as i32, Owner::Agent(id.clone())))).collect()
+fn is_child(pid: i32, parent: i32) -> bool {
+    disk_counters::process(pid).zip(disk_counters::process(parent)).is_some_and(|(child, parent)| parent.start <= child.start)
+}
+
+/// Where the processes of the agents and of Loft CI start.
+#[cfg(unix)]
+struct Starts {
+    /// The agents' recorded sessions.
+    sessions: HashMap<i32, String>,
+    /// The process groups of Loft CI's commands, and the folder each works in, by project.
+    groups: HashMap<i32, String>,
+    folders: Vec<(PathBuf, String)>,
+    /// Loft CI's git commands.
+    gits: HashMap<i32, String>,
+}
+
+#[cfg(unix)]
+fn starts(storage: &Path) -> Starts {
+    let mut s = Starts { sessions: crate::processes::session_owners(storage), groups: HashMap::new(), folders: vec![], gits: HashMap::new() };
+    crate::loft_ci::working(|project, dir, root| match root {
+        Root::Process(pid) => drop(s.gits.insert(*pid, project.into())),
+        Root::Group(id) => {
+            s.groups.insert(*id, project.into());
+            s.folders.push((dir.into(), project.into()));
+        }
+    });
+    s
+}
+
+#[cfg(unix)]
+impl Starts {
+    fn of(&self, r: &Row) -> Option<Owner> {
+        if let Some(id) = self.sessions.get(&r.session) {
+            return Some(Owner::Agent(id.clone()));
+        }
+        // A service a command started, in a session of its own (`pg_ctl start`), may have left it before a reading saw
+        // it there: it works in the checkout, where only Loft CI does. Asked only while a CI run's command runs.
+        let works_in = || {
+            let cwd = (!self.folders.is_empty()).then(|| crate::processes::cwd_of(r.pid)).flatten()?;
+            self.folders.iter().find(|f| cwd.starts_with(&f.0)).map(|f| &f.1)
+        };
+        self.groups.get(&r.group).or_else(|| self.gits.get(&r.pid)).or_else(works_in).map(|p| Owner::LoftCi(p.clone()))
+    }
+}
+
+/// The processes in the agents' jobs and in those of Loft CI's commands, and Loft CI's git commands.
+#[cfg(windows)]
+struct Starts(HashMap<i32, Owner>);
+
+#[cfg(windows)]
+fn starts(storage: &Path) -> Starts {
+    let mut s: HashMap<i32, Owner> = crate::job::agents(storage).into_iter().flat_map(|id| crate::job::pids(storage, &id).into_iter().map(move |pid| (pid as i32, Owner::Agent(id.clone())))).collect();
+    crate::loft_ci::working(|project, _, root| {
+        let of = |pid| (pid, Owner::LoftCi(project.into()));
+        match root {
+            Root::Process(pid) => s.extend([of(*pid)]),
+            Root::Job(job) => s.extend(job.pids().into_iter().map(|pid| of(pid as i32))),
+        }
+    });
+    Starts(s)
+}
+
+#[cfg(windows)]
+impl Starts {
+    fn of(&self, r: &Row) -> Option<Owner> {
+        self.0.get(&r.pid).cloned()
+    }
 }
 
 #[cfg(test)]
@@ -408,6 +549,10 @@ pub(crate) mod tests {
         proc(pid, written, Owner::Agent(id.into()))
     }
 
+    fn loft_ci(pid: i32, project: &str, written: u64) -> Proc {
+        proc(pid, written, Owner::LoftCi(project.into()))
+    }
+
     /// A reading of a 500 GB disk of a machine that started on December 1.
     pub(crate) fn reading(disk: u64, procs: Vec<Proc>) -> Reading {
         let booted = Local.with_ymd_and_hms(2026, 12, 1, 8, 0, 0).unwrap().timestamp();
@@ -415,7 +560,7 @@ pub(crate) mod tests {
     }
 
     fn writes(total: u64, loft: u64, agents: &[(&str, u64)]) -> Writes {
-        Writes { total, loft, agents: agents.iter().map(|a| (a.0.to_string(), a.1)).collect() }
+        Writes { total, loft, agents: agents.iter().map(|a| (a.0.to_string(), a.1)).collect(), ..Default::default() }
     }
 
     #[test]
@@ -467,6 +612,11 @@ pub(crate) mod tests {
         m.add(at(9, 1), reading(1_000, vec![loft(1_000), agent(20, "dev", 3_000)]));
         let day = m.day(at(9, 1));
         assert_eq!((day.total, day.loft, day.agents_total(), day.unattributed()), (1_000, 250, 750, 0), "they share the total");
+        let mut m = Monitor::default();
+        m.add(at(9, 0), reading(0, vec![loft(0)]));
+        m.add(at(9, 1), reading(1_000, vec![loft(1_000), agent(20, "dev", 1_000), loft_ci(40, "loft", 2_000), loft_ci(50, "kiln", 1_000)]));
+        let day = m.day(at(9, 1));
+        assert_eq!((day.loft, day.agents_total(), day.projects(), day.unattributed()), (200, 200, vec![("loft", 400), ("kiln", 200)], 0), "Loft CI's too");
     }
 
     #[test]
@@ -614,10 +764,14 @@ pub(crate) mod tests {
         let now = Local::now();
         let ago = |m| now - chrono::Duration::minutes(m);
         record(&st, ago(30), reading(7_000 * GB, vec![loft(0), agent(20, &dev.id, 0), agent(30, "gone", 0)]));
-        record(&st, ago(20), reading(7_096 * GB, vec![loft(3 * GB), agent(20, &dev.id, 12 * GB), agent(30, "gone", 5 * GB)]));
+        // Two CI runs of the loft project and one of Kiln, each a new process.
+        let ci = [loft_ci(40, "loft", 4 * GB), loft_ci(41, "loft", 2 * GB), loft_ci(50, "work/kiln", 9 * GB)];
+        record(&st, ago(20), reading(7_096 * GB, [vec![loft(3 * GB), agent(20, &dev.id, 12 * GB), agent(30, "gone", 5 * GB)], ci.to_vec()].concat()));
         let (_, v) = ask(&st, reqwest::Method::GET, "disk-writes", None).await;
         let top = json!([{ "id": dev.id, "name": "Kiln Dev", "bytes": 12 * GB }, { "id": "gone", "name": null, "bytes": 5 * GB }]);
-        assert_eq!(v["day"], json!({ "total": 96 * GB, "loft": 3 * GB, "agents": 17 * GB, "top": top, "unattributed": 76 * GB }));
+        assert_eq!(v["day"], json!({ "total": 96 * GB, "loft": 3 * GB, "agents": 17 * GB, "top": top, "loft_ci": [{ "project": "work/kiln", "bytes": 9 * GB }, { "project": "loft", "bytes": 6 * GB }], "unattributed": 61 * GB }));
+        let days = v["days"].as_array().unwrap();
+        assert_eq!(days.iter().map(|d| d["loft_ci"].as_u64().unwrap()).sum::<u64>(), 15 * GB, "each day has its total");
         assert_eq!(DateTime::parse_from_rfc3339(v["since"].as_str().unwrap()).unwrap().timestamp(), ago(30).timestamp());
         assert_eq!((&v["line_gb"], &v["default_line_gb"]), (&json!(250), &json!(250)), "half of the 500 GB disk");
 
@@ -633,15 +787,90 @@ pub(crate) mod tests {
         assert_eq!(ask(&st, reqwest::Method::GET, "disk-writes", None).await.1["line_gb"], 250);
     }
 
+    /// Whatever the moment of the readings, a process that writes 1 GB in the 20 seconds it lives is nearly all in the
+    /// part of who started it.
+    #[tokio::test]
+    async fn the_api_gives_at_least_80_percent_of_what_a_process_of_20_seconds_wrote_to_who_started_it() {
+        for owner in [Owner::Loft, Owner::Agent("dev".into()), Owner::LoftCi("loft".into())] {
+            for phase in [1, 500, 1_000, 1_999] {
+                let st = crate::tasks::tests::state();
+                let started = Local::now() - chrono::Duration::minutes(10);
+                // Each byte it writes reaches the disk, among others' 1 GB.
+                let wrote = |ms: i64| (GB as i64 * ms.clamp(0, 20_000) / 20_000) as u64;
+                let mut ms = phase - 2 * INTERVAL.as_millis() as i64;
+                while ms < 30_000 {
+                    let alive = (0..20_000).contains(&ms).then(|| proc(20, wrote(ms), owner.clone()));
+                    record(&st, started + chrono::Duration::milliseconds(ms), reading(2 * wrote(ms), alive.into_iter().collect()));
+                    ms += INTERVAL.as_millis() as i64;
+                }
+                let day = ask(&st, reqwest::Method::GET, "disk-writes", None).await.1["day"].clone();
+                let part = match owner {
+                    Owner::Loft => &day["loft"],
+                    Owner::Agent(_) => &day["agents"],
+                    Owner::LoftCi(_) => &day["loft_ci"][0]["bytes"],
+                };
+                assert!((GB * 8 / 10..=GB).contains(&part.as_u64().unwrap()), "read {phase} ms after it started: {day}");
+                assert_eq!(day["total"], 2 * GB);
+            }
+        }
+    }
+
+    #[test]
+    fn a_process_works_for_whom_the_one_that_started_it_does() {
+        let row = |pid, parent| Row { pid, parent, group: 0, session: 0 };
+        // Loft (10) runs git (11), claude (20) and a CI command (30). Claude's shell (21) starts a build (22) and CI's a
+        // compiler (31, 32). A terminal (40) and what it runs (41) are the user's.
+        let table = [row(1, 0), row(32, 31), row(10, 1), row(11, 10), row(20, 10), row(22, 21), row(21, 20), row(30, 10), row(31, 30), row(40, 1), row(41, 40), row(50, 51), row(51, 50)];
+        let own = |r: &Row| match r.pid {
+            10 => Some(Owner::Loft),
+            20 => Some(Owner::Agent("dev".into())),
+            30 => Some(Owner::LoftCi("loft".into())),
+            _ => None,
+        };
+        let of = |is_child: fn(i32, i32) -> bool| {
+            let mut all: Vec<(i32, String)> = owners(&table, own, is_child).into_iter().map(|(pid, o)| (pid, match o {
+                Owner::Loft => "Loft".into(),
+                Owner::Agent(s) | Owner::LoftCi(s) => s,
+            })).collect();
+            all.sort();
+            all.into_iter().map(|(pid, o)| format!("{pid} {o}")).collect::<Vec<_>>()
+        };
+        assert_eq!(of(|_, _| true), ["10 Loft", "11 Loft", "20 dev", "21 dev", "22 dev", "30 loft", "31 loft", "32 loft"]);
+        // On Windows 31's parent ended, and a newer process has its number.
+        assert_eq!(of(|pid, _| pid != 31), ["10 Loft", "11 Loft", "20 dev", "21 dev", "22 dev", "30 loft"]);
+    }
+
+    /// A daemon has neither the parent nor the session it started with; a new process with its number isn't it.
+    #[test]
+    fn a_process_known_from_the_reading_before_still_works_for_the_same() {
+        let st = crate::tasks::tests::state();
+        let mut child = crate::sys::command(if cfg!(windows) { "ping" } else { "sleep" }).args(if cfg!(windows) { &["-n", "60", "127.0.0.1"][..] } else { &["60"] }).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let pid = child.id() as i32;
+        let start = disk_counters::process(pid).unwrap().start;
+        let of = |start: u64| {
+            let mut m = Monitor::default();
+            let p = |owner| Proc { pid, io: Io { start, written: 0, parent: 0 }, owner };
+            m.add(at(9, 0), reading(0, vec![p(Owner::Agent("dev".into())), loft(0)]));
+            assert_eq!(m.known().len(), 1, "not Loft's own");
+            read(&st.cfg.storage_dir, Path::new(env!("CARGO_MANIFEST_DIR")), &m.known()).procs.into_iter().find(|p| p.pid == pid).map(|p| p.owner)
+        };
+        let (same, reused) = (of(start), of(start + 1));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(same, Some(Owner::Agent("dev".into())));
+        assert_eq!(reused, Some(Owner::Loft), "this test's own child");
+    }
+
     #[test]
     fn a_restart_keeps_the_last_seven_days_and_counts_what_was_written_meanwhile() {
         let st = crate::tasks::tests::state_on_file();
         let start = at(0, 0) - chrono::Duration::days(7);
         // 10 GB an hour, 1 GB of them Loft's.
         for h in 0..=(7 * 24) {
-            record(&st, start + chrono::Duration::hours(h), reading(h as u64 * 10 * GB, vec![loft(h as u64 * GB)]));
+            record(&st, start + chrono::Duration::hours(h), reading(h as u64 * 10 * GB, vec![loft(h as u64 * GB), loft_ci(40, "kiln", h as u64 * 2 * GB)]));
         }
         let before = view(&st, at(0, 0));
+        assert_eq!(before["day"]["loft_ci"][0]["project"], "kiln");
         let totals = |v: &Value| v["days"].as_array().unwrap().iter().map(|d| (d["date"].as_str().unwrap().to_string(), (d["total"].as_u64().unwrap() + GB / 2) / GB, (d["loft"].as_u64().unwrap() + GB / 2) / GB)).collect::<Vec<_>>();
         let want: Vec<(String, u64, u64)> = (13..=19).rev().map(|d| (format!("2026-12-{d}"), 240, 24)).collect();
         assert_eq!(totals(&before), want);
@@ -675,7 +904,7 @@ pub(crate) mod tests {
     #[test]
     fn a_reading_has_lofts_own_process() {
         let st = crate::tasks::tests::state();
-        let r = read(&st.cfg.storage_dir, std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+        let r = read(&st.cfg.storage_dir, std::path::Path::new(env!("CARGO_MANIFEST_DIR")), &HashMap::new());
         assert!(r.procs.iter().any(|p| p.owner == Owner::Loft && p.pid == std::process::id() as i32), "{r:?}");
     }
 }

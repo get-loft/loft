@@ -871,14 +871,14 @@ export type BackupStatus = {
 };
 
 /** What was written to the disk Loft's data is on, by every program, from the system's own counter (#854): the last 24
- * hours with the parts of Loft and its agents, and each of the last 7 days, the newest first. `since`: when the history
+ * hours with the parts of Loft, its agents and each project's Loft CI (the one that wrote most first), and each of the last 7 days, the newest first. `since`: when the history
  * starts. `line_gb`: the day's total past which Needs you warns (0 is off), `default_line_gb` half the disk's size. The
  * server says null where it can't read the counter. */
 export type DiskWrites = {
   since: string | null;
-  day: { total: number; loft: number; agents: number; top: { id: string; name: string | null; bytes: number }[]; unattributed: number };
+  day: { total: number; loft: number; agents: number; top: { id: string; name: string | null; bytes: number }[]; loft_ci: { project: string; bytes: number }[]; unattributed: number };
   /** `date`: the server's calendar day, "2026-12-20". */
-  days: { date: string; total: number; loft: number; agents: number; unattributed: number }[];
+  days: { date: string; total: number; loft: number; agents: number; loft_ci: number; unattributed: number }[];
   line_gb: number;
   default_line_gb: number;
 } | null;

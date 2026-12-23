@@ -35,25 +35,53 @@ pub struct Io {
     pub parent: i32,
 }
 
+/// A process in the system's table: what says who it works for.
+#[derive(Debug, Clone, Copy)]
+pub struct Row {
+    pub pid: i32,
+    /// The process that started it. On Unix the system's first one once that ended; Windows keeps its number, which
+    /// another process may have by then.
+    pub parent: i32,
+    /// Its process group and session (Unix; 0 on Windows, which has jobs instead).
+    #[cfg_attr(windows, allow(dead_code))]
+    pub group: i32,
+    #[cfg_attr(windows, allow(dead_code))]
+    pub session: i32,
+}
+
 /// Whether a process's counter takes in its children's once they end, as Linux's does.
 pub const PARENT_ADDS_CHILDREN: bool = cfg!(any(target_os = "linux", target_os = "android"));
 
 #[cfg(target_os = "macos")]
-pub use macos::{disk, process, processes};
+pub use macos::{disk, process, table};
 #[cfg(windows)]
-pub use windows::{disk, process};
+pub use windows::{disk, process, table};
 #[cfg(all(unix, not(target_os = "macos")))]
-pub use linux::{disk, process, processes};
+pub use linux::{disk, process, table};
 
 #[cfg(target_os = "macos")]
 mod macos {
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::path::Path;
 
-    use super::{Disk, Io};
+    use super::{Disk, Io, Row};
+
+    /// Every process.
+    pub fn table() -> Vec<Row> {
+        pids().into_iter().filter_map(row).collect()
+    }
+
+    fn row(pid: i32) -> Option<Row> {
+        // SAFETY: zeroes are a valid proc_bsdshortinfo.
+        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<libc::proc_bsdshortinfo>() as i32;
+        // SAFETY: a buffer of `size` bytes for the call to fill.
+        let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDT_SHORTBSDINFO, 0, (&raw mut info).cast(), size) };
+        (got == size).then(|| Row { pid, parent: info.pbsi_ppid as i32, group: info.pbsi_pgid as i32, session: unsafe { libc::getsid(pid) } })
+    }
 
     /// Every process's pid.
-    pub fn processes() -> Vec<i32> {
+    fn pids() -> Vec<i32> {
         let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
         if n <= 0 {
             return vec![];
@@ -200,15 +228,28 @@ mod linux {
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
-    use super::{Disk, Io};
+    use super::{Disk, Io, Row};
 
     /// The kernel counts in sectors of this size, whatever the disk's own.
     const SECTOR: u64 = 512;
 
-    /// Every process's pid.
-    pub fn processes() -> Vec<i32> {
+    /// Every process.
+    pub fn table() -> Vec<Row> {
         let Ok(dir) = std::fs::read_dir("/proc") else { return vec![] };
-        dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+        let pids = dir.flatten().filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok());
+        pids.filter_map(|pid| row(pid, &std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)).collect()
+    }
+
+    /// Process `pid`, from its `stat`.
+    pub(super) fn row(pid: i32, stat: &str) -> Option<Row> {
+        let mut rest = after_name(stat)?.skip(1).map(|f| f.parse().ok());
+        Some(Row { pid, parent: rest.next()??, group: rest.next()??, session: rest.next()?? })
+    }
+
+    /// The fields of a `stat` after the process's name, which is in parentheses and may hold spaces and parentheses:
+    /// the state, the parent, the group, the session, …, and as the 20th the start time.
+    fn after_name(stat: &str) -> Option<impl Iterator<Item = &str>> {
+        Some(stat.rsplit_once(')')?.1.split_whitespace())
     }
 
     pub fn process(pid: i32) -> Option<Io> {
@@ -218,9 +259,7 @@ mod linux {
 
     /// A process's counter, from its `stat` and `io`.
     pub(super) fn io(stat: &str, io: &str) -> Option<Io> {
-        // The name, in parentheses, may hold spaces and parentheses. After it: the state, the parent, …, and as the
-        // 20th the start time.
-        let rest: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        let rest: Vec<&str> = after_name(stat)?.collect();
         let written = io.lines().find_map(|l| l.strip_prefix("write_bytes:"))?.trim().parse().ok()?;
         Some(Io { start: rest.get(19)?.parse().ok()?, written, parent: rest.get(1)?.parse().ok()? })
     }
@@ -295,7 +334,12 @@ mod windows {
     use windows_sys::Win32::System::SystemInformation::GetTickCount64;
     use windows_sys::Win32::System::Threading::{GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-    use super::{Disk, Io};
+    use super::{Disk, Io, Row};
+
+    /// Every process.
+    pub fn table() -> Vec<Row> {
+        crate::job::parents().into_iter().map(|(pid, parent)| Row { pid: pid as i32, parent: parent as i32, group: 0, session: 0 }).collect()
+    }
 
     /// A handle, closed when dropped.
     struct Handle(HANDLE);
@@ -477,5 +521,21 @@ mod tests {
         let stat = "4242 (a) b (c) S 41 4242 4242 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 9 0 987654 1000 22 18446744073709551615";
         let got = linux::io(stat, "rchar: 1\nwchar: 99\nread_bytes: 5\nwrite_bytes: 8192\ncancelled_write_bytes: 3\n").unwrap();
         assert_eq!((got.start, got.written, got.parent), (987_654, 8192, 41));
+        let row = linux::row(4242, "4242 (a) b (c) S 41 40 39 0 -1 4194304").unwrap();
+        assert_eq!((row.pid, row.parent, row.group, row.session), (4242, 41, 40, 39));
+    }
+
+    #[test]
+    fn the_table_has_this_process_and_a_child_of_it() {
+        let mut child = crate::sys::command(if cfg!(windows) { "ping" } else { "sleep" }).args(if cfg!(windows) { &["-n", "60", "127.0.0.1"][..] } else { &["60"] }).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let table = table();
+        let (me, kid) = (std::process::id() as i32, child.id() as i32);
+        let row = table.iter().find(|r| r.pid == kid).copied();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(table.iter().any(|r| r.pid == me));
+        assert_eq!(row.expect("the child").parent, me);
+        #[cfg(unix)]
+        assert_eq!((row.unwrap().group, row.unwrap().session), unsafe { (libc::getpgid(0), libc::getsid(0)) });
     }
 }

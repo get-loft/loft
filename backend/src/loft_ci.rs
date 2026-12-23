@@ -394,6 +394,8 @@ impl From<Refusal> for ApiError {
 /// GitHub and Loft has one.
 #[derive(Clone)]
 struct Remote {
+    /// The project whose checkout it is.
+    project: String,
     url: String,
     token: Option<String>,
     /// The GitHub repo the `origin` is, whatever `url` the checkout fetches it from.
@@ -415,14 +417,59 @@ async fn git(dir: &Path, remote: &Remote, args: &[&str]) -> Result<String, Strin
             .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraheader")
             .env("GIT_CONFIG_VALUE_0", format!("AUTHORIZATION: basic {auth}"));
     }
-    let out = match tokio::time::timeout(GIT_TIMEOUT, cmd.output()).await {
-        Ok(out) => out.map_err(|e| format!("couldn't run git: {e}"))?,
+    let couldnt = |e| format!("couldn't run git: {e}");
+    let child = cmd.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().map_err(couldnt)?;
+    let _working = child.id().map(|pid| Working::new(&remote.project, dir, Root::Process(pid as i32)));
+    let out = match tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output()).await {
+        Ok(out) => out.map_err(couldnt)?,
         Err(_) => return Err(format!("git {}: it took over {}, so Loft stopped it", args.join(" "), took(GIT_TIMEOUT.as_millis() as u64))),
     };
     if !out.status.success() {
         return Err(format!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Where the processes of a piece of Loft CI's work start.
+pub enum Root {
+    /// A process, with every one under it: a git command in a checkout.
+    Process(i32),
+    /// The process group of a CI run's command.
+    #[cfg(unix)]
+    Group(i32),
+    /// The job of a CI run's command.
+    #[cfg(windows)]
+    Job(crate::job::Watch),
+}
+
+/// What Loft CI runs right now, in every Loft of this process (the tests have several): an id, the project, the folder
+/// it works in and where its processes start.
+static WORKING: Mutex<Vec<(u64, String, PathBuf, Root)>> = Mutex::new(Vec::new());
+
+/// Keeps its entry of [`WORKING`] until dropped, so Disk writes counts what its processes write as the project's.
+struct Working(u64);
+
+impl Working {
+    fn new(project: &str, dir: &Path, root: Root) -> Working {
+        static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // A process's working folder comes resolved.
+        WORKING.lock().unwrap_or_else(|e| e.into_inner()).push((id, project.into(), real_path(dir), root));
+        Working(id)
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        WORKING.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.0 != self.0);
+    }
+}
+
+/// Runs `f` for each piece of work Loft CI has under way: its project, its folder and where its processes start.
+pub fn working(mut f: impl FnMut(&str, &Path, &Root)) {
+    for (_, project, dir, root) in WORKING.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        f(project, dir, root);
+    }
 }
 
 /// The longest one git command of Loft CI takes: a first fetch of a big repo, at most.
@@ -513,12 +560,12 @@ async fn remote_of(state: &AppState, project: &str) -> Result<Remote, Refusal> {
         return Err(Refusal::Bad(format!("The project folder {} isn't a git repo of its own.", dir.display())));
     }
     let url = crate::repos::git(&dir, &["remote", "get-url", "origin"]).await.map_err(|_| Refusal::Bad(format!("The project {project} has no `origin` remote.")))?;
-    Ok(remote_for(url.trim(), crate::github::git_base().as_deref(), || crate::github::token(state)))
+    Ok(remote_for(project, url.trim(), crate::github::git_base().as_deref(), || crate::github::token(state)))
 }
 
 /// Where the checkout fetches the `origin` `url` from: a GitHub repo from `https://github.com/<slug>.git` with the
 /// `token`, or, with `git_base` (LOFT_GITHUB_GIT_URL, the Test-Loft kit), from `<git_base>/<slug>.git` without one.
-fn remote_for(url: &str, git_base: Option<&Path>, token: impl FnOnce() -> Option<String>) -> Remote {
+fn remote_for(project: &str, url: &str, git_base: Option<&Path>, token: impl FnOnce() -> Option<String>) -> Remote {
     let slug = crate::repos::github_slug(url);
     let (url, token) = match (&slug, git_base) {
         (Some(slug), Some(base)) => (base.join(format!("{slug}.git")).to_string_lossy().into_owned(), None),
@@ -528,7 +575,7 @@ fn remote_for(url: &str, git_base: Option<&Path>, token: impl FnOnce() -> Option
         },
         (None, _) => (url.to_string(), None),
     };
-    Remote { url, token, slug }
+    Remote { project: project.into(), url, token, slug }
 }
 
 /// The project's recipe as its base branch has it, read in Loft's checkout of it.
@@ -1464,6 +1511,8 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
     let mut prepared = true;
     let mut cut = None;
     let mut left = Left::default();
+    // Each command's processes, for Disk writes: kept while what it left running may write.
+    let mut working = vec![];
     for i in 0..run.commands.len() {
         // Prepare commands come first: once one failed, nothing after it runs; once the run is cancelled, nothing.
         let stopped = cancel.borrow().clone();
@@ -1478,7 +1527,8 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
         // Its process group, recorded as soon as it runs and kept until the run ends: a Loft that stops before then
         // ends it when it starts again, and this one ends it when it stops on purpose ([`end_commands`]).
         let id = run.id.clone();
-        let running = |group: Option<Group>| {
+        let running = |group: Option<Group>, root: Root| {
+            working.push(Working::new(&run.project, work, root));
             if let Some(g) = &group {
                 state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).entry(id.clone()).or_default().push(g.clone());
                 run.commands[i].group = group;
@@ -1486,6 +1536,10 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
             }
         };
         let (outcome, exit_code, took) = run_command(work, logs, i, &script, timeout, cancel, &mut left, running).await;
+        // Stopped, all of its processes ended: its group's number may be another program's now.
+        if matches!(outcome, "cancelled" | "timed_out") {
+            working.pop();
+        }
         let c = &mut run.commands[i];
         // Stopped, its group ended with it.
         if matches!(outcome, "cancelled" | "timed_out")
@@ -1505,6 +1559,7 @@ async fn attempt(state: &AppState, run: &mut CiRun, work: &Path, logs: &Path, ca
         }
     }
     left.end(&run.id).await;
+    drop(working);
     state.ci.groups.lock().unwrap_or_else(|e| e.into_inner()).remove(&run.id);
     for c in &mut run.commands {
         c.group = None;
@@ -1672,7 +1727,7 @@ impl Left {
 /// `cancel`), its exit code and how long it took. On a timeout or a cancel every process it started is ended, on Unix
 /// with SIGTERM first, so its bash and the scripts it calls run their `trap … EXIT`, and SIGKILL once it and everything
 /// in its process group ended or [`STOP_GRACE`] passed; once it ended by itself, what it left running goes in `left`,
-/// for its attempt to end. `running` gets its process group (Unix) once it runs.
+/// for its attempt to end. `running` gets its process group (Unix) and where its processes start once it runs.
 #[allow(clippy::too_many_arguments)]
 async fn run_command(
     dir: &Path,
@@ -1682,7 +1737,7 @@ async fn run_command(
     timeout: Duration,
     cancel: &mut tokio::sync::watch::Receiver<Option<String>>,
     left: &mut Left,
-    running: impl FnOnce(Option<Group>),
+    running: impl FnOnce(Option<Group>, Root),
 ) -> (&'static str, Option<i32>, Duration) {
     let started = Instant::now();
     let log = log_file(logs, i);
@@ -1782,9 +1837,9 @@ async fn run_command(
         }
     };
     #[cfg(unix)]
-    running(group_of(pgid));
+    running(group_of(pgid), Root::Group(pgid));
     #[cfg(windows)]
-    running(None);
+    running(None, Root::Job(tree.watch()));
     // Ok: it ended by itself; Err(None): it ran past its timeout; Err(Some): its run was cancelled, and why. Its log is
     // kept under LOG_MAX meanwhile.
     let deadline = tokio::time::Instant::now() + timeout;
@@ -3525,6 +3580,54 @@ pub(crate) mod tests {
         assert!(beats_stopped(&marks), "no process of its CI command outlived the test");
     }
 
+    /// #855: Disk writes counts a CI run's processes as its project's: its command's, those they start and, on Unix, a
+    /// service that left the command's session and parent before any reading saw it. None once the run ended.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disk_writes_gives_a_ci_runs_processes_to_its_project() {
+        use crate::disk_writes::{Owner, read};
+        let st = crate::tasks::tests::state();
+        let (marks, project) = (crate::testdir::for_this_test("ci-writes"), "ci-writes-demo");
+        let m = crate::sys::bash_path(&marks);
+        // Double fork and a session of its own, as a daemon does; SIGKILL never reaches it, so it ends by itself.
+        let daemon = if cfg!(unix) { format!("perl -MPOSIX -e 'exit if fork; setsid(); exit if fork; open F, \">{m}/new\"; print F $$; close F; rename \"{m}/new\", \"{m}/daemon\"; for (1..600) {{ exit if -e \"{m}/done\"; select undef, undef, undef, 0.1 }}'\n") } else { String::new() };
+        let run = format!("{daemon}touch '{m}/started'\n{}", looping(&format!("[ ! -f '{m}/done' ]"), "sleep 0.05"));
+        let repo = Repo::new(&st, project);
+        let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", &run, "5m")]))], "Recipe");
+        let (run, _) = request(&st, project, &sha, None).await.unwrap();
+        let reading = || {
+            let storage = st.cfg.storage_dir.clone();
+            tokio::task::spawn_blocking(move || read(&storage, Path::new(env!("CARGO_MANIFEST_DIR")), &HashMap::new()))
+        };
+        let until = Instant::now() + Duration::from_secs(90);
+        while !marks.join("started").exists() || (cfg!(unix) && !marks.join("daemon").exists()) {
+            assert!(Instant::now() < until, "the command never started");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ours: Vec<i32> = reading().await.unwrap().procs.into_iter().filter(|p| p.owner == Owner::LoftCi(project.into())).map(|p| p.pid).collect();
+        let daemon = std::fs::read_to_string(marks.join("daemon")).ok().map(|p| p.parse::<i32>().unwrap());
+        std::fs::write(marks.join("done"), "").unwrap();
+        finished(&st, &run.id).await;
+        assert!(ours.iter().any(|p| Some(*p) != daemon), "its command: {ours:?}");
+        assert!(daemon.is_none_or(|d| ours.contains(&d)), "its service {daemon:?}: {ours:?}");
+        assert!(!reading().await.unwrap().procs.iter().any(|p| p.owner == Owner::LoftCi(project.into())), "nothing works for it any more");
+    }
+
+    /// Its git too (the fetch and checkout of a CI run), with the processes git starts.
+    #[test]
+    fn disk_writes_gives_loft_cis_git_to_its_project() {
+        use crate::disk_writes::{Owner, read};
+        let st = crate::tasks::tests::state();
+        let mut git = crate::sys::command(if cfg!(windows) { "ping" } else { "sleep" }).args(if cfg!(windows) { &["-n", "60", "127.0.0.1"][..] } else { &["60"] }).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let of = || read(&st.cfg.storage_dir, Path::new(env!("CARGO_MANIFEST_DIR")), &HashMap::new()).procs.into_iter().find(|p| p.pid == git.id() as i32).map(|p| p.owner);
+        let working = Working::new("ci-writes-git", &st.cfg.storage_dir, Root::Process(git.id() as i32));
+        let during = of();
+        drop(working);
+        let after = of();
+        let _ = git.kill();
+        let _ = git.wait();
+        assert_eq!((during, after), (Some(Owner::LoftCi("ci-writes-git".into())), Some(Owner::Loft)));
+    }
+
     #[test]
     fn the_checkout_is_never_inside_a_project_or_an_agents_workspace() {
         let st = crate::tasks::tests::state();
@@ -4255,17 +4358,17 @@ pub(crate) mod tests {
     fn a_github_repo_is_fetched_from_github_with_the_token_or_from_the_kits_folder_without_one() {
         // Without LOFT_GITHUB_GIT_URL: from github.com with Loft's token, whatever form the origin has.
         for origin in ["git@github.com:octo/demo.git", "https://github.com/octo/demo"] {
-            let r = remote_for(origin, None, || Some("t0ken".into()));
+            let r = remote_for("demo", origin, None, || Some("t0ken".into()));
             assert_eq!((r.url.as_str(), r.token.as_deref(), r.slug.as_deref()), ("https://github.com/octo/demo.git", Some("t0ken"), Some("octo/demo")));
         }
-        let r = remote_for("git@github.com:octo/demo.git", None, || None);
+        let r = remote_for("demo", "git@github.com:octo/demo.git", None, || None);
         assert_eq!((r.url.as_str(), r.token, r.slug.as_deref()), ("git@github.com:octo/demo.git", None, Some("octo/demo")), "no token: the origin as it is");
         // With it (the Test-Loft kit): the repo in that folder, and Loft's token isn't even read, so git can't send it.
         let base = std::env::temp_dir().join("kit/remotes/git@github.com");
-        let r = remote_for("https://github.com/octo/demo.git", Some(&base), || panic!("the token was read"));
+        let r = remote_for("demo", "https://github.com/octo/demo.git", Some(&base), || panic!("the token was read"));
         assert_eq!((PathBuf::from(&r.url), r.token, r.slug.as_deref()), (base.join("octo/demo.git"), None, Some("octo/demo")));
         // A repo that isn't on GitHub: its origin either way.
-        let r = remote_for("https://gitlab.example/a/b.git", Some(&base), || panic!("the token was read"));
+        let r = remote_for("demo", "https://gitlab.example/a/b.git", Some(&base), || panic!("the token was read"));
         assert_eq!((r.url.as_str(), r.token, r.slug), ("https://gitlab.example/a/b.git", None, None));
     }
 
@@ -4276,14 +4379,14 @@ pub(crate) mod tests {
         let sha = repo.commit(&[(RECIPE_FILE, &recipe(&[], &[("test", "true", "1m")]))], "Recipe");
         finished(&st, post(&st, "demo", &sha).await.unwrap()["run"]["id"].as_str().unwrap()).await;
         let dir = checkout_dir(&st, "demo");
-        let good = Remote { url: sh(&dir, &["remote", "get-url", "origin"]), token: None, slug: None };
+        let good = Remote { project: "demo".into(), url: sh(&dir, &["remote", "get-url", "origin"]), token: None, slug: None };
         let missing = "b".repeat(40);
         match fetch_commit(&dir, &good, &missing).await {
             Err(Refusal::Bad(m)) => assert_eq!(m, format!("There's no commit {missing} in the project's repo.")),
             other => panic!("{:?}", other.map_err(Refusal::message)),
         }
         // The repo can't be reached (the network, the token): the fetch fails.
-        let gone = Remote { url: crate::testdir::for_this_test("ci-gone").join("nowhere.git").to_string_lossy().into_owned(), token: None, slug: None };
+        let gone = Remote { project: "demo".into(), url: crate::testdir::for_this_test("ci-gone").join("nowhere.git").to_string_lossy().into_owned(), token: None, slug: None };
         sh(&dir, &["remote", "set-url", "origin", &gone.url]);
         match fetch_commit(&dir, &gone, &missing).await {
             Err(Refusal::Failed(m)) => assert!(m.starts_with(&format!("Couldn't fetch commit {missing} from the project's repo: git fetch")), "{m}"),
@@ -4348,7 +4451,7 @@ pub(crate) mod tests {
         let logs = crate::testdir::for_this_test("ci-writes");
         let (_tx, mut rx) = tokio::sync::watch::channel(None);
         let mut left = Left::default();
-        let (outcome, code, _) = run_command(&logs, &logs, 0, "echo linted\necho 'not ok' >&2\nexit 7", Duration::from_secs(60), &mut rx, &mut left, |_| {}).await;
+        let (outcome, code, _) = run_command(&logs, &logs, 0, "echo linted\necho 'not ok' >&2\nexit 7", Duration::from_secs(60), &mut rx, &mut left, |_, _| {}).await;
         left.end("writes").await;
         assert_eq!((outcome, code), ("failed", Some(7)));
         assert_eq!(std::fs::read_to_string(log_file(&logs, 0)).unwrap(), "linted\nnot ok\n");
@@ -4361,7 +4464,7 @@ pub(crate) mod tests {
         // Writes ~40 MB, then ends: its log is cut while it runs, and keeps the end.
         let run = "head -c 41943040 /dev/zero | tr '\\0' 'x'\necho\necho done";
         let mut left = Left::default();
-        let (outcome, _, _) = run_command(&logs, &logs, 0, run, Duration::from_secs(60), &mut rx, &mut left, |_| {}).await;
+        let (outcome, _, _) = run_command(&logs, &logs, 0, run, Duration::from_secs(60), &mut rx, &mut left, |_, _| {}).await;
         left.end("loud").await;
         assert_eq!(outcome, "passed");
         let len = std::fs::metadata(log_file(&logs, 0)).unwrap().len();

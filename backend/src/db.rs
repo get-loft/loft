@@ -1568,7 +1568,8 @@ CREATE TABLE IF NOT EXISTS disk_writes (
     slot INTEGER PRIMARY KEY,
     total INTEGER NOT NULL,
     loft INTEGER NOT NULL,
-    agents TEXT NOT NULL
+    agents TEXT NOT NULL,
+    loft_ci TEXT NOT NULL DEFAULT '{}'
 );
 CREATE TABLE IF NOT EXISTS disk_writes_last (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -2071,6 +2072,11 @@ impl Db {
         let has_erased: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('agent_devices') WHERE name = 'erased_at'", [], |r| r.get(0))?;
         if !has_erased {
             conn.execute("ALTER TABLE agent_devices ADD COLUMN erased_at TEXT", [])?;
+        }
+        // Disk writes saved before Loft CI's part was counted have none.
+        let has_loft_ci: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('disk_writes') WHERE name = 'loft_ci'", [], |r| r.get(0))?;
+        if !has_loft_ci {
+            conn.execute("ALTER TABLE disk_writes ADD COLUMN loft_ci TEXT NOT NULL DEFAULT '{}'", [])?;
         }
         // FYIs used to wait in the agent's `data`; move any still there to their table, once.
         conn.execute_batch(
@@ -2749,12 +2755,12 @@ impl Db {
     pub fn disk_writes(&self) -> Result<(Option<String>, Vec<(i64, crate::disk_writes::Writes)>)> {
         let c = self.0.lock().unwrap();
         let last = c.query_row("SELECT data FROM disk_writes_last WHERE id = 1", [], |r| r.get(0)).optional()?;
-        let mut st = c.prepare("SELECT slot, total, loft, agents FROM disk_writes")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))?;
+        let mut st = c.prepare("SELECT slot, total, loft, agents, loft_ci FROM disk_writes")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))?;
         let mut out = vec![];
         for r in rows {
-            let (slot, total, loft, agents) = r?;
-            out.push((slot, crate::disk_writes::Writes { total: total as u64, loft: loft as u64, agents: serde_json::from_str(&agents)? }));
+            let (slot, total, loft, agents, loft_ci) = r?;
+            out.push((slot, crate::disk_writes::Writes { total: total as u64, loft: loft as u64, agents: serde_json::from_str(&agents)?, loft_ci: serde_json::from_str(&loft_ci)? }));
         }
         Ok((last, out))
     }
@@ -2765,7 +2771,7 @@ impl Db {
         let tx = c.transaction()?;
         tx.execute("INSERT OR REPLACE INTO disk_writes_last (id, data) VALUES (1, ?1)", [last])?;
         for (slot, w) in rows {
-            tx.execute("INSERT OR REPLACE INTO disk_writes (slot, total, loft, agents) VALUES (?1, ?2, ?3, ?4)", params![slot, w.total as i64, w.loft as i64, serde_json::to_string(&w.agents)?])?;
+            tx.execute("INSERT OR REPLACE INTO disk_writes (slot, total, loft, agents, loft_ci) VALUES (?1, ?2, ?3, ?4, ?5)", params![slot, w.total as i64, w.loft as i64, serde_json::to_string(&w.agents)?, serde_json::to_string(&w.loft_ci)?])?;
         }
         tx.execute("DELETE FROM disk_writes WHERE slot < ?1", [first])?;
         tx.commit()?;
@@ -4328,6 +4334,25 @@ mod tests {
         let table = serde_json::json!({ "name": "table", "data": { "columns": ["A"], "rows": [] }, "text": "No rows." });
         let new = db.add_saved("New", "", "No rows.", std::slice::from_ref(&table), "a", "Dev", 2).unwrap();
         assert_eq!(db.get_saved(new.id).unwrap().unwrap().components, vec![table]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn disk_writes_from_before_loft_cis_part_have_none() {
+        use crate::disk_writes::Writes;
+        let path = crate::testdir::for_this_test("disk-writes-loft-ci").join("writes.db");
+        let old = Writes { total: 900, loft: 10, agents: [("a".to_string(), 500)].into(), ..Default::default() };
+        {
+            let db = Db::open(&path).unwrap();
+            db.save_disk_writes("{}", &[(7, old.clone())], 0).unwrap();
+            // As the table was before Loft CI's part was counted.
+            db.0.lock().unwrap().execute("ALTER TABLE disk_writes DROP COLUMN loft_ci", []).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.disk_writes().unwrap().1, [(7, old.clone())]);
+        let new = Writes { loft_ci: [("loft".to_string(), 300)].into(), ..old.clone() };
+        db.save_disk_writes("{}", &[(8, new.clone())], 0).unwrap();
+        assert_eq!(db.disk_writes().unwrap().1, [(7, old), (8, new)]);
         let _ = std::fs::remove_file(&path);
     }
 
