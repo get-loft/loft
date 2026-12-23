@@ -14,10 +14,10 @@ export function dayLabel(w: NonNullable<DiskWrites>, now: Date): string {
   return since ? `Since ${fmtClock(since)}` : "Last 24 h";
 }
 
-/** The disk's total, in the This Mac menu and as Settings → Disk's value: "96 GB in 24 h". */
-export function dayLine(w: NonNullable<DiskWrites>, now: Date): string {
+/** The disk's total and the time it covers: "96 GB", "in 24 h". */
+export function dayLine(w: NonNullable<DiskWrites>, now: Date): [size: string, span: string] {
   const since = daySince(w, now);
-  return `${fmtBytes(w.day.total)} ${since ? `since ${fmtClock(since)}` : "in 24 h"}`;
+  return [fmtBytes(w.day.total), since ? `since ${fmtClock(since)}` : "in 24 h"];
 }
 
 /** A day of the history, "2026-12-20", as "Today" or "Sun, Dec 20". */

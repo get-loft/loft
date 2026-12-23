@@ -6,9 +6,10 @@ import { SettingsCard } from "../components/SettingsCard";
 import { SettingsField as Field } from "../components/SettingsField";
 import { HelpHint } from "../components/HelpHint";
 import { CleanLogView } from "../components/CleanLog";
+import { DayTotal } from "../components/DiskWritesRow";
 import { errorText } from "../lib/useAction";
 import { BUILD_OUTPUT_DAYS, DISK_WRITES_DAY_GB, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, daysText, diskWritesDayGbError, fmtBytes, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
-import { dateLabel, dayLabel, dayLine, overLine } from "../lib/diskWrites";
+import { dateLabel, dayLabel, overLine } from "../lib/diskWrites";
 import { cleanOwner, diskCategories, followLog, sizesAge, type DiskCategory } from "../lib/clean";
 import { usePoll } from "../hooks/usePoll";
 import { relTime } from "../lib/time";
@@ -36,6 +37,7 @@ export type DiskProps = {
   onLoftGb: (v: number) => void;
   /** As for `buildDays`, the GB written to the disk in a day for a warning in Needs you; 0 is off, null is half the disk's size. */
   writesGb: number | null;
+  savedWritesGb: number | null;
   onWritesGb: (v: number | null) => void;
 };
 
@@ -170,7 +172,7 @@ function WritesBreakdown({ w }: { w: NonNullable<DiskWrites> }) {
 /** Settings → Disk: the free space, what Loft uses by category, and the last clean, each filled in when its own request
  * answers; Check space opens Clean, which lists the agents' Simulator devices too. The sweep's numbers are folded under
  * Automatic cleanup settings. */
-export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, transcriptDays, savedTranscriptDays, onTranscriptDays, notesMb, onNotesMb, loftGb, onLoftGb, writesGb, onWritesGb }: DiskProps) {
+export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays, onBuildDays, cloneDays, savedCloneDays, onCloneDays, transcriptDays, savedTranscriptDays, onTranscriptDays, notesMb, onNotesMb, loftGb, onLoftGb, writesGb, savedWritesGb, onWritesGb }: DiskProps) {
   const [s, setS] = useState<WorkspaceSizes | null>(null);
   const [sErr, setSErr] = useState<string | null>(null);
   const [last, setLast] = useState<CleanLog | null>(null);
@@ -180,8 +182,11 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
   const [open, setOpen] = useState(false);
   // Disk writes, where the server can read them: null hides their row and their warning.
   const [writes, setWrites] = useState<DiskWrites>(null);
+  // Read again once a new line is saved: the days over it are marked by it.
   useEffect(() => {
     api.diskWrites().then(setWrites).catch(() => {});
+  }, [savedWritesGb]);
+  useEffect(() => {
     api.workspaces().then(setS).catch((e) => setSErr(errorText(e)));
     api.cleanLog().then(setLast).catch((e) => setLastErr(errorText(e)));
   }, []);
@@ -222,7 +227,7 @@ export function DiskSettings({ idleHours, onIdleHours, buildDays, savedBuildDays
         </Row>
         {writes && (
           <div id="disk-writes" className="scroll-mt-20">
-            <Row label="Disk writes" help="Everything written to the disk Loft's data is on, by every program, from the system's own counter. Writes are what wear an SSD out. The total is exact. The parts are approximate: Loft reads its own and its agents' processes once a minute, so what a short one wrote can end up in Not attributed." value={dayLine(writes, new Date())}>
+            <Row label="Disk writes" help="Everything written to the disk Loft's data is on, by every program, from the system's own counter. Writes are what wear an SSD out. The total is exact. The parts are approximate: Loft reads its own and its agents' processes once a minute, so what a short one wrote can end up in Not attributed." value={<DayTotal w={writes} className="text-fg" />}>
               <WritesBreakdown w={writes} />
             </Row>
           </div>

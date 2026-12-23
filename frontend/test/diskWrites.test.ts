@@ -44,15 +44,15 @@ async function render(el: ReactNode) {
   const root = createRoot(div);
   await act(async () => root.render(h(MemoryRouter as any, {}, el)));
   await flush();
-  return { div, unmount: () => act(() => root.unmount()) };
+  return { div, rerender: (el: ReactNode) => act(async () => root.render(h(MemoryRouter as any, {}, el))), unmount: () => act(() => root.unmount()) };
 }
 
 test("the line is the disk's total in 24 h, or since when Loft started reading after that", () => {
   const old = { ...WRITES, since: at(15).toISOString().replace("2026", "2025") };
-  assert.equal(lib.dayLine(old, at(15)), "96 GB in 24 h");
+  assert.deepEqual(lib.dayLine(old, at(15)), ["96 GB", "in 24 h"]);
   assert.equal(lib.dayLabel(old, at(15)), "Last 24 h");
   const late = { ...WRITES, since: at(14, 2).toISOString() };
-  assert.match(lib.dayLine(late, at(15)), /^96 GB since 2:02\sPM$/);
+  assert.match(lib.dayLine(late, at(15)).join(" "), /^96 GB since 2:02\sPM$/);
   assert.match(lib.dayLabel(late, at(15)), /^Since 2:02\sPM$/);
 });
 
@@ -70,6 +70,7 @@ test("the This Mac menu's line leads to the breakdown, and there is none where t
   const a = shown.div.querySelector<HTMLAnchorElement>("a[data-disk-writes]")!;
   assert.equal(a.getAttribute("href"), "/settings/mac#disk-writes");
   assert.match(a.textContent!, /^Disk writes96 GB since .+$/);
+  assert.equal(a.querySelector(".font-mono")!.textContent, "96 GB", "the number is in mono, as the menu's others");
   shown.unmount();
   api.diskWrites = async () => null;
   const none = await render(h(DiskWritesRow, { onOpen() {} }));
@@ -77,7 +78,7 @@ test("the This Mac menu's line leads to the breakdown, and there is none where t
   none.unmount();
 });
 
-const props = { idleHours: 4, onIdleHours() {}, buildDays: 3, savedBuildDays: 3, onBuildDays() {}, cloneDays: 7, savedCloneDays: 7, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {}, loftGb: 30, onLoftGb() {}, writesGb: null, onWritesGb() {} };
+const props = { idleHours: 4, onIdleHours() {}, buildDays: 3, savedBuildDays: 3, onBuildDays() {}, cloneDays: 7, savedCloneDays: 7, onCloneDays() {}, transcriptDays: 14, savedTranscriptDays: 14, onTranscriptDays() {}, notesMb: 500, onNotesMb() {}, loftGb: 30, onLoftGb() {}, writesGb: null, savedWritesGb: null, onWritesGb() {} };
 const unfold = (div: Element) => act(async () => [...div.querySelectorAll("button")].find((b) => b.textContent === "Automatic cleanup settings")!.click());
 
 test("Settings → Disk breaks the disk's total down: Loft itself, the agents, the top ones to their chats, and the rest not attributed", async () => {
@@ -103,6 +104,24 @@ test("Settings → Disk breaks the disk's total down: Loft itself, the agents, t
   assert.equal(days.length, 2);
   assert.match(days[0], /90 GB$/);
   assert.match(days[1], /19.* · over the warning312 GB$/, "past the 250 GB line");
+  unmount();
+});
+
+test("a new line saved marks the days over it at once, and 0 saved marks none", async () => {
+  api.diskWrites = async () => WRITES;
+  const { DiskSettings } = await vite.ssrLoadModule("/src/pages/DiskSettings.tsx");
+  const { div, rerender, unmount } = await render(h(DiskSettings, props));
+  const marked = () => [...div.querySelectorAll("[data-writes-day]")].filter((d) => d.textContent!.includes("over the warning")).map((d) => d.getAttribute("data-writes-day"));
+  assert.deepEqual(marked(), ["2026-12-19"]);
+  // Typed and not saved yet: the server's line is still the old one.
+  api.diskWrites = async () => ({ ...WRITES, line_gb: 80 });
+  await rerender(h(DiskSettings, { ...props, writesGb: 80 }));
+  assert.deepEqual(marked(), ["2026-12-19"]);
+  await rerender(h(DiskSettings, { ...props, writesGb: 80, savedWritesGb: 80 }));
+  assert.deepEqual(marked(), ["2026-12-20", "2026-12-19"]);
+  api.diskWrites = async () => ({ ...WRITES, line_gb: 0 });
+  await rerender(h(DiskSettings, { ...props, writesGb: 0, savedWritesGb: 0 }));
+  assert.deepEqual(marked(), []);
   unmount();
 });
 

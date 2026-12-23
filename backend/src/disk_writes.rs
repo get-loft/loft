@@ -157,14 +157,15 @@ impl Monitor {
         if (&last.name, last.size) != (&now.name, now.size) {
             return;
         }
-        // The counter starts over with the machine: all of it was written since.
+        // The counter starts over with the machine: all of it was written since, none of it while the machine was off.
         let restarted = disk.booted.is_some_and(|b| last.at < b) || disk.written < last.written;
         let total = if restarted { disk.written } else { disk.written - last.written };
-        self.spread(last.at, to, total, |w| &mut w.total);
+        let from = disk.booted.map_or(last.at, |b| b.max(last.at));
+        self.spread(from, to, total, |w| &mut w.total);
         for (owner, bytes) in wrote {
             match owner {
-                Owner::Loft => self.spread(last.at, to, bytes, |w| &mut w.loft),
-                Owner::Agent(id) => self.spread(last.at, to, bytes, |w| w.agents.entry(id.clone()).or_default()),
+                Owner::Loft => self.spread(from, to, bytes, |w| &mut w.loft),
+                Owner::Agent(id) => self.spread(from, to, bytes, |w| w.agents.entry(id.clone()).or_default()),
             }
         }
         let first = first_kept(to);
@@ -519,6 +520,18 @@ pub(crate) mod tests {
         r.disk.as_mut().unwrap().name = "Other".into();
         m.add(at(10, 4), r);
         assert_eq!(m.day(at(10, 4)).total, 135 * GB);
+    }
+
+    #[test]
+    fn after_the_machine_was_off_its_writes_are_of_the_time_since_it_started() {
+        let mut m = Monitor::default();
+        m.add(at(12, 0) - chrono::Duration::days(3), reading(1_000 * GB, vec![]));
+        // Off since then, it started at 8:00 today.
+        let mut r = reading(300 * GB, vec![]);
+        r.disk.as_mut().unwrap().booted = Some(at(8, 0).timestamp());
+        m.add(at(10, 0), r);
+        assert_eq!(m.days(), [(at(8, 0).date_naive(), writes(300 * GB, 0, &[]))], "all of it today's, none on the days it was off");
+        assert_eq!(m.slots.keys().next(), Some(&(at(8, 0).timestamp() / SLOT)), "from its start on");
     }
 
     #[test]

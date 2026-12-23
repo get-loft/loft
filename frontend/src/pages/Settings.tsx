@@ -664,6 +664,7 @@ export default function SettingsPage() {
               loftGb={draft.loft_warn_gb ?? LOFT_WARN_GB.default}
               onLoftGb={(v) => set("loft_warn_gb", v)}
               writesGb={draft.disk_writes_day_gb ?? null}
+              savedWritesGb={view.settings.disk_writes_day_gb ?? null}
               onWritesGb={(v) => set("disk_writes_day_gb", v)}
             />
             {offers.voice && <VoiceOnThisMac />}

@@ -157,10 +157,13 @@ fn redact_word(word: &str, hide: bool) -> (String, bool) {
     (redact_embedded(word), next)
 }
 
-/// "620 MB", "1.2 GB": as the web app's fmtBytes says a size, from MB up.
+/// "0 bytes", "620 MB", "1.2 GB": as the web app's fmtBytes says a size.
 fn size_text(bytes: u64) -> String {
-    let (mut n, mut unit) = (bytes as f64 / 1e6, "MB");
-    for u in ["GB", "TB"] {
+    if bytes < 1000 {
+        return format!("{bytes} bytes");
+    }
+    let (mut n, mut unit) = (bytes as f64 / 1e3, "KB");
+    for u in ["MB", "GB", "TB"] {
         if n < 1000.0 {
             break;
         }
@@ -2957,7 +2960,7 @@ mod tests {
         set(Some(400));
         assert!(warned(&st).is_empty());
         set(Some(80));
-        assert_eq!(warned(&st)[0].reason, "Over the 80 GB warning in Settings → Disk. Loft 0.0 MB, agents 0.0 MB, not attributed 300 GB.");
+        assert_eq!(warned(&st)[0].reason, "Over the 80 GB warning in Settings → Disk. Loft 0 bytes, agents 0 bytes, not attributed 300 GB.");
         set(Some(0));
         assert!(warned(&st).is_empty());
     }
@@ -2974,7 +2977,7 @@ mod tests {
         let a = agent(&st, "Kiln QA");
         let ws = crate::agents::workspace(&st, &a.id);
         std::fs::create_dir_all(ws.join("scratch/12")).unwrap();
-        std::fs::write(ws.join("scratch/12/run.log"), vec![b'x'; 600_000]).unwrap();
+        std::fs::write(ws.join("scratch/12/run.log"), vec![b'x'; 5_000_000]).unwrap();
         let udid = device(&st, "Kiln QA (Loft)", "Shutdown", 31_000_000_000);
         st.db.set_agent_device(&a.id, &udid).unwrap();
         let fill = |bytes: u64| {
@@ -2992,7 +2995,7 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert_eq!((w[0].id.as_str(), w[0].title.as_str(), w[0].urgency), ("loft_big", "Loft takes 31 GB", 1));
         assert_eq!(w[0].reason, "Over the 30 GB warning in Settings → Disk.");
-        assert_eq!(w[0].text, "Biggest: Simulator devices 31 GB · scratch/ 0.6 MB. Clean lists them: tick what to delete. Nothing is deleted for this warning; it goes once Loft is back under.");
+        assert_eq!(w[0].text, "Biggest: Simulator devices 31 GB · scratch/ 5.0 MB. Clean lists them: tick what to delete. Nothing is deleted for this warning; it goes once Loft is back under.");
         assert_eq!(w[0].push, ("Loft takes 31 GB".to_string(), "Over the 30 GB warning".to_string()));
         assert_eq!((w[0].actions[0]["kind"].as_str(), w[0].actions[0]["label"].as_str()), (Some("open"), Some("Open Clean")));
         assert!(w[0].actions[0]["target"]["url"].as_str().unwrap().ends_with("/settings/mac/clean"), "Clean with no filter: {:?}", w[0].actions);
