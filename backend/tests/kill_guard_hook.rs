@@ -79,6 +79,17 @@ fn a_program_from_a_variable_is_refused_in_the_clone_asked_about_in_a_checkout_o
         "${CARGO:-cargo} build",
         "f() { shift; \"$@\"; }; f x git -C /nowhere/dev/loft reset --hard",
         "k=/bin/kill; $k 123",
+        // A kill in a script piped to a shell behind the variable, a folder option in another variable, and a function
+        // a trap runs (Security's round 1).
+        "M=env; echo '/bin/kill 1' | $M bash",
+        "M='sudo -u root'; printf 'kill 1' | $M bash",
+        "M='timeout 5'; cat <<'X' | $M bash\n/bin/kill 1\nX",
+        "M=xargs; echo '/bin/kill 1' | $M bash",
+        "M=nohup; echo 'pwsh -c x' | $M bash",
+        "K=--prefix=/nowhere/dev/loft; A='npm install'; eval \"$A\" \"$K\"",
+        "P=--prefix=/nowhere/dev/loft; X=watch; $X npm install $P",
+        "P=--prefix=/nowhere/dev/loft; X=find; $X . -exec npm install $P \\;",
+        "M=ls; f() { M=git; }; trap f DEBUG; $M -C /nowhere/dev/loft reset --hard",
     ] {
         let (code, stdout, stderr) = hook_says(command, &clone, &url);
         assert_eq!((code, stdout.as_str()), (2, ""), "{command}");

@@ -75,7 +75,7 @@ test("deleting a team's last agent says its memories go with it; another agent's
 test("Allowed tools says the checkout guard's requests are Allow once only and never in the list (#846)", async () => {
   const div = render(h(AccessTab, { agent: { ...agent, allowed_tools: ["Read"], disallowed_tools: [] }, perms: [] }));
   await act(async () => {});
-  assert.ok(div.textContent!.includes("The checkout guard’s requests (Checkout), a Probe and a Loft CI recipe are “Allow once” only, so they never show here."), div.textContent!);
+  assert.ok(div.textContent!.includes("The checkout guard’s requests (Checkout) and a Loft CI recipe are “Allow once” only, and an allowed Probe is kept in the Autonomy tab, so none of them show here."), div.textContent!);
 });
 
 test("adding and forgetting a memory show they're working, then their error", async () => {

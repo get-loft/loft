@@ -281,7 +281,7 @@ impl Dirs {
     /// `cmd` with the literal command its program's variable surely holds put in, as the shell splits it (`M="uv run x.py";
     /// ${=M} a` is `uv run x.py a`), and the same for the text `eval` or `trap` runs (`eval "$T"`). None when it runs no
     /// such variable, when a kill or a program Loft can't watch is among its words (the kill scan reads the command as
-    /// written, so it wouldn't see that one), and when another variable may hold a folder option (`hides_folder`).
+    /// written, so it wouldn't see that one), and when it may do more than the guard can tell (`unsure_program`).
     pub(super) fn with_program(&self, cmd: &Cmd) -> Option<Cmd> {
         if cmd.defines || cmd.arith || self.programs.is_empty() {
             return None;
@@ -319,22 +319,41 @@ impl Dirs {
             followed = true;
         }
         let stops = |text: &String| text.split(|c| !starts_name(c)).any(|w| kill_program(w).is_some() || unwatched_program(w).is_some());
-        (followed && !out.words.iter().chain([&out.stdin]).any(stops) && !self.hides_folder(&out)).then_some(out)
+        (followed && !out.words.iter().chain([&out.stdin]).any(stops) && !self.unsure_program(&out)).then_some(out)
     }
 
-    /// Whether a word of `cmd` the guard can't read may give git or a build tool its folder, where it lets the command
-    /// run when the program is written out (`npm install $K`, `git -c $K=x checkout .`).
-    fn hides_folder(&self, cmd: &Cmd) -> bool {
-        let Run::Words([name, args @ ..]) = unwrap(&cmd.words, &mut false) else { return false };
-        let prog = program(name);
-        let options = match prog.as_str() {
-            // Git's own options come before its subcommand.
-            "git" => args.iter().position(|a| GIT_BUILTINS.contains(&a.as_str())).unwrap_or(args.len()),
-            "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "xcodebuild" => args.len(),
-            _ => 0,
+    /// Whether `cmd`, with its program put in, may still do what the guards only see when it is written out:
+    /// - run a shell, whose script (piped in, too) the kill scan reads from the text (`echo 'kill 1' | $M bash`);
+    /// - give git or a build tool its folder by a word the guard can't read, where it lets the literal command run
+    ///   (`npm install $K`, `git -c $K=x checkout .`). A tool that is only among the words (`eval "$A" "$K"`,
+    ///   `watch npm install $K`, `find -exec`) takes no word from an expansion at all.
+    fn unsure_program(&self, cmd: &Cmd) -> bool {
+        const TOOLS: &[&str] = &["git", "cargo", "npm", "pnpm", "yarn", "bun", "xcodebuild"];
+        // Git subcommands whose arguments name no other checkout, and run nothing.
+        const PLAIN: &[&str] = &["add", "branch", "checkout", "commit", "diff", "fetch", "log", "merge", "pull", "push", "restore", "show", "status", "switch", "tag"];
+        let words = match unwrap(&cmd.words, &mut false) {
+            Run::Words(words) => words,
+            Run::Text(..) => &[],
         };
-        // `xcodebuild -project $D/x` isn't followed even when `D` is known.
-        args[..options].iter().any(|a| folder_expands(a) && (prog == "xcodebuild" || self.known_word(a).is_none()))
+        let (name, args) = words.split_first().map_or((String::new(), words), |(n, a)| (program(n), a));
+        let unread = |a: &String| folder_expands(a) && self.known_word(a).is_none();
+        if name == "git"
+            && let Some(sub) = args.iter().position(|a| GIT_BUILTINS.contains(&a.as_str()))
+            && PLAIN.contains(&args[sub].as_str())
+        {
+            // Git's own options come before its subcommand.
+            return cmd.words[..cmd.words.len() - args.len() + sub].iter().any(unread);
+        }
+        // Each program a word may name, also inside text (`watch 'npm install'`, `--split-string=bash`).
+        let names = || cmd.words.iter().flat_map(|w| w.split(|c: char| !c.is_alphanumeric() && !"._-/\\:".contains(c))).filter(|n| !n.is_empty());
+        if names().any(|n| shell_name(&program(n)) || unread_shell(n) || matches!(program(n).as_str(), "cmd" | "start")) {
+            return true;
+        }
+        match name.as_str() {
+            // `xcodebuild -project $D/x` isn't followed even when `D` is known.
+            "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "git" => cmd.words.iter().any(unread),
+            _ => names().any(|n| TOOLS.contains(&program(n).as_str())) && cmd.words.iter().any(|a| folder_expands(a)),
+        }
     }
 
     /// The literal command the variable that is the whole word `at` of `cmd` holds (`$M`, `${M}`, zsh's `${=M}`). None
@@ -513,9 +532,13 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
     // A trap's text may run wherever the shell is by then: before each command, and at the end
     // (`trap 'git reset --hard' EXIT; cd x`). Its moves stay in it: after `trap 'cd x' DEBUG`, a command isn't read
     // as in x. A variable in it (`trap 'cd $W' EXIT`) blurs them all when the trap is set (`note`), so it follows none.
-    let traps = |dirs: &Dirs, out: &mut Vec<Change>| {
-        for t in &dirs.traps {
-            changes(t, &mut Dirs { traps: vec![], ..dirs.clone() }, depth + 1, out);
+    // One a function it runs may set (`f() { W=x; }; trap f DEBUG`) isn't known here either.
+    let traps = |dirs: &mut Dirs, out: &mut Vec<Change>| {
+        for t in dirs.traps.clone() {
+            let mut inner = Dirs { traps: vec![], ..dirs.clone() };
+            changes(&t, &mut inner, depth + 1, out);
+            dirs.vars.retain(|v| inner.vars.contains(v));
+            dirs.programs.retain(|v| inner.programs.contains(v));
         }
     };
     let mut since = (out.len(), None);
@@ -560,7 +583,13 @@ pub(super) fn run(cmds: &[Cmd], dirs: &mut Dirs, depth: usize, out: &mut Vec<Cha
             let dollars = at.iter().flat_map(|c| &c.words).map(|w| w.matches('$').count()).sum::<usize>();
             let at: std::rc::Rc<[Cmd]> = at.into();
             let names = cmd.words.iter().skip_while(|w| KEYWORDS.contains(&w.as_str()) || *w == "function").take_while(|w| !KEYWORDS.contains(&w.as_str()));
-            dirs.functions.extend(names.map(|n| (n.clone(), at.clone(), work, dollars)));
+            for n in names {
+                // zsh runs these itself, like a trap: `TRAPDEBUG() { … }`, and `chpwd` after each `cd`.
+                if n.starts_with("TRAP") || n == "chpwd" {
+                    dirs.traps.push(n.clone());
+                }
+                dirs.functions.push((n.clone(), at.clone(), work, dollars));
+            }
             body_end = i + body.end;
             continue;
         }

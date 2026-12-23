@@ -3044,6 +3044,34 @@ fn a_program_from_a_variable_is_refused_in_the_workspace_and_asks_anywhere_else(
         "M='pwsh -c'; $M x",
         "M=cat; $M <<'EOF' | sh\nkill 1\nEOF",
         "M='git status'; \"$M\"",
+        // A shell behind the variable, whose script the kill scan reads only from the text (Security's round 1).
+        "M=env; echo '/bin/kill 1' | $M bash",
+        "M=env; echo '/bin/kill 1' | $M -S bash",
+        "M=env; $M --split-string='sh x'",
+        "M=sudo; echo 'kill 1' | $M sh",
+        "M='sudo -u root'; printf '/bin/kill 1' | $M /bin/bash",
+        "M=nohup; echo 'pwsh -c x' | $M bash",
+        "M='timeout 5'; cat <<'X' | $M zsh\n/bin/kill 1\nX",
+        "M=nice; echo '/bin/kill 1' | $M dash",
+        "M=time; echo '/bin/kill 1' | $M bash",
+        "M=xargs; echo '/bin/kill 1' | $M bash -c",
+        "M=env; echo '/bin/kill 1' | $M fish",
+        "M=watch; $M 'bash x'",
+        "M=env; echo '/bin/kill 1' | eval \"$M\" bash",
+        // A folder option from another variable, where the tool is only among the words (Security's round 1).
+        "K=--prefix=/nowhere/dev/loft; A='npm install'; eval \"$A\" \"$K\"",
+        "K=--prefix=/nowhere/dev/loft; A=npm; eval $A install $K",
+        "P=--prefix=/nowhere/dev/loft; X=find; $X . -exec npm install $P \\;",
+        "P=--prefix=/nowhere/dev/loft; X=fd; $X -x npm install $P",
+        "P=--prefix=/nowhere/dev/loft; X=xargs; ls | $X npm install $P",
+        "M=git; $M clone x $K",
+        // A function a trap, or zsh itself, runs sets the variable (Security's round 1).
+        "M=ls; f() { M=git; }; trap f DEBUG; $M status",
+        "M=ls; trap f DEBUG; f() { M=git; }; $M status",
+        "M=ls; f() { read $N; }; trap 'f x' DEBUG; $M status",
+        "M=ls; TRAPDEBUG() { M=git; }; $M status",
+        "M=ls; chpwd() { M=git; }; cd .; $M status",
+        "M=ls; function { M=git; }; $M status",
     ] {
         assert!(refused(cmd, CLONE), "should be refused: {cmd}");
         assert!(!refused(cmd, USER) && !asks_all(cmd, USER).is_empty(), "should ask in the checkout: {cmd}");
@@ -3088,6 +3116,10 @@ fn a_program_from_a_variable_the_command_set_is_followed() {
         "M='git status'; eval \"$M\"",
         "M=git; $M -C /nowhere/dev/loft status",
         "M=\"$HOME/.cargo/bin/cargo\"; $M test",
+        "M=git; $M commit -m \"run it in bash\"",
+        "M=git; cleanup() { rm -f x; }; trap cleanup EXIT; $M status",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; M=pnpm; $M -C $D install",
+        "D=/nowhere/dev/loft/agent-local-storage/abc/loft; f() { D=x; }; M='uv run x.py'; $M \"$1\"",
     ] {
         assert!(asks_all(cmd, CLONE).is_empty(), "should run: {cmd}");
     }
@@ -3099,10 +3131,19 @@ fn a_program_from_a_variable_the_command_set_is_followed() {
         "M=/usr/bin/git; $M -C /nowhere/dev/loft commit",
         "M=echo; $M 'git -C /nowhere/dev/loft reset --hard' | bash",
         "f() { git -C /nowhere/dev/loft reset --hard; }; M=f; $M",
+        "D=/nowhere/dev/loft; M=pnpm; $M -C $D install",
     ] {
         assert_eq!(asks(cmd, CLONE).map(real), user, "should ask about the checkout: {cmd}");
         assert!(!too_complex(cmd), "should ask as a change to the checkout: {cmd}");
     }
+}
+
+/// A folder a function a trap runs may set isn't known after it: `cd $W` asks as one Loft can't follow (Security's round 1).
+#[test]
+fn a_folder_a_traps_function_sets_is_not_followed() {
+    let clone = "/nowhere/dev/loft/agent-local-storage/abc/loft";
+    assert!(too_complex(&format!("W={clone}; f() {{ W=/nowhere/dev/loft; }}; trap f DEBUG; cd $W && git reset --hard")));
+    assert!(asks_all(&format!("W={clone}; f() {{ echo done; }}; trap f EXIT; cd $W && git reset --hard"), CLONE).is_empty());
 }
 
 /// The `C` of `git -C <path>` is an option, not the variable `C` (#846).
@@ -3137,7 +3178,7 @@ async fn loft_says_the_program_is_in_a_variable_and_hints_to_write_it_literally(
         let req = pending().remove(0);
         let variable = command.starts_with(VARIABLE);
         assert_eq!(req.reason.contains("Web QA runs a program kept in a variable, which Loft can't check"), variable, "{}", req.reason);
-        assert!(!req.reason.contains("a folder Loft can't follow") && !req.reason.contains("$T"), "{}", req.reason);
+        assert!(!req.reason.contains("a folder Loft can't follow") && !req.reason.contains("$T") && req.reason.ends_with('.'), "{}", req.reason);
         crate::agents::decide(&st, &req.id, decision, None, None, None).unwrap();
         let v = asking.await.unwrap();
         assert_eq!(v["allow"], decision == "allow_once");

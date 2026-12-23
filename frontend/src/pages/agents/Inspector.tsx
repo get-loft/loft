@@ -547,7 +547,7 @@ export function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionReq
 
       <ToolList
         title="Allowed tools"
-        hint="Used without asking. Anything else is asked in chat, and “Always allow” adds it here. The checkout guard’s requests (Checkout), a Probe and a Loft CI recipe are “Allow once” only, so they never show here."
+        hint="Used without asking. Anything else is asked in chat, and “Always allow” adds it here. The checkout guard’s requests (Checkout) and a Loft CI recipe are “Allow once” only, and an allowed Probe is kept in the Autonomy tab, so none of them show here."
         items={agent.allowed_tools}
         onChange={(v) => allow.run(() => save({ allowed_tools: v }))}
         saving={allow.busy}
