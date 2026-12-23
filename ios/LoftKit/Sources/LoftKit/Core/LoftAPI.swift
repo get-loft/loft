@@ -202,7 +202,7 @@ public struct LiveLoftAPI: LoftAPI {
     /// Seconds a request may go without data before it fails.
     static let requestTimeout: TimeInterval = 30
     /// Seconds of silence on the event stream before it counts as dead.
-    static let streamIdleTimeout: TimeInterval = 20
+    static let streamIdleTimeout: TimeInterval = 30
 
     public init(baseURL: URL) {
         Self.madeLock.withLock { Self.made += 1 }
@@ -214,7 +214,7 @@ public struct LiveLoftAPI: LoftAPI {
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         session = URLSession(configuration: cfg)
         let sse = URLSessionConfiguration.default
-        // Keep-alives arrive every ~15s: 20 s of silence means the stream is dead (#1310).
+        // Keep-alives arrive every ~15s: 30 s of silence (one missed) means the stream is dead (#1310).
         sse.timeoutIntervalForRequest = Self.streamIdleTimeout
         sse.timeoutIntervalForResource = .infinity
         streamSession = URLSession(configuration: sse)

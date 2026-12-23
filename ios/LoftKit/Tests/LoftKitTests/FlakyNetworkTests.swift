@@ -288,8 +288,7 @@ final class FlakyNetworkTests: XCTestCase {
 
     func testTimeoutsSuitALossyLink() {
         XCTAssertGreaterThan(LiveLoftAPI.requestTimeout, 15, "a slow request isn't failed at 15 s")
-        XCTAssertGreaterThan(LiveLoftAPI.streamIdleTimeout, 15, "longer than one keep-alive")
-        XCTAssertLessThanOrEqual(LiveLoftAPI.streamIdleTimeout, 20)
-        XCTAssertEqual(LoftStore(api: nil).streamOpenTimeout, .seconds(10), "20 s of silence + 10 s to open: Retry by 30 s")
+        XCTAssertEqual(LiveLoftAPI.streamIdleTimeout, 30, "one missed 15 s keep-alive is tolerated")
+        XCTAssertEqual(LoftStore(api: nil).streamOpenTimeout, .seconds(10), "30 s of silence + 10 s to open: Retry by about 40 s")
     }
 }
