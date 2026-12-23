@@ -395,9 +395,23 @@ public final class LoftStore {
                     if !outOfReach, !self.connection.isReconnecting {
                         self.connection = .connecting
                     } else {
-                        // Retry first: on a dead link the refresh below can hang for its whole timeout.
-                        if self.connection != .polling { self.connection = .reconnecting(attempt: failures, error: e) }
-                        self.connection = (try? await self.refresh()) != nil ? .polling : .reconnecting(attempt: failures, error: e)
+                        // A plain request answering means polling, with no Retry. On a dead link it can hang for its
+                        // whole timeout, so Retry shows if it hasn't answered within `probeGrace`, and it carries on.
+                        let grace = self.probeGrace
+                        let slow = Task { [weak self] in
+                            try? await Task.sleep(for: grace)
+                            guard !Task.isCancelled, let self, self.connection != .polling else { return }
+                            self.connection = .reconnecting(attempt: failures, error: e)
+                        }
+                        defer { slow.cancel() }
+                        let ok = (try? await api.info()) != nil
+                        if Task.isCancelled { return }
+                        if ok {
+                            self.connection = .polling
+                            try? await self.refresh()
+                        } else {
+                            self.connection = .reconnecting(attempt: failures, error: e)
+                        }
                     }
                     try? await Task.sleep(for: .seconds(backoff.next()))
                 }
@@ -421,6 +435,9 @@ public final class LoftStore {
     /// How long opening the event stream may take: on a link that swallows packets the request would otherwise wait
     /// out the stream's idle timeout, and Retry would take two of them to show (#1310). Tests shorten it.
     var streamOpenTimeout: Duration = .seconds(10)
+
+    /// How long the polling check (one plain request) may take before Retry shows (#1310). Tests shorten it.
+    var probeGrace: Duration = .seconds(5)
 
     private func openStream(_ api: LoftAPI) async throws -> AsyncThrowingStream<String, Error> {
         let limit = streamOpenTimeout

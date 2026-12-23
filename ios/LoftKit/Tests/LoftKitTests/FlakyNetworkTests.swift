@@ -8,6 +8,7 @@ final class FlakyNetworkTests: XCTestCase {
         let store = LoftStore(api: api, cache: SnapshotStore(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)))
         store.refreshRetryBackoff = Backoff(base: 0.1, cap: 0.1)
         store.offlineAfter = .milliseconds(800)
+        store.probeGrace = .milliseconds(500)
         return store
     }
 
@@ -213,6 +214,27 @@ final class FlakyNetworkTests: XCTestCase {
             XCTAssertFalse(store.canWrite)
             try await Task.sleep(for: .milliseconds(20))
         }
+    }
+
+    /// QA: a stream that won't open while plain requests work (slowly) goes to polling, with no Retry on the way.
+    func testASlowStreamWithWorkingRequestsNeverShowsRetry() async throws {
+        let api = FixtureAPI()
+        let store = makeStore(api)
+        store.probeGrace = .seconds(2)
+        store.streamOpenTimeout = .milliseconds(300)
+        store.activate()
+        try await wait("connected") { store.connection == .connected }
+
+        api.streamHangs = true
+        api.requestDelay = .milliseconds(700)
+        api.dropStream()
+        let end = Date().addingTimeInterval(8)
+        while store.connection != .polling && Date() < end {
+            XCTAssertFalse(store.connection.isReconnecting, "plain requests work: no Retry")
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(store.connection, .polling)
+        XCTAssertTrue(store.canWrite)
     }
 
     /// Review: an outage Loft recovered from doesn't count towards the next one's grace.
