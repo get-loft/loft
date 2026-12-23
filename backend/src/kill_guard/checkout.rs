@@ -329,30 +329,39 @@ impl Dirs {
     ///   `watch npm install $K`, `find -exec`) takes no word from an expansion at all.
     fn unsure_program(&self, cmd: &Cmd) -> bool {
         const TOOLS: &[&str] = &["git", "cargo", "npm", "pnpm", "yarn", "bun", "xcodebuild"];
-        // Git subcommands whose arguments name no other checkout, and run nothing.
-        const PLAIN: &[&str] = &["add", "branch", "checkout", "commit", "diff", "fetch", "log", "merge", "pull", "push", "restore", "show", "status", "switch", "tag"];
-        let words = match unwrap(&cmd.words, &mut false) {
-            Run::Words(words) => words,
-            Run::Text(..) => &[],
+        // Git subcommands whose arguments name no other checkout, and run nothing, besides the ones that only read.
+        const PLAIN: &[&str] = &["add", "branch", "checkout", "cherry-pick", "commit", "merge", "mv", "pull", "push", "reset", "restore", "revert", "rm", "stash", "switch", "tag"];
+        // `inside`: the command runs is among the words or in a text (`eval "$M" bash`, `watch`, `find -exec`).
+        let (words, inside) = match unwrap(&cmd.words, &mut false) {
+            Run::Words(words) => (words, words.first().is_some_and(|n| matches!(program(n).as_str(), "eval" | "trap" | "find" | "fd"))),
+            Run::Text(..) => (&[][..], true),
         };
         let (name, args) = words.split_first().map_or((String::new(), words), |(n, a)| (program(n), a));
         let unread = |a: &String| folder_expands(a) && self.known_word(a).is_none();
-        if name == "git"
-            && let Some(sub) = args.iter().position(|a| GIT_BUILTINS.contains(&a.as_str()))
-            && PLAIN.contains(&args[sub].as_str())
-        {
-            // Git's own options come before its subcommand.
-            return cmd.words[..cmd.words.len() - args.len() + sub].iter().any(unread);
+        if name == "git" {
+            // Git's own options come before its subcommand, some with a value in the next word.
+            let mut sub = 0;
+            while let Some(o) = args.get(sub).filter(|a| a.starts_with('-')) {
+                sub += if matches!(o.as_str(), "-C" | "-c" | "--work-tree" | "--git-dir" | "--namespace" | "--config-env" | "--super-prefix") { 2 } else { 1 };
+            }
+            if args.get(sub).is_some_and(|s| PLAIN.contains(&s.as_str()) || git_reads(s, &[])) {
+                return cmd.words[..cmd.words.len() - args.len() + sub].iter().any(unread);
+            }
         }
-        // Each program a word may name, also inside text (`watch 'npm install'`, `--split-string=bash`).
-        let names = || cmd.words.iter().flat_map(|w| w.split(|c: char| !c.is_alphanumeric() && !"._-/\\:".contains(c))).filter(|n| !n.is_empty());
-        if names().any(|n| shell_name(&program(n)) || unread_shell(n) || matches!(program(n).as_str(), "cmd" | "start")) {
+        // Each program a word may name, also inside text (`watch 'npm install'`, `--split-string=bash`, `-Sbash`).
+        let parts = cmd.words.iter().flat_map(|w| w.split(|c: char| !c.is_alphanumeric() && !"._-/\\:".contains(c)));
+        let parts = parts.map(|n| if n.starts_with('-') { n.split_once('S').map_or("", |(_, s)| s) } else { n });
+        let names: Vec<&str> = parts.filter(|n| !n.is_empty()).collect();
+        // A shell the kill scan can't read, and `cmd`, only where they run: `--squash` and `cmd` may be arguments. So may
+        // `start` (`$M start`), and what it runs is caught by its own word.
+        let other = |n: &str| unread_shell(n) || program(n) == "cmd";
+        if names.iter().any(|n| shell_name(&program(n)) || (inside && other(n))) || other(&name) || name == "start" {
             return true;
         }
         match name.as_str() {
             // `xcodebuild -project $D/x` isn't followed even when `D` is known.
             "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "git" => cmd.words.iter().any(unread),
-            _ => names().any(|n| TOOLS.contains(&program(n).as_str())) && cmd.words.iter().any(|a| folder_expands(a)),
+            _ => names.iter().any(|n| TOOLS.contains(&program(n).as_str())) && cmd.words.iter().any(|a| folder_expands(a)),
         }
     }
 
@@ -430,17 +439,23 @@ pub(super) fn literal_value(value: &str, quoted: bool) -> bool {
 }
 
 /// Whether `value`, assigned to a variable, is a command the guard reads the same from the variable as written out: plain
-/// words with nothing the shell expands, quotes or splits at but blanks. Not one with a word the shell or the guards
-/// take from the text itself (a keyword, a builtin, an assignment), or a shell, whose script the kill scan reads.
+/// words with nothing the shell expands, quotes or splits at but blanks. Not one that runs what the shell or the guards
+/// take from the text itself (a keyword, a builtin, an assignment), or with a shell, whose script the kill scan reads.
 pub(super) fn literal_program(value: &str) -> bool {
     const OTHERS: &[&str] = &["function", "for", "foreach", "select", "case", "command", ".", "set", "shift", "read", "cmd", "start"];
-    let plain = |w: &str| {
-        let prog = program(w);
-        let shell = |n: &str| KEYWORDS.contains(&n) || BUILTINS.contains(&n) || OTHERS.contains(&n);
-        !shell(w) && !shell(&prog) && assignment(w).is_none() && !shell_name(&prog) && !unread_shell(w)
+    let words: Vec<String> = value.split_whitespace().map(String::from).collect();
+    // The words up to the program, past its wrappers: after it, `start` or `exec` is an argument (`npm start`).
+    let runs = match unwrap(&words, &mut false) {
+        Run::Words(past) => (words.len() - past.len() + 1).min(words.len()),
+        Run::Text(..) => words.len(),
     };
+    let taken = |w: &String| {
+        let listed = |n: &str| KEYWORDS.contains(&n) || BUILTINS.contains(&n) || OTHERS.contains(&n);
+        listed(w) || listed(&program(w)) || assignment(w).is_some() || unread_shell(w)
+    };
+    let shell = |w: &String| shell_name(&program(w));
     let rest = value.strip_prefix("$HOME/").unwrap_or(value);
-    !value.starts_with(['-', ' ']) && !value.is_empty() && rest.chars().all(|c| c.is_alphanumeric() || " /._-+@%,:=".contains(c)) && value.split_whitespace().all(plain)
+    !value.starts_with(['-', ' ']) && !value.is_empty() && rest.chars().all(|c| c.is_alphanumeric() || " /._-+@%,:=".contains(c)) && !words[..runs].iter().any(taken) && !words.iter().any(shell)
 }
 
 /// A command's words as the agent wrote them, near enough to name it: the lexer keeps a `$( )` or backticks as a bare
