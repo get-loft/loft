@@ -3822,7 +3822,7 @@ async fn ticket_of(state: &AppState, me: &crate::db::Agent, args: &Value, tool: 
 }
 
 /// How long `ci_run` with `wait` waits for a queued or running CI run to end.
-const CI_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+pub(crate) const CI_RUN_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// `ci_run`: the CI run of the ticket `number` names (its last submit's) or, for the number of a spec PR (or a
 /// standalone ticket in its final review), of the PR's last commit, as text. Only an agent on the Delivery's team

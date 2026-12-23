@@ -3603,7 +3603,7 @@ pub async fn status_poller(state: AppState) {
 // ---- the Lead's first recipe ------------------------------------------------
 
 /// How long `try_ci_recipe` waits for its CI run before it answers that the run goes on.
-const TRY_WAIT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const TRY_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// Log lines `try_ci_recipe` gives of each command that failed.
 const TRY_LOG_LINES: usize = 40;
