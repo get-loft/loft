@@ -494,6 +494,7 @@ if [ "$MACOS" = 1 ]; then
         if spin "Signing loft with the \"loft\" identity" "$BIN" sign; then SERVICE_BIN=$BIN-signed; ok "signed with the \"loft\" identity"
         else warn "couldn't sign with the \"loft\" identity; the service runs the unsigned build"; fi
       fi
+      # ProcessType Interactive: without it launchd throttles CPU and I/O for loft and everything it runs (agent builds, Loft CI).
       cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -509,6 +510,7 @@ if [ "$MACOS" = 1 ]; then
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>$HOME/Library/Logs/loft.log</string>
   <key>StandardErrorPath</key><string>$HOME/Library/Logs/loft.log</string>
 </dict>
