@@ -177,6 +177,9 @@ export function finalReviewRow(d: Pick<DeliverySummary, "state" | "final_loft_ci
     case "final_review": return { run, text: "reviewing", tone: "accent" };
     case "final_fixes": return { run, text: "fixing", tone: "accent" };
     case "needs_human": return { run, text: NEEDS_YOU_LABEL, tone: "warn" };
+    // No review left: Loft CI runs every check before the PR goes ready.
+    case "running": if (run.state === "queued" || run.state === "running") return { run, text: "checking", tone: "accent" };
+    // fallthrough
     default: return { run, text: "done", tone: "good" };
   }
 }

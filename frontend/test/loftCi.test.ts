@@ -160,6 +160,7 @@ test("the Delivery card's Final review row shows only once the final review has 
   assert.deepEqual(finalReviewRow({ state: "final_review", final_loft_ci_run: q }), { run: q, text: "reviewing", tone: "accent" });
   assert.equal(finalReviewRow({ state: "final_fixes", final_loft_ci_run: q })?.text, "fixing");
   assert.equal(finalReviewRow({ state: "ready", final_loft_ci_run: brief({ state: "passed" }) })?.text, "done");
+  assert.equal(finalReviewRow({ state: "running", final_loft_ci_run: q })?.text, "checking", "no review: every check runs before the PR is ready");
   assert.equal(ciMark(finalReviewRow({ state: "final_review", final_loft_ci_run: q })?.run, null, NOW)?.text, "loft-ci next in line");
 });
 

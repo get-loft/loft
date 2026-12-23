@@ -109,6 +109,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 recipe_step_why: String::new(),
                 ci_mode: None,
                 final_loft_ci: String::new(),
+                final_loft_ci_error: String::new(),
                 ci_queued_since: String::new(),
                 ci_head: String::new(),
                 ci_head_seen: String::new(),
@@ -232,7 +233,7 @@ pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Deliv
         if d.state == "stalled" && d.stall_reason == "loft_ci" {
             let left = cant(&d);
             d.stalled_on.retain(|n| !had.contains(n) || left.contains(n));
-            if left.is_empty() && d.stalled_on.is_empty() {
+            if left.is_empty() && d.stalled_on.is_empty() && d.final_loft_ci_error.is_empty() {
                 d.unstall();
             }
         }
@@ -276,9 +277,9 @@ fn moot_ci_runs<'a>(state: &AppState, ids: impl Iterator<Item = &'a str>, why: &
     cancel_ci_runs_with(state, ids, why, crate::loft_ci::moot);
 }
 
-/// Whether `d`, running, has a ticket or its final review waiting for CI run `id`.
+/// Whether `d`, running, has a ticket, its final review or its ready step waiting for CI run `id`.
 fn waits_on_ci_run(d: &Delivery, id: &str) -> bool {
-    under_way(d) && d.state != "paused" && ((d.final_loft_ci == id && in_final_review(d)) || d.tickets.iter().any(|t| t.loft_ci == id && waits_for_loft_ci(t)))
+    under_way(d) && d.state != "paused" && ((d.final_loft_ci == id && takes_final_run(d)) || d.tickets.iter().any(|t| t.loft_ci == id && waits_for_loft_ci(t)))
 }
 
 fn cancel_ci_runs_with<'a>(state: &AppState, ids: impl Iterator<Item = &'a str>, why: &str, cancel: fn(&AppState, &str, &str) -> bool) {
@@ -1969,7 +1970,7 @@ fn stall_why_fixed(reason: &str) -> &'static str {
         "billing" => "GitHub Actions is blocked by billing (a failed payment or the spending limit): fix it on GitHub, then Resume, and Loft re-runs the failed jobs",
         "infra" => "its CI failed twice for GitHub's infrastructure, not the code: check GitHub Actions, then Resume, and Loft re-runs the failed jobs",
         "ci_queued" => "its CI sat queued for 30 minutes without starting, with no job running: check GitHub Actions (minutes left, runners), then Resume for 30 more minutes",
-        "loft_ci" => "Loft CI couldn't run a ticket's CI run, for the machine or the CI recipe rather than the code: fix what it says, then Resume, and Loft asks for the CI run again",
+        "loft_ci" => "Loft CI couldn't run a CI run, for the machine or the CI recipe rather than the code: fix what it says, then Resume, and Loft asks for the CI run again",
         _ => "the run Loft woke for its step ended without its call",
     }
 }
@@ -2008,13 +2009,14 @@ pub(crate) fn stalled_reason(state: &AppState, d: &Delivery) -> String {
     // Every ticket in flight, with the agent on it.
     let in_flight: Vec<&DeliveryTicket> = d.tickets.iter().filter(|t| matches!(t.state.as_str(), "started" | "review" | "closing")).collect();
     let on_ci: Vec<String> = d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| waits_for_ci(t)).map(|t| tag(d, t)).collect();
-    let cant: Vec<String> = d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| waits_for_loft_ci(t) && !t.loft_ci_error.is_empty()).map(|t| format!("the CI run of {} ({})", tag(d, t), t.loft_ci_error.trim_end_matches('.'))).collect();
+    let cant: Vec<String> = cant_run(d).iter().map(|(what, _, why)| format!("the CI run of {what} ({})", why.trim_end_matches('.'))).collect();
     let what = match d.resume_to.as_str() {
         _ if d.stall_reason == "loft_ci" && !cant.is_empty() => list_of(&cant),
         "ready" => format!("the CI of the ready {}", final_tag(d)),
         _ if crate::db::ci_stall(&d.stall_reason) && !on_ci.is_empty() => format!("the CI of {}", list_of(&on_ci)),
         "final_review" => "the final Code Review".to_string(),
         "final_fixes" if d.final_ci == "fixing" => "the fixes for the CI of the ready PR".to_string(),
+        "final_fixes" if whole_run_red(d) => "the fixes for the checks Loft CI ran before the PR goes ready".to_string(),
         "final_fixes" => "the fixes from the final Code Review".to_string(),
         _ if in_flight.is_empty() => "its next step".to_string(),
         _ => list_of(&in_flight.iter().map(|t| match t.state.as_str() {
@@ -2031,17 +2033,25 @@ pub(crate) fn stalled_reason(state: &AppState, d: &Delivery) -> String {
 /// The most of a command's log a Delivery stalled by Loft CI shows in Needs you, whose text is short.
 const LOFT_CI_CANT_LOG: usize = 1000;
 
+/// The CI runs Loft couldn't run that stall `d`: whose each is (a ticket, or the PR before it goes ready), its id and
+/// why.
+fn cant_run(d: &Delivery) -> Vec<(String, &str, &str)> {
+    let tickets = d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| waits_for_loft_ci(t) && !t.loft_ci_error.is_empty());
+    let whole = (!d.final_loft_ci_error.is_empty()).then(|| (final_tag(d), d.final_loft_ci.as_str(), d.final_loft_ci_error.as_str()));
+    tickets.map(|t| (tag(d, t), t.loft_ci.as_str(), t.loft_ci_error.as_str())).chain(whole).collect()
+}
+
 /// A Delivery Loft CI stalled (`stall_reason` "loft_ci"), for Needs you: what it couldn't run, short, and the text
 /// with, for each ticket whose CI run failed for the machine, the command that failed and the end of its log, as plain
 /// text (Needs you doesn't render Markdown).
 pub(crate) fn loft_ci_cant_run(state: &AppState, d: &Delivery) -> (String, String) {
-    let tickets: Vec<&DeliveryTicket> = d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| waits_for_loft_ci(t) && !t.loft_ci_error.is_empty()).collect();
-    let cant = list_of(&tickets.iter().map(|t| format!("the CI run of {}: {}", tag(d, t), t.loft_ci_error.trim_end_matches('.'))).collect::<Vec<_>>());
+    let runs = cant_run(d);
+    let cant = list_of(&runs.iter().map(|(what, _, why)| format!("the CI run of {what}: {}", why.trim_end_matches('.'))).collect::<Vec<_>>());
     let reason = if cant.is_empty() { stalled_reason(state, d) } else { format!("Loft CI couldn't run {cant}. Fix it, then Resume.") };
-    let logs: Vec<String> = tickets
+    let logs: Vec<String> = runs
         .iter()
-        .filter_map(|t| {
-            let run = crate::loft_ci::get(state, &t.loft_ci)?;
+        .filter_map(|(whose, id, _)| {
+            let run = crate::loft_ci::get(state, id)?;
             let (i, _) = run.environment()?;
             let c = &run.commands[i];
             let mut tail = crate::loft_ci::log_tail(state, &run.id, i, 20);
@@ -2055,7 +2065,7 @@ pub(crate) fn loft_ci_cant_run(state: &AppState, d: &Delivery) -> (String, Strin
             // Plain text, as Needs you shows it: each block indented, no Markdown fences.
             let indent = |s: &str| s.lines().map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n");
             let what = if c.phase == "prepare" { format!("the prepare command `{}`", c.name) } else { format!("`{}`", c.name) };
-            Some(format!("{}, {what}:\n{}\nThe end of its log:\n{}", tag(d, t), indent(c.run.trim_end()), indent(&tail)))
+            Some(format!("{whose}, {what}:\n{}\nThe end of its log:\n{}", indent(c.run.trim_end()), indent(&tail)))
         })
         .collect();
     let text = match (logs.is_empty(), loft_ci_low_disk(state, d)) {
@@ -2068,7 +2078,9 @@ pub(crate) fn loft_ci_cant_run(state: &AppState, d: &Delivery) -> (String, Strin
 
 /// Whether a CI run `d` stalled on (`stall_reason` "loft_ci") didn't start for lack of disk.
 pub(crate) fn loft_ci_low_disk(state: &AppState, d: &Delivery) -> bool {
-    d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| waits_for_loft_ci(t)).filter_map(|t| crate::loft_ci::get(state, &t.loft_ci)).any(|r| r.low_disk.is_some())
+    let whole = (!d.final_loft_ci_error.is_empty()).then_some(d.final_loft_ci.as_str());
+    let tickets = d.stalled_on.iter().filter_map(|n| d.ticket(*n)).filter(|t| waits_for_loft_ci(t)).map(|t| t.loft_ci.as_str());
+    tickets.chain(whole).filter_map(|id| crate::loft_ci::get(state, id)).any(|r| r.low_disk.is_some())
 }
 
 /// "spec PR", or "PR" for a standalone ticket.
@@ -3841,7 +3853,8 @@ async fn ci_run(state: &AppState, me: &crate::db::Agent, args: &Value, wait: std
 /// Loft CI's run of the last commit of `d`'s spec PR, for its final Code Review: of the whole recipe, whatever the
 /// checks' paths. One of the same content already green, queued or running, or a new one, with the CI recipe the base branch has or a change the user approved for `d`.
 /// Recorded on the Delivery as its [`Delivery::final_loft_ci`], cancelling the one an earlier round had, whose place in
-/// the queue it takes; one the Delivery left the final review meanwhile (paused or ended) is cancelled instead.
+/// the queue it takes; one the Delivery left the final review meanwhile (paused or ended) is cancelled instead. With no
+/// final review, [`whole_run_hold`] asks for it before the PR goes ready.
 pub(crate) async fn final_loft_ci(state: &AppState, d: &Delivery) -> Result<crate::loft_ci::CiRun, String> {
     let head = branch_head(state, d).await.map_err(|e| format!("Loft couldn't read the last commit of `{}` on GitHub: {e}", d.branch))?;
     // Read again: the user may have approved a change since `d` was read, and an earlier round asked for a CI run.
@@ -3855,7 +3868,7 @@ pub(crate) async fn final_loft_ci(state: &AppState, d: &Delivery) -> Result<crat
     }
     let mut before = String::new();
     let kept = update(state, &d.repo, d.spec, |d| {
-        if in_final_review(d) {
+        if takes_final_run(d) {
             before = std::mem::replace(&mut d.final_loft_ci, run.id.clone());
         }
     })
@@ -3927,6 +3940,12 @@ async fn propose_recipe(state: &AppState, me: &crate::db::Agent, args: &Value) -
 /// spec PR's last commit.
 fn in_final_review(d: &Delivery) -> bool {
     matches!(d.state.as_str(), "final_review" | "final_fixes")
+}
+
+/// Whether Loft CI's run of the whole recipe on `d`'s last commit is still for something: its final Code Review, or,
+/// with none, the ready step ([`whole_run_hold`], which marks it to be tried again first).
+fn takes_final_run(d: &Delivery) -> bool {
+    in_final_review(d) || (d.state == "running" && d.ready_retry && !d.tickets.is_empty() && d.tickets.iter().all(|t| t.state == "closed"))
 }
 
 /// Whether a final Code Review ends `d` ([`begin_final_review`]): its CI run is of the whole recipe, so the tickets' may
@@ -6718,6 +6737,108 @@ pub(crate) async fn recipe_hold(state: &AppState, d: &Delivery) -> Result<Option
     }
 }
 
+/// What holds `d`'s PR from going ready with no final Code Review when a ticket's CI run skipped a check by its paths:
+/// a review was to come when that run was asked for, and none did (the Code reviewer left the team, or the LoftFlow lost
+/// the step). Loft CI then runs the whole recipe on the PR's last commit, a green run of the same content standing for
+/// it, and the PR stays a draft until it's green (Loft tries the ready step again as that run ends). Red, it's a final
+/// round for the Dev ([`whole_run_failed`]); one Loft couldn't run stalls the Delivery for the user. None when nothing
+/// holds it; else the line for the reply, empty when it was held already. The caller holds the repo's publish lock.
+pub(crate) async fn whole_run_hold(state: &AppState, d: &Delivery) -> Result<Option<String>, String> {
+    let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten().unwrap_or_else(|| d.clone());
+    if d.local || d.state != "running" || !d.tickets.iter().any(|t| crate::loft_ci::is_partial(state, &t.loft_ci)) {
+        return Ok(None);
+    }
+    // Marked first: the run is recorded, and stays, only for a Delivery that waits for it ([`takes_final_run`]).
+    let (again, before) = (d.ready_retry, d.final_loft_ci.clone());
+    let d = update(state, &d.repo, d.spec, |d| {
+        d.ready_retry = true;
+        // Resumed after one Loft couldn't run: a new one.
+        if !std::mem::take(&mut d.final_loft_ci_error).is_empty() {
+            d.final_loft_ci.clear();
+        }
+    })
+    .ok_or("The Delivery record couldn't be saved.")?;
+    if !loft_ci_on(state, &d).await? {
+        return Ok(None);
+    }
+    let head = branch_head(state, &d).await.map_err(|e| format!("Loft couldn't read the last commit of `{}` on GitHub, to run the checks its tickets' CI runs skipped: {e}", d.branch))?;
+    // The one asked for before, unless a pause cancelled it or Loft stopped in the middle of it.
+    let run = match crate::loft_ci::get(state, &d.final_loft_ci).filter(|r| r.sha == head && r.state != "cancelled" && r.error.as_deref() != Some(crate::loft_ci::INTERRUPTED)) {
+        Some(run) => run,
+        None => final_loft_ci(state, &d).await?,
+    };
+    let environment = run.environment().map(|(_, why)| why);
+    match run.state.as_str() {
+        "passed" => Ok(None),
+        "queued" | "running" if again && run.id == before => Ok(Some(String::new())),
+        "queued" | "running" => Ok(Some(format!(
+            "\nThe {} stays a draft: its tickets' CI runs skipped checks by their paths, and no final Code Review runs them. Loft CI runs every check on `{}` now, and Loft marks it ready once they pass.",
+            final_tag(&d),
+            short(&head)
+        ))),
+        "failed" if environment.is_none() => whole_run_failed(state, &d, &run).await.map(Some),
+        _ => Ok(Some(whole_run_cant(state, &d, &environment.or(run.error.clone()).unwrap_or_else(|| "its CI run ended in an error".into())))),
+    }
+}
+
+/// Loft CI couldn't run `d`'s run of every check before its PR goes ready (`why`): not the code's failure, so the
+/// Delivery stalls for the user, and Resume asks for it again. The line for the reply.
+fn whole_run_cant(state: &AppState, d: &Delivery, why: &str) -> String {
+    let Some(d) = update(state, &d.repo, d.spec, |d| d.final_loft_ci_error = why.into()) else { return String::new() };
+    stall(state, &d, "loft_ci", vec![], None, None);
+    format!("\nLoft CI couldn't run the CI run of {}: {}. The Delivery stalled for the user: Resume asks for it again.", final_tag(&d), why.trim_end_matches('.'))
+}
+
+/// `d`'s run of every check before its PR goes ready failed: a final round for the Dev with each command that failed and
+/// the end of its log, counted against `max_rounds` like the final Code Review's, and the last one waits for the user.
+/// The PR stays a draft. The lines for the reply.
+async fn whole_run_failed(state: &AppState, d: &Delivery, run: &crate::loft_ci::CiRun) -> Result<String, String> {
+    let (limit, pr, what) = (max_rounds(state, &d), d.pr.unwrap_or_default(), final_tag(d));
+    let (checks, again, logs) = loft_ci_failure(state, run);
+    let body = format!("**Loft CI** failed on `{}`, the last commit of the {}, where it ran every check: {checks}.", short(&run.sha), pr_name(d));
+    let posted = match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{pr}/comments", d.repo), Some(json!({ "body": body }))).await {
+        Ok(_) => label_issue(state, &d.repo, pr, "changes-requested").await.err().map(|e| format!(" Posted on #{pr}, but {e}.")).unwrap_or_default(),
+        Err(e) => format!(" Couldn't post it on #{pr}: {e}."),
+    };
+    let dev = state.db.get_agent(&d.dev).ok().flatten().or_else(|| builder(state, d, &d.dev));
+    let rounds = d.final_rounds + 1;
+    let stuck = rounds >= limit || dev.is_none();
+    let notes = format!(
+        "Loft CI failed on `{}`, the last commit of the {} `{}`: {checks}.{again} The tickets' CI runs skipped checks by their paths, and with no final Code Review Loft ran every check before marking the {} ready. Run the command in your clone to see it fail.\n\n{logs}",
+        short(&run.sha),
+        branch_name(d),
+        d.branch,
+        pr_name(d)
+    );
+    let d = update(state, &d.repo, d.spec, |d| {
+        d.final_rounds = rounds;
+        d.final_change_rounds.push(ChangeRound::now(&[LOFT_CI]));
+        (d.state, d.ready_retry) = (if stuck { "needs_human" } else { "final_fixes" }.into(), false);
+        d.last_notes = notes.clone();
+        if let Some(dev) = &dev {
+            d.dev = dev.id.clone();
+        }
+    })
+    .ok_or("The Delivery record couldn't be saved.")?;
+    let Some(dev) = dev.filter(|_| !stuck) else {
+        let why = needs_human(state, &d, None, rounds, &notes).await;
+        let because = if rounds >= limit { format!("That's round {rounds} of changes on it") } else { "Nobody can fix it: the team has no Dev and the agent that planned it is gone".to_string() };
+        return Ok(format!("\nLoft CI failed on the {what} ({checks}).{posted} {because}, so it waits for the user now{why}."));
+    };
+    crate::agents::wake_on_ticket(state, &dev.id, &ticket_key(&d, None), true, fixes_brief(state, &d), wake_for(&d, Step::FinalFixes { round: rounds }));
+    Ok(format!("\nLoft CI failed on the {what} ({checks}).{posted} {} is fixing it in a final round ({rounds} of {limit}), and the PR stays a draft until every check passes.", dev.name))
+}
+
+/// Whether `d`'s ready step waits for Loft CI's run of every check, still queued or running ([`whole_run_hold`]).
+fn waits_for_whole_run(state: &AppState, d: &Delivery) -> bool {
+    !in_final_review(d) && takes_final_run(d) && crate::loft_ci::get(state, &d.final_loft_ci).is_some_and(|r| matches!(r.state.as_str(), "queued" | "running"))
+}
+
+/// Whether `d`'s last final round came from Loft CI's run of every check before the PR goes ready ([`whole_run_failed`]).
+fn whole_run_red(d: &Delivery) -> bool {
+    d.final_ci != "fixing" && d.final_change_rounds.last().is_some_and(|r| r.by == [LOFT_CI])
+}
+
 /// Whether `d`'s branch has a CI recipe other than its base branch's, as GitHub tells it (the file's blob, or one side
 /// without one): read through GitHub, so a project that may have no Loft CI gets no checkout of it. Err says what Loft
 /// couldn't read.
@@ -7066,7 +7187,7 @@ pub(crate) async fn run_ci_again(state: &AppState, id: &str) -> Result<Option<St
     }
     for d in &all {
         update(state, &d.repo, d.spec, |d| {
-            if in_final_review(d) && d.final_loft_ci == id {
+            if takes_final_run(d) && d.final_loft_ci == id {
                 d.final_loft_ci = new.clone();
             }
             for t in d.tickets.iter_mut().filter(|t| t.loft_ci == id && waits_for_loft_ci(t)) {
@@ -7120,22 +7241,11 @@ async fn loft_ci_passed(state: &AppState, d: &Delivery, n: i64, run: &crate::lof
     Ok(format!("\n{name}: {why}.{closed}"))
 }
 
-/// Ticket #n's CI run `run` failed: posted on the PR, and each command that failed, with the end of its log, is Loft
-/// CI's part of the ticket's Change round. While its reviews run it waits for them, so the Dev gets one list with their
-/// notes; once every reviewer passed it's a Change round of its own. The lines for the reply.
-async fn loft_ci_failed(state: &AppState, d: &Delivery, n: i64, run: &crate::loft_ci::CiRun) -> Result<String, String> {
-    let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?;
-    let name = tag(d, t);
+/// What failed in CI run `run`, for the Dev: the names of its commands that did, what Loft says of its first attempt
+/// (empty for one), and each command with the end of its log.
+fn loft_ci_failure(state: &AppState, run: &crate::loft_ci::CiRun) -> (String, String, String) {
     let failed: Vec<(usize, &crate::loft_ci::CommandRun)> = run.commands.iter().enumerate().filter(|(_, c)| matches!(c.state.as_str(), "failed" | "timed_out")).collect();
     let checks = failed.iter().map(|(_, c)| format!("`{}`", c.name)).collect::<Vec<_>>().join(", ");
-    let mut posted = String::new();
-    if let Some(pr) = d.pr {
-        let body = format!("**Loft CI** failed on `{}`, ticket {name}: {checks}.", short(&run.sha));
-        posted = match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{pr}/comments", d.repo), Some(json!({ "body": body }))).await {
-            Ok(_) => label_issue(state, &d.repo, pr, "changes-requested").await.err().map(|e| format!(" Posted on #{pr}, but {e}.")).unwrap_or_default(),
-            Err(e) => format!(" Couldn't post it on #{pr}: {e}."),
-        };
-    }
     let logs: Vec<String> = failed
         .iter()
         .map(|(i, c)| {
@@ -7150,10 +7260,28 @@ async fn loft_ci_failed(state: &AppState, d: &Delivery, n: i64, run: &crate::lof
         true => " Loft ran it again from scratch, with the build removed, and it failed again.".to_string(),
         false => String::new(),
     };
+    (checks, again, logs.join("\n\n"))
+}
+
+/// Ticket #n's CI run `run` failed: posted on the PR, and each command that failed, with the end of its log, is Loft
+/// CI's part of the ticket's Change round. While its reviews run it waits for them, so the Dev gets one list with their
+/// notes; once every reviewer passed it's a Change round of its own. The lines for the reply.
+async fn loft_ci_failed(state: &AppState, d: &Delivery, n: i64, run: &crate::loft_ci::CiRun) -> Result<String, String> {
+    let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?;
+    let name = tag(d, t);
+    let (checks, again, logs) = loft_ci_failure(state, run);
+    let mut posted = String::new();
+    if let Some(pr) = d.pr {
+        let body = format!("**Loft CI** failed on `{}`, ticket {name}: {checks}.", short(&run.sha));
+        posted = match crate::github::request(state, reqwest::Method::POST, &format!("/repos/{}/issues/{pr}/comments", d.repo), Some(json!({ "body": body }))).await {
+            Ok(_) => label_issue(state, &d.repo, pr, "changes-requested").await.err().map(|e| format!(" Posted on #{pr}, but {e}.")).unwrap_or_default(),
+            Err(e) => format!(" Couldn't post it on #{pr}: {e}."),
+        };
+    }
     let notes = format!(
         "Loft CI failed on `{}`, the ticket's commit: {checks}.{again} Run the command in your clone to see it fail, fix it, and submit again.\n\n{}",
         short(&run.sha),
-        logs.join("\n\n")
+        logs
     );
     let d = update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
@@ -7530,6 +7658,19 @@ pub(crate) async fn follow_all(state: &AppState) {
             Err(e) => tracing::warn!("delivery {}#{}: Loft CI: {e}", d.repo, d.spec),
         }
     }
+    // The PRs whose every check Loft CI ran before the ready step: that run ended, so they go ready or back to the Dev.
+    for d in state.db.deliveries_in_state("running").unwrap_or_default() {
+        if d.local || d.final_loft_ci.is_empty() || !takes_final_run(&d) || waits_for_whole_run(state, &d) {
+            continue;
+        }
+        let _held = state.publish_locks.of(&d.repo).lock_owned().await;
+        let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten().filter(takes_final_run) else { continue };
+        match Box::pin(crate::planning::after_tickets(state, &d)).await {
+            Ok(Some(line)) if !line.trim().is_empty() => tracing::info!("delivery {}#{}: {}", d.repo, d.spec, line.trim()),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("delivery {}#{}: {e}", d.repo, d.spec),
+        }
+    }
     for d in state.db.deliveries_in_state("ready").unwrap_or_default() {
         if !follows_ready_ci(&d) {
             continue;
@@ -7748,6 +7889,24 @@ pub(crate) fn fixes_brief(state: &AppState, d: &Delivery) -> String {
             suite = no_whole_suite(runner),
         );
     }
+    if whole_run_red(d) {
+        let notes = if d.last_notes.trim().is_empty() { String::new() } else { format!("\n\n{}", d.last_notes.trim()) };
+        return format!(
+            "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: Loft CI failed on the {pname} https://github.com/{repo}/pull/{pr} before Loft marked it ready, so this is a final round of changes{rounds}, like one from the final Code Review.{notes}\n\n\
+             Fix it on the {bname} `{branch}` with new commits, each ending with `Refs #{spec}`. {push} Then call `mcp__loft__submit_ticket` with {pr} and the new commits, oldest first. The PR stays a draft until Loft CI passes every check.\n{suite}{no_wait}{follow_ups}- {own}",
+            about = subject(d),
+            pname = pr_name(d),
+            repo = d.repo,
+            pr = d.pr.unwrap_or_default(),
+            bname = branch_name(d),
+            branch = d.branch,
+            spec = d.spec,
+            own = own_rules("build and check the work", &final_arg(&d)),
+            no_wait = no_ci_wait(d, "submit"),
+            push = one_push(state, d, None, runner),
+            suite = no_whole_suite(runner),
+        );
+    }
     if d.local {
         return format!(
             "[Loft Delivery: {about}] This is not a message from the user. You are the Dev on this Delivery: fix what the Code reviewer asked for on the spec branch `{branch}`{rounds}. Its notes are its last note on the spec's Loft issue {spec_id}.\n\
@@ -7875,7 +8034,7 @@ async fn resume_needs_human(state: &AppState, d: Delivery) -> Result<String, Str
         _ => format!("the {} https://github.com/{repo}/pull/{}", pr_name(&d), d.pr.unwrap_or_default()),
     };
     let stopped = format!("{what} waited for the user after {rounds} rounds of changes; they looked at it, so it gets a fresh {limit} rounds");
-    let notes = if t.is_none() && d.final_ci == "fixing" {
+    let notes = if t.is_none() && (d.final_ci == "fixing" || whole_run_red(&d)) {
         // The CI fixes brief carries the failure and its log.
         String::new()
     } else if notes.is_empty() {
@@ -7896,6 +8055,8 @@ async fn resume_needs_human(state: &AppState, d: Delivery) -> Result<String, Str
             crate::agents::resume_on_ticket(state, &dev.id, &ticket_key(&saved, None), brief, wake_for(&saved, Step::FinalFixes { round: 0 }));
             if saved.final_ci == "fixing" {
                 format!(" {} is fixing the CI of the ready PR, with a fresh {limit} rounds of changes; then Loft follows the CI again.", dev.name)
+            } else if whole_run_red(&saved) {
+                format!(" {} is fixing the checks Loft CI ran before the PR goes ready, with a fresh {limit} rounds of changes; then Loft CI runs them all again.", dev.name)
             } else {
                 format!(" {} is fixing what the final Code Review found, with a fresh {limit} rounds of changes; then the Code reviewer looks again.", dev.name)
             }
@@ -8014,7 +8175,7 @@ async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery, resum
             let d = unstall(&|d| d.dev = dev.id.clone())?;
             let brief = format!("{}{}", fixes_brief(state, &d), resume_section(&stalled, &done));
             crate::agents::resume_on_ticket(state, &dev.id, &ticket_key(&d, None), brief, wake_for(&d, Step::FinalFixes { round: d.final_rounds }));
-            let what = if d.final_ci == "fixing" { "the CI of the ready PR" } else { "what the final Code Review found" };
+            let what = if d.final_ci == "fixing" { "the CI of the ready PR" } else if whole_run_red(&d) { "the checks Loft CI ran before the PR goes ready" } else { "what the final Code Review found" };
             format!(" {} is fixing {what} again.", dev.name)
         }
         _ => {
@@ -8120,7 +8281,18 @@ async fn resume_loft_ci(state: &AppState, d: Delivery) -> Result<String, String>
     let (repo, spec) = (d.repo.clone(), d.spec);
     let again: Vec<i64> = d.tickets.iter().filter(|t| waits_for_loft_ci(t) && !t.loft_ci_error.is_empty()).map(|t| t.number).collect();
     let stuck: Vec<DeliveryTicket> = d.tickets.iter().filter(|t| d.stalled_on.contains(&t.number) && matches!(t.state.as_str(), "started" | "review" | "closing") && !again.contains(&t.number)).cloned().collect();
-    let saved = update(state, &repo, spec, |d| d.unstall()).ok_or("Nothing was resumed: the Delivery record couldn't be saved.")?;
+    let saved = update(state, &repo, spec, |d| {
+        // The run of every check before the ready step: its next try asks for a new one.
+        if !std::mem::take(&mut d.final_loft_ci_error).is_empty() {
+            d.final_loft_ci.clear();
+        }
+        d.unstall();
+    })
+    .ok_or("Nothing was resumed: the Delivery record couldn't be saved.")?;
+    if saved.state == "running" && !saved.tickets.is_empty() && saved.tickets.iter().all(|t| t.state == "closed") {
+        let line = crate::planning::after_tickets(state, &saved).await.unwrap_or_else(|e| Some(format!("\nBut {e}: Loft tries again on its next poll."))).unwrap_or_default();
+        return Ok(format!("Resumed {}.{}", subject(&saved), line.replace('\n', " ").trim_end()));
+    }
     let mut lines = String::new();
     for n in again {
         let d = state.db.get_delivery(&repo, spec).map_err(|e| e.to_string())?.ok_or("Nothing was resumed: the Delivery record is gone.")?;
@@ -9049,7 +9221,12 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
         }
         "final_review" => ("final", "Final review: the Code reviewer is reviewing the whole PR."),
         "final_fixes" if d.final_ci == "fixing" => ("final", "Final round: the Dev is fixing the CI that failed on the ready PR."),
+        "final_fixes" if whole_run_red(d) => ("final", "Final round: the Dev is fixing what failed when Loft CI ran every check."),
         "final_fixes" => ("final", "Final review: the Dev is fixing what the Code reviewer found."),
+        "running" if waits_for_whole_run(state, d) => {
+            stalled = format!("Waiting for Loft CI on {}: every check runs before it's ready", final_tag(d));
+            ("ci", stalled.as_str())
+        }
         _ if follows_ready_ci(d) => {
             let waiting = if ci_queued(d).is_some() { "CI queued, not started" } else { "Waiting for CI" };
             stalled = format!("{waiting} on the ready {}", final_tag(d));
@@ -10031,11 +10208,16 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
         let fu = final_follow_ups(state, &d, me, &made).await;
         return Some(Ok(format!("Submitted the CI fixes for the ready {}: {shas}. Loft follows its CI again, and tells the user it can be merged once it's green.{followed}{fu}", final_tag(&d))));
     }
-    // Fixes with no final review (Loft asked for the CI recipe back, on a team with no Code reviewer): on to the ready step.
+    // Fixes with no final review (Loft asked for the CI recipe back, or its run of every check failed, on a team with no
+    // Code reviewer): on to the ready step.
     let Some(cr) = team_role(state, &d, "code_reviewer").filter(|_| crate::loftflow::has_final_review(state, &d.project, &flow_group(state, &d))) else {
         let Some(d) = update(state, &slug, d.spec, |d| {
             d.unstall();
             d.state = "running".into();
+            // A red run of every check doesn't count for the fixes, even with the same last commit.
+            if whole_run_red(d) {
+                d.final_loft_ci.clear();
+            }
         }) else {
             return Some(Err("The Delivery record couldn't be saved.".into()));
         };

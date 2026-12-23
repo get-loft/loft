@@ -8,6 +8,7 @@ pub struct TempDir(PathBuf);
 impl TempDir {
     /// A new empty `loft-<name>-<uuid>` folder in the system temp folder.
     pub fn new(name: &str) -> Self {
+        enough_open_files();
         let dir = std::env::temp_dir().join(format!("loft-{name}-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         TempDir(dir)
@@ -56,6 +57,23 @@ pub fn for_this_test(name: &str) -> PathBuf {
 /// that start something (a process) a test may leave running. It must not panic.
 pub fn on_end(end: impl FnOnce() + 'static) {
     KEPT.with(|k| k.borrow_mut().ends.push(Box::new(end)));
+}
+
+/// Raises this process's limit of open files, once: a Loft that launchd started gives its CI runs macOS's default of
+/// 256, and the suite's tests at once, each with its runtimes and pipes, go past it. As far as the hard limit lets it.
+fn enough_open_files() {
+    #[cfg(unix)]
+    {
+        const ENOUGH: libc::rlim_t = 8192;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| unsafe {
+            let mut limit = std::mem::zeroed::<libc::rlimit>();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < ENOUGH {
+                limit.rlim_cur = ENOUGH.min(limit.rlim_max);
+                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+            }
+        });
+    }
 }
 
 static PROCESS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
