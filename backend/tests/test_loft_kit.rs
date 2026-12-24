@@ -732,15 +732,25 @@ fn a_loft_that_ends_for_another_reason_didnt_answer_and_its_log_is_shown() {
     assert_eq!(running(&folder.canonicalize().unwrap(), &[]), Vec::<String>::new());
 }
 
-/// A checkout with this one's kit and `vite` as its frontend's Vite, so `up --web` needs no `node_modules`.
-fn checkout_with(repo: &Path, vite: &str) {
+/// A checkout with this one's kit alone: no backend to build and no `frontend/node_modules`.
+fn checkout(repo: &Path) {
     let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts");
-    let bin = repo.join("frontend/node_modules/.bin");
-    std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(repo.join("scripts")).unwrap();
     let copied = Command::new("cp").arg("-R").args([scripts.join("test-loft.sh"), scripts.join("test-loft")]).arg(repo.join("scripts")).status().unwrap();
     assert!(copied.success());
+}
+
+/// Makes `vite` the Vite of the checkout at `repo`.
+fn install_vite(repo: &Path, vite: &str) {
+    let bin = repo.join("frontend/node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
     script(&bin.join("vite"), vite);
+}
+
+/// A checkout with this one's kit and `vite` as its frontend's Vite, so `up --web` needs no `node_modules`.
+fn checkout_with(repo: &Path, vite: &str) {
+    checkout(repo);
+    install_vite(repo, vite);
 }
 
 /// What Vite does for `up`: it opens its port on every address and says it's ready, or says the port is in use and
@@ -877,4 +887,122 @@ fn a_vite_that_ends_for_another_reason_didnt_start_and_its_log_is_shown() {
     assert!(slept < 100, "up looked {slept} times for a Vite that had ended");
     assert_eq!(running(&folder.canonicalize().unwrap(), &[]), Vec::<String>::new());
     assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "its Loft still answers on {port}");
+}
+
+/// A checkout with no Vite: `up --web` says so before it builds, makes or starts anything, and `up` alone needs none.
+#[test]
+fn up_web_without_a_vite_fails_before_it_builds_or_makes_anything() {
+    let machine = testdir::TempDir::new("kit-machine13");
+    let scratch = testdir::TempDir::new("kit13");
+    let scratch = scratch.canonicalize().unwrap();
+    let (repo, folder) = (scratch.join("repo"), scratch.join("a"));
+    checkout(&repo);
+    let (port, web) = (free_port(), free_port());
+    let (at, web_at) = (port.to_string(), web.to_string());
+    let args = ["up", folder.to_str().unwrap(), &at, "--web", &web_at];
+    // No binary given, so `up` would build this checkout's backend, which fails as it has none.
+    let (ok, text) = try_kit_of(&repo, &machine, Path::new(""), &args);
+    assert!(!ok, "{text}");
+    assert!(text.contains("no Vite in frontend/node_modules: run pnpm install in frontend"), "{text}");
+    assert!(!text.contains("building the backend"), "{text}");
+    assert!(!folder.exists(), "the failed up made its folder: {:?}", listing(&folder));
+    assert_eq!(running(&folder, &[]), Vec::<String>::new());
+
+    // The same command once Vite is there. Another process may have a port for a moment: five tries at most.
+    install_vite(&repo, FAKE_VITE);
+    let mut tries = 0;
+    let (ok, text) = loop {
+        let (ok, text) = try_kit_of(&repo, &machine, Path::new(LOFT), &args);
+        tries += 1;
+        if ok || tries == 5 || !text.contains("is taken") {
+            break (ok, text);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
+    assert!(ok, "{text}");
+    let up = Up { machine: &machine, folder, port };
+    assert_eq!(http(port, "GET", "/api/info", None).0, 200);
+    assert_eq!(http(web, "GET", "/", None).0, 200);
+    up.down();
+}
+
+#[test]
+fn up_without_web_needs_no_vite() {
+    let machine = testdir::TempDir::new("kit-machine14");
+    let scratch = testdir::TempDir::new("kit14");
+    let (repo, folder) = (scratch.join("repo"), scratch.join("a"));
+    checkout(&repo);
+    let mut tries = 0;
+    let (port, ok, text) = loop {
+        let port = free_port();
+        let (ok, text) = try_kit_of(&repo, &machine, Path::new(LOFT), &["up", folder.to_str().unwrap(), &port.to_string()]);
+        tries += 1;
+        if ok || tries == 5 || !text.contains(&format!("port {port} is taken")) {
+            break (port, ok, text);
+        }
+    };
+    assert!(ok, "{text}");
+    let up = Up { machine: &machine, folder: folder.canonicalize().unwrap(), port };
+    assert_eq!(http(port, "GET", "/api/info", None).0, 200);
+    up.down();
+}
+
+/// A Loft that comes up, has no agents and refuses every new one.
+const NO_DEV_LOFT: &str = r#"#!/usr/bin/env python3
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    def answer(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        self.answer(200, b"[]")
+    def do_POST(self):
+        self.answer(400, b"no new agents")
+
+try:
+    server = HTTPServer(("127.0.0.1", int(os.environ["LOFT_PORT"])), Handler)
+except OSError:
+    raise SystemExit("Error: Address already in use")
+print("loft listening on it", flush=True)
+server.serve_forever()
+"#;
+
+/// A Loft that refuses the Dev: `up` says so and stops that Loft and the fake GitHub, so another `up` takes the same
+/// folder and port with no `down` between.
+#[test]
+fn a_dev_that_cant_be_added_is_told_and_leaves_no_process() {
+    let machine = testdir::TempDir::new("kit-machine15");
+    let scratch = testdir::TempDir::new("kit15");
+    let scratch = scratch.canonicalize().unwrap();
+    let (folder, loft) = (scratch.join("a"), scratch.join("loft"));
+    script(&loft, NO_DEV_LOFT);
+    // Each port the last `up` tries is one that `up` just failed on this way.
+    let up = Up::on(&machine, folder.clone(), || {
+        let mut tries = 0;
+        let (port, ok, text) = loop {
+            let port = free_port();
+            let (ok, text) = try_kit(&machine, &loft, &["up", folder.to_str().unwrap(), &port.to_string()]);
+            tries += 1;
+            if ok || tries == 5 || !text.contains(&format!("port {port} is taken")) {
+                break (port, ok, text);
+            }
+        };
+        let github: u16 = std::fs::read_to_string(folder.join("github/port")).unwrap().trim().parse().unwrap();
+        let left = running(&folder, &[]);
+        let answering: Vec<u16> = [port, github].into_iter().filter(|p| TcpStream::connect(("127.0.0.1", *p)).is_ok()).collect();
+        if ok || !left.is_empty() || !answering.is_empty() {
+            kit(&machine, &["down", folder.to_str().unwrap()]);
+        }
+        assert!(!ok, "up succeeded without its Dev:\n{text}");
+        assert!(text.contains("couldn't add the Dev agent"), "{text}");
+        assert_eq!(left, Vec::<String>::new(), "processes of the failed up left running");
+        assert_eq!(answering, Vec::<u16>::new(), "Loft (port {port}) or the fake GitHub (port {github}) still answers");
+        port
+    });
+    assert!(agents(up.port).iter().any(|a| a["name"] == "Dev"));
+    up.down();
 }

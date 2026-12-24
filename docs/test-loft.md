@@ -13,8 +13,9 @@ scripts/test-loft.sh down <folder>
   the Sweep clears it when the ticket is done.
 - **port**: Loft's port, one of your own ports (`$LOFT_PORT_RANGE`), never 7420/7421 (the user's Loft).
 - **--web**: also starts Vite on that port, for a web app with hot reload; without it, Loft serves this checkout's
-  `frontend/dist` on its own port (run `npm run build` in `frontend/` first). Vite listens on every interface, so
-  another device opens `http://<this Mac's host name>:<web port>`.
+  `frontend/dist` on its own port (run `npm run build` in `frontend/` first). It needs Vite in
+  `frontend/node_modules` (`pnpm install` in `frontend/`): without it, `up` fails before it builds or starts anything.
+  Vite listens on every interface, so another device opens `http://<this Mac's host name>:<web port>`.
 - **--github**: the fake GitHub's seed instead of `scripts/test-loft/github.json`.
 - **--claude**: the fake Claude's scripted replies (below).
 - **--no-build** uses the backend already built in this checkout. Setting `LOFT_BIN` to an absolute path skips the
@@ -35,7 +36,8 @@ missing or incompatible, or you changed the backend, leave `LOFT_BIN` unset and 
 
 `up` prints the addresses and returns once the Loft it started answers and, with `--web`, the Vite it started is
 ready. When another process has either port, even one that took it while `up` was running, `up` stops what it started
-and fails with `port <port> is taken`: run it again on another port.
+and fails with `port <port> is taken`: run it again on another port. Whatever makes `up` fail, it leaves nothing it
+started running: once the cause is fixed, run it again on the same folder, with no `down` first.
 
 `down` stops every process `up` started (Loft, the fake GitHub, Vite) and the ones they started (agent runs), and
 fails if one is left. `up` marks the folder with a `test-loft` file and refuses a folder that has files but no mark; `down` refuses, stopping nothing, a folder without

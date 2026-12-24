@@ -145,6 +145,7 @@ up() {
   done
   case "$port" in ''|*[!0-9]*) die "the port must be a number, not $port" ;; esac
   [ -z "$web" ] || case "$web" in *[!0-9]*) die "the --web port must be a number, not $web" ;; esac
+  [ -z "$web" ] || [ -x "$repo/frontend/node_modules/.bin/vite" ] || die "no Vite in frontend/node_modules: run pnpm install in frontend"
   command -v python3 >/dev/null || die "python3 is needed for the fake GitHub and the fake Claude"
   [ -f "$seed" ] || die "no GitHub seed at $seed"
   mkdir -p "$dir"
@@ -287,11 +288,10 @@ EOF
   project=$(basename "$(ls -d "$kit"/test-loft/projects/*/ | head -1)")
   if ! curl -s "http://127.0.0.1:$port/api/agents" | python3 -c 'import json, sys; sys.exit(0 if any(a.get("name") == "Dev" for a in json.load(sys.stdin)) else 1)'; then
     curl -s -f -o /dev/null -H 'content-type: application/json' -d "{\"name\": \"Dev\", \"project\": \"$project\"}" \
-      "http://127.0.0.1:$port/api/agents" || die "couldn't add the Dev agent"
+      "http://127.0.0.1:$port/api/agents" || { down "$dir" >/dev/null || true; die "couldn't add the Dev agent"; }
   fi
 
   if [ -n "$web" ]; then
-    [ -x "$repo/frontend/node_modules/.bin/vite" ] || die "no Vite in frontend/node_modules: run pnpm install in frontend"
     # Emptied before Vite starts, so what an earlier `up` left there is never read as this one's.
     : > "$dir/logs/web.log"
     (
