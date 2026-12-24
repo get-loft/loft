@@ -14,9 +14,10 @@
 //! default, `build_output_days`), so idle workspaces don't fill the disk. Outside clones (at a workspace's top, in
 //! `notes/`, in `scratch/`) no project file sits beside it, so there build output counts only by the file its tool
 //! leaves in it (`SIGNED`: a `target` with Cargo's `CACHEDIR.TAG`, a `.venv` with its `pyvenv.cfg`), with the same days.
-//! An agent that works often never leaves its `.cargo-build/` that old, so there its `*/incremental` caches go
-//! once together they pass 6 GB, and once the rest of it passes 8 GB the `*/deps` files no build wrote for a day go,
-//! oldest first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). At the end of
+//! An agent that works often never leaves its `.cargo-build/` that old, so there its profiles' `incremental` caches go
+//! once together they pass 6 GB, and once the rest of it passes 8 GB the profiles' `deps` files no build wrote for a day
+//! go, oldest first, until it's under (cargo keeps every old build's set there, and rebuilds what it still needs). Those
+//! of builds for another target, a folder deeper, count and go too ([`profiles`]). At the end of
 //! a ticket the Build cache rows of `RULES` (`*/incremental`, `.next/cache`…) go from reviewers' workspaces whatever
 //! their age ([`drops_build_cache`]); a Dev keeps its. It
 //! runs once a day, before Loft restarts into an update, on a workspace whose agent was deleted with its
@@ -143,10 +144,10 @@ const LOG_FILE: &str = "clean-log.json";
 const TEST_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A `*.txt` in `notes/` this big is test output, not a report.
 const BIG_TXT: u64 = 10_000_000;
-/// Past this, a young `.cargo-build/`'s `*/incremental` caches go. A Dev of a project of Loft's size keeps 4.5 GB there
-/// (rustc keeps the last two sessions of each of its four builds), and must find it on its next ticket.
+/// Past this, a young `.cargo-build/`'s `incremental` caches ([`profiles`]) go. A Dev of a project of Loft's size keeps
+/// 4.5 GB there (rustc keeps the last two sessions of each of its four builds), and must find it on its next ticket.
 const INCREMENTAL_CAP: u64 = 6_000_000_000;
-/// Past this, not counting those caches, a young `.cargo-build/`'s old `*/deps` files go until it's under.
+/// Past this, not counting those caches, a young `.cargo-build/`'s old `deps` files go until it's under.
 const DEPS_CAP: u64 = 8_000_000_000;
 /// A `deps/` file no build wrote for this long is old.
 const DEPS_OLD: Duration = Duration::from_secs(24 * 60 * 60);
@@ -2504,7 +2505,7 @@ fn workspace(root: &Path, id: &str, ws: &Path, now: SystemTime, idle: Duration, 
         p.skipped.push(skip(id, &rel(&b), &format!("younger than {}", days(idle))));
         // An agent that works often keeps it young, so its incremental caches are capped instead.
         if shared_dir && b == shared {
-            let caches: Vec<_> = subdirs(&b).map(|(_, profile)| profile.join("incremental")).filter(|d| d.symlink_metadata().is_ok_and(|m| m.is_dir())).collect();
+            let caches: Vec<_> = profiles(&b).iter().map(|p| p.join("incremental")).filter(|d| real_dir(d)).collect();
             let cached = caches.iter().map(|d| size(d)).sum::<u64>();
             // Without the caches, kept or not: one kept never costs the compiled dependencies.
             let total = size(&b).saturating_sub(cached);
@@ -2551,11 +2552,20 @@ fn folder(root: &Path, id: &str, rel: &str, path: PathBuf, changed: SystemTime, 
     p.folders.push(Folder { agent: id.into(), path, rel: rel.into(), bytes, changed: changed.into(), command, files: vec![], again });
 }
 
-/// Plans the removal of `shared`'s `*/deps` files no build wrote for `DEPS_OLD`, oldest first, until the
+/// The profile folders in `.cargo-build/` folder `shared`: those right in it (`debug`), and those in a target's folder,
+/// where a build with `--target` puts them (`x86_64-pc-windows-msvc/debug`).
+fn profiles(shared: &Path) -> Vec<PathBuf> {
+    let is_profile = |d: &Path| ["incremental", "deps", "build"].iter().any(|n| real_dir(&d.join(n)));
+    let (mut out, others): (Vec<_>, Vec<_>) = subdirs(shared).map(|(_, d)| d).partition(|d| is_profile(d));
+    out.extend(others.iter().flat_map(|target| subdirs(target)).map(|(_, d)| d).filter(|d| is_profile(d)));
+    out
+}
+
+/// Plans the removal of `shared`'s `deps` files ([`profiles`]) no build wrote for `DEPS_OLD`, oldest first, until the
 /// `total` it measures is under the cap: one folder per `deps/`, only those files in it.
 fn trim_deps(root: &Path, id: &str, shared: &Path, mut total: u64, now: SystemTime, p: &mut Plan, rel: &dyn Fn(&Path) -> String) {
     let mut old = vec![];
-    for (_, deps) in subdirs(shared).flat_map(|(_, profile)| subdirs(&profile).collect::<Vec<_>>()).filter(|(name, _)| name == "deps") {
+    for deps in profiles(shared).iter().map(|p| p.join("deps")).filter(|d| real_dir(d)) {
         for e in std::fs::read_dir(&deps).into_iter().flatten().flatten() {
             let Ok(s) = crate::sys::stat(&e.path()) else { continue };
             let Some(t) = s.modified else { continue };
@@ -3925,8 +3935,8 @@ mod tests {
         let l = sweep_with(&storage, None, &|_| false, SystemTime::now(), IDLE, &|_| true);
         let mut rels: Vec<_> = l.lines.iter().filter(|x| x.error.is_none()).map(|x| x.rel.as_str()).collect();
         rels.sort();
-        assert_eq!(rels, [".cargo-build/debug/incremental", ".cargo-build/release/incremental", "loft/frontend/.next/cache", "loft/frontend/node_modules/.cache"]);
-        for kept in [".cargo-build/debug/deps/libx.rlib", "loft/frontend/node_modules/vite/index.js", "loft/frontend/.next/server/page.js", "loft/target/debug/app"] {
+        assert_eq!(rels, [".cargo-build/debug/incremental", ".cargo-build/release/incremental", ".cargo-build/x86_64-pc-windows-msvc/debug/incremental", "loft/frontend/.next/cache", "loft/frontend/node_modules/.cache"]);
+        for kept in [".cargo-build/debug/deps/libx.rlib", ".cargo-build/x86_64-pc-windows-msvc/debug/deps/libz.rlib", "loft/frontend/node_modules/vite/index.js", "loft/frontend/.next/server/page.js", "loft/target/debug/app"] {
             assert!(ws.join(kept).exists(), "{kept} removed");
         }
 
@@ -4371,6 +4381,7 @@ mod tests {
         run(&st, None, None, Some(&[])).await;
         for (role, ws) in &ws {
             assert_eq!(cached(ws), !drops_build_cache(role), "{role}");
+            assert_eq!(ws.join(".cargo-build/x86_64-pc-windows-msvc/debug/incremental").exists(), !drops_build_cache(role), "{role}'s for another target");
             assert!(ws.join(".cargo-build/debug/deps/libx.rlib").exists(), "{role}'s deps stay");
         }
         assert_eq!(ws.iter().filter(|(r, _)| drops_build_cache(r)).count(), 3);
@@ -4867,9 +4878,11 @@ mod tests {
         assert!(r.freed_bytes > 0);
     }
 
-    /// `.cargo-build/` as Cargo leaves it: each profile's deps and incremental cache, freshly built.
+    /// `.cargo-build/` as Cargo leaves it: each profile's deps and incremental cache, freshly built, one of them for
+    /// another target.
     fn cargo_build(ws: &Path) {
-        for f in ["debug/deps/libx.rlib", "debug/incremental/x-1/s-1/dep-graph.bin", "release/deps/liby.rlib", "release/incremental/y-1/query-cache.bin"] {
+        let windows = ["x86_64-pc-windows-msvc/debug/deps/libz.rlib", "x86_64-pc-windows-msvc/debug/incremental/z-1/s-1/dep-graph.bin"];
+        for f in ["debug/deps/libx.rlib", "debug/incremental/x-1/s-1/dep-graph.bin", "release/deps/liby.rlib", "release/incremental/y-1/query-cache.bin"].into_iter().chain(windows) {
             fs::create_dir_all(ws.join(".cargo-build").join(f).parent().unwrap()).unwrap();
             fs::write(ws.join(".cargo-build").join(f), vec![0u8; 64 * 1024]).unwrap();
         }
@@ -4879,17 +4892,19 @@ mod tests {
     fn over_the_cap_a_working_agent_s_incremental_caches_go_and_deps_stay() {
         let storage = temp();
         cargo_build(&storage.join("a"));
-        // 6 GB, scaled down: the two caches take about 128 KB on disk.
-        FAKE_CAP.with(|c| c.set(Some(100_000)));
+        // 6 GB, scaled down: the three caches take about 192 KB on disk, and pass it only with the other target's.
+        FAKE_CAP.with(|c| c.set(Some(180_000)));
 
         let l = sweep(&storage, None, &|_| false, SystemTime::now(), IDLE);
 
         let shared = storage.join("a/.cargo-build");
-        assert!(!shared.join("debug/incremental").exists() && !shared.join("release/incremental").exists());
-        assert!(shared.join("debug/deps/libx.rlib").exists() && shared.join("release/deps/liby.rlib").exists());
+        let windows = shared.join("x86_64-pc-windows-msvc/debug");
+        assert!(!shared.join("debug/incremental").exists() && !shared.join("release/incremental").exists() && !windows.join("incremental").exists());
+        assert!(shared.join("debug/deps/libx.rlib").exists() && shared.join("release/deps/liby.rlib").exists() && windows.join("deps/libz.rlib").exists());
         let mut rels: Vec<_> = l.lines.iter().map(|x| (x.rel.as_str(), x.error.is_none() && x.bytes > 0)).collect();
         rels.sort();
-        assert_eq!(rels, [(".cargo-build/debug/incremental", true), (".cargo-build/release/incremental", true)], "the log shows them");
+        let gone = [".cargo-build/debug/incremental", ".cargo-build/release/incremental", ".cargo-build/x86_64-pc-windows-msvc/debug/incremental"];
+        assert_eq!(rels, gone.map(|g| (g, true)), "the log shows them");
         assert!(l.skipped.contains(&skip("a", ".cargo-build", "younger than 3 days")));
         FAKE_CAP.with(|c| c.set(None));
     }
@@ -4904,21 +4919,27 @@ mod tests {
         assert!(storage.join("running/.cargo-build/debug/incremental/x-1/s-1/dep-graph.bin").exists(), "removed during a run");
         assert!(l.removed_paths().iter().all(|p| !p.starts_with(storage.join("running"))));
 
-        FAKE_CAP.with(|c| c.set(Some(10_000_000)));
+        // Just enough for the caches of both levels.
         cargo_build(&storage.join("b"));
+        let shared = storage.join("b/.cargo-build");
+        let caches = ["debug/incremental", "release/incremental", "x86_64-pc-windows-msvc/debug/incremental"].map(|c| shared.join(c));
+        FAKE_CAP.with(|c| c.set(Some(caches.iter().map(|d| du(d).0).sum())));
         let l = sweep(&storage, Some("b"), &|_| false, SystemTime::now(), IDLE);
         assert_eq!(l.lines.len(), 0, "{:?}", l.lines);
-        assert!(storage.join("b/.cargo-build/debug/incremental/x-1/s-1/dep-graph.bin").exists());
+        assert!(caches.iter().all(|c| c.exists()));
         FAKE_CAP.with(|c| c.set(None));
     }
 
-    /// A Dev's `.cargo-build/` in a project of Loft's size, in 1:10,000: `cached` MB of incremental cache, and 5 GB of
-    /// dependencies compiled 3 days ago. What a sweep under the real caps leaves of (the cache, the dependencies).
-    fn dev_build_left(cached: usize) -> (bool, bool) {
+    /// A Dev's `.cargo-build/` in a project of Loft's size, in 1:10,000: `cached` MB of incremental cache, `windows` MB
+    /// of it for another target, and 5 GB of dependencies compiled 3 days ago. What a sweep under the real caps leaves
+    /// of (the cache, the other target's, the dependencies).
+    fn dev_build_left(cached: usize, windows: usize) -> (bool, bool, bool) {
         let storage = temp();
-        let shared = storage.join("dev/.cargo-build/debug");
-        let (cache, deps) = (shared.join("incremental/loft-1/s-1/query-cache.bin"), shared.join("deps/libdep.rlib"));
-        for (f, mb) in [(&cache, cached), (&deps, 5_000)] {
+        let shared = storage.join("dev/.cargo-build");
+        let cache = shared.join("debug/incremental/loft-1/s-1/query-cache.bin");
+        let other = shared.join("x86_64-pc-windows-msvc/debug/incremental/loft-1/s-1/query-cache.bin");
+        let deps = shared.join("debug/deps/libdep.rlib");
+        for (f, mb) in [(&cache, cached), (&other, windows), (&deps, 5_000)] {
             fs::create_dir_all(f.parent().unwrap()).unwrap();
             fs::write(f, vec![1u8; mb * 100]).unwrap();
         }
@@ -4928,13 +4949,16 @@ mod tests {
         sweep(&storage, None, &|_| false, SystemTime::now(), IDLE);
         FAKE_CAP.with(|c| c.set(None));
         FAKE_DEPS_CAP.with(|c| c.set(None));
-        (cache.exists(), deps.exists())
+        (cache.exists(), other.exists(), deps.exists())
     }
 
     #[test]
     fn a_dev_s_build_cache_the_size_of_loft_s_stays_with_its_dependencies_and_one_over_the_cap_goes() {
-        assert_eq!(dev_build_left(4_500), (true, true), "4.5 GB, as measured on Loft's own repo");
-        assert_eq!(dev_build_left(6_500), (false, true), "over 6 GB");
+        assert_eq!(dev_build_left(4_500, 500), (true, true, true), "4.5 GB, as measured on Loft's own repo, and a Windows check's");
+        assert_eq!(dev_build_left(6_500, 0), (false, false, true), "over 6 GB");
+        // 8.5 GB with the dependencies: no target's cache counts against them, kept or not.
+        assert_eq!(dev_build_left(2_000, 3_500), (true, true, true), "under 6 GB together");
+        assert_eq!(dev_build_left(3_000, 3_500), (false, false, true), "over 6 GB together");
     }
 
     /// A young `.cargo-build/` whose `debug/deps` holds four 64 KB files written 3, 2 and 1.5 days ago and now.
@@ -4964,6 +4988,61 @@ mod tests {
         let [line] = &l.lines[..] else { panic!("{:?}", l.lines) };
         assert_eq!((line.rel.as_str(), line.done.as_str(), line.error.as_deref()), (".cargo-build/debug/deps", "Trimmed old build files in", None));
         assert!(line.bytes >= 2 * 64 * 1024, "the log shows what it freed: {}", line.bytes);
+    }
+
+    #[test]
+    fn over_the_cap_the_oldest_deps_files_go_first_whichever_target_they_were_built_for() {
+        let storage = temp();
+        let deps = deps_by_age(&storage.join("a"));
+        let windows = storage.join("a/.cargo-build/x86_64-pc-windows-msvc/debug/deps");
+        fs::create_dir_all(&windows).unwrap();
+        for (name, hours) in [("x.o", 60), ("y.o", 40), ("z.o", 0)] {
+            fs::write(windows.join(name), vec![0u8; 64 * 1024]).unwrap();
+            crate::testdir::set_modified(&windows.join(name), SystemTime::now() - Duration::from_secs(hours * 3600));
+        }
+        // Under it once three of the files go: a.o (72 h), x.o (60 h) and b.o (48 h).
+        let (total, _) = du(&storage.join("a/.cargo-build"));
+        FAKE_DEPS_CAP.with(|c| c.set(Some(total - 170_000)));
+
+        let l = sweep(&storage, None, &|_| false, SystemTime::now(), IDLE);
+        FAKE_DEPS_CAP.with(|c| c.set(None));
+
+        let left = |dir: &Path, names: &[&str]| names.iter().map(|f| dir.join(f).exists()).collect::<Vec<_>>();
+        assert_eq!(left(&deps, &["a.o", "b.o", "c.o", "d.o"]), [false, false, true, true]);
+        assert_eq!(left(&windows, &["x.o", "y.o", "z.o"]), [false, true, true]);
+        let mut rels: Vec<_> = l.lines.iter().map(|x| (x.rel.as_str(), x.error.is_none())).collect();
+        rels.sort();
+        assert_eq!(rels, [(".cargo-build/debug/deps", true), (".cargo-build/x86_64-pc-windows-msvc/debug/deps", true)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_in_place_of_a_target_s_folder_or_of_its_profile_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let storage = temp();
+        let shared = storage.join("a/.cargo-build");
+        let deps = deps_by_age(&storage.join("a"));
+        // Someone else's build, with old deps and caches at both levels.
+        let elsewhere = storage.join("elsewhere/.cargo-build");
+        cargo_build(&storage.join("elsewhere"));
+        deps_by_age(&storage.join("elsewhere"));
+        let files = |d: &Path| crate::sys::command("find").arg(d).output().unwrap().stdout;
+        let before = files(&elsewhere);
+        symlink(&elsewhere, shared.join("x86_64-pc-windows-msvc")).unwrap();
+        fs::create_dir_all(shared.join("x86_64-unknown-linux-gnu")).unwrap();
+        symlink(elsewhere.join("debug"), shared.join("x86_64-unknown-linux-gnu/debug")).unwrap();
+
+        // Everything is over the caps, in a reviewer's workspace.
+        FAKE_CAP.with(|c| c.set(Some(0)));
+        FAKE_DEPS_CAP.with(|c| c.set(Some(0)));
+        let l = sweep_with(&storage, Some("a"), &|_| false, SystemTime::now(), IDLE, &|_| true);
+        FAKE_CAP.with(|c| c.set(None));
+        FAKE_DEPS_CAP.with(|c| c.set(None));
+
+        assert_eq!(files(&elsewhere), before);
+        let tried: Vec<_> = l.lines.iter().map(|x| (x.rel.as_str(), x.error.as_deref())).collect();
+        assert_eq!(tried, [(".cargo-build/debug/deps", None)], "only its own, and nothing else even tried");
+        assert!(!deps.join("a.o").exists());
     }
 
     /// The trim `plan` makes for `a`'s `.cargo-build`, with a cap two files under its size.

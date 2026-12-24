@@ -60,8 +60,12 @@ and the one at the end of a ticket, also holds it to two caps:
 
 | In `.cargo-build/` | Cap | Past it |
 | --- | --- | --- |
-| Build cache: the `<profile>/incremental` folders together | 6 GB (`INCREMENTAL_CAP`) | all of them go |
-| The rest, not counting the Build cache | 8 GB (`DEPS_CAP`) | `<profile>/deps` files no build wrote for a day go, oldest first, until it's under |
+| Build cache: the profiles' `incremental` folders together | 6 GB (`INCREMENTAL_CAP`) | all of them go |
+| The rest, not counting the Build cache | 8 GB (`DEPS_CAP`) | the profiles' `deps` files no build wrote for a day go, oldest first, until it's under |
+
+A build with `--target` puts its profiles a folder deeper, so both caps, and the Sweep at a ticket's end for reviewers,
+take the profiles right in `.cargo-build/` (`debug`) and those in a target's folder (`x86_64-pc-windows-msvc/debug`)
+alike. A folder is a profile when it has `incremental`, `deps` or `build` in it.
 
 The first is sized for a Dev's cache to outlive its ticket: on Loft's own repo it takes 4.5 GB, and without it the next
 ticket's first build compiles the whole backend again.
