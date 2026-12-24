@@ -3390,6 +3390,14 @@ impl Db {
         Ok(rows.iter().map(|d| serde_json::from_str(d)).collect::<serde_json::Result<_>>()?)
     }
 
+    /// The Deliveries whose PR is #pr of `repo` (its name in any case), a spec's or a standalone ticket's.
+    pub fn deliveries_of_pr(&self, repo: &str, pr: i64) -> Result<Vec<Delivery>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare("SELECT data FROM deliveries WHERE repo = ?1 COLLATE NOCASE AND json_extract(data, '$.pr') = ?2 ORDER BY spec")?;
+        let rows = q.query_map(params![repo, pr], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.iter().map(|d| serde_json::from_str(d)).collect::<serde_json::Result<_>>()?)
+    }
+
     /// Every spec's Delivery on any repo, newest spec first: one read for a list that shows them all.
     pub fn all_deliveries(&self) -> Result<Vec<Delivery>> {
         let c = self.0.lock().unwrap();

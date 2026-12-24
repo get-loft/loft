@@ -319,7 +319,7 @@ The one branch a spec is built on, `spec/<N>-<slug>`, which Loft creates when it
 _Avoid_: Feature branch, shared branch
 
 **Spec PR**:
-The one pull request from a spec branch to the base branch, opened as a draft with `Closes #<spec>` when the spec is published. The spec ships when it merges.
+The one pull request from a spec branch to the base branch, opened as a draft with `Closes #<spec>` when the spec is published. It stays a draft until its Delivery finishes the tickets and marks it ready, whatever it changes and whatever labels it has. The spec ships when it merges.
 _Avoid_: Feature PR, epic PR
 
 **Owner**:

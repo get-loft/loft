@@ -10109,6 +10109,150 @@ pub(crate) mod tests {
         assert_eq!(owners, [d.planner]);
     }
 
+    // ---- The PR of a Delivery that hasn't finished stays a draft (#887) ----
+
+    const DOCS: &[&str] = &["docs/a.md", "README.md"];
+    const CODE: &[&str] = &["backend/src/a.rs"];
+
+    /// PR #500 of `slug` on GitHub: a draft with nothing in the way of a merge, changing `files`, with these labels.
+    fn mergeable_draft(fake: &Fake, slug: &str, files: &[&str], labels: &[&str]) {
+        let mut p = spec_pr(slug, true);
+        p["labels"] = json!(labels.iter().map(|l| json!({ "name": l })).collect::<Vec<_>>());
+        fake.route("GET", &format!("/repos/{slug}/pulls/500"), 200, p);
+        fake.route("GET", &format!("/repos/{slug}/pulls/500/files"), 200, json!(files.iter().map(|f| json!({ "filename": f })).collect::<Vec<_>>()));
+        fake.route("GET", &format!("/repos/{slug}/compare/main...spec/40-rounds"), 200, json!({ "status": "ahead", "ahead_by": 1, "behind_by": 0 }));
+        ci_on(fake, slug, "spec/40-rounds", json!([]));
+        fake.route("POST", "/graphql", 200, json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }));
+    }
+
+    /// These agents in the planner's group, `name`: the PR needs the verdicts of the reviewers in its opener's team.
+    fn in_group(st: &AppState, agents: &mut [Agent], name: &str) {
+        for a in agents {
+            st.db.update_agent(&a.id, |a| a.group = name.into()).unwrap();
+            a.group = name.into();
+        }
+    }
+
+    /// Loft tracks PR #500, and it's a draft nobody marked ready, with no Merge in Needs you: as it was last read, and
+    /// read again now with its files.
+    async fn still_a_draft(st: &AppState, fake: &Fake, when: &str) {
+        for again in [false, true] {
+            let mut p = st.db.list_pull_requests(None).unwrap().into_iter().find(|p| p.number == 500).unwrap_or_else(|| panic!("{when}: not tracked"));
+            if again {
+                p = crate::prs::refresh(st, &p.id).await.unwrap();
+            }
+            assert!(p.draft, "{when}, read again: {again}");
+            if again {
+                assert_eq!((p.head_sha.as_str(), p.kind_sha.as_str(), p.error.as_deref()), (CI_HEAD, CI_HEAD, None), "{when}");
+            }
+            assert_eq!(marked_ready(fake), 0, "{when}, read again: {again}");
+            let v = crate::needs_you::snapshot(st).unwrap();
+            assert!(v["items"].as_array().unwrap().iter().all(|i| i["type"] != "pr_ready"), "{when}, read again: {again}: {v:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn publishing_a_spec_whose_branch_has_only_docs_leaves_its_pr_a_draft() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/draft-published";
+        let a = planner_on(&st, "draft-published", Some("git@github.com:octo/draft-published.git"));
+        repo(&fake, slug, &["spec", "ready-for-agent"], 40);
+        mergeable_draft(&fake, slug, DOCS, &[]);
+        publish(&st, &a, "Rounds").await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "planned");
+        still_a_draft(&st, &fake, "published, with no ticket yet").await;
+    }
+
+    #[tokio::test]
+    async fn the_first_ticket_of_a_spec_only_on_github_leaves_its_docs_only_pr_a_draft() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/draft-github";
+        let (spec, team) = on_github_only(&st, &fake, "draft-github", &["lead", "dev"]);
+        mergeable_draft(&fake, slug, DOCS, &[]);
+        start_spec(&st, &spec).await;
+        tool(&st, &team[0], "assign_ticket", json!({ "ticket": 41, "dev": "dev agent" })).await.unwrap();
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().state, "started");
+        still_a_draft(&st, &fake, "#41 started").await;
+    }
+
+    /// With Security the only reviewer, the `security:passed` of one ticket is every verdict the PR would need: #42 is
+    /// open still, whatever the Delivery is doing.
+    #[tokio::test]
+    async fn a_ticket_only_security_reviews_closing_leaves_the_pr_a_draft_while_another_is_open() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/draft-security";
+        let (mut dev, mut team) = building_both(&st, &fake, "draft-security", &["security"]).await;
+        in_group(&st, std::slice::from_mut(&mut dev), "draft-security");
+        in_group(&st, &mut team, "draft-security");
+        mergeable_draft(&fake, slug, CODE, &[]);
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        mergeable_draft(&fake, slug, CODE, &["security:passed"]);
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(posts(&fake, slug, "issues/500/labels"), [json!({ "labels": ["security:passed"] })]);
+        assert_eq!(standing(&st, slug, 41), ("closed".into(), Some(42), None));
+        let id = st.db.list_pull_requests(None).unwrap()[0].id.clone();
+        let p = crate::prs::refresh(&st, &id).await.unwrap();
+        assert!(p.needs == ["security"] && !crate::prs::verdicts_hold(&p), "no verdict holds it: {p:?}");
+        still_a_draft(&st, &fake, "#41 closed").await;
+
+        let running = delivery(&st, slug);
+        crate::delivery::pause(&st, slug, 40).await.unwrap();
+        assert_eq!(delivery(&st, slug).state, "paused");
+        still_a_draft(&st, &fake, "paused").await;
+        for (state, resume_to) in [("stalled", "running"), ("needs_human", ""), ("final_review", ""), ("final_fixes", "")] {
+            crate::delivery::update(&st, slug, 40, |d| (d.state, d.resume_to) = (state.into(), resume_to.into())).unwrap();
+            still_a_draft(&st, &fake, state).await;
+        }
+        let asked = crate::db::Question { ticket: Some(42), role: "dev".into(), agent: dev.id.clone(), round: 0, text: "Which one?".into(), at: crate::db::now(), answer: String::new() };
+        crate::delivery::update(&st, slug, 40, |d| (*d = running.clone(), d.questions = vec![asked.clone()]).1).unwrap();
+        still_a_draft(&st, &fake, "waiting for the user's answer").await;
+        // Done before #42 joined it: Reopen puts the PR back to draft, then the Delivery runs again.
+        crate::delivery::update(&st, slug, 40, |d| (d.state, d.questions) = ("ready".into(), vec![])).unwrap();
+        still_a_draft(&st, &fake, "reopening").await;
+    }
+
+    #[tokio::test]
+    async fn the_pr_of_a_standalone_ticket_being_built_stays_a_draft() {
+        for (name, files, labels) in [("draft-solo-docs", DOCS, &[][..]), ("draft-solo-code", CODE, &["security:passed"])] {
+            let st = state();
+            let fake = own_fake(&st);
+            let slug = &format!("octo/{name}");
+            let (a, m, mut team) = standalone(&st, &fake, name, &["dev", "security"]).await;
+            in_group(&st, &mut team, name);
+            mergeable_draft(&fake, slug, files, labels);
+            press(&st, &a, &m).await.unwrap();
+            assert!(st.db.get_delivery(slug, 41).unwrap().is_some_and(|d| d.standalone && d.state == "running"), "{name}");
+            still_a_draft(&st, &fake, name).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_delivery_marks_its_docs_only_pr_ready_once_its_tickets_close_and_its_final_review_passes() {
+        for (name, roles) in [("draft-done", &["security"][..]), ("draft-done-cr", &["security", "code_reviewer"])] {
+            let st = state();
+            let fake = own_fake(&st);
+            let slug = &format!("octo/{name}");
+            let (dev, team) = building_both(&st, &fake, name, roles).await;
+            mergeable_draft(&fake, slug, DOCS, &["security:passed"]);
+            for (n, commit) in [(41, "fed4321abc"), (42, "0123abcd")] {
+                still_a_draft(&st, &fake, &format!("{name}, before #{n}")).await;
+                tool(&st, &dev, "submit_ticket", json!({ "number": n, "commits": [commit] })).await.unwrap();
+                tool(&st, &team[0], "review_ticket", json!({ "number": n, "verdict": "pass", "notes": "ok" })).await.unwrap();
+            }
+            if let Some(cr) = team.get(1) {
+                assert_eq!(delivery(&st, slug).state, "final_review");
+                still_a_draft(&st, &fake, "in its final review").await;
+                tool(&st, cr, "review_ticket", json!({ "number": 500, "verdict": "pass", "notes": "ok" })).await.unwrap();
+            }
+            assert_eq!(delivery(&st, slug).state, "ready", "{name}");
+            let by_delivery = |s: &crate::github::tests::Seen| s.body["variables"]["id"] == "PR_500";
+            assert_eq!(fake.seen("/graphql").iter().find(|s| s.body["query"].as_str().is_some_and(|q| q.contains("markPullRequestReadyForReview"))).map(by_delivery), Some(true), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn a_ticket_in_another_repo_keeps_its_repo_is_never_handed_out_and_is_done_when_it_closes() {
         let st = state();

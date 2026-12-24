@@ -55,6 +55,25 @@ async fn track_pr_for(state: &AppState, d: &Delivery, n: i64, dev: &str) {
     warn(&format!("PR #{pr}"), &why);
 }
 
+/// Whether `d` still has work before its PR may be ready: it isn't done, whatever it's doing (not started, building,
+/// in its final review, stalled, paused or waiting for the user), or it was done and a ticket is open again.
+fn unfinished(d: &Delivery) -> bool {
+    !matches!(d.state.as_str(), "ready" | "merged" | "settled") || d.tickets.iter().any(|t| t.state != "closed")
+}
+
+/// Whether PR #pr of `repo` is a Delivery's that hasn't finished (#887): only that Delivery marks it ready, once its
+/// tickets close (`planning::mark_ready`). Its verdict labels are each about one ticket, not the whole PR. When the
+/// records can't be read, it's taken as one: the PR stays a draft until the next read.
+pub(crate) fn holds_draft(state: &AppState, repo: &str, pr: i64) -> bool {
+    match state.db.deliveries_of_pr(repo, pr) {
+        Ok(ds) => ds.iter().any(unfinished),
+        Err(e) => {
+            tracing::warn!("{repo}#{pr} stays a draft: couldn't read whether it's a Delivery's: {e}");
+            true
+        }
+    }
+}
+
 /// On start-up: tracks the PRs of Deliveries not yet settled, opened before Loft tracked them.
 pub async fn track_open_prs(state: AppState) {
     for s in ["planned", "running", "final_review", "final_fixes", "needs_human", "stalled", "paused"] {
