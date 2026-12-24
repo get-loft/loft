@@ -32,6 +32,29 @@ pub async fn track_pr(state: &AppState, d: &Delivery) {
     }
 }
 
+/// As ticket #n of `d` starts with `dev`: Loft tracks the Delivery's PR from now on, owned by `dev`, and has read it, so
+/// a submit is checked against its base (#886). At Start it may have had no owner: a spec no agent of this Loft
+/// published has no planner. A PR Loft already read keeps its owner and its card, and isn't read again. When Loft can't,
+/// the log says why and the ticket starts anyway.
+async fn track_pr_for(state: &AppState, d: &Delivery, n: i64, dev: &str) {
+    if d.local {
+        return;
+    }
+    let warn = |what: &str, why: &str| tracing::warn!("delivery {}#{}: #{n} starts, but Loft couldn't track {what}: {why}", d.repo, d.spec);
+    let Some(pr) = d.pr else { return warn("its PR", "the Delivery has none recorded") };
+    let read = match tracked_pr(state, d) {
+        Some(known) if !known.state.is_empty() => return,
+        Some(known) => crate::prs::refresh(state, &known.id).await,
+        None => crate::prs::register(state, dev, &d.repo, pr, None).await,
+    };
+    let why = match read {
+        Ok(p) if !p.state.is_empty() => return,
+        Ok(p) => p.error.unwrap_or_else(|| "GitHub hasn't answered for it yet".into()),
+        Err(e) => e.to_string(),
+    };
+    warn(&format!("PR #{pr}"), &why);
+}
+
 /// On start-up: tracks the PRs of Deliveries not yet settled, opened before Loft tracked them.
 pub async fn track_open_prs(state: AppState) {
     for s in ["planned", "running", "final_review", "final_fixes", "needs_human", "stalled", "paused"] {
@@ -2142,7 +2165,7 @@ fn origin_base(state: &AppState, d: &Delivery, t: Option<&DeliveryTicket>) -> St
     let base = match (d.local, t) {
         (true, Some(t)) if !t.repo.is_empty() => d.bases.get(&t.repo).cloned().unwrap_or_default(),
         (true, _) => d.base.clone(),
-        _ => tracked_pr(state, d).map(|p| p.base_ref).unwrap_or_default(),
+        _ => pr_base(state, d).unwrap_or_default(),
     };
     if base.is_empty() { format!("origin/<base>` (`<base>` is the {}'s base branch)", if d.local { "spec branch" } else { pr_name(d) }) } else { format!("origin/{base}`") }
 }
@@ -2816,8 +2839,8 @@ fn note(state: &AppState, id: &str, author: &str, text: &str) {
 }
 
 /// Hands ticket #n of `d` to `agent`: labels it `in-progress` (in a plan kept in Loft, notes it on its
-/// Loft issue), records it as the one being built, and wakes the agent with the Dev brief. The caller
-/// holds the repo's publish lock.
+/// Loft issue), has Loft track the Delivery's PR ([`track_pr_for`]), records the ticket as the one being built, and
+/// wakes the agent with the Dev brief. The caller holds the repo's publish lock.
 async fn begin(state: &AppState, d: &Delivery, n: i64, agent: &crate::db::Agent) -> Result<(), String> {
     if d.local {
         let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?;
@@ -2837,6 +2860,8 @@ async fn begin(state: &AppState, d: &Delivery, n: i64, agent: &crate::db::Agent)
         label_in_progress(state, d, n).await?;
     }
     let again = back_to_draft(state, d, n).await;
+    // Before the brief, which names the PR's base.
+    Box::pin(track_pr_for(state, d, n, &agent.id)).await;
     // Done before (its final review passed): like a reopen, the next final review covers only what comes after now.
     let head = match &again {
         Some(a) if a.ok && !d.done_at.is_empty() => branch_head(state, d).await.ok(),
@@ -4048,9 +4073,11 @@ pub(crate) fn tracked_pr(state: &AppState, d: &Delivery) -> Option<crate::db::Pu
     state.db.pull_request_by_number(&d.repo, n).ok()?
 }
 
-/// The branch the Delivery's PR merges into, once Loft has read it.
+/// The branch the Delivery's PR merges into: the one it has on GitHub, or, until Loft has read it, the one Loft
+/// recorded when it opened it. None without a PR, or for one Loft neither opened nor read.
 pub(crate) fn pr_base(state: &AppState, d: &Delivery) -> Option<String> {
-    tracked_pr(state, d).map(|p| p.base_ref).filter(|b| !b.is_empty())
+    d.pr.filter(|_| !d.local)?;
+    tracked_pr(state, d).map(|p| p.base_ref).filter(|b| !b.is_empty()).or_else(|| recipe_base(d).map(String::from))
 }
 
 /// The branch whose CI recipe is `d`'s base: the one Loft opened its PR to, not the PR's base on GitHub now, which any
@@ -4064,16 +4091,17 @@ fn recipe_base(d: &Delivery) -> Option<&str> {
 /// agents' clones), and keeps the count on the PR for its card and the Delivery's. When Loft can't tell (no
 /// PR, or GitHub didn't answer) it lets the submission through.
 async fn refuse_behind(state: &AppState, d: &Delivery) -> Result<(), String> {
-    let Some(mut pr) = tracked_pr(state, d).filter(|p| !p.base_ref.is_empty() && !d.branch.is_empty()) else { return Ok(()) };
-    let v = match crate::github::get(state, &format!("/repos/{}/compare/{}...{}", d.repo, pr.base_ref, d.branch)).await {
+    let Some(base) = pr_base(state, d).filter(|_| !d.branch.is_empty()) else { return Ok(()) };
+    let v = match crate::github::get(state, &format!("/repos/{}/compare/{base}...{}", d.repo, d.branch)).await {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!("delivery {}#{}: couldn't compare `{}` with `{}`: {e}", d.repo, d.spec, d.branch, pr.base_ref);
+            tracing::warn!("delivery {}#{}: couldn't compare `{}` with `{base}`: {e}", d.repo, d.spec, d.branch);
             return Ok(());
         }
     };
     let behind = v["behind_by"].as_i64().unwrap_or(0);
-    if behind != pr.behind_by {
+    // A PR not read yet has no count to show.
+    if let Some(mut pr) = tracked_pr(state, d).filter(|p| p.base_ref == base && p.behind_by != behind) {
         pr.behind_by = behind;
         if state.db.save_pull_request(&pr).is_ok() {
             crate::prs::emit(state, &pr);
@@ -4083,7 +4111,6 @@ async fn refuse_behind(state: &AppState, d: &Delivery) -> Result<(), String> {
     if behind == 0 {
         return Ok(());
     }
-    let base = &pr.base_ref;
     let runner = suite_runner(d, loft_ci_on(state, d).await.unwrap_or_else(|_| used_loft_ci(d)));
     Err(format!(
         "`{}` is {behind} commit{} behind origin/{base}, so Loft took nothing in: `git fetch origin`, `git merge origin/{base}` into it (merge, not rebase), resolve any conflicts, {tests}, push, then submit again.",
@@ -10018,8 +10045,8 @@ pub(crate) fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent)
         let base = pr_base(state, d).map_or_else(|| "the default branch".to_string(), |b| format!("`origin/{b}`"));
         format!("Pull the branch and review its whole diff against {base}")
     } else {
-        // The spec PR's base; origin/HEAD (the default branch) until Loft has read the PR.
-        let base = tracked_pr(state, d).map(|p| p.base_ref).filter(|b| !b.is_empty()).unwrap_or_else(|| "HEAD".into());
+        // The spec PR's base; origin/HEAD (the default branch) while Loft doesn't know it.
+        let base = pr_base(state, d).unwrap_or_else(|| "HEAD".into());
         format!(
             "The Delivery was reopened for new tickets: the commits up to `{short}` passed your review already, so review only the spec's own changes after it, `{diff}`, with the rest of the branch as context. That diff is against `{short}` merged with `origin/{base}` as it is now, so what the Devs merged in from `origin/{base}` since isn't in it, only their commits and how they resolved conflicts with it; don't review `git diff {sha}...origin/{branch}` or GitHub's compare, which include those merges",
             short = short(&d.reviewed_to),
