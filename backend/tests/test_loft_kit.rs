@@ -69,7 +69,8 @@ impl<'a> Up<'a> {
         let mut tries = 0;
         let port = loop {
             let port = pick();
-            let args = ["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"];
+            // LOFT_BIN alone should run the supplied app without building this checkout.
+            let args = ["up", folder.to_str().unwrap(), &port.to_string()];
             let (ok, text) = try_kit(machine, loft, &args);
             if ok {
                 break port;
@@ -539,6 +540,7 @@ fn two_test_lofts_in_their_own_folders_and_ports_run_side_by_side() {
     let b = Up::new(&machine, scratch.join("b"));
     assert_ne!(a.port, b.port);
     for up in [&a, &b] {
+        assert!(!up.folder.join("logs/build.log").exists(), "the reviewers share one executable");
         assert_eq!(http(up.port, "GET", "/api/info", None).0, 200);
         assert!(agents(up.port).iter().any(|x| x["name"] == "Dev"));
     }

@@ -15,9 +15,11 @@ timeout = "10m"
 name = "backend tests"
 run = """
 cd backend
-cargo test --locked
+# Cargo builds the app for the integration tests. Keep exactly that executable for reviewers.
+LOFT_CI_TEST_BUILD=1 cargo test --locked --target-dir target --message-format=json-render-diagnostics | node ../scripts/ci-review-app.mjs
 """
 timeout = "45m"
+outputs = ["backend/target/loft-ci-review/loft*"]
 
 [[check]]
 name = "voice tests"
@@ -28,7 +30,7 @@ if [ "$(uname -s)" = Darwin ]; then
   exit 0
 fi
 cd backend
-cargo test --locked --features whisper whisper
+LOFT_CI_TEST_BUILD=1 cargo test --locked --target-dir target --features whisper whisper
 """
 timeout = "30m"
 

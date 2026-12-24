@@ -22,6 +22,8 @@ They live in `~/.local/share/loft/<checkout>-<hash>/agent-local-storage/`, outsi
 
 ### Test Loft
 
+When reviewing unchanged code, get the app from `mcp__loft__ci_run` for your ticket (the PR number in final review). Read the code while the run is pending, then use `wait` without `search` to get the absolute path. Run `LOFT_BIN="<that path>" scripts/test-loft.sh up <your scratch folder> <your port>`. Use your own folder and ports, and leave the shared executable alone. Build locally if the app is missing or incompatible, or you need to test your own edits.
+
 To try a change in a running Loft, start a test Loft with `scripts/test-loft.sh up <your scratch folder> <your port>` and stop it with `scripts/test-loft.sh down <folder>`: its own folder, port, fake GitHub, fake Claude and sample projects, and the embedding model the machine already has. Use the kit instead of writing your own fake GitHub, fake Claude or start scripts; when it lacks something, extend it. See `docs/test-loft.md`.
 
 ### Backend builds

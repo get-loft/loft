@@ -30,9 +30,8 @@
 //!   run queued or running, and if that isn't enough, the run is an error, the machine's failure (`low_disk`). Every
 //!   folder Loft CI deletes goes through [`remove_folder`], which follows no symlink planted in `loft-ci/`.
 //! - **The CI output** ([`crate::ci_output`]): the files a command lists in `outputs`, copied as it passes into a folder
-//!   of its run, `loft-ci/outputs/<run>/`, so a reviewer starts the app the run built. Disposable too: it goes once no
-//!   open ticket of a Delivery under way has that run ([`sweep_outputs`]), as a ticket closes or its Delivery ends, and in
-//!   the daily Sweep; Clean all lists it.
+//!   of its run, `loft-ci/outputs/<run>/`, so reviewers can start the same app. It is Disposable and listed in Clean.
+//!   Once no open ticket or final review needs it, [`sweep_outputs`] releases it.
 //! - **A tried recipe** (the Lead's, before it proposes it: [`try_recipe`]) runs only once the user allowed its exact
 //!   text, and in a clone of the checkout of its own (`loft-ci/tries/<run>/`), removed when the run ends: nothing it
 //!   leaves (an ignored file among them) reaches the checkout the project's CI runs use.
@@ -2019,8 +2018,8 @@ async fn settle_checkout(state: &AppState, project: &str) {
     state.ci.ending.lock().unwrap_or_else(|e| e.into_inner()).remove(project);
 }
 
-/// A ticket of a Delivery closed: the CI output of its CI runs goes now, unless another open ticket has the same run.
-pub fn ticket_closed(state: &AppState) {
+/// A ticket closed or the final review got its run. Release any output no reviewer still needs.
+pub fn release_outputs(state: &AppState) {
     if outputs(state).is_empty() {
         return;
     }
@@ -2041,6 +2040,15 @@ fn outputs(state: &AppState) -> Vec<String> {
 fn needed_outputs(state: &AppState) -> Option<HashMap<String, String>> {
     let mut needed = HashMap::new();
     for d in state.db.all_deliveries().ok()?.iter().filter(|d| crate::delivery::under_way(d)) {
+        // Closing the last ticket starts cleanup before the PR's head has been fetched. Keep the
+        // remaining ticket outputs until final_loft_ci selects the run by content, never by age.
+        if d.final_loft_ci.is_empty() && d.tickets.iter().all(|t| t.state == "closed")
+            && (d.state == "final_review" || d.state == "running" && crate::delivery::final_review_ahead(state, d))
+        {
+            for t in d.tickets.iter().filter(|t| !t.loft_ci.is_empty()) {
+                needed.insert(t.loft_ci.clone(), "the final review".to_string());
+            }
+        }
         let tickets = d.tickets.iter().filter(|t| t.state != "closed").map(|t| (t.loft_ci.clone(), format!("#{}", t.number)));
         for (id, whose) in tickets.chain([(d.final_loft_ci.clone(), "the final review".to_string())]) {
             let mut next = Some(id).filter(|id| !id.is_empty());
@@ -4031,6 +4039,47 @@ pub(crate) mod tests {
         assert!(parse("[[check]]\nname = \"t\"\nrun = \"true\"\ntimeout = \"1m\"\n").unwrap().prepare.is_empty());
     }
 
+    /// The backend check hands reviewers Cargo's app, even on a warm checkout with an old
+    /// executable. It never hands them a test harness or hides a failing test from Loft CI.
+    #[test]
+    fn this_repos_backend_tests_keep_the_one_app_cargo_reported_and_preserve_the_test_log_and_exit_code() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let recipe = parse(&std::fs::read_to_string(root.join(RECIPE_FILE)).unwrap()).unwrap();
+        let backend = recipe.check.iter().find(|s| s.name == "backend tests").unwrap();
+        let dir = crate::testdir::TempDir::new("recipe-app");
+        put(&dir, "scripts/ci-review-app.mjs", &std::fs::read_to_string(root.join("scripts/ci-review-app.mjs")).unwrap());
+        put(&dir, "backend/target/loft-ci-review/loft-old", "stale");
+        put(&dir, "backend/target/debug/loft", "old");
+        put(&dir, "backend/target/alternate/debug/loft", "current");
+        let run = |messages: &str, code: i32| {
+            let script = format!(r#"cargo() {{
+  test "$LOFT_CI_TEST_BUILD $*" = "1 test --locked --target-dir target --message-format=json-render-diagnostics" || return 1
+  echo '{messages}'
+  echo '{{"reason":"build-finished","success":true}}'
+  echo 'test app::opens ... ok'
+  return {code}
+}}
+{}"#, backend.run);
+            let out = crate::sys::command(crate::sys::program("bash"))
+                .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script])
+                .current_dir(&*dir).output().unwrap();
+            assert_eq!(out.status.code(), Some(code), "{out:?}");
+            assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "test app::opens ... ok");
+        };
+        let app = r#"{"reason":"compiler-artifact","target":{"name":"loft","kind":["bin"]},"profile":{"test":false},"executable":"target/alternate/debug/loft","fresh":true}"#;
+        let harness = r#"{"reason":"compiler-artifact","target":{"name":"loft","kind":["bin"]},"profile":{"test":true},"executable":"target/debug/loft"}"#;
+        run(&format!("{app}\n{harness}"), 0);
+        let kept = crate::ci_output::keep(&dir, &dir.join("out"), &backend.outputs[0]);
+        assert_eq!(kept.files.len(), 1, "{kept:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("out").join(&kept.files[0])).unwrap(), "current");
+        run(harness, 0);
+        assert!(crate::ci_output::keep(&dir, &dir.join("out"), &backend.outputs[0]).files.is_empty());
+        run(app, 101);
+        // A link that can't be made leaves no old file and doesn't turn green tests into a clean retry.
+        run(&app.replace("alternate", "missing"), 0);
+        assert!(crate::ci_output::keep(&dir, &dir.join("out"), &backend.outputs[0]).files.is_empty());
+    }
+
     /// This repo's own recipe (#851): on a Mac the voice check would compile the backend tests' code a second time.
     #[test]
     fn this_repos_voice_check_is_skipped_on_macos_and_says_why_and_runs_on_linux_and_windows() {
@@ -4039,7 +4088,7 @@ pub(crate) mod tests {
         let voice = recipe.check.iter().find(|s| s.name == "voice tests").unwrap();
         // The check's script on a machine `uname -s` calls `os`, with a cargo that only says what it was asked.
         let on = |os: &str| {
-            let script = format!("uname() {{ echo {os}; }}\ncargo() {{ echo \"cargo $*\"; }}\n{}", voice.run);
+            let script = format!("uname() {{ echo {os}; }}\ncargo() {{ echo \"$LOFT_CI_TEST_BUILD cargo $*\"; }}\n{}", voice.run);
             let out = crate::sys::command(crate::sys::program("bash"))
                 .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script])
                 .current_dir(root)
@@ -4052,7 +4101,7 @@ pub(crate) mod tests {
         assert!(mac.starts_with("Skipped on macOS: whisper.cpp is only in Linux and Windows builds"), "{mac}");
         assert!(!mac.contains("cargo "), "{mac}");
         for os in ["Linux", "MINGW64_NT-10.0-26100"] {
-            assert_eq!(on(os).trim(), "cargo test --locked --features whisper whisper", "{os}");
+            assert_eq!(on(os).trim(), "1 cargo test --locked --target-dir target --features whisper whisper", "{os}");
         }
     }
 

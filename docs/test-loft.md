@@ -17,8 +17,21 @@ scripts/test-loft.sh down <folder>
   another device opens `http://<this Mac's host name>:<web port>`.
 - **--github**: the fake GitHub's seed instead of `scripts/test-loft/github.json`.
 - **--claude**: the fake Claude's scripted replies (below).
-- **--no-build**: use the backend already built. Without it, `up` runs `cargo build` for this checkout first. `LOFT_BIN`
-  names another binary.
+- **--no-build** uses the backend already built in this checkout. Setting `LOFT_BIN` to an absolute path skips the
+  build and runs that executable. With neither option, `up` runs `cargo build`.
+
+For a review, use `mcp__loft__ci_run` with the ticket number, or the PR number for final review. Read the code while
+the run is pending, then call with `wait` true and no `search` to get the saved app's absolute path. Set `ci_app` to
+that path and use your own scratch folder and port.
+
+```sh
+LOFT_BIN="$ci_app" scripts/test-loft.sh up "$review_dir" "$review_port"
+scripts/test-loft.sh down "$review_dir"
+```
+
+The reviewers can use this one backend at the same time. Each has their own data and serves their own frontend.
+Use the path for the code under review. If the run has changed, ask for its output again. If the executable is
+missing or incompatible, or you changed the backend, leave `LOFT_BIN` unset and build locally.
 
 `up` prints the addresses and returns once the Loft it started answers. When another process has the port, even one
 that took it while `up` was running, `up` stops what it started and fails with `port <port> is taken`: run it again on
