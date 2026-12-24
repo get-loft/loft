@@ -4643,6 +4643,48 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_log_of_two_tickets_keeps_both_when_a_later_sweep_is_of_one() {
+        let st = crate::tasks::tests::state();
+        let (dev, qa, sec) = (worked_on(&st, "Dev", &[7, 8]), worked_on(&st, "QA", &[8]), worked_on(&st, "Security", &[7]));
+        // Both end while the Dev is in a run: one Sweep of its workspace covers them.
+        st.rt.lock().unwrap().running.insert(dev.clone(), Default::default());
+        end(&st, ended("#7"), &[&dev]).await;
+        end(&st, ended("#8"), &[&dev]).await;
+        st.rt.lock().unwrap().running.remove(&dev);
+        sweep_queued(st.clone()).await;
+        assert_eq!(sweep_log(&st).await.title, "Sweep at ticket end #7, #8");
+
+        end(&st, ended("#8"), &[&qa]).await;
+        let l = sweep_log(&st).await;
+        assert_eq!((l.what.as_str(), l.title.as_str()), ("Sweep at ticket end #7, #8", "Sweep at ticket end #7, #8"));
+        assert_eq!((l.lines.len(), removals(&l)[2]), (3, (qa.as_str(), "scratch/8")));
+
+        // QA's Sweep wasn't of #7, but the log still is.
+        end(&st, ended("#7"), &[&sec]).await;
+        let l = sweep_log(&st).await;
+        assert_eq!(l.title, "Sweep at ticket end #7, #8");
+        assert_eq!((l.removed, removals(&l)[2..].to_vec()), (4, vec![(qa.as_str(), "scratch/8"), (sec.as_str(), "scratch/7")]));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_swept_twice_for_a_ticket_has_each_skip_once_in_its_log() {
+        let st = crate::tasks::tests::state();
+        let dev = worked_on(&st, "Dev", &[7]);
+        let scratch = crate::agents::workspace(&st, &dev).join("scratch");
+        fs::create_dir_all(scratch.join("notes")).unwrap();
+        end(&st, ended("#7"), &[&dev]).await;
+        // It writes there again, and the ticket ends again.
+        file(&scratch.join("7/out.log"));
+        fs::create_dir_all(scratch.join("more")).unwrap();
+        end(&st, ended("#7"), &[&dev]).await;
+
+        let l = sweep_log(&st).await;
+        assert_eq!(removals(&l), [(dev.as_str(), "scratch/7"); 2], "swept twice");
+        let skips = |rel: &str| l.skipped.iter().filter(|s| s.agent == dev && s.rel == rel).count();
+        assert_eq!((skips("scratch/notes"), skips("scratch/more")), (1, 1), "{:?}", l.skipped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_daily_sweep_or_one_of_another_ticket_starts_a_new_log() {
         let st = crate::tasks::tests::state();
         let agents: Vec<String> = ["Dev", "QA", "Other"].iter().map(|n| worked_on(&st, n, &[7, 8])).collect();
