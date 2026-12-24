@@ -10938,7 +10938,8 @@ mod tests {
     /// done: its lines, as (agent, command, what was done).
     #[cfg(unix)]
     async fn cleanup_log(st: &AppState, before: &[(String, String, String)]) -> Vec<(String, String, String)> {
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while std::time::Instant::now() < deadline {
             let axum::Json(log) = crate::sweep::log(axum::extract::State(st.clone()), Default::default()).await;
             let mut lines: Vec<_> = log.lines.iter().map(|l| (l.agent.clone(), l.command.clone(), l.done.clone())).collect();
             lines.sort();

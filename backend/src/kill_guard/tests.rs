@@ -2999,14 +2999,40 @@ fn arithmetic_keywords_and_other_shells_arguments_still_ask() {
     assert!(asks_all("g() { git $1 $2; }; g add .", CLONE).is_empty());
     // With a blank in the argument bash and zsh run different words: it asks, as on main.
     assert!(too_complex("g() { git $1 $2; }; g \"add .\""));
+    // Each call spends its body's work, and only that stops these (they're one level deep): 200 calls of a body of
+    // 2000 bytes are within `MAX_WORK`, 1000 are past it. First, as the two below would never end without it.
+    let calls = |n: usize| format!("f() {{ : {}; }}; {}", "x".repeat(2000), "f; ".repeat(n));
+    assert!(200 * 2000 < MAX_WORK && 1000 * 2000 > MAX_WORK);
+    assert!(!too_complex(&calls(200)));
+    assert!(too_complex(&calls(1000)));
+    // The limits below are on the CPU time the guard's reading used, not on how long it waited for its turn. From no
+    // folder: it looks for one's checkout on disk, whose time grows without end while other processes use the disk.
+    let cpu = |cmd: String| {
+        let mut out = vec![];
+        let started = thread_cpu();
+        changes(&cmd, &mut Dirs::default(), 0, &mut out);
+        let used = thread_cpu() - started;
+        assert!(out.iter().any(|c| c.command == TOO_COMPLEX));
+        used
+    };
     // A body of many calls stops as soon as its work is spent, without reading the body again for each call.
-    let started = std::time::Instant::now();
-    assert!(too_complex(&format!("f() {{{} }}; f", " f;".repeat(16000))));
-    assert!(started.elapsed() < std::time::Duration::from_secs(20), "took {:?}", started.elapsed());
+    let used = cpu(format!("f() {{{} }}; f", " f;".repeat(24000)));
+    // 1.6 s on a 10-core Mac, 3.8 s with ten of this test and 20 busy loops at once; summing the body again on each
+    // call takes over 80 s.
+    assert!(used < std::time::Duration::from_secs(20), "used {used:?}");
     // Each call multiplies the words by eight: it stops, and asks, long before they grow to 8^8 (seconds and a GB).
-    let started = std::time::Instant::now();
-    assert!(too_complex(&format!("f() {{ f{}; }}; f a", " \"$@\"".repeat(8))));
-    assert!(started.elapsed() < std::time::Duration::from_secs(2), "took {:?}", started.elapsed());
+    let used = cpu(format!("f() {{ f{}; }}; f a", " \"$@\"".repeat(8)));
+    assert!(used < std::time::Duration::from_secs(2), "used {used:?}");
+}
+
+/// The CPU time this thread has used so far: unlike the clock on the wall, it stands still while other processes have
+/// the CPU.
+#[cfg(unix)]
+fn thread_cpu() -> std::time::Duration {
+    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: an out pointer.
+    assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+    std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
 }
 
 /// A program from a variable the command didn't surely set to a literal command: refused in the agent's own workspace,

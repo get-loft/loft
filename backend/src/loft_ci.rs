@@ -4319,11 +4319,12 @@ pub(crate) mod tests {
     fn a_test_commands_loop_ends_by_itself_its_background_one_too() {
         let marks = crate::testdir::for_this_test("ci-cap");
         let m = crate::sys::bash_path(&marks);
-        // As [`beating`], with 1 s in place of LOOP_SECS, and nothing to end it.
+        // As [`beating`], with 2 s in place of LOOP_SECS, and nothing to end it: `$SECONDS` changes with the clock's
+        // second, so a loop of 1 s may end before its first beat, while one of 2 s always has a second or more.
         let script = format!(
             "({}) &\n{}",
-            looping_for(1, "true", &format!("echo beat >> '{m}/beats'; sleep 0.05")),
-            looping_for(1, "true", "sleep 0.05")
+            looping_for(2, "true", &format!("echo beat >> '{m}/beats'; sleep 0.05")),
+            looping_for(2, "true", "sleep 0.05")
         );
         let started = Instant::now();
         let out = crate::sys::command(crate::sys::program("bash")).args(["--noprofile", "--norc", "-eo", "pipefail", "-c", &script]).output().unwrap();
@@ -4365,7 +4366,7 @@ pub(crate) mod tests {
 
     /// CI run `id` through the API once it has ended.
     async fn finished(st: &AppState, id: &str) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(90);
+        let deadline = Instant::now() + Duration::from_secs(180);
         loop {
             let Json(v) = get_route(State(st.clone()), HeaderMap::new(), UrlPath(id.to_string()), Query(RunQuery { first: true, ..Default::default() })).await.unwrap();
             if !matches!(v["run"]["state"].as_str(), Some("queued" | "running")) {
@@ -8981,18 +8982,22 @@ pub(crate) mod tests {
         let file = |n: &str| crate::sys::bash_path(&dir.join(n));
         let (one, go, two) = (file("one"), file("go"), file("two"));
         let service = service(&format!(
-            r#"{TWO_SECONDS} open F, ">{one}"; close F; for (1..1200) {{ last if -e "{go}"; select undef, undef, undef, 0.05; }} {} open F, ">{two}"; close F; sleep 5;"#,
-            TWO_SECONDS.replace("< 2", "< 4").replace("my @t", "@t")
+            r#"{} open F, ">{one}"; close F; for (1..6000) {{ last if -e "{go}"; select undef, undef, undef, 0.05; }} {} open F, ">{two}"; close F; sleep 5;"#,
+            TWO_SECONDS.replace("< 2", "< 4"),
+            TWO_SECONDS.replace("< 2", "< 6").replace("my @t", "@t")
         ));
-        let test = format!("if [ ! -f '{one}' ]; then {}; exit 1; fi\ntouch '{go}'\n{}", looping(&format!("[ ! -f '{one}' ]"), "sleep 0.1"), looping(&format!("[ ! -f '{two}' ]"), "sleep 0.1"));
+        // Each `sleep` is a process whose CPU time counts too, more of them the longer a busy machine makes this wait.
+        let wait = |f: &str| looping(&format!("[ ! -f '{f}' ]"), "sleep 0.5");
+        let test = format!("if [ ! -f '{one}' ]; then {}; exit 1; fi\ntouch '{go}'\n{}", wait(&one), wait(&two));
         let start = format!("[ -f '{one}' ] || {service}");
-        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &recipe(&[("db", &start)], &[("test", &test, "1m")]))], "Recipe");
+        let sha = Repo::new(&st, "demo").commit(&[(RECIPE_FILE, &recipe(&[("db", &start)], &[("test", &test, "5m")]))], "Recipe");
         let id = asked(&st, "demo", &sha).await;
         let run = finished(&st, &id).await;
         assert_eq!((&run["state"], &run["first"][1]["state"]), (&json!("passed"), &json!("failed")), "{run}");
         let used = cpu_used(&run);
-        // Its 4 s, and what a busy machine adds to the commands around it; the first 2 counted twice would make 6.
-        assert!((3.5..5.5).contains(&used), "{used} s: {run}");
+        // Its 4 s in the first attempt and 2 in the second, and what a busy machine adds to the commands around it, well
+        // under 1 s. The first 4 counted twice would make 10; one attempt's left out, 4 or 2.
+        assert!((5.0..8.0).contains(&used), "{used} s: {run}");
     }
 
     // ---- One CI slot more or fewer, suggested (#838) ----

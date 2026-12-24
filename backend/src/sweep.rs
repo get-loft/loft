@@ -8403,6 +8403,12 @@ mod tests {
         assert!(live.join("agent-local-storage/ws/scratch/12/out.bin").exists() && !exited.exists());
 
         drop(held);
+        // A process another test is starting may have a copy of the lock's file until it runs its program.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::storage::in_use(&live) {
+            assert!(std::time::Instant::now() < deadline, "the lock let go is still held");
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
         let log = clean_paths(&st, None, vec![live.clone()]).await;
         assert!(log.skipped.is_empty() && log.removed == 1 && !live.exists(), "{log:?}");
     }
