@@ -5482,7 +5482,7 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         // The user takes a while to allow it.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
         let allowed = Instant::now();
         crate::agents::decide(&st, &ask.id, "allow_once", None, None, None).unwrap();
         let out = tool.await.unwrap().unwrap();
@@ -5490,6 +5490,7 @@ pub(crate) mod tests {
         assert!(took >= call && took < wait, "the call's end cut the wait, not the wait's own: {took:?}");
         assert!(out.contains("Call `try_ci_recipe` again with the same recipe to keep waiting for it: it is the same run."), "{out}");
         assert!(said_waited(&out) <= since_allowed.as_secs(), "what it waited for the run, not the most it would: {out}");
+        assert!(said_waited(&out) < call.as_secs() - 1, "the time the user took counts in the call's: {out}");
 
         // Tried again, it waits for that run, without asking again.
         let run = runs(&st)[0].id.clone();
@@ -5499,6 +5500,21 @@ pub(crate) mod tests {
         assert!(out.unwrap().contains("- check `wait`: passed in "));
         assert!(asks.is_empty(), "not asked again");
         assert_eq!(runs(&st).len(), 1, "the same run");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_try_asks_the_user_no_longer_than_its_call_has_left() {
+        let st = crate::tasks::tests::state();
+        let lead = lead_of(&st, "Lena", "demo");
+        // What Loft's git left of the call is less than an ask may take, and the user never answers.
+        let (left, started) = (Duration::from_millis(500), Instant::now());
+        let (st2, lead2) = (st.clone(), lead.clone());
+        let (out, asks) = asking(&st, None, async move { approve_try(&st2, &lead2, "demo", "main", &recipe(&[], &[("t", "true", "1m")]), started + left).await }).await;
+        let took = started.elapsed();
+        assert_eq!(asks.len(), 1);
+        let err = out.unwrap_err().message();
+        assert!(err.starts_with("Nothing ran: "), "{err}");
+        assert!(took >= left && took < TRY_ASK - Duration::from_millis(500), "the call's end cut the ask: {took:?}");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -8980,7 +8996,7 @@ pub(crate) mod tests {
         running(&st, &a).await;
         // Both run, with 2 of the 32 GB free.
         says.at(10, |m| m.free = 2 * GB);
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         says.at(20, |m| m.free = 16 * GB);
         for (project, id) in [("kiln", &k), ("atlas", &a)] {
             open_gate(&st, project);
