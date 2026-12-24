@@ -1796,7 +1796,9 @@ mod tests {
     }
 
     /// The frontend step finds pnpm, else corepack, else npm the way Loft finds tools, and runs it: on Windows each is
-    /// a `.cmd` file (as npm installs them), elsewhere a script. The fakes log what they're run with.
+    /// a `.cmd` file (as npm installs them), elsewhere a script. The fakes log the arguments they get, one by one as a
+    /// program parses them: Rust quotes `--config.confirmModulesPurge=false` for a batch file (cmd splits on `=`), and
+    /// npm's `.cmd` shim hands that to node, which drops the quotes, so pnpm gets the flag as written.
     #[tokio::test]
     async fn the_frontend_builds_with_pnpm_corepack_or_npm_installed_as_cmd_files() {
         let dir = crate::testdir::for_this_test("updater-frontend-tools");
@@ -1806,7 +1808,13 @@ mod tests {
         std::fs::write(frontend.join("package.json"), r#"{"packageManager":"pnpm@9.1.0+sha512.abc"}"#).unwrap();
         let fake = |name: &str| {
             if cfg!(windows) {
-                crate::fake_program::write(&bin.join(format!("{name}.cmd")), format!("@echo off\r\n>>\"%~dp0log.txt\" echo {name} %*\r\n"));
+                // `shift` moves %0 too, so the folder is read first; `%~1` is the argument without its quotes.
+                let cmd = format!(
+                    "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset \"here=%~dp0\"\r\nset \"line={name}\"\r\n:next\r\n\
+                     if \"%~1\"==\"\" goto done\r\nset \"line=!line! %~1\"\r\nshift\r\ngoto next\r\n:done\r\n\
+                     >>\"!here!log.txt\" echo !line!\r\n"
+                );
+                crate::fake_program::write(&bin.join(format!("{name}.cmd")), cmd);
             } else {
                 crate::fake_program::write(&bin.join(name), format!("#!/bin/sh\necho \"{name} $*\" >> \"$(dirname \"$0\")/log.txt\"\n"));
             }
