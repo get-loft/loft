@@ -32,9 +32,13 @@ fn kit(machine: &Path, args: &[&str]) -> String {
 
 /// The same with `loft` as the binary, and whether it succeeded.
 fn try_kit(machine: &Path, loft: &Path, args: &[&str]) -> (bool, String) {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts").join("test-loft.sh");
+    try_kit_of(Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(), machine, loft, args)
+}
+
+/// The same with the kit of the checkout at `repo`.
+fn try_kit_of(repo: &Path, machine: &Path, loft: &Path, args: &[&str]) -> (bool, String) {
     let out = Command::new("bash")
-        .arg(script)
+        .arg(repo.join("scripts/test-loft.sh"))
         .args(args)
         .env("LOFT_BIN", loft)
         .env("HOME", machine)
@@ -103,7 +107,9 @@ fn http(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16, Stri
         Some(b) => ("Content-Type: application/json\r\n", b.to_string()),
         None => ("", String::new()),
     };
-    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{kind}Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    // In one write: a fake that reads once and closes would reset the connection on the rest.
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n{kind}Content-Length: {}\r\n\r\n{body}", body.len());
+    s.write_all(request.as_bytes()).unwrap();
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).unwrap();
     let text = String::from_utf8_lossy(&raw).into_owned();
@@ -607,24 +613,34 @@ fn script(path: &Path, text: &str) {
 }
 
 /// Another process that takes a port while `up` runs: the port is its own from the start, so nobody else gets it, but
-/// `up`'s first check finds it free, as it listens there only once `loft`, the binary to give `up`, starts. That one
-/// then goes on as the real Loft.
+/// `up`'s first check finds it free, as it listens there only once `program`, which `up` is to run as its Loft or its
+/// Vite, starts. That one then goes on as the real one.
 struct Taker {
     process: std::process::Child,
     port: u16,
-    loft: PathBuf,
-    /// Where `loft` writes its pid.
+    program: PathBuf,
+    /// Where `program` writes its pid.
     pid: PathBuf,
 }
 
 impl Taker {
     /// With its files in `dir`. It answers every request with a 200, or none when `answers` is false.
     fn new(dir: &Path, answers: bool) -> Self {
+        Self::on("127.0.0.1", dir, answers, Path::new(LOFT))
+    }
+
+    /// The same on the address `host` (`::` is every address), its `program` going on as `real`.
+    fn on(host: &str, dir: &Path, answers: bool, real: &Path) -> Self {
         let code = r#"
 import os, socket, sys, time
-folder, answers = sys.argv[1], sys.argv[2] == "true"
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
+folder, answers, host = sys.argv[1], sys.argv[2] == "true", sys.argv[3]
+if host == "::" and socket.has_dualstack_ipv6():
+    s = socket.socket(socket.AF_INET6)
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+else:
+    s = socket.socket()
+    host = "" if host == "::" else host
+s.bind((host, 0))
 print(s.getsockname()[1], flush=True)
 while not os.path.exists(folder + "/starting"):
     time.sleep(0.02)
@@ -643,13 +659,13 @@ while True:
     c.close()
 "#;
         std::fs::create_dir_all(dir).unwrap();
-        let (loft, pid) = (dir.join("loft"), dir.join("pid"));
-        let at = dir.display();
-        script(&loft, &format!("#!/bin/sh\necho $$ > '{at}/pid'\n: > '{at}/starting'\nn=0\nwhile [ ! -e '{at}/taken' ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\nexec '{LOFT}'\n"));
-        let mut process = Command::new("python3").args(["-c", code]).arg(dir).arg(answers.to_string()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let (program, pid) = (dir.join("program"), dir.join("pid"));
+        let (at, real) = (dir.display(), real.display());
+        script(&program, &format!("#!/bin/sh\necho $$ > '{at}/pid'\n: > '{at}/starting'\nn=0\nwhile [ ! -e '{at}/taken' ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n + 1)); done\nexec '{real}' \"$@\"\n"));
+        let mut process = Command::new("python3").args(["-c", code]).arg(dir).arg(answers.to_string()).arg(host).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let mut port = String::new();
         std::io::BufRead::read_line(&mut std::io::BufReader::new(process.stdout.take().unwrap()), &mut port).unwrap();
-        Taker { process, port: port.trim().parse().unwrap(), loft, pid }
+        Taker { process, port: port.trim().parse().unwrap(), program, pid }
     }
 }
 
@@ -670,7 +686,7 @@ fn a_port_taken_while_up_runs_is_told_and_leaves_no_process_and_a_folder_another
     for answers in [true, false] {
         let mut taker = Taker::new(&scratch.join(format!("taker-{answers}")), answers);
         let folder = scratch.join(format!("loft-{answers}"));
-        let (ok, text) = try_kit(&machine, &taker.loft, &["up", folder.to_str().unwrap(), &taker.port.to_string(), "--no-build"]);
+        let (ok, text) = try_kit(&machine, &taker.program, &["up", folder.to_str().unwrap(), &taker.port.to_string(), "--no-build"]);
         let loft = std::fs::read_to_string(&taker.pid).unwrap_or_else(|e| panic!("up never started its Loft ({e}):\n{text}"));
         if ok {
             kit(&machine, &["down", folder.to_str().unwrap()]);
@@ -705,7 +721,7 @@ fn a_loft_that_ends_for_another_reason_didnt_answer_and_its_log_is_shown() {
     std::fs::create_dir_all(folder.join("logs")).unwrap();
     std::fs::write(folder.join("test-loft"), "A test Loft").unwrap();
     std::fs::write(folder.join("logs/loft.log"), "loft listening on http://127.0.0.1:1\nError: Address already in use (os error 48)\n").unwrap();
-    // A port no other process gets meanwhile: the taker's, which never listens as its own `loft` never starts.
+    // A port no other process gets meanwhile: the taker's, which never listens as its own `program` never starts.
     let taker = Taker::new(&scratch.join("taker"), false);
     let port = taker.port;
     let (ok, text) = try_kit(&machine, &loft, &["up", folder.to_str().unwrap(), &port.to_string(), "--no-build"]);
@@ -714,4 +730,148 @@ fn a_loft_that_ends_for_another_reason_didnt_answer_and_its_log_is_shown() {
     assert!(text.contains(&format!("Loft didn't answer on port {port}")), "{text}");
     assert!(!text.contains("is taken"), "{text}");
     assert_eq!(running(&folder.canonicalize().unwrap(), &[]), Vec::<String>::new());
+}
+
+/// A checkout with this one's kit and `vite` as its frontend's Vite, so `up --web` needs no `node_modules`.
+fn checkout_with(repo: &Path, vite: &str) {
+    let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("scripts");
+    let bin = repo.join("frontend/node_modules/.bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(repo.join("scripts")).unwrap();
+    let copied = Command::new("cp").arg("-R").args([scripts.join("test-loft.sh"), scripts.join("test-loft")]).arg(repo.join("scripts")).status().unwrap();
+    assert!(copied.success());
+    script(&bin.join("vite"), vite);
+}
+
+/// What Vite does for `up`: it opens its port on every address and says it's ready, or says the port is in use and
+/// ends. Its pages are its pid.
+const FAKE_VITE: &str = r#"#!/usr/bin/env python3
+import os, socket, sys
+port = int(sys.argv[sys.argv.index("--port") + 1])
+v6 = socket.has_dualstack_ipv6()
+s = socket.socket(socket.AF_INET6 if v6 else socket.AF_INET)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+if v6:
+    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+try:
+    s.bind(("::" if v6 else "", port))
+    s.listen(16)
+except OSError:
+    sys.exit(f"error when starting dev server:\nError: Port {port} is already in use\n    at Server.onError")
+print("\n  VITE v6.4.5  ready in 165 ms\n", flush=True)
+while True:
+    c, _ = s.accept()
+    try:
+        c.recv(65536)
+        page = str(os.getpid())
+        c.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(page)}\r\nConnection: close\r\n\r\n{page}".encode())
+    except OSError:
+        pass
+    c.close()
+"#;
+
+/// `up --web <web>` of the checkout at `repo`: Loft's port, whether it succeeded and what it said. Another process may
+/// take Loft's port before Vite's turn comes: then it tries another, five at most.
+fn up_web(repo: &Path, machine: &Path, folder: &Path, web: u16) -> (u16, bool, String) {
+    let mut tries = 0;
+    loop {
+        let port = free_port();
+        let args = ["up", folder.to_str().unwrap(), &port.to_string(), "--web", &web.to_string()];
+        let (ok, text) = try_kit_of(repo, machine, Path::new(LOFT), &args);
+        tries += 1;
+        if ok || tries == 5 || !text.contains(&format!("port {port} is taken")) {
+            return (port, ok, text);
+        }
+    }
+}
+
+/// The same on the first web port `pick` gives that no other process has, five at most: also the web's port.
+fn up_free_web(repo: &Path, machine: &Path, folder: &Path, mut pick: impl FnMut() -> u16) -> (u16, u16, bool, String) {
+    let mut tries = 0;
+    loop {
+        let web = pick();
+        let (port, ok, text) = up_web(repo, machine, folder, web);
+        tries += 1;
+        if ok || tries == 5 || !text.contains(&format!("port {web} is taken")) {
+            return (port, web, ok, text);
+        }
+    }
+}
+
+/// The web's port taken after `up` found it free and before its Vite opens it, by a process on every address, which
+/// Vite says is in use, and by one on 127.0.0.1 alone, beside which a Mac lets Vite open it: `up` says it's taken and
+/// stops all it started, not that process.
+#[test]
+fn a_web_port_taken_while_up_runs_is_told_and_leaves_no_process() {
+    let machine = testdir::TempDir::new("kit-machine10");
+    let scratch = testdir::TempDir::new("kit10");
+    let scratch = scratch.canonicalize().unwrap();
+    let vite = scratch.join("vite");
+    script(&vite, FAKE_VITE);
+    for (name, host) in [("every", "::"), ("loopback", "127.0.0.1")] {
+        let mut taker = Taker::on(host, &scratch.join(format!("taker-{name}")), true, &vite);
+        let (repo, folder) = (scratch.join(format!("repo-{name}")), scratch.join(format!("loft-{name}")));
+        checkout_with(&repo, &format!("#!/bin/sh\nexec '{}' \"$@\"\n", taker.program.display()));
+        let (port, ok, text) = up_web(&repo, &machine, &folder, taker.port);
+        if ok {
+            kit(&machine, &["down", folder.to_str().unwrap()]);
+        }
+        assert!(!ok, "up succeeded on a web port another process has on {host}:\n{text}");
+        assert!(text.contains(&format!("port {} is taken", taker.port)), "{host}: {text}");
+        assert!(!text.contains("didn't start"), "{host}: {text}");
+
+        let pid = std::fs::read_to_string(&taker.pid).unwrap_or_else(|e| panic!("up never started its Vite ({e}):\n{text}"));
+        assert_eq!(running(&folder, &[pid.trim().to_string()]), Vec::<String>::new(), "processes of the failed up left running");
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "its Loft still answers on {port}");
+        assert!(taker.process.try_wait().unwrap().is_none(), "up stopped the process that has the port");
+        assert_eq!(http(taker.port, "GET", "/", None), (200, "{}".to_string()));
+    }
+}
+
+#[test]
+fn the_web_port_up_shows_is_the_one_its_own_vite_opened() {
+    let machine = testdir::TempDir::new("kit-machine11");
+    let scratch = testdir::TempDir::new("kit11");
+    let (repo, folder) = (scratch.join("repo"), scratch.join("a"));
+    checkout_with(&repo, FAKE_VITE);
+    let (port, web, ok, text) = up_free_web(&repo, &machine, &folder, free_port);
+    assert!(ok, "{text}");
+    let up = Up { machine: &machine, folder: folder.canonicalize().unwrap(), port };
+    assert!(text.contains(&format!("web:      http://127.0.0.1:{web}\n")), "{text}");
+    let vite = std::fs::read_to_string(up.folder.join("pids/web")).unwrap().lines().next().unwrap().to_string();
+    assert_eq!(http(web, "GET", "/", None), (200, vite.clone()));
+    up.down();
+    assert_eq!(running(&up.folder, &[vite]), Vec::<String>::new());
+}
+
+/// A Vite that ends for its own reasons: `up` shows the end of its log without waiting out its 150 looks, and what an
+/// earlier `up` left there (a Vite that was ready, one that found the port taken) doesn't count.
+#[test]
+fn a_vite_that_ends_for_another_reason_didnt_start_and_its_log_is_shown() {
+    let machine = testdir::TempDir::new("kit-machine12");
+    let scratch = testdir::TempDir::new("kit12");
+    let (repo, folder, looks) = (scratch.join("repo"), scratch.join("a"), scratch.join("looks"));
+    let at = looks.display();
+    checkout_with(&repo, &format!("#!/bin/sh\necho 'Error: the config is broken' >&2\n: > '{at}'\nexit 1\n"));
+    // The kit with a sleep that counts, once Vite ran: how long `up` waits doesn't depend on how busy the machine is.
+    let kit_script = repo.join("scripts/test-loft.sh");
+    let text = std::fs::read_to_string(&kit_script).unwrap();
+    let counted = format!("set -euo pipefail\nsleep() {{ [ ! -e '{at}' ] || echo >> '{at}'; command sleep \"$@\"; }}\n");
+    std::fs::write(&kit_script, text.replacen("set -euo pipefail\n", &counted, 1)).unwrap();
+    std::fs::create_dir_all(folder.join("logs")).unwrap();
+    std::fs::write(folder.join("test-loft"), "A test Loft").unwrap();
+    let (port, web, ok, text) = up_free_web(&repo, &machine, &folder, || {
+        let web = free_port();
+        std::fs::write(folder.join("logs/web.log"), format!("  VITE v6.4.5  ready in 165 ms\nError: Port {web} is already in use\n")).unwrap();
+        web
+    });
+    assert!(!ok, "{text}");
+    assert!(text.contains("Error: the config is broken"), "{text}");
+    assert!(text.contains(&format!("Vite didn't start on port {web}")), "{text}");
+    assert!(!text.contains("is taken") && !text.contains("ready in"), "{text}");
+    // `down` sleeps too, 51 times at most.
+    let slept = std::fs::read_to_string(&looks).unwrap().lines().count();
+    assert!(slept < 100, "up looked {slept} times for a Vite that had ended");
+    assert_eq!(running(&folder.canonicalize().unwrap(), &[]), Vec::<String>::new());
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "its Loft still answers on {port}");
 }

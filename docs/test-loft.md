@@ -33,9 +33,9 @@ The reviewers can use this one backend at the same time. Each has their own data
 Use the path for the code under review. If the run has changed, ask for its output again. If the executable is
 missing or incompatible, or you changed the backend, leave `LOFT_BIN` unset and build locally.
 
-`up` prints the addresses and returns once the Loft it started answers. When another process has the port, even one
-that took it while `up` was running, `up` stops what it started and fails with `port <port> is taken`: run it again on
-another port.
+`up` prints the addresses and returns once the Loft it started answers and, with `--web`, the Vite it started is
+ready. When another process has either port, even one that took it while `up` was running, `up` stops what it started
+and fails with `port <port> is taken`: run it again on another port.
 
 `down` stops every process `up` started (Loft, the fake GitHub, Vite) and the ones they started (agent runs), and
 fails if one is left. `up` marks the folder with a `test-loft` file and refuses a folder that has files but no mark; `down` refuses, stopping nothing, a folder without

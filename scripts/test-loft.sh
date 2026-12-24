@@ -123,6 +123,9 @@ down() {
 
 listening() { (: < "/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 
+# The processes listening on port $1 other than $2 and what it started.
+others_on() { lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | grep -vxF -f <(tree "$2") || true; }
+
 # Runs $@ in the test Loft's own environment, for git: its home's config, not the user's.
 in_home() { HOME="$dir/home" XDG_CONFIG_HOME="$dir/home/.config" GIT_CONFIG_NOSYSTEM=1 "$@"; }
 
@@ -289,13 +292,37 @@ EOF
 
   if [ -n "$web" ]; then
     [ -x "$repo/frontend/node_modules/.bin/vite" ] || die "no Vite in frontend/node_modules: run pnpm install in frontend"
+    # Emptied before Vite starts, so what an earlier `up` left there is never read as this one's.
+    : > "$dir/logs/web.log"
     (
       cd "$repo/frontend"
-      LOFT_PORT=$port LOFT_WEB_PORT=$web nohup ./node_modules/.bin/vite --host --port "$web" --strictPort > "$dir/logs/web.log" 2>&1 &
+      LOFT_PORT=$port LOFT_WEB_PORT=$web nohup ./node_modules/.bin/vite --host --port "$web" --strictPort >> "$dir/logs/web.log" 2>&1 &
       record $! "$dir/pids/web"
     )
-    for _ in $(seq 1 150); do listening "$web" && break; sleep 0.2; done
-    listening "$web" || { tail -20 "$dir/logs/web.log" >&2; down "$dir" >/dev/null || true; die "Vite didn't start on port $web"; }
+    # Up is the Vite started here saying so while it runs, as for Loft above: another process may answer on the port.
+    local vite taken=0
+    ready=0
+    for _ in $(seq 1 150); do
+      vite=$(recorded "$dir/pids/web")
+      [ -n "$vite" ] || break
+      if grep -q "ready in " "$dir/logs/web.log"; then
+        ready=1
+        break
+      fi
+      sleep 0.2
+    done
+    if [ "$ready" = 1 ]; then
+      # On a Mac, Vite opens every address even when another process has the port on 127.0.0.1 alone, which then
+      # answers there instead of Vite.
+      [ -z "$(others_on "$web" "$vite")" ] || taken=1
+    elif grep -q "^Error: Port $web is already in use" "$dir/logs/web.log"; then
+      taken=1
+    fi
+    if [ "$taken" = 1 ]; then
+      down "$dir" >/dev/null || true
+      die "port $web is taken"
+    fi
+    [ "$ready" = 1 ] || { tail -20 "$dir/logs/web.log" >&2; down "$dir" >/dev/null || true; die "Vite didn't start on port $web"; }
   fi
 
   echo "test Loft in $dir: up"
