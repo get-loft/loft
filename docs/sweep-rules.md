@@ -48,6 +48,9 @@ a clone. Its folder may sit inside another row's (`.next/cache` in `.next`): the
 The Sweep at the end of a ticket runs once the Delivery ends a ticket (its reviewers passed it, or it closed), in the
 workspace of each agent that worked on it: its Dev and the reviewers whose verdict it has. It waits for each agent's
 run to end, and tickets that end before it runs share one sweep per agent ("Sweep at ticket end #5, #6" in the log).
+The Sweeps at the end of the same ticket share one log, with every agent's lines and their totals: a Sweep goes on with
+the last sweep's log when that one was for one of its tickets too, also when its agent's run held it back. Any other
+sweep (the daily one, one for other tickets) starts a new log. Settings → Disk shows the last log.
 What the type changes is that Sweep for reviewers (Code reviewer, QA and Security,
 `drops_build_cache` in `sweep.rs`): their Build cache goes whatever its age, since they build each PR only a few
 times. The rest of their build output (`deps`, `node_modules`, `.next/server`) keeps the age rule, and a Dev keeps

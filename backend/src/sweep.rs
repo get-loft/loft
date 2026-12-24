@@ -324,9 +324,46 @@ pub struct Log {
     pub freed_bytes: u64,
     pub removed: usize,
     pub failed: usize,
+    /// The tickets whose end it sweeps for; empty for any other run. Saved with it, never sent to clients.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets: Vec<Ended>,
+}
+
+/// A ticket that ended, as the Sweeps of its agents' workspaces carry it ([`ticket_ended`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Ended {
+    /// What tells it from every other ticket: `owner/repo#7`, or a local plan's Loft issue id.
+    pub id: String,
+    /// What the log calls it: `#7`, `owner/repo#7`, or a local plan's `"its title"`.
+    pub tag: String,
+}
+
+/// By `id` alone: two projects can each have a `#7`.
+impl PartialEq for Ended {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
 }
 
 impl Log {
+    /// This Sweep's log as Settings shows it: with what `before`, an earlier Sweep at the end of one of the same tickets,
+    /// did in the workspaces of their other agents. It started when this Sweep did, so it counts as the last run's.
+    fn after(&self, before: &Log) -> Log {
+        let mut l = self.clone();
+        l.tickets = before.tickets.clone();
+        add_tickets(&mut l.tickets, &self.tickets);
+        l.what = at_ticket_end(&l.tickets);
+        l.title = if l.running { format!("{}…", l.what) } else { l.what.clone() };
+        l.lines = [&before.lines[..], &self.lines].concat();
+        // An agent swept twice skips the same things twice: said once.
+        let new = self.skipped.iter().filter(|s| !before.skipped.contains(s));
+        l.skipped = before.skipped.iter().chain(new).cloned().collect();
+        l.freed_bytes += before.freed_bytes;
+        l.removed += before.removed;
+        l.failed += before.failed;
+        l
+    }
+
     /// Adds a removal, its path and `rel` on one line whatever the folder's name.
     fn push(&mut self, mut l: Line) {
         // Gone anyway: a sweep and a clean running side by side both had it, and the other removed it first.
@@ -1178,8 +1215,8 @@ fn show(st: &AppState, log: &Log) {
 }
 
 /// A sweep's log, live, in its own slot: the user's clean and a sweep running side by side keep their own.
-fn show_sweep(st: &AppState, log: &Log) {
-    st.rt.lock().unwrap().sweep = log.clone();
+fn show_sweep(st: &AppState, log: Log) {
+    st.rt.lock().unwrap().sweep = log;
 }
 
 fn save(st: &AppState, log: &Log) {
@@ -1217,8 +1254,7 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, ax
         None => sweep,
     };
     if l.at.is_none() {
-        let file = state.settings.dir().join(LOG_FILE);
-        let saved: Log = tokio::fs::read(file).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let saved = saved_log(&state).await;
         if q.sweep.is_none_or(|s| s == saved.sweep) {
             l = saved;
         }
@@ -1229,7 +1265,24 @@ pub async fn log(axum::extract::State(state): axum::extract::State<AppState>, ax
         l.running = false;
         l.title = format!("{} stopped", l.what);
     }
+    l.tickets.clear();
     axum::Json(l)
+}
+
+/// The log saved last, a clean's or a sweep's.
+async fn saved_log(state: &AppState) -> Log {
+    let file = state.settings.dir().join(LOG_FILE);
+    tokio::fs::read(file).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// The last sweep's log, read back after a restart, when it is of the end of one of `tickets`: the Sweep about to run
+/// for them goes on with it ([`Log::after`]). None when that Sweep starts a new log.
+async fn goes_on(state: &AppState, tickets: &[Ended]) -> Option<Log> {
+    let mut last = state.rt.lock().unwrap().sweep.clone();
+    if last.at.is_none() {
+        last = saved_log(state).await;
+    }
+    last.tickets.iter().any(|t| tickets.contains(t)).then_some(last)
 }
 
 /// One sweep at a time.
@@ -1241,12 +1294,14 @@ pub static CLEANING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Removes the build output untouched for Settings → Disk's days from every workspace but those of agents in a run,
 /// or just from `only`'s, and the clones and worktrees untouched for its clone days that Check finds safe; without
-/// `only`, the mockups of closed specs too. At the end of tickets (`ticket_end`, the numbers of those the Delivery
+/// `only`, the mockups of closed specs too. At the end of tickets (`ticket_end`, those the Delivery
 /// closed), the Build cache of the agents whose role [`drops_build_cache`] goes too, whatever its age, and so do those
 /// tickets' `scratch/` entries. The daily one ([`DAILY`], of all agents) also cleans up git in the clones, erases
 /// unused Simulator devices and deletes agents' sessions untouched for the transcript days ([`sweep_transcripts`]). With
-/// `what`, the run's log is the one Settings shows, live and saved; without, it is only returned.
-pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticket_end: Option<&[u64]>) -> Log {
+/// `what`, the run's log is the one Settings shows, live and saved; without, it is only returned. At the end of tickets
+/// Settings shows it with the last sweep's log, when that one was for one of them ([`goes_on`]); what is returned is
+/// always this run's alone.
+pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticket_end: Option<&[Ended]>) -> Log {
     let _one = RUNNING.lock().await;
     let (idle, clone_idle) = (idle(&state.settings.get()), clone_idle(&state.settings.get()));
     let transcripts_idle = Duration::from_secs(u64::from(state.settings.get().transcript_days.max(1)) * 24 * 60 * 60);
@@ -1254,7 +1309,10 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         Some(_) => state.db.list_agents().unwrap_or_default().into_iter().filter(|a| drops_build_cache(&a.role)).map(|a| a.id).collect(),
         None => vec![],
     };
-    let ended = ticket_end.unwrap_or_default().to_vec();
+    let tickets = ticket_end.unwrap_or_default().to_vec();
+    let ended: Vec<u64> = tickets.iter().filter_map(|t| tag_number(&t.tag)).collect();
+    // Read with RUNNING held: no other sweep replaces it before this one shows its own.
+    let before = goes_on(state, &tickets).await;
     // Spec mockups belong to no workspace: a sweep of them all removes the closed specs'.
     let leftovers = if only.is_none() { crate::design::leftovers(state).await } else { vec![] };
     let (st, only, what) = (state.clone(), only.map(str::to_string), what.unwrap_or_default().to_string());
@@ -1268,29 +1326,30 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         let p = plan(storage, only.as_deref(), &busy, SystemTime::now(), idle, &|id| reviewers.iter().any(|r| r == id));
         let mut p = untracked(&rt, p);
         let repos = std::cell::RefCell::new(HashMap::new());
-        let tickets = |id: &str, n: u64| {
+        let ticket_of = |id: &str, n: u64| {
             let repo = repos.borrow_mut().entry(id.to_string()).or_insert_with(|| rt.block_on(main_repo(&st, id))).clone();
             repo.map_or(Ticket::Unknown, |r| rt.block_on(ticket(&st, &r, n)))
         };
         let projects = projects(&st);
-        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &tickets, &ended, &mut p);
+        plan_scratch(storage, only.as_deref(), &busy, SystemTime::now(), &ticket_of, &ended, &mut p);
         plan_clones(storage, only.as_deref(), &busy, SystemTime::now(), clone_idle, &mut p);
         let clone_git = |id: &str, rel: &str| rt.block_on(crate::git_check::for_sweep(storage, id, rel, projects.get(id).map(Vec::as_slice).unwrap_or_default()));
         let what = what.as_str();
-        let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, sweep: true, skipped: p.skipped, ..Default::default() };
+        let mut log = Log { at: Some(Local::now()), what: what.into(), title: format!("{what}…"), running: true, sweep: true, skipped: p.skipped, tickets, ..Default::default() };
+        let shown = |log: &Log| before.as_ref().map_or_else(|| log.clone(), |b| log.after(b));
         let show = |log: &Log| {
             if !what.is_empty() {
-                show_sweep(&st, log);
+                show_sweep(&st, shown(log));
             }
         };
         show(&log);
         // Saved as running too: after a restart in the middle, it reads as stopped, not as the run before.
         if !what.is_empty() {
-            save(&st, &log);
+            save(&st, &shown(&log));
         }
         let root = storage.canonical().unwrap_or_default();
         let build_git = |path: &Path, rel: &str| rt.block_on(crate::git_check::build_folder(&root, path, rel));
-        apply(&root, p.folders, &busy, SystemTime::now(), &tickets, &build_git, &clone_git, &mut log, &show);
+        apply(&root, p.folders, &busy, SystemTime::now(), &ticket_of, &build_git, &clone_git, &mut log, &show);
         // After the idle clones: one that went needs no cleanup.
         if what == DAILY && only.is_none() {
             let git_gc = |id: &str, rel: &str| rt.block_on(crate::git_gc::gc(&root, id, rel, crate::git_gc::TIMEOUT));
@@ -1320,7 +1379,7 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         log.title = what.into();
         show(&log);
         if !what.is_empty() {
-            save(&st, &log);
+            save(&st, &shown(&log));
         }
         measure_notes(&st);
         forget_removed(&st, &log);
@@ -1609,14 +1668,14 @@ pub fn run_left(state: &AppState, id: &str) {
     tokio::spawn(sweep_queued(state.clone()));
 }
 
-/// Ticket `tag` ("#7") ended: queues a Sweep of each of `agents`' workspaces, as at the end of a ticket (`run`'s
+/// `ticket` ended: queues a Sweep of each of `agents`' workspaces, as at the end of a ticket (`run`'s
 /// `ticket_end`), one per agent however many tickets end before it runs. Each runs once its agent is out of a run,
 /// so it never removes anything in the middle of its work.
-pub fn ticket_ended(state: &AppState, tag: &str, agents: &[String]) {
+pub fn ticket_ended(state: &AppState, ticket: Ended, agents: &[String]) {
     {
         let mut rt = state.rt.lock().unwrap();
         for a in agents.iter().filter(|a| !a.is_empty()) {
-            queue(&mut rt.sweep_queue, a, std::slice::from_ref(&tag.to_string()));
+            queue(&mut rt.sweep_queue, a, std::slice::from_ref(&ticket));
         }
     }
     if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -1633,17 +1692,27 @@ fn tag_number(tag: &str) -> Option<u64> {
     tag.rsplit_once('#')?.1.parse().ok()
 }
 
-/// Adds `tags` to agent `id`'s queued Sweep, or queues one.
-fn queue(q: &mut Vec<(String, Vec<String>)>, id: &str, tags: &[String]) {
+/// Adds `tickets` to agent `id`'s queued Sweep, or queues one.
+fn queue(q: &mut Vec<(String, Vec<Ended>)>, id: &str, tickets: &[Ended]) {
     let i = q.iter().position(|(a, _)| a == id).unwrap_or_else(|| {
         q.push((id.to_string(), vec![]));
         q.len() - 1
     });
-    for t in tags {
-        if !q[i].1.contains(t) {
-            q[i].1.push(t.clone());
+    add_tickets(&mut q[i].1, tickets);
+}
+
+/// Adds to `to` those of `tickets` it doesn't have.
+fn add_tickets(to: &mut Vec<Ended>, tickets: &[Ended]) {
+    for t in tickets {
+        if !to.contains(t) {
+            to.push(t.clone());
         }
     }
+}
+
+/// What the log of a Sweep at the end of `tickets` is called.
+fn at_ticket_end(tickets: &[Ended]) -> String {
+    format!("Sweep at ticket end {}", tickets.iter().map(|t| t.tag.as_str()).collect::<Vec<_>>().join(", "))
 }
 
 /// Runs the queued Sweeps of agents out of a run, one after the other. One whose agent started a run before its
@@ -1656,14 +1725,13 @@ pub async fn sweep_queued(state: AppState) {
             let i = rt.sweep_queue.iter().position(|(id, _)| !rt.running.contains_key(id));
             i.map(|i| rt.sweep_queue.remove(i))
         };
-        let Some((id, tags)) = next else { return };
-        let what = format!("Sweep at ticket end {}", tags.join(", "));
-        let ended: Vec<u64> = tags.iter().filter_map(|t| tag_number(t)).collect();
-        let log = run(&state, Some(&what), Some(&id), Some(&ended)).await;
+        let Some((id, tickets)) = next else { return };
+        // This Sweep's own log, not the one Settings shows: an earlier Sweep's lines there never queue the agent again.
+        let log = run(&state, Some(&at_ticket_end(&tickets)), Some(&id), Some(&tickets)).await;
         // A run that started after the plan left the rest too: the ended tickets' scratch waits for its end.
         let started = log.lines.iter().any(|l| l.agent == id && l.error.as_deref() == Some("agent started working"));
         if started || log.skipped.iter().any(|s| s.agent == id && s.rel.is_empty() && s.reason == "agent is working") {
-            queue(&mut state.rt.lock().unwrap().sweep_queue, &id, &tags);
+            queue(&mut state.rt.lock().unwrap().sweep_queue, &id, &tickets);
         }
     }
 }
@@ -4403,11 +4471,11 @@ mod tests {
         working(&qa);
         working(&sec);
 
-        ticket_ended(&st, "#5", &[qa.clone(), sec.clone()]);
-        ticket_ended(&st, "#6", &[sec.clone(), qa.clone()]);
+        ticket_ended(&st, ended("#5"), &[qa.clone(), sec.clone()]);
+        ticket_ended(&st, ended("#6"), &[sec.clone(), qa.clone()]);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(cached(&qa_ws) && cached(&sec_ws), "nothing goes while they work");
-        let two = vec!["#5".to_string(), "#6".to_string()];
+        let two = vec![ended("#5"), ended("#6")];
         assert_eq!(st.rt.lock().unwrap().sweep_queue, vec![(qa.clone(), two.clone()), (sec.clone(), two.clone())], "one sweep each");
 
         // Security's run ends: its sweep runs right after, once, for both tickets.
@@ -4448,7 +4516,7 @@ mod tests {
         running(&dev.id);
         running(&qa.id);
 
-        ticket_ended(&st, "octo/loft#413", &[dev.id.clone(), qa.id.clone()]);
+        ticket_ended(&st, ended("octo/loft#413"), &[dev.id.clone(), qa.id.clone()]);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(dev_ws.join("scratch/413").exists() && qa_ws.join("scratch/413").exists(), "nothing goes while they work");
 
@@ -4483,6 +4551,135 @@ mod tests {
         }
         assert!(!qa_ws.join("scratch/413").exists() && !qa_ws.join("scratch/413r2").exists(), "QA's goes after its run");
         assert!(st.rt.lock().unwrap().sweep_queue.is_empty());
+    }
+
+    /// Ticket `tag` of the project octo/loft, ended.
+    fn ended(tag: &str) -> Ended {
+        Ended { id: format!("octo/loft{}", &tag[tag.find('#').unwrap()..]), tag: tag.into() }
+    }
+
+    /// An agent whose workspace holds a `scratch/<n>` of 1000 bytes for each of `tickets`.
+    fn worked_on(st: &AppState, name: &str, tickets: &[u64]) -> String {
+        let a = crate::tasks::tests::agent(st, name);
+        for n in tickets {
+            let dir = crate::agents::workspace(st, &a.id).join(format!("scratch/{n}"));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("out.log"), vec![1u8; 1000]).unwrap();
+        }
+        a.id
+    }
+
+    async fn sweep_log(st: &AppState) -> Log {
+        log(axum::extract::State(st.clone()), axum::extract::Query(LogOpts { sweep: Some(true) })).await.0
+    }
+
+    /// Queues the Sweeps of `ticket`'s end and runs those whose agent is out of a run.
+    async fn end(st: &AppState, ticket: Ended, agents: &[&String]) {
+        for a in agents {
+            queue(&mut st.rt.lock().unwrap().sweep_queue, a, std::slice::from_ref(&ticket));
+        }
+        tokio::time::timeout(Duration::from_secs(300), sweep_queued(st.clone())).await.expect("an agent goes back in the queue for ever");
+    }
+
+    /// Each line's agent and folder.
+    fn removals(l: &Log) -> Vec<(&str, &str)> {
+        l.lines.iter().map(|x| (x.agent.as_str(), x.rel.as_str())).collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_sweeps_at_a_ticket_s_end_share_one_log_with_every_agent_s_lines_after_a_restart_too() {
+        let st = crate::tasks::tests::state();
+        let (dev, qa) = (worked_on(&st, "Dev", &[7]), worked_on(&st, "QA", &[7]));
+        // A skip of the Dev's stays in it.
+        fs::create_dir_all(crate::agents::workspace(&st, &dev).join("scratch/notes")).unwrap();
+        end(&st, ended("#7"), &[&dev, &qa]).await;
+
+        let l = sweep_log(&st).await;
+        assert_eq!((l.what.as_str(), l.title.as_str(), l.running), ("Sweep at ticket end #7", "Sweep at ticket end #7", false));
+        assert_eq!(removals(&l), [(dev.as_str(), "scratch/7"), (qa.as_str(), "scratch/7")]);
+        assert_eq!((l.removed, l.failed, l.freed_bytes), (2, 0, l.lines.iter().map(|x| x.bytes).sum()));
+        assert!(l.lines.iter().all(|x| x.bytes >= 1000), "{:?}", l.lines);
+        assert!(l.skipped.iter().any(|s| s.agent == dev && s.rel == "scratch/notes"), "{:?}", l.skipped);
+        assert!(serde_json::to_value(&l).unwrap().get("tickets").is_none(), "clients get the log they always got");
+
+        // A restart forgets the log in memory.
+        st.rt.lock().unwrap().sweep = Default::default();
+        let saved = sweep_log(&st).await;
+        assert_eq!(serde_json::to_value(&saved).unwrap(), serde_json::to_value(&l).unwrap());
+
+        // The next Sweep of that ticket goes on with the saved one.
+        let sec = worked_on(&st, "Security", &[7]);
+        end(&st, ended("#7"), &[&sec]).await;
+        let l = sweep_log(&st).await;
+        assert_eq!((removals(&l).len(), l.removed, removals(&l)[2]), (3, 3, (sec.as_str(), "scratch/7")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_agent_in_a_run_at_a_ticket_s_end_joins_its_log_later_and_the_user_s_clean_between_keeps_its_own() {
+        let st = crate::tasks::tests::state();
+        let (dev, qa) = (worked_on(&st, "Dev", &[7]), worked_on(&st, "QA", &[7, 8]));
+        st.rt.lock().unwrap().running.insert(qa.clone(), Default::default());
+        end(&st, ended("#7"), &[&dev, &qa]).await;
+        assert_eq!(removals(&sweep_log(&st).await), [(dev.as_str(), "scratch/7")]);
+        // Another ticket of QA's ends meanwhile.
+        end(&st, ended("#8"), &[&qa]).await;
+
+        let ws = crate::agents::workspace(&st, &dev).canonical().unwrap();
+        file(&ws.join("dev.log"));
+        clean_paths(&st, Some(&dev), vec![ws.join("dev.log")]).await;
+
+        st.rt.lock().unwrap().running.remove(&qa);
+        sweep_queued(st.clone()).await;
+        let l = sweep_log(&st).await;
+        assert_eq!(l.what, "Sweep at ticket end #7, #8");
+        let mut of_qa = removals(&l)[1..].to_vec();
+        of_qa.sort();
+        assert_eq!((removals(&l)[0], of_qa), ((dev.as_str(), "scratch/7"), vec![(qa.as_str(), "scratch/7"), (qa.as_str(), "scratch/8")]));
+        assert_eq!(l.removed, 3);
+        let clean = log(axum::extract::State(st.clone()), axum::extract::Query(LogOpts { sweep: Some(false) })).await.0;
+        assert_eq!((clean.what.as_str(), removals(&clean)), ("Clean", vec![(dev.as_str(), "dev.log")]));
+        // The one that ran last is the Sweep.
+        assert_eq!(log(axum::extract::State(st.clone()), Default::default()).await.0.what, l.what);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_daily_sweep_or_one_of_another_ticket_starts_a_new_log() {
+        let st = crate::tasks::tests::state();
+        let agents: Vec<String> = ["Dev", "QA", "Other"].iter().map(|n| worked_on(&st, n, &[7, 8])).collect();
+        let (dev, qa, other) = (&agents[0], &agents[1], &agents[2]);
+        end(&st, ended("#7"), &[dev]).await;
+        end(&st, ended("#8"), &[qa]).await;
+        let l = sweep_log(&st).await;
+        assert_eq!((l.what.as_str(), removals(&l)), ("Sweep at ticket end #8", vec![(qa.as_str(), "scratch/8")]));
+        // Another project's #8.
+        end(&st, Ended { id: "octo/kiln#8".into(), tag: "#8".into() }, &[other]).await;
+        assert_eq!(removals(&sweep_log(&st).await), [(other.as_str(), "scratch/8")]);
+
+        run(&st, Some(DAILY), None, None).await;
+        let l = sweep_log(&st).await;
+        assert_eq!((l.what.as_str(), l.lines.len()), (DAILY, 0));
+        // The daily one came between: #8's log is over.
+        end(&st, ended("#8"), &[dev]).await;
+        let l = sweep_log(&st).await;
+        assert_eq!((l.what.as_str(), removals(&l), l.removed), ("Sweep at ticket end #8", vec![(dev.as_str(), "scratch/8")], 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_old_line_or_skip_in_a_ticket_end_s_log_doesn_t_queue_its_agent_again() {
+        let st = crate::tasks::tests::state();
+        let qa = worked_on(&st, "QA", &[7]);
+        // Its first Sweep stopped when it started a run.
+        let mut before = Log { at: Some(Local::now()), what: "Sweep at ticket end #7".into(), sweep: true, tickets: vec![ended("#7")], skipped: vec![skip(&qa, "", "agent is working")], ..Default::default() };
+        let path = crate::agents::workspace(&st, &qa).join("scratch/7");
+        before.push(Line { agent: qa.clone(), path, rel: "scratch/7".into(), bytes: 0, error: Some("agent started working".into()), command: String::new(), done: String::new(), anyway: None });
+        show_sweep(&st, before);
+
+        end(&st, ended("#7"), &[&qa]).await;
+        assert!(st.rt.lock().unwrap().sweep_queue.is_empty());
+        let l = sweep_log(&st).await;
+        assert_eq!(l.lines.iter().map(|x| x.error.as_deref()).collect::<Vec<_>>(), [Some("agent started working"), None], "swept once");
+        assert_eq!((l.removed, l.failed), (1, 1));
+        assert_eq!(l.skipped, [skip(&qa, "", "agent is working")]);
     }
 
     #[test]
@@ -4560,13 +4757,13 @@ mod tests {
         // A daily sweep in progress: it holds the lock and shows its log.
         let sweeping = RUNNING.lock().await;
         let sweep = Log { at: Some(Local::now()), what: "Daily sweep".into(), title: "Daily sweep…".into(), running: true, sweep: true, ..Default::default() };
-        show_sweep(&st, &sweep);
+        show_sweep(&st, sweep.clone());
         let l = tokio::time::timeout(Duration::from_secs(30), clean_paths(&st, Some(&a.id), vec![ws.join("scratch")])).await.expect("the clean waited for the sweep");
         assert_eq!((l.removed, l.running), (1, false));
         assert!(!ws.join("scratch").exists());
         // The sweep's next step doesn't replace the clean's log: each has its own. By default it's the sweep, still
         // running, not the finished clean.
-        show_sweep(&st, &Log { removed: 3, ..sweep.clone() });
+        show_sweep(&st, Log { removed: 3, ..sweep.clone() });
         let get = |sweep| log(axum::extract::State(st.clone()), axum::extract::Query(LogOpts { sweep }));
         let (clean, latest, swept) = (get(Some(false)).await.0, get(None).await.0, get(Some(true)).await.0);
         assert_eq!((clean.what.as_str(), clean.removed, clean.sweep), ("Clean", 1, false));
@@ -6889,7 +7086,7 @@ mod tests {
         }
         st.rt.lock().unwrap().running.insert(b.id.clone(), Default::default());
 
-        let l = run(&st, Some("Sweep at ticket end #1"), Some(&a.id), Some(&[1])).await;
+        let l = run(&st, Some("Sweep at ticket end #1"), Some(&a.id), Some(&[ended("#1")])).await;
         assert!(l.lines.iter().all(|x| x.done != GC_DONE), "{:?}", l.lines);
         let l = run(&st, Some(DAILY), None, None).await;
         let gcs: Vec<_> = l.lines.iter().filter(|x| x.done == GC_DONE).collect();
@@ -7968,7 +8165,7 @@ mod tests {
         let inner = crate::sessions::transcripts_dir_in(&st.cfg.transcripts, &inner);
         session(&inner, "0005-eeee", 1000, false, 90);
 
-        for l in [run(&st, Some("Sweep at ticket end #1"), Some(&a.id), Some(&[1])).await, run(&st, Some("Clean"), Some(&a.id), None).await] {
+        for l in [run(&st, Some("Sweep at ticket end #1"), Some(&a.id), Some(&[ended("#1")])).await, run(&st, Some("Clean"), Some(&a.id), None).await] {
             assert!(l.lines.iter().all(|x| x.rel != "transcripts"), "{:?}", l.lines);
         }
         assert!(dir.join("0001-aaaa.jsonl").exists());
@@ -8164,8 +8361,8 @@ mod tests {
         fs::create_dir_all(crate::agents::workspace(&st, &a.id)).unwrap();
         age_by(&lofts.join("root-aaaaaaaa"), Duration::from_secs(400 * 24 * 60 * 60));
         let daily = run(&st, Some("Daily sweep"), None, None).await;
-        run(&st, None, Some(&a.id), Some(&[12][..])).await;
-        run(&st, None, None, Some(&[12][..])).await;
+        run(&st, None, Some(&a.id), Some(&[ended("#12")])).await;
+        run(&st, None, None, Some(&[ended("#12")])).await;
         assert!(lofts.join("root-aaaaaaaa/agent-local-storage/ws/scratch/12/out.bin").exists() && lofts.join("wt-bbbbbbbb/loft.db").exists());
         assert!(!daily.lines.iter().any(|l| l.path.starts_with(&lofts) && !l.path.starts_with(lofts.join("this-11111111"))), "{daily:?}");
     }

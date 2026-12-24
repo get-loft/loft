@@ -1420,7 +1420,8 @@ fn sweep_ended(state: &AppState, d: &Delivery, n: i64) {
     let Some(t) = d.ticket(n) else { return };
     let mut agents = vec![builder_id(d, t).to_string()];
     agents.extend(t.verdicts.keys().filter(|role| !is_ci(role)).filter_map(|role| reviewer(state, d, t, role)).map(|a| a.id));
-    crate::sweep::ticket_ended(state, &tag(d, t), &agents);
+    let id = if d.local { t.id.clone() } else { blocker_name(if t.repo.is_empty() { &d.repo } else { &t.repo }, t.number) };
+    crate::sweep::ticket_ended(state, crate::sweep::Ended { id, tag: tag(d, t) }, &agents);
 }
 
 /// The next ticket to build: of the open ones whose blockers are all closed (and, for a UI ticket, whose design is

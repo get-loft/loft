@@ -5852,6 +5852,13 @@ pub(crate) mod tests {
         assert_eq!(standing(&st, slug, 41), ("closed".into(), Some(42), None));
     }
 
+    /// The queued Sweeps, sorted by agent: each with its tickets as the log names them.
+    fn queued_sweeps(st: &AppState) -> Vec<(String, Vec<String>)> {
+        let mut q: Vec<(String, Vec<String>)> = st.rt.lock().unwrap().sweep_queue.iter().map(|(a, t)| (a.clone(), t.iter().map(|t| t.tag.clone()).collect())).collect();
+        q.sort();
+        q
+    }
+
     #[tokio::test]
     async fn a_ticket_that_ends_queues_the_sweep_of_its_dev_and_reviewers_only() {
         let (fake, st) = (fake_github(), state());
@@ -5864,13 +5871,14 @@ pub(crate) mod tests {
 
         tool(&st, &team[1], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert_eq!(standing(&st, "octo/rv-sweep", 41).0, "closed");
-        let mut queued = st.rt.lock().unwrap().sweep_queue.clone();
-        queued.sort();
+        let queued = queued_sweeps(&st);
         let mut want: Vec<(String, Vec<String>)> = [&dev, &team[0], &team[1]].iter().map(|a| (a.id.clone(), vec!["#41".to_string()])).collect();
         want.sort();
         // All in a run here: each sweep waits for its run to end.
         assert_eq!(queued, want);
         assert!(!queued.iter().any(|(id, _)| *id == designer.id));
+        // Another project's #41 is another ticket.
+        assert!(st.rt.lock().unwrap().sweep_queue.iter().all(|(_, t)| t[0].id == "octo/rv-sweep#41"));
 
         // The mirror seeing it closed afterwards queues nothing more.
         crate::delivery::ticket_closed(&st, "octo/rv-sweep", 41);
@@ -5892,8 +5900,7 @@ pub(crate) mod tests {
         tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
         tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
         assert_eq!(standing(&st, slug, 41).0, "closed");
-        let mut queued = st.rt.lock().unwrap().sweep_queue.clone();
-        queued.sort();
+        let queued = queued_sweeps(&st);
         let mut want: Vec<(String, Vec<String>)> = [&dev, &team[0]].iter().map(|a| (a.id.clone(), vec!["#41".to_string()])).collect();
         want.sort();
         assert_eq!(queued, want);

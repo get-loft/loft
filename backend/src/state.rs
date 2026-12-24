@@ -219,9 +219,9 @@ pub struct Runtime {
     pub total_after: u64,
     /// `GET /api/workspaces` is measuring Loft's total again in the background: one at a time, however often it's asked
     pub totaling: bool,
-    /// agent id -> the tickets ("#7") whose end queued a Sweep of its workspace, run once it is out of a run
+    /// agent id -> the tickets whose end queued a Sweep of its workspace, run once it is out of a run
     /// (sweep::ticket_ended): one per agent, however many tickets ended meanwhile
-    pub sweep_queue: Vec<(String, Vec<String>)>,
+    pub sweep_queue: Vec<(String, Vec<crate::sweep::Ended>)>,
     /// Agents of an ended Delivery's team whose Simulator device is shut down and erased when their current run ends
     /// (simulator::delivery_ended)
     pub device_erases: std::collections::HashSet<String>,
