@@ -865,6 +865,9 @@ fn a_vite_that_ends_for_another_reason_didnt_start_and_its_log_is_shown() {
         std::fs::write(folder.join("logs/web.log"), format!("  VITE v6.4.5  ready in 165 ms\nError: Port {web} is already in use\n")).unwrap();
         web
     });
+    if ok {
+        kit(&machine, &["down", folder.to_str().unwrap()]);
+    }
     assert!(!ok, "{text}");
     assert!(text.contains("Error: the config is broken"), "{text}");
     assert!(text.contains(&format!("Vite didn't start on port {web}")), "{text}");
