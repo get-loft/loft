@@ -15862,7 +15862,7 @@ if [ -f store.rs ]; then exit 1; fi";
             assert_eq!(id != ticket.id, moved);
             let app = crate::loft_ci::output_dir(&st, &id).join("app");
             assert!(out.contains(&format!("\n- `app`: {}", app.display())), "{out}");
-            assert_eq!(std::fs::read_to_string(app).unwrap(), if moved { "new\n" } else { "work\n" });
+            assert_eq!(std::fs::read_to_string(app).unwrap().replace("\r\n", "\n"), if moved { "new\n" } else { "work\n" });
             if moved {
                 crate::loft_ci::tests::output_goes(&st, &ticket.id).await;
             }
