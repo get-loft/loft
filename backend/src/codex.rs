@@ -83,6 +83,11 @@ fn mcp_overrides(state: &AppState, a: &Agent) -> Vec<String> {
         if name == "loft" || a.permission_mode == "bypassPermissions" || a.allowed_tools.iter().any(|r| *r == prefix || r.starts_with(&format!("{prefix}__"))) {
             t.insert("default_tools_approval_mode".into(), json!("approve"));
         }
+        // Codex cuts an MCP call at its own limit (120 or 300 seconds, by version), too soon for Loft's tools that wait.
+        // Only Loft's server gets another, as on Claude Code: the user's stay as they set them.
+        if name == "loft" {
+            t.insert("tool_timeout_sec".into(), json!(crate::agents::TOOL_WAIT.as_secs()));
+        }
         out.push(format!("{key}={}", toml(&Value::Object(t))));
     };
     if let Value::Object(user) = &a.mcp_servers {
@@ -603,6 +608,19 @@ mod tests {
         assert!(find("gh").contains("approve"));
         assert!(find("fs").contains(r#""command" = "npx""#) && !find("fs").contains("approve"));
         assert_eq!(o.len(), 3, "a name Codex can't take is left out: {o:?}");
+    }
+
+    #[test]
+    fn only_the_loft_server_gets_a_time_limit_of_its_own() {
+        let st = crate::tasks::tests::state();
+        let mut a = crate::tasks::tests::agent(&st, "Worker");
+        a.mcp_servers = json!({ "gh": { "url": "http://gh" }, "fs": { "command": "npx", "args": ["fs"] } });
+        a.permission_mode = "bypassPermissions".into();
+        write_profile(&st, &a).unwrap();
+        let profile: toml::Table = toml::from_str(&std::fs::read_to_string(profile_path(&st, &a.id)).unwrap()).unwrap();
+        let limit = |n: &str| profile["mcp_servers"][n].get("tool_timeout_sec").and_then(|v| v.as_integer());
+        assert_eq!(limit("loft"), Some(crate::agents::TOOL_WAIT.as_secs() as i64), "in seconds, as Codex reads it");
+        assert_eq!((limit("gh"), limit("fs")), (None, None), "the user's servers stay as they set them");
     }
 
     #[test]

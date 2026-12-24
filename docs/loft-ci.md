@@ -46,7 +46,10 @@ the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
    `loft-ci/tries/<run>`, removed when it ends, so nothing it leaves reaches the checkout the project's CI runs use;
    without a recipe on the base branch, Loft's checkout goes too. A tried recipe holds the one CI turn of the Loft, so
    each of its commands stops after 30 minutes whatever its timeout, and trying another recipe cancels the Lead's
-   earlier try still queued or running. Only a Lead can call it, for its own projects.
+   earlier try still queued or running. One call waits up to 10 minutes for the run, and answers within the 16 minutes
+   a tool call may take, your time to allow it included: when the run isn't done by then it says so, with how long it
+   waited, and the Lead calls it again with the same recipe to wait for the same run, without asking you again. Only a
+   Lead can call it, for its own projects.
 3. Opens a PR that adds only `loft-ci.toml`, saying which workflow step or script each command came from and how the
    CI run went. It never merges it.
 

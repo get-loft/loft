@@ -22,8 +22,8 @@ use crate::sys::Canonical;
 pub const PERMISSION_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// How long a tool call that waits (for the user, or for a CI run) may run: the permission timeout plus a minute. It
-/// sets claude's MCP and Bash timeouts, how long the `loft` server may be silent in a call ([`loft_server`]) and the
-/// `timeout` the prompt tells agents to give a kill, so they can't drift apart.
+/// sets claude's MCP and Bash timeouts, how long the `loft` server may be silent in a call ([`loft_server`]; on Codex,
+/// how long a call to it may run) and the `timeout` the prompt tells agents to give a kill, so they can't drift apart.
 pub const TOOL_WAIT: Duration = Duration::from_secs(PERMISSION_TIMEOUT.as_secs() + 60);
 
 /// How long claude gets to exit after its final result before it is stopped, and after SIGTERM before SIGKILL.
