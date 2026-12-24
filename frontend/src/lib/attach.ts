@@ -1,7 +1,7 @@
 import { useState, type Dispatch, type DragEvent, type SetStateAction } from "react";
 import { api } from "./api";
 import type { Attachment } from "./useDraft";
-import { attachable } from "./video";
+import { attachable, isFile } from "./video";
 import { errorText } from "./useAction.ts";
 import { newId } from "./id.ts";
 
@@ -29,13 +29,23 @@ async function prepareImage(f: File): Promise<Blob> {
   throw new Error("Image is too large");
 }
 
-/** Starts uploading the images (and with `videos`, the videos) among `all` for `agent`, each shown at once as an attachment,
- * up to MAX_IMAGES with those `have` already. Returns what to tell the user about the files left out, or null. */
-export function attachImages(agent: string, all: File[], have: number, setAttachments: Dispatch<SetStateAction<Attachment[]>>, per = "message", videos = false): string | null {
-  const { ok, why } = attachable(all, videos);
+/** Starts uploading the images (and with `videos`, the videos, and files of the `types` Settings allows) among `all`
+ * for `agent`, each shown at once as an attachment, up to MAX_IMAGES with those `have` already. Returns what to tell
+ * the user about the files left out, or null. */
+export function attachImages(agent: string, all: File[], have: number, setAttachments: Dispatch<SetStateAction<Attachment[]>>, per = "message", videos = false, types: string[] = []): string | null {
+  const { ok, why } = attachable(all, videos, types);
   const files = ok.slice(0, MAX_IMAGES - have);
   for (const f of files) {
     const key = newId();
+    if (isFile(f, types)) {
+      // A file shows only its name and size: no preview.
+      setAttachments((a) => [...a, { key, preview: "", name: f.name, size: f.size }]);
+      api.upload(agent, f, f.name).then(
+        (r) => setAttachments((a) => a.map((x) => (x.key === key ? { ...x, file: r.file } : x))),
+        (e) => setAttachments((a) => a.map((x) => (x.key === key ? { ...x, error: errorText(e) } : x))),
+      );
+      continue;
+    }
     const video = f.type.startsWith("video/");
     setAttachments((a) => [...a, { key, preview: URL.createObjectURL(f), video }]);
     const update = (u: Partial<Attachment>) => setAttachments((a) => a.map((x) => (x.key === key ? { ...x, ...u } : x)));

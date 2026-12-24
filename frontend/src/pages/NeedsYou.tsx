@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { ArrowRight, Check, ExternalLink, Inbox, Send } from "lucide-react";
+import { ArrowRight, Check, ExternalLink, Inbox, Palette, Play, Send, SkipForward, X } from "lucide-react";
 import { api } from "../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
@@ -14,7 +14,10 @@ import { Count, PageHeader } from "../components/PageHeader";
 import { useAgents } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
 import { errorText, useAction } from "../lib/useAction";
-import { answerBody, beingLookedAt, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { answerBody, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { ThumbScroll } from "../components/ScrollThumb";
+import { DismissDialog, FixDialog } from "./FollowUpPanel";
+import { CodeBlock } from "./agents/Components";
 
 
 /** One item: why it waits, its text, where to act and what can be sent from here. One seen before this visit is less
@@ -37,12 +40,17 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
   const [msg, setMsg] = useState<string | null>(null);
   const [answering, setAnswering] = useState(false);
   const [answer, setAnswer] = useState("");
+  // A Follow-up's Dismiss asks why first, and its Fix in this Delivery which spec, in the dialogs of its page.
+  const [dismissing, setDismissing] = useState(false);
+  const [fixing, setFixing] = useState(false);
 
   const send = (a: NeedsYouAction, body?: Record<string, unknown>, done?: string) => {
     setMsg(null);
     setDoing(keyOf(a));
     act.run(async () => {
       const r = await api.needsYouCall(a, body);
+      // The Designer is in another grill: nothing started.
+      if (a.kind === "ui_grill" && r.busy) throw new Error(`${item.agent?.name ?? "The Designer"} is in another grill: press UI grill again once it ends.`);
       setAnswer("");
       setAnswering(false);
       // A reply on an issue nobody works on stays a note there.
@@ -65,6 +73,8 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
       <div className="min-w-0 flex-1 space-y-2">
         <NeedsYouHead item={item} fresh={fresh} />
         <p className="whitespace-pre-line text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.reason}</p>
+        {/* A change to the CI recipe: what Approve makes count, whole, never cut. */}
+        {item.diff && <CodeBlock code={item.diff.text} language="diff" file={item.diff.file} whole />}
         {view.command && (
           // Whole, never scrolled: what's allowed is all on screen, above the buttons.
           <div role="group" aria-label="Command" className="whitespace-pre-wrap rounded-lg border border-line bg-white/[0.03] px-3 py-2 font-mono text-[12px] text-fg [overflow-wrap:anywhere]" data-needs-you-command>
@@ -80,11 +90,35 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
           </details>
         )}
         <div className="flex flex-wrap items-center gap-2">
-          {view.calls.map((a) => (
-            <ActionButton key={keyOf(a)} type="button" variant={a.kind === "deny" ? "secondary" : "primary"} pending={pending(a)} pendingLabel="Sending…" disabled={busy} onClick={() => send(a, undefined, `${a.label}: sent.`)}>
-              {a.label}
-            </ActionButton>
-          ))}
+          {view.calls.map((a) => {
+            const look = callLook(a);
+            return (
+              <ActionButton
+                key={keyOf(a)}
+                type="button"
+                variant={look.variant}
+                className={cx(look.icon && "hit-44", look.breathe && pending(a) && "animate-breathe")}
+                icon={look.icon === "palette" ? <Palette className="size-3.5" /> : look.icon === "skip" ? <SkipForward className="size-3.5" /> : look.icon === "play" ? <Play className="size-3.5" /> : undefined}
+                pending={pending(a)}
+                pendingLabel={look.pendingLabel}
+                disabled={busy}
+                data-needs-you-call={a.kind}
+                onClick={() => send(a, undefined, look.says ? `${a.label}: sent.` : undefined)}
+              >
+                {a.label}
+              </ActionButton>
+            );
+          })}
+          {view.fixFollowUp && item.task_id && (
+            <button type="button" className="btn" disabled={busy} data-needs-you-call={view.fixFollowUp.kind} onClick={() => setFixing(true)}>
+              {view.fixFollowUp.label}
+            </button>
+          )}
+          {view.dismissFollowUp && item.task_id && (
+            <button type="button" className="btn-ghost inline-flex items-center gap-1.5 text-[12.5px]" disabled={busy} data-needs-you-call={view.dismissFollowUp.kind} onClick={() => setDismissing(true)}>
+              <X className="size-3.5" /> {view.dismissFollowUp.label}
+            </button>
+          )}
           {view.answer && !answering && (
             <button type="button" className="btn" disabled={busy} onClick={() => setAnswering(true)}>
               {view.answer.label}
@@ -92,11 +126,11 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
           )}
           {view.open.map((o) =>
             "to" in o.place ? (
-              <Link key={o.place.to} to={o.place.to} className="btn-ghost text-[12.5px]">
+              <Link key={o.place.to} to={o.place.to} className={cx(opensPrimary(item.type) ? "btn-primary" : "btn-ghost", "text-[12.5px]")}>
                 {o.label}
               </Link>
             ) : (
-              <a key={o.place.href} href={o.place.href} target="_blank" rel="noreferrer" className="btn-ghost inline-flex items-center gap-1 text-[12.5px]">
+              <a key={o.place.href} href={o.place.href} target="_blank" rel="noreferrer" className={cx(opensPrimary(item.type) ? "btn-primary" : "btn-ghost", "inline-flex items-center gap-1 text-[12.5px]")}>
                 {o.label} <ExternalLink className="size-3" />
               </a>
             ),
@@ -144,6 +178,8 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
         )}
         {msg && <p className="text-[12px] text-good">{msg}</p>}
         <ErrorLine error={act.error} />
+        {dismissing && item.task_id && <DismissDialog id={item.task_id} onClose={() => setDismissing(false)} onDismissed={onDone} />}
+        {fixing && item.task_id && <FixDialog id={item.task_id} onClose={() => setFixing(false)} onFixed={onDone} onRefused={onDone} />}
       </div>
     </li>
   );
@@ -262,7 +298,7 @@ export default function NeedsYouPage() {
   );
 
   return (
-    <div className="h-full overflow-y-auto">
+    <ThumbScroll frame="h-full">
       <div className="mx-auto flex w-full max-w-[900px] flex-col gap-4 px-4 pb-5 sm:px-5">
         {/* The header keeps its own space under it: no gap after it. */}
         <div className="-mb-4">
@@ -305,6 +341,6 @@ export default function NeedsYouPage() {
           </ul>
         )}
       </div>
-    </div>
+    </ThumbScroll>
   );
 }

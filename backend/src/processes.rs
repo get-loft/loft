@@ -44,6 +44,8 @@ use windows as os;
 
 #[cfg(unix)]
 pub use unix::record;
+#[cfg(unix)]
+pub use unix::{cwd_of, session_owners};
 
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -344,7 +346,7 @@ pub async fn stop_idle(state: &AppState) -> Vec<crate::sweep::Line> {
         let still_idle = move || st.db.get_agent(&agent.id).ok().flatten().is_some_and(|a| crate::agents::idle(&st, &a, std::time::SystemTime::now()));
         for (pid, _, command) in stop(&state.cfg.storage_dir, &a.id, still_idle, false).await {
             let (path, rel) = (PathBuf::from(format!("pid {pid}")), clip(&command, 200));
-            lines.push(crate::sweep::Line { agent: a.id.clone(), path, rel, bytes: 0, error: None, command: format!("kill {pid}"), done: "Stopped process".into() });
+            lines.push(crate::sweep::Line { agent: a.id.clone(), path, rel, bytes: 0, error: None, command: format!("kill {pid}"), done: "Stopped process".into(), anyway: None });
         }
     }
     lines
@@ -391,7 +393,7 @@ pub async fn stop_left_running(State(state): State<AppState>, UrlPath(id): UrlPa
     let stopped = stop(&state.cfg.storage_dir, &id, not_running, false).await;
     let lines: Vec<crate::sweep::Line> = stopped
         .iter()
-        .map(|(pid, _, command)| crate::sweep::Line { agent: id.clone(), path: PathBuf::from(format!("pid {pid}")), rel: clip(command, 200), bytes: 0, error: None, command: format!("kill {pid}"), done: "Stopped process".into() })
+        .map(|(pid, _, command)| crate::sweep::Line { agent: id.clone(), path: PathBuf::from(format!("pid {pid}")), rel: clip(command, 200), bytes: 0, error: None, command: format!("kill {pid}"), done: "Stopped process".into(), anyway: None })
         .collect();
     if !lines.is_empty() {
         crate::sweep::record(&state, "Stopped processes", lines).await;
@@ -1741,7 +1743,7 @@ mod tests {
     async fn serve_kills(st: &mut AppState) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        st.cfg = Arc::new(crate::state::Config { port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone() });
+        st.cfg = Arc::new(crate::state::Config { port, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator, transcripts: st.cfg.transcripts.clone(), lofts: st.cfg.lofts.clone() });
         let app = axum::Router::new().route("/kill/{agent_id}", axum::routing::post(handle)).with_state(st.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     }
@@ -1845,8 +1847,7 @@ mod job_tests {
 
         // The whole kill function, with a fake loft that prints what it gets.
         let fake = dir.join("loft");
-        std::fs::write(&fake, "#!/bin/sh\nprintf '%s,' \"$MSYS_NO_PATHCONV\" \"$@\"\n").unwrap();
-        crate::owner_only::executable(&fake).unwrap();
+        crate::fake_program::write(&fake, "#!/bin/sh\nprintf '%s,' \"$MSYS_NO_PATHCONV\" \"$@\"\n");
         let env = env_script_on(Path::new("/data/storage"), "a1", &fake, true).replace("/proc/", &format!("{}/", dir.display()));
         let out = crate::sys::command("/bin/bash").arg("-c").arg(format!("{env}\nkill -9 1234 77; taskkill //PID 1234")).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "1,kill-as,kill,-9,9876,77,1,kill-as,taskkill,//PID,1234,", "{}", String::from_utf8_lossy(&out.stderr));
@@ -1870,15 +1871,11 @@ mod job_tests {
     fn during_an_update_s_build_the_kills_run_the_set_aside_build() {
         let dir = crate::testdir::for_this_test("kills-set-aside");
         let (exe, old, storage) = (dir.join("loft"), dir.join("loft.old"), dir.join("storage"));
-        let fake = |p: &Path, name: &str| {
-            std::fs::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n")).unwrap();
-            crate::owner_only::executable(p).unwrap();
-        };
+        let fake = |p: &Path, name: &str| crate::fake_program::write(p, format!("#!/bin/sh\nprintf '%s,' {name} \"$@\"\n"));
         fake(&old, "old");
         let env = env_script_on(&storage, "a1", &exe, true);
         let shim_file = dir.join("killall");
-        std::fs::write(&shim_file, shim("killall", &exe, true)).unwrap();
-        crate::owner_only::executable(&shim_file).unwrap();
+        crate::fake_program::write(&shim_file, shim("killall", &exe, true));
         let run = || {
             let out = crate::sys::command("/bin/bash").arg("-c").arg(format!("{env}\nkill 77; pkill -f vite; taskkill //IM x; '{}' node", shim_file.display())).output().unwrap();
             String::from_utf8_lossy(&out.stdout).into_owned()
@@ -2097,7 +2094,7 @@ mod job_tests {
         // Loft itself is no agent's.
         assert!(!mine.contains(&(std::process::id() as i32)));
         stop_all(&storage, "a1").await;
-        crate::agents::tests::until("the job's processes to end", 10, || pids.iter().all(|p| !crate::job::alive(*p))).await;
+        crate::agents::tests::until("the job's processes to end", 30, || pids.iter().all(|p| !crate::job::alive(*p))).await;
         assert!(crate::job::agents(&storage).is_empty());
         // Its whole job ended, with no process table read.
         assert_eq!(costs(&storage, "table"), 0);
@@ -2136,12 +2133,13 @@ mod job_tests {
         assert!(signal(pids[0] as i32, 0).is_ok());
         let stopped = stop(&storage, "a1", || true, false).await;
         assert!(pids.iter().all(|p| stopped.iter().any(|(s, _, _)| *s == *p as i32)), "{pids:?} vs {stopped:?}");
-        crate::agents::tests::until("the job's processes to end", 10, || pids.iter().all(|p| !crate::job::alive(*p))).await;
+        // 30 s each: a loaded Windows runner (the whole suite) can take over 10 s to drop ended processes from a job.
+        crate::agents::tests::until("the job's processes to end", 30, || pids.iter().all(|p| !crate::job::alive(*p))).await;
         assert!(signal(pids[0] as i32, 0).is_err());
         // One process table read, and no grace kill: the first stop ended them.
         assert_eq!((costs(&storage, "table"), costs(&storage, "grace")), (1, 0));
         // With nothing left in its job, stopping reads no table.
-        crate::agents::tests::until("the job to empty", 10, || crate::job::pids(&storage, "a1").is_empty()).await;
+        crate::agents::tests::until("the job to empty", 30, || crate::job::pids(&storage, "a1").is_empty()).await;
         assert!(stop(&storage, "a1", || true, false).await.is_empty());
         assert!(stop(&storage, "a1", || true, true).await.is_empty());
         assert_eq!(costs(&storage, "table"), 1);

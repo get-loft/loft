@@ -15,6 +15,11 @@ pub fn allowed(method: &Method, headers: &HeaderMap) -> bool {
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return true;
     }
+    // An opaque origin: a sandboxed frame (an agent's html Component, ADR 0010), a file or data URL. Browsers send
+    // `Origin` on every write, also where they send no `Sec-Fetch-Site` (plain http to anything but localhost).
+    if headers.get("origin").is_some_and(|o| o.as_bytes().eq_ignore_ascii_case(b"null")) {
+        return false;
+    }
     match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         None => true,
         Some(site) => matches!(site, "same-origin" | "none"),
@@ -143,6 +148,16 @@ mod tests {
                 assert!(!allowed(&m, &h(Some(site))), "{m} from {site}");
             }
         }
+        // A sandboxed frame (an agent's html Component) over plain http to a LAN name: no Sec-Fetch-Site, Origin null.
+        for site in [None, Some("same-origin"), Some("none"), Some("cross-site")] {
+            let mut headers = h(site);
+            headers.insert("origin", "null".parse().unwrap());
+            assert!(!allowed(&Method::POST, &headers), "Origin: null with {site:?}");
+            assert!(allowed(&Method::GET, &headers), "reads are left to CORS");
+        }
+        let mut ours = h(None);
+        ours.insert("origin", "http://192.168.1.20:7420".parse().unwrap());
+        assert!(allowed(&Method::POST, &ours), "our own page over plain http still writes");
     }
 
     #[test]

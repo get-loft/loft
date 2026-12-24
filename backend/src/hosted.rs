@@ -141,14 +141,34 @@ fn busy(state: &AppState, agents: &[Agent]) -> Vec<String> {
         why.push("a clean of agents' build output is running".into());
     }
     drop(rt);
+    why.extend(ci_runs(state));
     if crate::updater::pending(state) {
         why.push("an update is waiting".into());
     }
     why
 }
 
+/// The Loft CI runs queued or running, a Lead's tried recipe among them: sleeping would stop their commands and their
+/// timeouts until the machine woke again.
+fn ci_runs(state: &AppState) -> Vec<String> {
+    let rows = state.db.ci_runs_in(&["queued", "running"]).unwrap_or_default();
+    let runs: Vec<crate::loft_ci::CiRun> = rows.iter().filter_map(|r| serde_json::from_str(r).ok()).collect();
+    let mut why = Vec::new();
+    if runs.iter().any(|r| r.state == "running") {
+        why.push("a Loft CI run is running".to_string());
+    }
+    match runs.iter().filter(|r| r.state == "queued").count() {
+        0 => {}
+        1 => why.push("a Loft CI run is queued".into()),
+        n => why.push(format!("{n} Loft CI runs are queued")),
+    }
+    why
+}
+
+/// Whether a running Delivery has a ticket waiting for its CI: on GitHub, or its CI run (Loft CI).
 fn waits_for_ci(state: &AppState) -> bool {
-    state.db.deliveries_in_state("running").unwrap_or_default().iter().any(|d| !d.local && d.tickets.iter().any(crate::delivery::waits_for_ci))
+    let waits = |t: &crate::db::DeliveryTicket| crate::delivery::waits_for_ci(t) || crate::delivery::waits_for_loft_ci(t);
+    state.db.deliveries_in_state("running").unwrap_or_default().iter().any(|d| !d.local && d.tickets.iter().any(waits))
 }
 
 /// `GET /api/hosted/idle`: for the supervisor on the machine (reached on localhost, never from outside).
@@ -229,6 +249,68 @@ mod tests {
     fn a_delivery_waiting_on_ci_looks_again_in_ten_minutes() {
         let r = report(vec![], &[], true, at("2026-11-27T10:00:00Z"));
         assert_eq!((r.idle, r.wake_at.as_str(), r.wake_for.as_str()), (true, "2026-11-27T10:10:00+00:00", "ci"));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_waiting_for_its_ci_run_looks_again_in_ten_minutes_too() {
+        let st = state();
+        assert!(!waits_for_ci(&st));
+        let mut d: crate::db::Delivery = serde_json::from_value(serde_json::json!({ "repo": "o/r", "spec": 9, "state": "running", "created_at": "" })).unwrap();
+        let mut t = crate::db::DeliveryTicket::new(41, "Store", vec![], "review");
+        t.verdicts.insert(crate::delivery::LOFT_CI.into(), "pending".into());
+        t.verdicts.insert("qa".into(), "pass".into());
+        d.tickets.push(t);
+        st.db.save_delivery(&d).unwrap();
+        assert!(waits_for_ci(&st), "only its CI run is left");
+        let Json(r) = idle(State(st.clone())).await;
+        assert_eq!(r.wake_for, "ci");
+
+        // Green: nothing waits.
+        d.tickets[0].verdicts.insert(crate::delivery::LOFT_CI.into(), "pass".into());
+        st.db.save_delivery(&d).unwrap();
+        assert!(!waits_for_ci(&st));
+    }
+
+    #[tokio::test]
+    async fn a_loft_ci_run_queued_or_running_keeps_the_machine_up_until_it_ends() {
+        let st = state();
+        let save = |id: &str, state: &str, tried: bool| {
+            let run = serde_json::json!({
+                "id": id, "project": "demo", "sha": "a".repeat(40), "tree": "t", "content": id, "branch": "main", "tried": tried,
+                "state": state, "error": null, "created_at": "2026-12-15T10:00:00Z", "started_at": null, "ended_at": null,
+                "duration_ms": null, "commands": [],
+            });
+            st.db.save_ci_run(id, "demo", id, state, "2026-12-15T10:00:00Z", &run.to_string()).unwrap();
+        };
+        let now = || async { idle(State(st.clone())).await.0 };
+        save("a", "running", false);
+        save("b", "queued", false);
+        let r = now().await;
+        assert_eq!((r.idle, r.why_not), (false, vec!["a Loft CI run is running".to_string(), "a Loft CI run is queued".to_string()]), "no agent runs, yet the CI runs do");
+        save("c", "queued", false);
+        assert_eq!(now().await.why_not, vec!["a Loft CI run is running".to_string(), "2 Loft CI runs are queued".to_string()]);
+
+        // Once each has ended, whatever the end, idle is up to the rest again.
+        for (id, end) in [("a", "passed"), ("b", "failed"), ("c", "error")] {
+            save(id, end, false);
+        }
+        let r = now().await;
+        assert_eq!((r.idle, r.why_not, r.wake_for.as_str()), (true, vec![], "safety net"));
+        save("d", "cancelled", false);
+        assert!(now().await.idle, "a cancelled run keeps nothing up");
+
+        // The Lead's tried recipe counts while it runs, and not once it has ended.
+        save("e", "running", true);
+        let r = now().await;
+        assert_eq!((r.idle, r.why_not), (false, vec!["a Loft CI run is running".to_string()]));
+        save("e", "passed", true);
+        assert!(now().await.idle);
+
+        // A CI run sits beside the rest of what keeps the machine up.
+        let a = agent(&st, "Builder");
+        st.rt.lock().unwrap().running.insert(a.id.clone(), Default::default());
+        save("f", "queued", false);
+        assert_eq!(now().await.why_not, vec!["Builder is running".to_string(), "a Loft CI run is queued".to_string()]);
     }
 
     #[tokio::test]

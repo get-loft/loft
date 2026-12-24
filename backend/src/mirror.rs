@@ -10,6 +10,10 @@
 //! (on start, on open and refresh, after Loft publishes, and every half hour) also finds the issues
 //! that left: closed, deleted, or transferred to another repo. Projects without a repo, and Loft
 //! without a GitHub token, are left alone.
+//!
+//! One GitHub issue is one Loft issue: bringing an issue in (the poll, Planning, a Delivery) finds or makes it
+//! under one lock, and a repo renamed or moved to another owner keeps its Loft issues. An issue GitHub closed
+//! while an agent worked on it closes once the work ends (spec #733).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -25,6 +29,8 @@ use crate::db::{GithubLink, Task, now};
 use crate::state::AppState;
 
 const POLL_EVERY: Duration = Duration::from_secs(120);
+/// The one-time fix of what the mirror left behind before spec #733 ([`mend_once`]), as `done_once` marks it.
+const MEND: &str = "mirror_mend_733";
 /// Every this many polls, a full read instead of only the changes: 30 × 2 minutes, hourly.
 const FULL_EVERY: u64 = 30;
 /// Pages of 100 open issues read per repo at most.
@@ -48,6 +54,12 @@ pub struct Mirror {
     pub(crate) wait_etags: std::sync::Mutex<HashMap<String, String>>,
     /// Other repos already logged as unreadable this run, so the log says it once.
     unreadable: std::sync::Mutex<HashSet<String>>,
+    /// Held while one GitHub issue is brought in, so the poll and Planning or a Delivery bringing in the same issue
+    /// at once make one Loft issue, not two.
+    applying: std::sync::Mutex<()>,
+    /// Loft issues whose Loft edit is being written to GitHub, and how many writes each: a Loft reopen of an issue
+    /// closed on GitHub isn't closed again by the poll before it gets there.
+    writing: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 /// Where the change poll of one repo stands.
@@ -64,6 +76,32 @@ struct Cursor {
 impl Mirror {
     fn cursor(&self, repo: &str) -> Arc<tokio::sync::Mutex<Cursor>> {
         self.repos.lock().unwrap().entry(repo.to_lowercase()).or_default().clone()
+    }
+
+    fn is_writing(&self, id: &str) -> bool {
+        self.writing.lock().unwrap().contains_key(id)
+    }
+}
+
+/// A Loft edit of issue `id` on its way to GitHub, until dropped.
+struct Writing(Arc<Mirror>, String);
+
+impl Writing {
+    fn new(state: &AppState, id: &str) -> Self {
+        *state.mirror.writing.lock().unwrap().entry(id.to_string()).or_default() += 1;
+        Writing(state.mirror.clone(), id.to_string())
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut w = self.0.writing.lock().unwrap();
+        if let Some(n) = w.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                w.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -120,6 +158,7 @@ pub async fn poller(state: AppState) {
 }
 
 async fn poll(state: AppState) {
+    mend_once(&state).await;
     let mut round: u64 = 0;
     loop {
         let full = round.is_multiple_of(FULL_EVERY);
@@ -142,14 +181,12 @@ async fn poll(state: AppState) {
 pub fn spawn_sync(state: &AppState, project: &str) {
     let (state, project) = (state.clone(), project.trim().to_string());
     #[cfg(test)]
-    let key = project.clone();
-    let task = tokio::spawn(crate::github::as_source("mirror", async move {
+    let done = tests::read_started(&project);
+    tokio::spawn(crate::github::as_source("mirror", async move {
         let _ = sync_project(&state, &project, true).await;
+        #[cfg(test)]
+        drop(done);
     }));
-    #[cfg(test)]
-    tests::SPAWNED.lock().unwrap().entry(key).or_default().push(task);
-    #[cfg(not(test))]
-    drop(task);
 }
 
 #[derive(Deserialize, Default)]
@@ -204,7 +241,16 @@ pub async fn sync_project(state: &AppState, project: &str, full: bool) -> Option
     let cursor = state.mirror.cursor(&repo);
     let mut cursor = cursor.lock().await;
     let full = full || cursor.since.is_none();
-    let result = if full { full_read(state, project, &repo, &mut cursor, &mut report).await } else { changes(state, project, &repo, &mut cursor, &mut report).await };
+    let result = if full {
+        match follow_renames(state, project, &repo, &mut report).await {
+            Ok(()) => full_read(state, project, &repo, &mut cursor, &mut report).await,
+            Err(e) => Err(e),
+        }
+    } else {
+        changes(state, project, &repo, &mut cursor, &mut report).await
+    };
+    // Only what Loft already knows: it needs no read, so it's done even when the read failed.
+    close_left_behind(state, &repo, &mut report);
     if let Err(e) = result {
         // Paused for the rate limit is expected and says so in the list; it isn't worth a warning each tick.
         if !crate::github::is_paused(&e) {
@@ -276,12 +322,14 @@ async fn full_read(state: &AppState, project: &str, repo: &str, cursor: &mut Cur
             Err(e) => tracing::warn!("mirror {repo}: authors of closed issues: {e}"),
         }
     }
-    // Linked issues GitHub still had open last time but didn't list now: ask about each one.
-    let gone: Vec<Task> = linked(state, repo).into_iter().filter(|t| t.github.as_ref().is_some_and(|g| g.state == "open" && !seen.contains(&g.number))).collect();
-    for t in gone {
+    // Linked issues GitHub still had open last time but didn't list now, and those GitHub closed under an open
+    // Loft issue nobody works on (`close_left_behind` closes them next, as GitHub closed them): ask about each one.
+    let ask: Vec<Task> = linked(state, repo).into_iter().filter(|t| t.github.as_ref().is_some_and(|g| g.state == "open" && !seen.contains(&g.number)) || left_open(t)).collect();
+    let mut renamed = None;
+    for t in ask {
         let n = t.github.as_ref().unwrap().number;
         match crate::github::get(state, &format!("/repos/{repo}/issues/{n}")).await {
-            Ok(i) if same_repo(&i, repo) => {
+            Ok(i) if still_here(state, repo, &i, &mut renamed).await => {
                 newest = newest.max(i["updated_at"].as_str().unwrap_or("").to_string());
                 apply(state, project, repo, &i, report);
                 parents_from_github(state, repo, [&i]);
@@ -307,7 +355,8 @@ async fn full_read(state: &AppState, project: &str, repo: &str, cursor: &mut Cur
 async fn other_repos(state: &AppState, project: &str, repo: &str, report: &mut Report) {
     let mut by_repo: HashMap<String, Vec<i64>> = HashMap::new();
     for t in state.db.list_tasks().unwrap_or_default().into_iter().filter(|t| t.project == project) {
-        if let Some(g) = t.github.filter(|g| g.state == "open" && !g.repo.eq_ignore_ascii_case(repo)) {
+        let left = left_open(&t);
+        if let Some(g) = t.github.filter(|g| (g.state == "open" || left) && !g.repo.eq_ignore_ascii_case(repo)) {
             by_repo.entry(g.repo).or_default().push(g.number);
         }
     }
@@ -345,6 +394,211 @@ async fn other_repos(state: &AppState, project: &str, repo: &str, report: &mut R
             if !crate::github::is_gone(&e) {
                 break;
             }
+        }
+        let mut r = Report::default();
+        close_left_behind(state, &other, &mut r);
+        report.updated += r.updated;
+    }
+}
+
+/// Once, on the first start after the update (spec #733): the Loft issues that mirror the same GitHub issue are joined
+/// into one, and the open ones whose GitHub issue is closed and nobody works on are closed. Each of those is read on
+/// GitHub first when it can be, so it closes as GitHub closed it, or stays open when GitHub reopened it. Nothing else
+/// is touched.
+pub async fn mend_once(state: &AppState) {
+    if state.db.done_once(MEND).unwrap_or(true) {
+        return;
+    }
+    let joined = join_duplicates(state);
+    let mut repos: Vec<String> = state.db.list_tasks().unwrap_or_default().iter().filter(|t| left_open(t)).filter_map(|t| t.github.as_ref().map(|g| g.repo.clone())).collect();
+    repos.sort_by_key(|r| r.to_lowercase());
+    repos.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let mut report = Report::default();
+    for repo in repos {
+        let cursor = state.mirror.cursor(&repo);
+        let _held = cursor.lock().await;
+        if crate::github::token(state).is_some() {
+            let mut renamed = None;
+            for t in linked(state, &repo).into_iter().filter(left_open) {
+                let n = t.github.as_ref().unwrap().number;
+                match crate::github::get(state, &format!("/repos/{repo}/issues/{n}")).await {
+                    Ok(i) if still_here(state, &repo, &i, &mut renamed).await => apply(state, &t.project.clone(), &repo, &i, &mut report),
+                    Ok(i) => reconcile(state, t, &format!("moved to {}", i["html_url"].as_str().unwrap_or("another repo")), &mut report).await,
+                    Err(e) if crate::github::is_gone(&e) => reconcile(state, t, "was deleted", &mut report).await,
+                    // Closed as GitHub last said.
+                    Err(_) => {}
+                }
+            }
+        }
+        close_left_behind(state, &repo, &mut report);
+    }
+    if let Err(e) = state.db.mark_done_once(MEND) {
+        tracing::warn!("mirror: couldn't mark the one-time fix done: {e}");
+    }
+    if joined + report.updated + report.reconciled > 0 {
+        tracing::info!("mirror: joined {joined} duplicate Loft issues, settled {} left open after a close on GitHub", report.updated + report.reconciled);
+    }
+}
+
+/// Joins the Loft issues that mirror one GitHub issue (the same repo and number, or the same GitHub id under a repo's
+/// old name) into one, and how many went. The one kept is the one a Delivery holds, else one being worked on, else
+/// one Loft made rather than the mirror, else one an agent has, else the oldest. The others' threads, sub-issues
+/// and dependents move to it, then they go. One being worked on, or held by a Delivery, never goes.
+fn join_duplicates(state: &AppState) -> usize {
+    let held: HashSet<String> = state.db.all_deliveries().unwrap_or_default().into_iter().flat_map(|d| std::iter::once(d.spec_id).chain(d.tickets.into_iter().map(|t| t.id))).filter(|id| !id.is_empty()).collect();
+    let mut gone = 0;
+    let keys: [fn(&GithubLink) -> Option<String>; 2] = [|g| Some(format!("{}#{}", g.repo.to_lowercase(), g.number)), |g| (g.id != 0).then(|| format!("id {}", g.id))];
+    for key in keys {
+        let mut groups: HashMap<String, Vec<Task>> = HashMap::new();
+        for t in state.db.list_tasks().unwrap_or_default() {
+            if let Some(k) = t.github.as_ref().and_then(key) {
+                groups.entry(k).or_default().push(t);
+            }
+        }
+        for mut group in groups.into_values().filter(|g| g.len() > 1) {
+            group.sort_by_key(|t| (!held.contains(&t.id), !worked_on(t), t.created_by == FROM_GITHUB, t.agent_id.is_none(), t.created_at.clone()));
+            let keep = group.remove(0);
+            for d in group.into_iter().filter(|d| !held.contains(&d.id) && !worked_on(d)) {
+                join(state, &keep, &d);
+                gone += 1;
+            }
+        }
+    }
+    gone
+}
+
+/// Joins duplicate Loft issue `d` into `keep`: its thread, sub-issues and dependents move to `keep`, which takes its
+/// parent and dependencies when it has none, then `d` goes.
+fn join(state: &AppState, keep: &Task, d: &Task) {
+    let _ = state.db.move_task_comments(&d.id, &keep.id);
+    for mut other in state.db.list_tasks().unwrap_or_default().into_iter().filter(|o| o.id != d.id) {
+        let before = (other.parent_id.clone(), other.depends_on.clone());
+        if other.id == keep.id {
+            if other.parent_id.is_none() && d.parent_id.as_deref() != Some(keep.id.as_str()) {
+                other.parent_id = d.parent_id.clone();
+            }
+            if other.depends_on.is_empty() {
+                other.depends_on = d.depends_on.iter().filter(|x| **x != keep.id).cloned().collect();
+            }
+        }
+        if other.parent_id.as_deref() == Some(d.id.as_str()) {
+            other.parent_id = (other.id != keep.id).then(|| keep.id.clone());
+        }
+        if other.depends_on.contains(&d.id) {
+            other.depends_on.retain(|x| *x != d.id);
+            if other.id != keep.id && !other.depends_on.contains(&keep.id) {
+                other.depends_on.push(keep.id.clone());
+            }
+        }
+        if before != (other.parent_id.clone(), other.depends_on.clone()) {
+            other.updated_at = now();
+            if state.db.save_task(&other).is_ok() {
+                crate::tasks::emit(state, &other);
+            }
+        }
+    }
+    if state.db.delete_task(&d.id).is_ok() {
+        state.emit(crate::state::Event::TaskDeleted { task_id: d.id.clone() });
+        let n = d.github.as_ref().map_or(0, |g| g.number);
+        if let Ok(Some(k)) = state.db.get_task(&keep.id) {
+            crate::tasks::log_status(state, &k, FROM_GITHUB, &format!("Joined with a second Loft issue of GitHub #{n}, made {}", d.created_at.get(..10).unwrap_or(&d.created_at)));
+        }
+    }
+}
+
+/// Loft issues of `project` linked to another name of `repo`: the repo was renamed or moved to another owner, and the
+/// project's origin follows its new name. They're linked to `repo` now, before it's read, so its issues find the Loft
+/// issues they already have instead of coming in again. A name GitHub can't answer for (gone, or no access) is left as
+/// it is; a pause for the rate limit stops the read, so nothing comes in twice meanwhile.
+async fn follow_renames(state: &AppState, project: &str, repo: &str, report: &mut Report) -> anyhow::Result<()> {
+    let mut others: Vec<String> = state
+        .db
+        .list_tasks()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.project == project)
+        .filter_map(|t| t.github.map(|g| g.repo))
+        .filter(|r| !r.eq_ignore_ascii_case(repo))
+        .collect();
+    others.sort_by_key(|r| r.to_lowercase());
+    others.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    let mut relinked = false;
+    for other in others {
+        match renamed_to(state, &other).await {
+            Ok(Some(now)) if now.eq_ignore_ascii_case(repo) => {}
+            Ok(_) => continue,
+            Err(e) if crate::github::is_paused(&e) => return Err(e),
+            Err(_) => continue,
+        }
+        for mut t in linked(state, &other) {
+            let g = t.github.as_mut().unwrap();
+            let was = format!("{}#{}", g.repo, g.number);
+            g.repo = repo.into();
+            g.url = format!("https://github.com/{repo}/issues/{}", g.number);
+            let n = g.number;
+            t.updated_at = now();
+            if state.db.save_task(&t).is_ok() {
+                crate::tasks::emit(state, &t);
+                crate::tasks::log_status(state, &t, FROM_GITHUB, &format!("{was} is {repo}#{n} now: its repo was renamed or moved"));
+                report.updated += 1;
+                relinked = true;
+            }
+        }
+    }
+    // Planning or a Delivery may have brought one in under the new name already: the two join.
+    if relinked {
+        join_duplicates(state);
+    }
+    Ok(())
+}
+
+/// The name `repo` has on GitHub now, when it isn't `repo` any more: renamed, or moved to another owner (GitHub
+/// answers the old name from the new one). None when it's the same.
+async fn renamed_to(state: &AppState, repo: &str) -> anyhow::Result<Option<String>> {
+    let v = crate::github::get(state, &format!("/repos/{repo}")).await?;
+    Ok(v["full_name"].as_str().filter(|n| !n.eq_ignore_ascii_case(repo)).map(String::from))
+}
+
+/// Whether issue `i`, read by number as one of `repo`'s, is still `repo`'s: GitHub may answer from the name `repo` has
+/// now. `renamed` keeps that name for the rest of the read, so it's asked once.
+async fn still_here(state: &AppState, repo: &str, i: &Value, renamed: &mut Option<Option<String>>) -> bool {
+    if same_repo(i, repo) {
+        return true;
+    }
+    if renamed.is_none() {
+        *renamed = Some(renamed_to(state, repo).await.ok().flatten());
+    }
+    renamed.as_ref().unwrap().as_deref().is_some_and(|r| same_repo(i, r))
+}
+
+/// Being worked on by an agent: a close on GitHub waits for the user (see [`apply`]). A blocked one's agent stopped.
+fn worked_on(t: &Task) -> bool {
+    crate::tasks::is_active(t) && t.status != "blocked"
+}
+
+/// Closed on GitHub, open in Loft, and nobody works on it: what a close on GitHub during the work leaves once the
+/// work ends.
+fn left_open(t: &Task) -> bool {
+    t.github.as_ref().is_some_and(|g| g.state == "closed" && !g.reopening) && t.state() == "open" && !worked_on(t)
+}
+
+/// Closes the Loft issues of `repo` that GitHub closed and nobody works on any more ([`left_open`]), as GitHub closed
+/// them. Not one whose Loft edit is still on its way to GitHub (it may be a reopen), nor one the user reopened in Loft
+/// whose write to GitHub failed (`reopening`).
+fn close_left_behind(state: &AppState, repo: &str, report: &mut Report) {
+    let _one = state.mirror.applying.lock().unwrap();
+    for mut t in linked(state, repo).into_iter().filter(left_open) {
+        if state.mirror.is_writing(&t.id) {
+            continue;
+        }
+        let dropped = t.github.as_ref().is_some_and(|g| g.state_reason == "not_planned");
+        t.status = if dropped { "cancelled" } else { "done" }.into();
+        t.completed_at = Some(now());
+        t.updated_at = now();
+        if state.db.save_task(&t).is_ok() {
+            crate::tasks::emit(state, &t);
+            crate::tasks::log_status(state, &t, FROM_GITHUB, if dropped { "Closed on GitHub as not planned" } else { "Closed on GitHub" });
+            report.updated += 1;
         }
     }
 }
@@ -447,9 +701,10 @@ async fn closed_authors(state: &AppState, repo: &str, report: &mut Report) -> an
     }
     let mut left: Vec<(i64, Task)> = missing.into_iter().collect();
     left.sort_by_key(|(n, _)| -n);
+    let mut renamed = None;
     for (n, t) in left.into_iter().take(MAX_AUTHOR_READS) {
         match crate::github::get(state, &format!("/repos/{repo}/issues/{n}")).await {
-            Ok(i) if same_repo(&i, repo) => keep_author(state, t, &i),
+            Ok(i) if still_here(state, repo, &i, &mut renamed).await => keep_author(state, t, &i),
             Ok(i) => reconcile(state, t, &format!("moved to {}", i["html_url"].as_str().unwrap_or("another repo")), report).await,
             Err(e) if crate::github::is_gone(&e) => reconcile(state, t, "was deleted", report).await,
             Err(e) => return Err(e),
@@ -504,6 +759,8 @@ fn link(repo: &str, i: &Value) -> GithubLink {
         sub_total: i["sub_issues_summary"]["total"].as_i64().unwrap_or(0),
         sub_done: i["sub_issues_summary"]["completed"].as_i64().unwrap_or(0),
         author: i["user"]["login"].as_str().unwrap_or("").to_string(),
+        state_reason: if i["state"] == "closed" { i["state_reason"].as_str().unwrap_or("").to_string() } else { String::new() },
+        reopening: false,
     }
 }
 
@@ -511,12 +768,15 @@ fn link(repo: &str, i: &Value) -> GithubLink {
 /// onto the one that mirrors it. A closed issue without a Loft issue stays out.
 fn apply(state: &AppState, project: &str, repo: &str, i: &Value, report: &mut Report) {
     let Some(number) = i["number"].as_i64() else { return };
+    // Finding the Loft issue and making it, as one step.
+    let _one = state.mirror.applying.lock().unwrap();
     let existing = linked(state, repo).into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == number));
     let (title, description, labels, owner) = fields(i);
     match existing {
         Some(mut t) => {
             let l = link(repo, i);
-            if t.github.as_ref() == Some(&l) {
+            // The same on GitHub: nothing to bring in, and a Loft reopen that didn't reach GitHub stays one.
+            if t.github.as_ref().is_some_and(|g| GithubLink { reopening: false, ..g.clone() } == l) {
                 return;
             }
             // A link saved before authors were kept, and only the author is new: nothing changed on
@@ -533,7 +793,7 @@ fn apply(state: &AppState, project: &str, repo: &str, i: &Value, report: &mut Re
             // Closed on GitHub while an agent works on it: the work isn't stopped behind the user's back.
             // The issue stays open, the mismatch is shown (`github.state` closed, issue open) and asked about.
             // A blocked one's agent stopped already: it closes, like a failed one, and leaves Needs you.
-            let working = crate::tasks::is_active(&t) && t.status != "blocked";
+            let working = worked_on(&t);
             let status = match (moved, l.state.as_str()) {
                 (true, "closed") if working => None,
                 (true, "closed") => Some(if i["state_reason"] == "not_planned" { "cancelled" } else { "done" }),
@@ -713,9 +973,10 @@ pub async fn publish_route(State(state): State<AppState>, axum::extract::Path(id
     publish(&state, &id, "user").await.map(|t| Json(json!(t))).map_err(crate::api::bad)
 }
 
-/// Publishes a new Loft issue in the background when its project's auto-publish is on.
+/// Publishes a new Loft issue in the background when its project's auto-publish is on. A Follow-up never goes on its
+/// own (spec #733).
 pub fn auto_publish(state: &AppState, t: &Task) {
-    if t.github.is_some() || !crate::project_settings::auto_publish(state, &t.project) {
+    if t.github.is_some() || crate::follow_ups::is_follow_up(t) || !crate::project_settings::auto_publish(state, &t.project) {
         return;
     }
     let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
@@ -881,7 +1142,9 @@ fn patch(before: &Task, after: &Task) -> Value {
 /// it, GitHub wins: its version is brought in instead. A failure is noted in the thread, never fatal.
 pub async fn write_through(state: &AppState, before: &Task, after: &Task) {
     let Some(g) = after.github.clone() else { return };
+    let _writing = Writing::new(state, &after.id);
     let mut body = patch(before, after);
+    let reopen = body["state"] == "open";
     // Already closed on GitHub (cancelling after "closed while being worked on"): leave GitHub's reason as it is.
     if g.state == "closed" && body["state"] == "closed" {
         let o = body.as_object_mut().unwrap();
@@ -926,6 +1189,23 @@ pub async fn write_through(state: &AppState, before: &Task, after: &Task) {
     if let Err(e) = result {
         tracing::warn!("mirror {path}: {e}");
         crate::tasks::log_status(state, after, FROM_GITHUB, &format!("Couldn't update GitHub #{}: {e}", g.number));
+        if reopen {
+            keep_reopening(state, &after.id);
+        }
+    }
+}
+
+/// The user's reopen of `id` in Loft didn't reach GitHub, which still says closed: marked on its link, so the poll
+/// doesn't close it again ([`left_open`]).
+fn keep_reopening(state: &AppState, id: &str) {
+    let Some(mut t) = state.db.get_task(id).ok().flatten() else { return };
+    if t.state() != "open" {
+        return;
+    }
+    let Some(g) = t.github.as_mut().filter(|g| g.state == "closed" && !g.reopening) else { return };
+    g.reopening = true;
+    if state.db.save_task(&t).is_ok() {
+        crate::tasks::emit(state, &t);
     }
 }
 
@@ -936,7 +1216,12 @@ pub fn spawn_write_through(state: &AppState, before: Task, after: Task) {
     }
     let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
     let state = state.clone();
-    rt.spawn(crate::github::as_source("mirror", async move { write_through(&state, &before, &after).await }));
+    // On its way from now, not from when the task first runs.
+    let writing = Writing::new(&state, &after.id);
+    rt.spawn(crate::github::as_source("mirror", async move {
+        write_through(&state, &before, &after).await;
+        drop(writing);
+    }));
 }
 
 fn links_changed(before: &Task, after: &Task) -> bool {
@@ -994,9 +1279,12 @@ fn keep_link(state: &AppState, repo: &str, v: &Value, own: bool) {
     let Some(n) = v["number"].as_i64() else { return };
     if let Some(mut t) = linked(state, repo).into_iter().find(|t| t.github.as_ref().is_some_and(|g| g.number == n)) {
         let mut l = link(repo, v);
+        let old = t.github.as_ref().unwrap();
         if !own && l.state != t.state() {
-            l.state = t.github.as_ref().unwrap().state.clone();
+            l.state = old.state.clone();
         }
+        // A Loft reopen that hasn't reached GitHub stays one while GitHub still says closed.
+        l.reopening = old.reopening && l.state == "closed";
         t.github = Some(l);
         if state.db.save_task(&t).is_ok() {
             crate::tasks::emit(state, &t);
@@ -1116,16 +1404,56 @@ pub(crate) mod tests {
         assert_eq!(from, ["Loft"]);
     }
 
-    /// The full reads `spawn_sync` started, by project, until a test waits for them.
-    pub(crate) static SPAWNED: std::sync::Mutex<std::collections::BTreeMap<String, Vec<tokio::task::JoinHandle<()>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    /// The full reads `spawn_sync` started, by project, until a test waits for them: each closes its channel as it
+    /// ends. Never their `JoinHandle`s, which would keep the runtime of every test that doesn't wait open (its kqueue
+    /// or epoll) until the whole suite ends.
+    static SPAWNED: std::sync::Mutex<std::collections::BTreeMap<String, Vec<tokio::sync::oneshot::Receiver<()>>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    /// Records a full read of `project` that starts now; it drops what this returns as it ends.
+    pub(super) fn read_started(project: &str) -> tokio::sync::oneshot::Sender<()> {
+        let (done, ended) = tokio::sync::oneshot::channel();
+        SPAWNED.lock().unwrap().entry(project.to_string()).or_default().push(ended);
+        done
+    }
 
     /// Waits for the background full reads of `project` to end, catch-up included: on a slow machine (Windows'
     /// CI) one can otherwise end in the middle of a later step and take replies the test queued for that step.
     pub(crate) async fn reads_done(project: &str) {
-        let tasks = SPAWNED.lock().unwrap().remove(project).unwrap_or_default();
-        for t in tasks {
-            let _ = t.await;
+        let reads = SPAWNED.lock().unwrap().remove(project).unwrap_or_default();
+        for r in reads {
+            let _ = r.await;
         }
+    }
+
+    /// A test that ends without waiting for its full reads leaves no runtime open. In a process of its own, whose open
+    /// files are only this test's.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_read_left_behind_doesnt_keep_its_tests_runtime_open() {
+        const CHILD: &str = "LOFT_TEST_READS_LEFT";
+        if std::env::var_os(CHILD).is_none() {
+            let out = crate::sys::command(std::env::current_exe().unwrap())
+                .args(["--exact", "mirror::tests::a_full_read_left_behind_doesnt_keep_its_tests_runtime_open", "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let st = crate::tasks::tests::state();
+        let test = || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async { spawn_sync(&st, "left-behind") });
+        };
+        let open = || std::fs::read_dir("/dev/fd").unwrap().count();
+        // The first one opens what the process keeps, like the pipe that tells tokio of signals.
+        test();
+        let before = open();
+        for _ in 0..20 {
+            test();
+        }
+        assert_eq!(open(), before, "20 tests that ended left files open");
     }
 
     /// A test state with a GitHub token whose projects folder is its own temp dir, read at boot like Loft does.
@@ -1856,6 +2184,36 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn an_agent_cant_publish_a_follow_up_it_handed_in_but_the_user_can() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/pub-fu";
+        project(&st, "pub-fu", Some("https://github.com/octo/pub-fu"));
+        let a = crate::tasks::tests::agent(&st, "Reviewer");
+        let (fu, _) = crate::tasks::create(&st, &json!({ "title": "Stale cache", "description": "Unfixed.", "labels": ["follow-up"], "project": "pub-fu" }), &a.id).unwrap();
+        assert!(crate::follow_ups::is_follow_up(&fu) && fu.created_by == a.id);
+        let posts = |fake: &crate::github::tests::Fake| fake.seen("/repos/octo/pub-fu/issues").into_iter().filter(|r| r.method == "POST").count();
+
+        // The agent that handed it in is refused, and nothing reaches GitHub.
+        let err = crate::planning::mcp_call(&st, &a, "publish_issue", &json!({ "id": fu.id })).await.unwrap().unwrap_err();
+        assert_eq!(err, "A Follow-up stays in Loft until the user publishes it.");
+        assert_eq!(posts(&fake), 0);
+        assert!(st.db.get_task(&fu.id).unwrap().unwrap().github.is_none());
+
+        // A normal Loft issue of its own still publishes.
+        let (mine, _) = crate::tasks::create(&st, &json!({ "title": "Mine", "project": "pub-fu" }), &a.id).unwrap();
+        fake.route("POST", "/repos/octo/pub-fu/issues", 201, gh(repo, 4, "Mine", "open", "2026-10-28T10:00:00Z"));
+        let out = crate::planning::mcp_call(&st, &a, "publish_issue", &json!({ "id": mine.id })).await.unwrap().unwrap();
+        assert_eq!(out, "Published to GitHub as #4: https://github.com/octo/pub-fu/issues/4");
+
+        // The user's Publish from the app sends the Follow-up.
+        fake.route("POST", "/repos/octo/pub-fu/issues", 201, gh(repo, 5, "Stale cache", "open", "2026-10-28T10:00:00Z"));
+        let Json(v) = publish_route(State(st.clone()), axum::extract::Path(fu.id.clone())).await.unwrap();
+        assert_eq!(v["github"]["number"], json!(5));
+        assert_eq!(posts(&fake), 2);
+    }
+
+    #[tokio::test]
     async fn auto_publish_publishes_new_loft_issues_of_its_project_and_projects_without_a_repo_cant_publish() {
         let st = state();
         let fake = own_fake(&st);
@@ -1891,7 +2249,9 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(st.db.get_task(&plain.id).unwrap().unwrap().github.is_none());
         assert!(st.db.get_task(&off.id).unwrap().unwrap().github.is_none());
-        assert_eq!(fake.seen("/repos/").len(), 1, "only the one auto-published issue");
+        // The settings page also reads whether pub-auto has a CI recipe (#800).
+        let asked: Vec<String> = fake.seen("/repos/").into_iter().map(|s| s.path).filter(|p| !p.ends_with("/contents/loft-ci.toml")).collect();
+        assert_eq!(asked.len(), 1, "only the one auto-published issue: {asked:?}");
     }
 
 
@@ -2497,5 +2857,391 @@ pub(crate) mod tests {
 
         let g = mirrored(&st, repo)[0]["github"].clone();
         assert_eq!((g["sub_done"].as_i64(), g["sub_total"].as_i64()), (Some(1), Some(2)), "the spec's progress follows its ticket");
+    }
+
+    // ---- Closed on GitHub, stays closed; one Loft issue per GitHub issue (spec #733) ----
+
+    #[tokio::test]
+    async fn closed_on_github_during_the_work_closes_on_the_next_read_once_the_work_ends() {
+        for (reason, closed_as, line) in [("completed", "done", "Closed on GitHub"), ("not_planned", "cancelled", "Closed on GitHub as not planned")] {
+            let st = state();
+            let fake = own_fake(&st);
+            let name = format!("cwe-{closed_as}");
+            let repo = format!("octo/{name}");
+            let id = one_mirrored(&st, &fake, &name, &repo, "2026-10-02T00:00:00Z").await;
+            let a = crate::tasks::tests::agent(&st, "Builder");
+            crate::tasks::tests::busy(&st, &a);
+            crate::tasks::execute(&st, &id, Some(&a.id), "", crate::tasks::By::User).unwrap();
+
+            // Closed on GitHub mid-work: it stays open while the agent works.
+            let mut closed = gh(&repo, 1, "Retry cap", "closed", "2026-10-05T00:00:00Z");
+            closed["state_reason"] = json!(reason);
+            fake.route("GET", &format!("/repos/{repo}/issues"), 200, json!([closed]));
+            sync_project(&st, &name, false).await.unwrap();
+            assert_eq!(st.db.get_task(&id).unwrap().unwrap().status, "in_progress", "{reason}");
+
+            // The work ends without closing it: it's back in the Inbox.
+            let mut t = st.db.get_task(&id).unwrap().unwrap();
+            t.status = "inbox".into();
+            st.db.save_task(&t).unwrap();
+
+            // The next read, with nothing new on GitHub, closes it as GitHub closed it.
+            let r = sync_project(&st, &name, false).await.unwrap();
+            let t = st.db.get_task(&id).unwrap().unwrap();
+            assert_eq!((t.status.as_str(), r.updated), (closed_as, 1), "{reason}");
+            assert!(t.completed_at.is_some());
+            assert!(st.db.list_task_comments(&id, 20, None).unwrap().iter().any(|c| c.text == line), "{reason}");
+            assert!(crate::needs_you::collect(&st).unwrap().iter().all(|i| i.task_id.as_deref() != Some(id.as_str())), "{reason}: nothing left to ask");
+            assert!(fake.seen(&format!("/repos/{repo}/")).iter().all(|s| s.method == "GET"), "GitHub is already closed: nothing is written");
+            // And it stays closed.
+            assert_eq!(sync_project(&st, &name, false).await.unwrap().updated, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_loft_edit_on_its_way_to_github_is_never_closed_by_a_read_meanwhile() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/on-its-way";
+        project(&st, "on-its-way", Some("https://github.com/octo/on-its-way"));
+        let at = "2026-10-02T00:00:00Z";
+        // Closed on GitHub; the user just reopened it in Loft, and the reopen isn't on GitHub yet.
+        let t = Task {
+            id: "reopened".into(),
+            title: "#1".into(),
+            kind: "todo".into(),
+            status: "inbox".into(),
+            project: "on-its-way".into(),
+            github: Some(link(repo, &gh(repo, 1, "#1", "closed", at))),
+            ..Default::default()
+        };
+        st.db.save_task(&t).unwrap();
+        fake.route("GET", "/repos/octo/on-its-way/issues", 200, json!([]));
+        fake.route("GET", "/repos/octo/on-its-way/issues/1", 200, gh(repo, 1, "#1", "closed", at));
+
+        let writing = Writing::new(&st, &t.id);
+        for full in [true, false] {
+            let r = sync_project(&st, "on-its-way", full).await.unwrap();
+            assert_eq!((st.db.get_task(&t.id).unwrap().unwrap().status.as_str(), r.updated), ("inbox", 0), "full read: {full}");
+        }
+
+        // Had no write been made, GitHub wins: the next read closes it, as GitHub closed it.
+        drop(writing);
+        let r = sync_project(&st, "on-its-way", false).await.unwrap();
+        assert_eq!((st.db.get_task(&t.id).unwrap().unwrap().status.as_str(), r.updated), ("done", 1));
+    }
+
+    #[tokio::test]
+    async fn a_loft_reopen_github_refused_is_never_closed_again_until_github_changes() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/refused";
+        project(&st, "refused", Some("https://github.com/octo/refused"));
+        let at = "2026-10-02T00:00:00Z";
+        let closed = Task { id: "reopened".into(), title: "#1".into(), kind: "todo".into(), status: "done".into(), project: "refused".into(), github: Some(link(repo, &gh(repo, 1, "#1", "closed", at))), ..Default::default() };
+        st.db.save_task(&closed).unwrap();
+        fake.route("GET", "/repos/octo/refused/issues", 200, json!([]));
+        fake.route("GET", "/repos/octo/refused/issues/1", 200, gh(repo, 1, "#1", "closed", at));
+        fake.route("PATCH", "/repos/octo/refused/issues/1", 403, json!({ "message": "Must have admin rights to Repository." }));
+
+        // The user reopens it in Loft; GitHub refuses the write.
+        let open = Task { status: "inbox".into(), ..closed.clone() };
+        st.db.save_task(&open).unwrap();
+        write_through(&st, &closed, &open).await;
+        let get = || st.db.get_task("reopened").unwrap().unwrap();
+        assert!(get().github.unwrap().reopening);
+        assert!(st.db.list_task_comments("reopened", 20, None).unwrap().iter().any(|c| c.text.starts_with("Couldn't update GitHub #1")));
+        // Reads with nothing new on GitHub, full or not, leave it open.
+        for full in [true, false, false] {
+            let r = sync_project(&st, "refused", full).await.unwrap();
+            assert_eq!((get().status.as_str(), r.updated), ("inbox", 0), "full read: {full}");
+        }
+        assert!(get().github.unwrap().reopening);
+
+        // GitHub changes the issue (closed again, later): GitHub wins, and it closes.
+        let later = gh(repo, 1, "#1", "closed", "2026-10-03T00:00:00Z");
+        fake.route("GET", "/repos/octo/refused/issues", 200, json!([later]));
+        sync_project(&st, "refused", false).await.unwrap();
+        let t = get();
+        assert_eq!((t.status.as_str(), t.github.unwrap().reopening), ("done", false));
+    }
+
+    #[tokio::test]
+    async fn a_full_read_settles_left_open_issues_linked_to_another_repo() {
+        let st = state();
+        let fake = own_fake(&st);
+        let other = "octo/elsewhere";
+        project(&st, "here", Some("https://github.com/octo/here"));
+        let at = "2026-10-02T00:00:00Z";
+        // Linked to a repo other than the project's, closed on GitHub, open in Loft, and nobody works on them.
+        for n in [1, 2] {
+            st.db
+                .save_task(&Task {
+                    id: format!("elsewhere-{n}"),
+                    title: format!("#{n}"),
+                    kind: "todo".into(),
+                    status: "inbox".into(),
+                    project: "here".into(),
+                    github: Some(link(other, &gh(other, n, &format!("#{n}"), "closed", at))),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        fake.route("GET", "/repos/octo/here/issues", 200, json!([]));
+        fake.route("GET", "/repos/octo/elsewhere", 200, json!({ "full_name": other }));
+        // #1 was reopened on GitHub since; #2 is still closed, as not planned.
+        fake.route("GET", "/repos/octo/elsewhere/issues/1", 200, gh(other, 1, "#1", "open", "2026-10-03T00:00:00Z"));
+        let mut dropped = gh(other, 2, "#2", "closed", "2026-10-03T00:00:00Z");
+        dropped["state_reason"] = json!("not_planned");
+        fake.route("GET", "/repos/octo/elsewhere/issues/2", 200, dropped);
+
+        let r = sync_project(&st, "here", true).await.unwrap();
+        assert_eq!(r.error, None);
+        let task = |n: i64| st.db.get_task(&format!("elsewhere-{n}")).unwrap().unwrap();
+        assert_eq!((task(1).status.as_str(), task(1).github.unwrap().state.as_str()), ("inbox", "open"), "reopened on GitHub: open on both sides");
+        assert_eq!((task(2).status.as_str(), task(2).github.unwrap().state_reason.as_str()), ("cancelled", "not_planned"), "closed as GitHub closed it");
+        assert!(st.db.list_task_comments("elsewhere-2", 20, None).unwrap().iter().any(|c| c.text == "Closed on GitHub as not planned"));
+    }
+
+    #[tokio::test]
+    async fn a_full_read_reads_closed_links_of_open_issues_again_and_settles_them() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/revisit";
+        project(&st, "revisit", Some("https://github.com/octo/revisit"));
+        let at = "2026-10-02T00:00:00Z";
+        // Links Loft keeps as closed on GitHub: #1 and #2 under an open Loft issue nobody works on (as an older Loft
+        // left them), #3 under one being worked on, #4 under a done one.
+        let mut ids = HashMap::new();
+        for (n, status) in [(1, "inbox"), (2, "ready"), (3, "in_progress"), (4, "done")] {
+            let t = Task {
+                id: format!("revisit-{n}"),
+                title: format!("#{n}"),
+                kind: "todo".into(),
+                status: status.into(),
+                project: "revisit".into(),
+                agent_id: (status == "in_progress").then(|| "someone".to_string()),
+                github: Some(link(repo, &gh(repo, n, &format!("#{n}"), "closed", at))),
+                ..Default::default()
+            };
+            st.db.save_task(&t).unwrap();
+            ids.insert(n, t.id);
+        }
+        // #1 is still closed (as not planned); #2 was reopened since.
+        let mut dropped = gh(repo, 1, "#1", "closed", "2026-10-03T00:00:00Z");
+        dropped["state_reason"] = json!("not_planned");
+        fake.route("GET", "/repos/octo/revisit/issues/1", 200, dropped);
+        fake.route("GET", "/repos/octo/revisit/issues/2", 200, gh(repo, 2, "#2", "open", "2026-10-03T00:00:00Z"));
+        fake.route("GET", "/repos/octo/revisit/issues", 200, json!([]));
+
+        let r = sync_project(&st, "revisit", true).await.unwrap();
+        assert_eq!(r.error, None);
+        let task = |n: i64| st.db.get_task(&ids[&n]).unwrap().unwrap();
+        assert_eq!((task(1).status.as_str(), task(1).github.unwrap().state_reason.as_str()), ("cancelled", "not_planned"), "closed as GitHub closed it");
+        assert!(st.db.list_task_comments(&ids[&1], 20, None).unwrap().iter().any(|c| c.text == "Closed on GitHub as not planned"));
+        assert_eq!((task(2).status.as_str(), task(2).github.unwrap().state.as_str()), ("ready", "open"), "reopened on GitHub: both open again");
+        assert_eq!(task(3).status, "in_progress", "being worked on: the user decides");
+        assert_eq!(task(4).status, "done");
+        let read: Vec<String> = fake.seen("/repos/octo/revisit/issues/").into_iter().map(|s| s.path).collect();
+        assert_eq!(read, ["/repos/octo/revisit/issues/1", "/repos/octo/revisit/issues/2"], "only the open Loft issues nobody works on are read");
+    }
+
+    #[tokio::test]
+    async fn a_renamed_repo_keeps_its_loft_issues_and_brings_none_in_twice() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (old, new) = ("octo/ren-old", "octo/ren-new");
+        project(&st, "ren", Some("https://github.com/octo/ren-old"));
+        let at = "2026-10-02T00:00:00Z";
+        fake.route("GET", "/repos/octo/ren-old/issues", 200, json!([gh(old, 1, "One", "open", at), gh(old, 2, "Two", "open", at)]));
+        sync_project(&st, "ren", true).await.unwrap();
+        let before: Vec<String> = mirrored(&st, old).iter().map(|t| t["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(before.len(), 2);
+
+        // The repo is renamed on GitHub, and the project's origin follows. GitHub answers the old name from the new one.
+        let dir = st.settings.boot().projects_dir.join("ren");
+        assert!(crate::sys::command("git").arg("-C").arg(&dir).args(["remote", "set-url", "origin", "https://github.com/octo/ren-new"]).output().unwrap().status.success());
+        fake.route("GET", "/repos/octo/ren-old", 200, json!({ "full_name": new }));
+        fake.route("GET", "/repos/octo/ren-new/issues", 200, json!([gh(new, 1, "One", "open", at), gh(new, 2, "Two", "open", "2026-10-03T00:00:00Z")]));
+        let r = sync_project(&st, "ren", true).await.unwrap();
+        assert_eq!((r.created, r.error), (0, None));
+        let now = mirrored(&st, new);
+        assert_eq!(now.iter().map(|t| t["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(), before, "the same Loft issues, linked to the new name");
+        assert_eq!((now[0]["github"]["url"].as_str(), now[1]["title"].as_str()), (Some("https://github.com/octo/ren-new/issues/1"), Some("Two")));
+        assert!(mirrored(&st, old).is_empty());
+        assert_eq!(st.db.list_tasks().unwrap().len(), 2, "no second Loft issue for the same GitHub issue");
+        assert!(st.db.list_task_comments(&before[0], 20, None).unwrap().iter().any(|c| c.text == "octo/ren-old#1 is octo/ren-new#1 now: its repo was renamed or moved"));
+    }
+
+    #[tokio::test]
+    async fn an_issue_brought_in_under_the_repos_new_name_before_its_first_read_joins_the_old_one() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (old, new) = ("octo/early-old", "octo/early-new");
+        project(&st, "early", Some("https://github.com/octo/early-old"));
+        let at = "2026-10-02T00:00:00Z";
+        fake.route("GET", "/repos/octo/early-old/issues", 200, json!([gh(old, 1, "One", "open", at)]));
+        sync_project(&st, "early", true).await.unwrap();
+        let first = mirrored(&st, old)[0]["id"].as_str().unwrap().to_string();
+        st.db.add_task_comment(&first, "user", "comment", "Seen this on staging too", json!({})).unwrap();
+
+        // The origin follows the new name, and a Delivery brings #1 in under it before the mirror reads it.
+        let dir = st.settings.boot().projects_dir.join("early");
+        assert!(crate::sys::command("git").arg("-C").arg(&dir).args(["remote", "set-url", "origin", "https://github.com/octo/early-new"]).output().unwrap().status.success());
+        let (second, made) = bring_in(&st, "early", new, &gh(new, 1, "One", "open", at)).unwrap();
+        assert!(made);
+
+        fake.route("GET", "/repos/octo/early-old", 200, json!({ "full_name": new }));
+        fake.route("GET", "/repos/octo/early-new/issues", 200, json!([gh(new, 1, "One", "open", at)]));
+        let r = sync_project(&st, "early", true).await.unwrap();
+        assert_eq!((r.created, r.error), (0, None));
+        let all = st.db.list_tasks().unwrap();
+        assert_eq!(all.len(), 1, "one Loft issue for #1");
+        assert!([first.as_str(), second.id.as_str()].contains(&all[0].id.as_str()));
+        let thread: Vec<String> = st.db.list_task_comments(&all[0].id, 20, None).unwrap().into_iter().map(|c| c.text).collect();
+        assert!(thread.contains(&"Seen this on staging too".to_string()), "{thread:?}");
+    }
+
+    #[tokio::test]
+    async fn an_issue_github_answers_from_its_repos_new_name_stays_linked_and_never_comes_in_twice() {
+        let st = state();
+        let fake = own_fake(&st);
+        // The project's origin still has the old name: GitHub answers it from the new one.
+        let (old, new) = ("octo/redir", "octo/redir-new");
+        project(&st, "redir", Some("https://github.com/octo/redir"));
+        fake.route("GET", "/repos/octo/redir/issues", 200, json!([gh(new, 1, "One", "open", "2026-10-02T00:00:00Z")]));
+        sync_project(&st, "redir", true).await.unwrap();
+        let id = mirrored(&st, old)[0]["id"].as_str().unwrap().to_string();
+        let a = crate::tasks::tests::agent(&st, "Builder");
+        let _ = crate::tasks::update(State(st.clone()), axum::extract::Path(id.clone()), Json(json!({ "agent_id": a.id }))).await.unwrap();
+
+        // Closed on GitHub: no longer listed, and read by number it answers from the new name.
+        fake.route("GET", "/repos/octo/redir/issues", 200, json!([]));
+        fake.route("GET", "/repos/octo/redir/issues/1", 200, gh(new, 1, "One", "closed", "2026-10-03T00:00:00Z"));
+        fake.route("GET", "/repos/octo/redir", 200, json!({ "full_name": new }));
+        let r = sync_project(&st, "redir", true).await.unwrap();
+        assert_eq!((r.reconciled, r.error), (0, None));
+        let t = st.db.get_task(&id).unwrap().unwrap();
+        assert_eq!((t.status.as_str(), t.github.as_ref().map(|g| g.state.as_str())), ("done", Some("closed")), "the same issue, closed: not unlinked as moved away");
+
+        // Reopened on GitHub: the same Loft issue reopens.
+        fake.route("GET", "/repos/octo/redir/issues", 200, json!([gh(new, 1, "One", "open", "2026-10-04T00:00:00Z")]));
+        sync_project(&st, "redir", true).await.unwrap();
+        assert_eq!(st.db.list_tasks().unwrap().len(), 1, "never a second Loft issue");
+        assert_eq!(st.db.get_task(&id).unwrap().unwrap().status, "inbox");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_deliverys_entry_and_the_mirrors_read_at_once_make_one_loft_issue() {
+        let st = state();
+        let repo = "octo/race";
+        for n in 1..=30 {
+            let i = gh(repo, n, &format!("#{n}"), "open", "2026-10-02T00:00:00Z");
+            let at_once = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for k in 0..8 {
+                    let (st, i, at_once) = (&st, &i, &at_once);
+                    s.spawn(move || {
+                        at_once.wait();
+                        // Half come in as Planning or a Delivery brings an issue in, half as the mirror's read.
+                        if k % 2 == 0 {
+                            bring_in(st, "race", repo, i);
+                        } else {
+                            apply(st, "race", repo, i, &mut Report::default());
+                        }
+                    });
+                }
+            });
+        }
+        let mut numbers: Vec<i64> = linked(&st, repo).iter().map(|t| t.github.as_ref().unwrap().number).collect();
+        numbers.sort();
+        assert_eq!(numbers, (1..=30).collect::<Vec<_>>(), "one Loft issue per GitHub issue");
+    }
+
+    #[tokio::test]
+    async fn the_one_time_fix_closes_what_was_left_open_and_joins_duplicates_and_touches_nothing_else() {
+        let st = state();
+        let fake = own_fake(&st);
+        let repo = "octo/mend";
+        let at = "2026-10-02T00:00:00Z";
+        let issue = |id: &str, n: i64, gh_state: &str, status: &str, by: &str, made: &str| Task {
+            id: id.into(),
+            title: format!("#{n}"),
+            kind: "todo".into(),
+            status: status.into(),
+            project: "mend".into(),
+            created_by: by.into(),
+            created_at: made.into(),
+            updated_at: made.into(),
+            github: Some(link(repo, &gh(repo, n, &format!("#{n}"), gh_state, at))),
+            ..Default::default()
+        };
+        let mut agent_on_it = issue("dup-worked", 1, "open", "ready", "github", "2026-10-03T00:00:00Z");
+        agent_on_it.agent_id = Some("an-agent".into());
+        let mut working = issue("left-working", 5, "closed", "in_progress", "github", at);
+        working.agent_id = Some("an-agent".into());
+        let mut child = issue("child", 6, "open", "inbox", "github", at);
+        child.parent_id = Some("dup-plain".into());
+        let mut dependent = issue("dependent", 7, "open", "inbox", "github", at);
+        dependent.depends_on = vec!["dup-plain".into()];
+        // #8 came in twice and both copies are being worked on; #9 too, and a Delivery holds both: none go.
+        let worked = |id: &str, n: i64| Task { agent_id: Some("an-agent".into()), ..issue(id, n, "open", "in_progress", "github", at) };
+        let held = |id: &str| issue(id, 9, "open", "inbox", "github", at);
+        let delivery: crate::db::Delivery = serde_json::from_value(json!({
+            "repo": repo, "spec": 10, "state": "running", "created_at": at, "spec_id": "",
+            "tickets": [{ "number": 9, "id": "held-a", "state": "open" }, { "number": 9, "id": "held-b", "state": "open" }],
+        }))
+        .unwrap();
+        st.db.save_delivery(&delivery).unwrap();
+        for t in [
+            // #1 came in twice: the copy an agent has stays, the untouched one joins it.
+            issue("dup-plain", 1, "open", "inbox", "github", at),
+            agent_on_it,
+            // #2 is closed on GitHub as not planned, open in Loft, and nobody works on it.
+            issue("left-open", 2, "closed", "inbox", "github", at),
+            // #3 is closed on GitHub and was reopened since; Loft kept it open.
+            issue("left-reopened", 3, "closed", "ready", "user", at),
+            // Right as they are: done and closed, open and open, closed under work (the user decides).
+            issue("right-done", 4, "closed", "done", "github", at),
+            working,
+            child,
+            dependent,
+            worked("worked-a", 8),
+            worked("worked-b", 8),
+            held("held-a"),
+            held("held-b"),
+        ] {
+            st.db.save_task(&t).unwrap();
+        }
+        st.db.add_task_comment("dup-plain", "user", "comment", "Seen this on staging too", json!({})).unwrap();
+        let mut dropped = gh(repo, 2, "#2", "closed", "2026-10-04T00:00:00Z");
+        dropped["state_reason"] = json!("not_planned");
+        fake.route("GET", "/repos/octo/mend/issues/2", 200, dropped);
+        fake.route("GET", "/repos/octo/mend/issues/3", 200, gh(repo, 3, "#3", "open", "2026-10-04T00:00:00Z"));
+        let untouched = |st: &AppState| ["right-done", "left-working", "worked-a", "worked-b", "held-a", "held-b"].map(|id| json!(st.db.get_task(id).unwrap().unwrap()));
+        let before = untouched(&st);
+
+        mend_once(&st).await;
+        let task = |id: &str| st.db.get_task(id).unwrap();
+        assert!(task("dup-plain").is_none(), "the duplicate went");
+        let kept = task("dup-worked").unwrap();
+        let thread: Vec<String> = st.db.list_task_comments("dup-worked", 20, None).unwrap().into_iter().map(|c| c.text).collect();
+        assert!(thread.contains(&"Seen this on staging too".to_string()), "its thread moved: {thread:?}");
+        assert!(thread.iter().any(|c| c.starts_with("Joined with a second Loft issue of GitHub #1")), "{thread:?}");
+        assert_eq!(kept.status, "ready");
+        assert_eq!(task("child").unwrap().parent_id.as_deref(), Some("dup-worked"));
+        assert_eq!(task("dependent").unwrap().depends_on, ["dup-worked"]);
+        assert_eq!(linked(&st, repo).iter().filter(|t| t.github.as_ref().unwrap().number == 1).count(), 1);
+
+        assert_eq!(task("left-open").unwrap().status, "cancelled", "closed as GitHub closed it");
+        let reopened = task("left-reopened").unwrap();
+        assert_eq!((reopened.status.as_str(), reopened.github.unwrap().state.as_str()), ("ready", "open"), "reopened on GitHub: open on both sides");
+        assert_eq!(untouched(&st), before, "the right ones are left as they are");
+        assert!(fake.seen("/repos/octo/mend/issues/").iter().all(|s| s.method == "GET" && (s.path.ends_with("/2") || s.path.ends_with("/3"))));
+
+        // Only once: a duplicate made after it stays for the mirror's own reads, which no longer make any.
+        st.db.save_task(&issue("dup-later", 4, "closed", "done", "github", at)).unwrap();
+        mend_once(&st).await;
+        assert!(task("dup-later").is_some() && task("right-done").is_some());
     }
 }

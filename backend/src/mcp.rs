@@ -64,11 +64,14 @@ pub(crate) fn tools(state: &AppState) -> Value {
     all.as_array_mut().unwrap().extend(crate::design::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::planning::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::delivery::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::follow_ups::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::greenfield::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::project_settings::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::loftflow::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::loft_ci::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::heartbeat::mcp_tools());
     all.as_array_mut().unwrap().extend(crate::memory::mcp_tools());
+    all.as_array_mut().unwrap().extend(crate::components::mcp_tools());
     // The Simulator is the Mac's: off it the tool isn't offered (and is refused).
     if !crate::api::ON_MAC {
         all.as_array_mut().unwrap().retain(|t| t["name"] != "simulator_device");
@@ -118,10 +121,10 @@ fn base_tools() -> Value {
         },
         {
             "name": "set_pr_verdict",
-            "description": "For a reviewer (tests, QA or security checker): set your verdict on a pull request as a GitHub label (tests:green / tests:failing, qa:passed / qa:failed, security:passed / security:findings). One call sets the label and removes its opposite. A fail wakes the agent that opened the PR; once every verdict the PR needs has passed on its head, the team's Lead is woken to tell the user it's ready to merge. `sha` is the head commit you checked; a new commit clears the passed labels, so check again. Only reviewer agents of the project that opened the PR may.",
+            "description": "For a reviewer (tests, QA or security checker, or the Designer): set your verdict on a pull request as a GitHub label (tests:green / tests:failing, qa:passed / qa:failed, security:passed / security:findings, design:passed / design:changes). Kind design is the Designer's only, for a PR that changes the web, iPhone or Mac app. One call sets the label and removes its opposite. A fail wakes the agent that opened the PR; once every verdict the PR needs (the roles of its project's check steps) has passed on its head, the team's Lead is woken to tell the user it's ready to merge. `sha` is the head commit you checked; a new commit clears the passed labels, so check again. Only reviewer agents of the project that opened the PR may.",
             "inputSchema": { "type": "object", "properties": {
                 "pr": { "type": "string", "description": "https://github.com/<owner>/<repo>/pull/<number>" },
-                "kind": { "type": "string", "enum": ["tests", "qa", "security"] },
+                "kind": { "type": "string", "enum": ["tests", "qa", "security", "design"] },
                 "verdict": { "type": "string", "enum": ["pass", "fail"] },
                 "sha": { "type": "string", "description": "The PR's head commit you checked (at least 7 characters)." },
                 "comment": { "type": "string", "description": "Optional: the link to your comment on the PR that explains the verdict. A fail wakes the PR's opener with it." }
@@ -209,7 +212,7 @@ fn tool_error(t: impl Into<String>) -> Value {
 
 /// Only Loft's own asks use these names, and their cards read as Loft's (#1074): an agent can't present or request one.
 fn lofts_own_ask(tool: &str) -> bool {
-    [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout"].iter().any(|t| t.eq_ignore_ascii_case(tool))
+    [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", crate::loft_ci::TRY_TOOL].iter().any(|t| t.eq_ignore_ascii_case(tool))
 }
 
 pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args: Value) -> Value {
@@ -231,6 +234,12 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                 Err(e) => tool_error(e),
             };
         }
+        if let Some(r) = crate::follow_ups::mcp_call(state, &me, name, &args).await {
+            return match r {
+                Ok(t) => text(t),
+                Err(e) => tool_error(e),
+            };
+        }
         if let Some(r) = match crate::setup::mcp_call(state, &me, name, &args).await {
             None => match crate::planning::mcp_call(state, &me, name, &args).await {
                 None => match crate::delivery::mcp_call(state, &me, name, &args).await {
@@ -238,7 +247,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                         None => match crate::project_settings::mcp_call(state, &me, name, &args).await {
                             None => match crate::design::mcp_call(state, &me, name, &args).await {
                                 None => match crate::heartbeat::mcp_call(state, &me, name, &args).await {
-                                    None => crate::loftflow::mcp_call(state, &me, name, &args),
+                                    None => match crate::loft_ci::mcp_call(state, &me, name, &args).await {
+                                        None => crate::loftflow::mcp_call(state, &me, name, &args),
+                                        r => r,
+                                    },
                                     r => r,
                                 },
                                 r => r,
@@ -275,6 +287,11 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             agents::set_status_text(state, agent_id, &s("text"));
             text("Status updated.")
         }
+        // The runner adds the Component to the reply when this result comes back.
+        "show" => match crate::components::place(&s("component"), &args["data"]).and_then(|p| crate::components::check_files(state, agent_id, &p).map(|_| p)) {
+            Ok(p) => text(format!("Placed the {} in your reply.", p.name)),
+            Err(e) => tool_error(e),
+        },
         "share_pull_request" => {
             let links = crate::github::extract_pr_links(&s("url"));
             let Some((slug, n)) = links.into_iter().next() else {
@@ -463,6 +480,10 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             let report = ticket.as_deref().is_some_and(|t| {
                 state.db.list_messages(&from.id, 1000, None).unwrap_or_default().iter().any(|m| m.meta["from_agent"]["id"] == to.id.as_str() && m.meta["ticket"] == t && m.meta["report_back"] == true && m.meta["cancelled"] != true)
             });
+            // A hand-over of a ticket nobody has yet gives its Loft issue to the recipient, so nobody starts it twice.
+            if let Some(t) = ticket.as_deref().filter(|_| !report) {
+                crate::tasks::hand_by_message(state, &from, &to, t);
+            }
             text(match agents::message_on_ticket(state, &from, &to, body.trim(), json!({}), ticket.as_deref(), !report) {
                 Some(id) => format!("Queued: {} is busy and will read it when its current run ends (message {id}).", to.name),
                 None => format!("Delivered. {} is reading it now.", to.name),
@@ -580,6 +601,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn show_places_a_valid_component_and_refuses_the_rest() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        let show = |c: &str, d: Value| call_tool(&st, &a.id, "show", json!({ "component": c, "data": d }));
+        assert_eq!(said(&show("table", json!({ "columns": ["A"], "rows": [["x"]] })).await), ("Placed the table in your reply.", false));
+        assert_eq!(said(&show("code", json!({ "code": "pnpm db:migrate", "language": "bash" })).await), ("Placed the code in your reply.", false));
+        assert_eq!(said(&show("chart", json!({})).await), ("There is no Component named \"chart\". You can show: table, checklist, image, code, html, pull_requests, issue, quote.", true));
+        let ws = crate::agents::workspace(&st, &a.id);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.parent().unwrap().join("elsewhere.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let image = show("image", json!({ "path": "../elsewhere.png", "caption": "A" })).await;
+        assert!(said(&image).1 && said(&image).0.contains("isn't in your workspace"), "{image}");
+        assert_eq!(said(&show("question", json!({})).await), ("\"question\" is placed by Loft only: agents can't show it.", true));
+        assert_eq!(said(&show("table", json!({ "columns": "A", "rows": [] })).await), ("Bad data for \"table\": data.columns must be an array.", true));
+        assert_eq!(said(&show("checklist", json!({ "items": [{ "text": "Tests pass", "done": true }] })).await), ("Placed the checklist in your reply.", false));
+        assert_eq!(said(&show("html", json!({ "html": "<b>hi</b>", "text": "Hi." })).await), ("Placed the html in your reply.", false));
+        assert_eq!(said(&show("checklist", json!({ "items": [] })).await), ("Bad data for \"checklist\": data.items needs at least 1 item.", true));
+        assert!(tools(&st).as_array().unwrap().iter().any(|t| t["name"] == "show"), "agents are offered show");
+    }
+
     #[test]
     fn a_name_two_agents_share_finds_the_one_in_the_caller_s_group() {
         let st = crate::tasks::tests::state();
@@ -622,7 +664,7 @@ mod tests {
     async fn approval_prompt_refuses_lofts_own_ask_names() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Dev");
-        for tool in [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", "kill", "CHECKOUT", "pRoBe"] {
+        for tool in [crate::heartbeat::PROBE_TOOL, "Kill", "Checkout", "kill", "CHECKOUT", "pRoBe", crate::loft_ci::TRY_TOOL, "loftcitry"] {
             // Refused at once: an ask would wait for the user.
             let r = tokio::time::timeout(Duration::from_secs(2), call_tool(&st, &a.id, "approval_prompt", json!({ "tool_name": tool, "input": { "command": "echo hi" } }))).await.expect("refused, not asked");
             assert_eq!(r["isError"], true, "{tool}: {r}");
@@ -1233,6 +1275,134 @@ mod tests {
         message(&st, &from, json!({ "agent": to.id, "text": "Which branch?", "kind": "needs_action" })).await;
         until("the run", 60, || !is_running(&st, &to.id) && prompts(&st, &to).len() == 3).await;
         assert!(!prompts(&st, &to)[2].contains("report back"), "{}", prompts(&st, &to)[2]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_handed_over_ticket_gives_its_ready_issue_to_the_recipient() {
+        let (st, to) = fake_claude_state();
+        let from = crate::tasks::tests::agent(&st, "Lead");
+        let other = crate::tasks::tests::agent(&st, "Other Dev");
+        let designer = crate::tasks::tests::agent(&st, "Designer");
+        // The Lead, both Devs and the Designer work in `app`; only the Lead also works in `billing`, and only the
+        // recipient in `web`.
+        for (a, role, ps) in [(&from, "lead", vec!["app", "billing"]), (&to, "dev", vec!["app", "web"]), (&other, "dev", vec!["app"]), (&designer, "designer", vec!["app"])] {
+            st.db.save_agent(&Agent { role: role.into(), projects: ps.into_iter().map(String::from).collect(), ..st.db.get_agent(&a.id).unwrap().unwrap() }).unwrap();
+        }
+        let issue_in = |n: i64, project: &str| {
+            let (mut t, _) = crate::tasks::create(&st, &json!({ "title": format!("Ticket {n}"), "status": "ready", "labels": ["ready-for-agent"], "project": project }), "user").unwrap();
+            t.github = Some(crate::db::GithubLink { repo: "octo/app".into(), number: n, state: "open".into(), ..Default::default() });
+            st.db.save_task(&t).unwrap();
+            t.id
+        };
+        let issue = |n: i64| issue_in(n, "app");
+        let get = async |id: &str| crate::tasks::get(axum::extract::State(st.clone()), axum::extract::Path(id.to_string())).await.unwrap().0;
+        let (fyi, handed, held, delivered) = (issue(11), issue(12), issue(13), issue(14));
+        st.db.save_task(&crate::db::Task { agent_id: Some(other.id.clone()), ..st.db.get_task(&held).unwrap().unwrap() }).unwrap();
+        crate::delivery::record_standalone(&st, "octo/app", 14, "Ticket 14", "", "");
+        crate::delivery::update(&st, "octo/app", 14, |d| d.state = "running".into());
+
+        // An FYI hands nothing over.
+        message(&st, &from, json!({ "agent": to.id, "text": "FYI #11 is next", "kind": "fyi", "ticket": "octo/app#11" })).await;
+        let v = get(&fyi).await;
+        assert_eq!((&v["status"], &v["agent_id"]), (&json!("ready"), &Value::Null));
+
+        // A needs-action message gives the ready issue to the recipient, as Run with an agent would, and says who handed it.
+        message(&st, &from, json!({ "agent": to.id, "text": "Build #12", "kind": "needs_action", "ticket": "octo/app#12" })).await;
+        let v = get(&handed).await;
+        assert_eq!((&v["status"], &v["agent_id"]), (&json!("in_progress"), &json!(to.id)));
+        let c = st.db.list_task_comments(&handed, 50, None).unwrap().pop().unwrap();
+        assert_eq!((c.kind.as_str(), c.text.as_str(), &c.meta["handed_by"], &c.meta["to_agent"]), ("status", format!("Handed to {} by Lead", to.name).as_str(), &json!(from.id), &json!(to.id)));
+
+        // A later message on it (a review round, from someone else) changes nothing.
+        until("the run", 60, || !is_running(&st, &to.id)).await;
+        message(&st, &other, json!({ "agent": from.id, "text": "Please look at #12 too", "kind": "needs_action", "ticket": "octo/app#12" })).await;
+        assert_eq!(get(&handed).await["agent_id"], json!(to.id));
+        assert_eq!(st.db.list_task_comments(&handed, 50, None).unwrap().iter().filter(|c| c.meta["handed_by"].is_string()).count(), 1);
+
+        // An issue with an agent, or with a started Delivery, stays as it was.
+        for (id, n) in [(&held, 13), (&delivered, 14)] {
+            until("the run", 60, || !is_running(&st, &to.id)).await;
+            message(&st, &from, json!({ "agent": to.id, "text": format!("Build #{n}"), "kind": "needs_action", "ticket": format!("octo/app#{n}") })).await;
+            let v = get(id).await;
+            assert_eq!(v["status"], json!("ready"), "#{n}");
+            assert_ne!(v["agent_id"], json!(to.id), "#{n}");
+        }
+
+        // Never a Follow-up (only the user starts one), an issue of a project the recipient doesn't work in, or a
+        // spec's ticket (its Delivery builds it).
+        let (follow_up, billing, of_spec) = (issue(15), issue_in(16, "billing"), issue(17));
+        let mut f = st.db.get_task(&follow_up).unwrap().unwrap();
+        (f.labels, f.status, f.follow_up) = (vec![crate::follow_ups::LABEL.into()], "inbox".into(), Some(crate::db::FollowUp { severity: "high".into(), ..Default::default() }));
+        st.db.save_task(&f).unwrap();
+        crate::delivery::record_spec(&st, "octo/app", 20, "app", "", "spec/20");
+        crate::delivery::record_ticket(&st, "octo/app", 20, 17, "Ticket 17", vec![]);
+        crate::delivery::update(&st, "octo/app", 20, |d| d.state = "running".into());
+        for (id, ticket) in [(&follow_up, follow_up.clone()), (&billing, "octo/app#16".to_string()), (&of_spec, "octo/app#17".to_string())] {
+            until("the run", 60, || !is_running(&st, &to.id)).await;
+            message(&st, &from, json!({ "agent": to.id, "text": "Fix this", "kind": "needs_action", "ticket": ticket })).await;
+            assert_eq!(get(id).await["agent_id"], Value::Null, "{ticket}");
+        }
+
+        // Nor an issue that isn't inbox or ready, a spec itself, a subtask, or one of a project the sender doesn't work in.
+        let (done, blocked, cancelled, spec, sub, web) = (issue(21), issue(22), issue(23), issue(24), issue(25), issue_in(26, "web"));
+        for (id, status) in [(&done, "done"), (&blocked, "blocked"), (&cancelled, "cancelled")] {
+            st.db.save_task(&crate::db::Task { status: status.into(), ..st.db.get_task(id).unwrap().unwrap() }).unwrap();
+        }
+        let mut t = st.db.get_task(&spec).unwrap().unwrap();
+        t.labels.push("spec".into());
+        st.db.save_task(&t).unwrap();
+        st.db.save_task(&crate::db::Task { parent_id: Some(fyi.clone()), ..st.db.get_task(&sub).unwrap().unwrap() }).unwrap();
+        for (id, n) in [(&done, 21), (&blocked, 22), (&cancelled, 23), (&spec, 24), (&sub, 25), (&web, 26)] {
+            let status = get(id).await["status"].clone();
+            until("the run", 60, || !is_running(&st, &to.id)).await;
+            message(&st, &from, json!({ "agent": to.id, "text": format!("Build #{n}"), "kind": "needs_action", "ticket": format!("octo/app#{n}") })).await;
+            let v = get(id).await;
+            assert_eq!((&v["status"], &v["agent_id"]), (&status, &Value::Null), "#{n}");
+        }
+
+        // Only a Dev takes it: asking the Designer about a ticket before it starts changes nothing.
+        let asked = issue(31);
+        message(&st, &from, json!({ "agent": designer.id, "text": "Please look at #31's design", "kind": "needs_action", "ticket": "octo/app#31" })).await;
+        let v = get(&asked).await;
+        assert_eq!((&v["status"], &v["agent_id"]), (&json!("ready"), &Value::Null));
+        until("the Designer's run", 60, || !is_running(&st, &designer.id)).await;
+
+        // A Loft issue id names the ticket as well as `owner/repo#N` does.
+        let by_id = issue(27);
+        until("the run", 60, || !is_running(&st, &to.id)).await;
+        message(&st, &from, json!({ "agent": to.id, "text": "Build it", "kind": "needs_action", "ticket": by_id })).await;
+        assert_eq!(get(&by_id).await["agent_id"], json!(to.id));
+
+        // A report back hands nothing, even to a Dev and when the issue has no agent by then.
+        let reported = issue(28);
+        until("the run", 60, || !is_running(&st, &to.id)).await;
+        message(&st, &other, json!({ "agent": to.id, "text": "Build #28", "kind": "needs_action", "ticket": "octo/app#28" })).await;
+        st.db.save_task(&crate::db::Task { agent_id: None, status: "ready".into(), ..st.db.get_task(&reported).unwrap().unwrap() }).unwrap();
+        until("the run", 60, || !is_running(&st, &to.id)).await;
+        message(&st, &to, json!({ "agent": other.id, "text": "#28 done: PR #29 ready", "kind": "needs_action", "ticket": "octo/app#28" })).await;
+        let v = get(&reported).await;
+        assert_eq!((&v["status"], &v["agent_id"]), (&json!("ready"), &Value::Null));
+        until("the other Dev's run", 60, || !is_running(&st, &other.id)).await;
+
+        // Run with another agent… works on it, though it's in progress; an agent can't take it that way.
+        assert!(crate::tasks::execute(&st, &handed, Some(&other.id), "", crate::tasks::By::Agent(&from)).is_err());
+        let (t, _) = crate::tasks::execute(&st, &handed, Some(&other.id), "", crate::tasks::By::User).unwrap();
+        assert_eq!((t.status.as_str(), t.agent_id.as_deref()), ("in_progress", Some(other.id.as_str())));
+        // Once sent from Loft it's an ordinary running issue again, even when sent to the agent that had it.
+        assert!(crate::tasks::execute(&st, &handed, Some(&to.id), "", crate::tasks::By::User).is_err());
+        let again = issue(18);
+        until("the run", 60, || !is_running(&st, &to.id)).await;
+        message(&st, &from, json!({ "agent": to.id, "text": "Build #18", "kind": "needs_action", "ticket": "octo/app#18" })).await;
+        crate::tasks::execute(&st, &again, Some(&to.id), "", crate::tasks::By::User).unwrap();
+        assert!(crate::tasks::execute(&st, &again, Some(&to.id), "", crate::tasks::By::User).is_err());
+        // So is a handed issue that got blocked and was sent again.
+        let blocked_handed = issue(30);
+        until("the run", 60, || !is_running(&st, &to.id)).await;
+        message(&st, &from, json!({ "agent": to.id, "text": "Build #30", "kind": "needs_action", "ticket": "octo/app#30" })).await;
+        st.db.save_task(&crate::db::Task { status: "blocked".into(), ..st.db.get_task(&blocked_handed).unwrap().unwrap() }).unwrap();
+        crate::tasks::execute(&st, &blocked_handed, Some(&to.id), "", crate::tasks::By::User).unwrap();
+        assert!(crate::tasks::execute(&st, &blocked_handed, Some(&to.id), "", crate::tasks::By::User).is_err());
     }
 
     #[cfg(unix)]

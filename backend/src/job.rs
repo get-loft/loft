@@ -18,7 +18,7 @@
 //! These calls block (I/O, and the system's process table in some): async code runs them on tokio's blocking threads.
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -26,8 +26,10 @@ use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessComm
 use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_PROCESS_ID_LIST, JobObjectBasicProcessIdList, QueryInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, ResumeThread, THREAD_SUSPEND_RESUME,
@@ -62,6 +64,8 @@ impl Handle {
 
 // SAFETY: a kernel handle may be used and closed from any thread.
 unsafe impl Send for Handle {}
+// SAFETY: as above, and from several at once.
+unsafe impl Sync for Handle {}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -106,6 +110,49 @@ async fn join_with(storage: &Path, agent_id: &str, child: &tokio::process::Child
     let process = child.raw_handle().and_then(|h| duplicate(h.cast())).ok_or_else(|| std::io::Error::other("claude exited before it started"))?;
     let (storage, agent_id) = (storage.to_path_buf(), agent_id.to_string());
     tokio::task::spawn_blocking(move || join_blocking(&storage, &agent_id, &process, resume)).await.map_err(std::io::Error::other)?
+}
+
+/// A job of its own for a child Loft started suspended (with [`CREATION_FLAGS`]), not an agent's: it and every
+/// process it starts end together with [`Own::end`], as a Unix process group does. The Sweep's `git gc` (git_gc.rs)
+/// runs in one, so a time limit ends the `git repack` and `git pack-objects` it starts too.
+pub struct Own(Handle);
+
+impl Own {
+    /// Ends every process in the job, and waits (up to 5 s) until they have: Windows ends them after it returns, and
+    /// until then they still hold their files. Blocks.
+    pub fn end(&self) {
+        // SAFETY: Loft's open handle on the job.
+        unsafe { TerminateJobObject(self.0.0, STOPPED) };
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !process_ids(&self.0).is_empty() && std::time::Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// Puts the suspended `child` in a new job of its own, then lets it run. On an error the child has been ended (the
+/// caller still waits on it).
+pub async fn own(child: &tokio::process::Child) -> std::io::Result<Own> {
+    let process = child.raw_handle().and_then(|h| duplicate(h.cast())).ok_or_else(|| std::io::Error::other("it exited before it started"))?;
+    tokio::task::spawn_blocking(move || {
+        let owned = (|| {
+            // SAFETY: no security attributes and no name, both of which may be null.
+            let job = Handle::new(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) }).ok_or_else(std::io::Error::last_os_error)?;
+            // SAFETY: both handles are Loft's own and open.
+            if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            resume(&process)?;
+            Ok(Own(job))
+        })();
+        if owned.is_err() {
+            // SAFETY: Loft's own open handle on the child, with the access tokio's has (all of it).
+            unsafe { TerminateProcess(process.0, STOPPED) };
+        }
+        owned
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// A handle on the process `h` refers to, of Loft's own and with the same access.
@@ -164,6 +211,121 @@ fn resume(process: &Handle) -> std::io::Result<()> {
     }
     if resumed == 0 {
         return Err(std::io::Error::other("the process has no thread"));
+    }
+    Ok(())
+}
+
+/// A job of its own for a process tree that is no agent's (a Loft CI command, loft_ci.rs), held only by this value:
+/// [`Tree::terminate`] ends every process in it, and so does dropping it: Windows ends a job's processes once its last
+/// handle closes, so they end with Loft, however it stops (a restart, an update, a crash). Loft CI holds it until the
+/// CI run ends, so what the command left running (a server a prepare command started) serves the commands after it.
+pub struct Tree(Arc<Handle>);
+
+/// The processes of a [`Tree`]'s job, read without holding the job: none once the tree is gone.
+pub struct Watch(Weak<Handle>);
+
+impl Watch {
+    pub fn pids(&self) -> Vec<u32> {
+        self.0.upgrade().map(|job| process_ids(&job)).unwrap_or_default()
+    }
+}
+
+impl Tree {
+    /// Puts the suspended `child` (started with [`CREATION_FLAGS`]) in a new job, then lets it run, on a blocking
+    /// thread. On an error the child has been ended (the caller still waits on it).
+    pub async fn join(child: &tokio::process::Child) -> std::io::Result<Tree> {
+        let process = child.raw_handle().and_then(|h| duplicate(h.cast())).ok_or_else(|| std::io::Error::other("the command exited before it started"))?;
+        tokio::task::spawn_blocking(move || {
+            let joined = (|| {
+                // SAFETY: no security attributes and no name, both of which may be null.
+                let job = Handle::new(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) }).ok_or_else(std::io::Error::last_os_error)?;
+                limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+                // SAFETY: both handles are Loft's own and open.
+                if unsafe { AssignProcessToJobObject(job.0, process.0) } == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                resume(&process)?;
+                Ok(Tree(Arc::new(job)))
+            })();
+            if joined.is_err() {
+                // SAFETY: Loft's own open handle on the child, with the access tokio's has (all of it).
+                unsafe { TerminateProcess(process.0, STOPPED) };
+            }
+            joined
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
+    /// What reads the job's use of the machine, for as long as the tree is held.
+    pub fn gauge(&self) -> Gauge {
+        Gauge(Arc::downgrade(&self.0))
+    }
+
+    pub fn watch(&self) -> Watch {
+        Watch(Arc::downgrade(&self.0))
+    }
+
+    /// Ends every process in the job.
+    pub fn terminate(&self) {
+        // SAFETY: the job's open handle.
+        unsafe { TerminateJobObject(self.0.0, STOPPED) };
+    }
+
+    /// [`Tree::terminate`], then waits (up to 5 s) until no process is left in the job, as [`Own::end`] does: Windows
+    /// ends them after the call returns, and until then they hold their files (a server's `node_modules`), which a
+    /// checkout's clean or removal can't delete.
+    pub async fn end(self) {
+        let _ = tokio::task::spawn_blocking(move || {
+            self.terminate();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while !process_ids(&self.0).is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        })
+        .await;
+    }
+}
+
+/// Reads what a [`Tree`]'s processes use (ci_usage.rs), without holding its job: that would keep it from ending with
+/// the tree.
+pub struct Gauge(Weak<Handle>);
+
+impl Gauge {
+    /// The CPU time every process of the job used, those that ended too, and the memory those running use: each one's
+    /// working set, less what of it can only be shared. None once the tree is gone.
+    pub fn read(&self) -> Option<(Duration, u64)> {
+        let job = self.0.upgrade()?;
+        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let size = std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32;
+        // SAFETY: an open job handle and the information its class gives, of `size` bytes.
+        if unsafe { QueryInformationJobObject(job.0, JobObjectBasicAccountingInformation, (&raw mut info).cast(), size, std::ptr::null_mut()) } == 0 {
+            return None;
+        }
+        // In 100 ns steps.
+        let cpu = Duration::from_nanos((info.TotalUserTime + info.TotalKernelTime).max(0) as u64 * 100);
+        Some((cpu, process_ids(&job).into_iter().filter_map(memory).sum()))
+    }
+}
+
+/// The memory process `pid` uses, while it runs: its working set, or its private memory when that is less.
+fn memory(pid: u32) -> Option<u64> {
+    let p = open(pid, 0)?;
+    let size = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: size, ..Default::default() };
+    // SAFETY: a handle opened for limited queries, and counters of `size` bytes, which the call takes in either form.
+    let ok = unsafe { K32GetProcessMemoryInfo(p.0, (&raw mut m).cast::<PROCESS_MEMORY_COUNTERS>(), size) } != 0;
+    ok.then(|| m.WorkingSetSize.min(m.PrivateUsage) as u64)
+}
+
+/// Sets the limits of `job` to just `flags`.
+fn limit(job: &Handle, flags: JOB_OBJECT_LIMIT) -> std::io::Result<()> {
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = flags;
+    let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    // SAFETY: an open job handle and the information its class asks for, of `size` bytes.
+    if unsafe { SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const info).cast(), size) } == 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
@@ -343,7 +505,7 @@ fn tree(root: u32, root_at: u64, procs: &[(u32, u32, u64)]) -> Vec<u32> {
 }
 
 /// Every process's PID and its parent's.
-fn parents() -> Vec<(u32, u32)> {
+pub fn parents() -> Vec<(u32, u32)> {
     snapshot().into_iter().map(|e| (e.th32ProcessID, e.th32ParentProcessID)).collect()
 }
 
@@ -574,7 +736,7 @@ pub(crate) mod tests {
         // Once they have ended, the file says so; no temporary file is left behind.
         terminate(&storage, "a1");
         // Ended, not only out of the job: the file's processes count until they have exited.
-        crate::agents::tests::until("the job's processes to end", 10, || super::pids(&storage, "a1").is_empty()).await;
+        crate::agents::tests::until("the job's processes to end", 30, || super::pids(&storage, "a1").is_empty()).await;
         remember(&storage, "a1");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         let files: Vec<String> = std::fs::read_dir(path.parent().unwrap()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();

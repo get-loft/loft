@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "react-router";
-import { Check, Send } from "lucide-react";
+import { ArrowUpRight, Check, Send } from "lucide-react";
 import { api } from "../../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../../lib/events";
 import { cx } from "../../lib/format";
@@ -219,6 +219,7 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
             {main?.kind === "open" && (
               <Go place={main.place} className="btn-primary">
                 {main.label}
+                {main.place && "href" in main.place && <ArrowUpRight className="size-3.5" aria-hidden />}
               </Go>
             )}
           </div>

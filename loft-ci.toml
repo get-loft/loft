@@ -1,0 +1,45 @@
+# Loft CI: the checks of .github/workflows/ci.yml's test job (Backend tests, Voice tests, Web build and tests), run on
+# the machine Loft runs on. The setup job (scripts/test-setup.sh, release builds) is left out: GitHub's CI still runs it
+# on the ready spec PR when the scripts change.
+
+[[prepare]]
+name = "web install"
+run = """
+. scripts/frontend-pm.sh
+cd frontend
+fe_install
+"""
+timeout = "10m"
+
+[[check]]
+name = "backend tests"
+run = """
+cd backend
+# Cargo builds the app for the integration tests. Keep exactly that executable for reviewers.
+LOFT_CI_TEST_BUILD=1 cargo test --locked --target-dir target --message-format=json-render-diagnostics | node ../scripts/ci-review-app.mjs
+"""
+timeout = "45m"
+outputs = ["backend/target/loft-ci-review/loft*"]
+
+[[check]]
+name = "voice tests"
+run = """
+# A Mac's build never has whisper.cpp (backend/build.rs): there this would compile the backend tests' code a second time.
+if [ "$(uname -s)" = Darwin ]; then
+  echo "Skipped on macOS: whisper.cpp is only in Linux and Windows builds, so this would compile and test the same code as the backend tests check."
+  exit 0
+fi
+cd backend
+LOFT_CI_TEST_BUILD=1 cargo test --locked --target-dir target --features whisper whisper
+"""
+timeout = "30m"
+
+[[check]]
+name = "web build and tests"
+run = """
+. scripts/frontend-pm.sh
+cd frontend
+fe run build
+fe test
+"""
+timeout = "15m"

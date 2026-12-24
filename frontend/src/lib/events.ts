@@ -18,6 +18,7 @@ export type ServerEvent =
   | { type: "task_comment"; comment: TaskComment }
   | { type: "issues"; project: string }
   | { type: "delivery"; repo: string; spec: number }
+  | { type: "loft_ci" }
   | { type: "needs_you"; count: number; urgent: number; new: number; new_urgent: number; ids: string[] }
   | { type: "handoffs" };
 
@@ -79,6 +80,12 @@ export function useServerEvents(fn: Listener) {
       listeners.delete(fn);
     };
   }, [fn]);
+}
+
+/** Tells this page's listeners what the server will say too, for a change the page itself just made: the other cards
+ *  showing it read it again even while the stream is closed (a hosted machine's `rest`). */
+export function announce(e: ServerEvent) {
+  listeners.forEach((l) => l(e));
 }
 
 /** Listens to the live event stream for the page's lifetime (a shared store). */

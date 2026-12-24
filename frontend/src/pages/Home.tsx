@@ -14,6 +14,7 @@ import { ForYou } from "./home/ForYou";
 import { LiveWork } from "./home/LiveWork";
 import { ActiveProjects } from "./home/ActiveProjects";
 import { Stats } from "./home/Stats";
+import { ThumbScroll } from "../components/ScrollThumb";
 
 // three.js loads only with the Home.
 const AgentFlock = lazy(() => import("../components/AgentFlock"));
@@ -111,7 +112,7 @@ export default function HomePage() {
   }, [agents, deliveries, phone]);
 
   return (
-    <div ref={setScroller} className="h-full overflow-y-auto">
+    <ThumbScroll ref={setScroller} frame="h-full">
       <div className="motion-calm relative">
         {/* The Home's backdrop: a hairline grid fading downward, a lime glow with a touch of info at the top right, both drifting slowly. */}
         <div aria-hidden className="pointer-events-none absolute inset-x-0 top-0 h-[900px] overflow-hidden">
@@ -161,7 +162,12 @@ export default function HomePage() {
 
         <div className="relative mx-auto max-w-[1600px] px-5 pb-12 max-md:px-4">
           {stats ? (
-            <Stats />
+            <div className="space-y-6">
+              <Stats />
+              <Link to="/wrapped" data-wrapped-link className="inline-block text-[12.5px] text-fg-3 hover:text-accent">
+                Loft Wrapped: your last 2 weeks, month or year as a story →
+              </Link>
+            </div>
           ) : (
             // For you over Active projects on the left, Live work on the right; phones stack For you, Live work, Active
             // projects. The second row takes Live work's extra height, so Active projects sits right under For you.
@@ -173,7 +179,7 @@ export default function HomePage() {
           )}
         </div>
       </div>
-    </div>
+    </ThumbScroll>
   );
 }
 

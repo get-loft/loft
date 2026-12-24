@@ -734,6 +734,10 @@ mod tests {
     use axum::response::IntoResponse;
     use axum::routing::get;
 
+    /// Held by the tests that take the one transcription turn (`ONE`, through `remove_models`): run side by side, one
+    /// finds the turn taken by the other and fails.
+    static TURN: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_hosted_machine_refuses_to_rebuild_for_voice() {
         assert_eq!(refuse_when_hosted(true).unwrap_err().0, StatusCode::CONFLICT);
@@ -907,6 +911,7 @@ mod tests {
                 Ok(vec![])
             }
         }
+        let _one = TURN.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("whisper-free");
         std::fs::create_dir_all(&dir).unwrap();
         *LOADED.lock().unwrap() = Some((dir.join("x"), Arc::new(Nothing)));
@@ -1042,6 +1047,7 @@ mod tests {
 
     #[test]
     fn remove_deletes_every_model_and_part_but_not_while_downloading() {
+        let _one = TURN.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tmp("whisper-remove");
         std::fs::create_dir_all(&dir).unwrap();
         for m in &MODELS {

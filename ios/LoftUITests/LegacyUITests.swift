@@ -971,20 +971,23 @@ final class LoftLegacyUITests: XCTestCase {
         let app = launch(["-fixture-specs", "-fixture-issue-links"])
         openOrchestratorChat(app)
         let card = { (prefix: String) in app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", prefix)) }
-        // Its progress shows once the Specs list's Deliveries load.
-        let spec = card("Spec: Offline mode, Ready, 0 of 2 tickets done").firstMatch
+        // Its progress shows once the Specs list's Deliveries load. A card's label has its GitHub number when it has one.
+        let spec = card("Spec #50: Offline mode, Ready, 0 of 2 tickets done").firstMatch
         XCTAssertTrue(spec.appears(timeout: 5))
-        let ticket = card("Ticket: Implement backend endpoints").firstMatch
+        let ticket = card("Ticket #43: Implement backend endpoints").firstMatch
         XCTAssertTrue(ticket.exists)
         XCTAssertTrue(ticket.label.contains("Part of"), ticket.label)
-        XCTAssertEqual(card("Spec: ").count + card("Ticket: ").count, 2, "no card for the issue that doesn't exist")
+        let cards = app.buttons.matching(NSPredicate(format: "label MATCHES %@", "(Spec|Ticket)( #[0-9]+)?: .*"))
+        XCTAssertEqual(cards.count, 2, "no card for the issue that doesn't exist")
 
+        // Every wait on the app from here is as long as the others: a slow Simulator under the whole suite needs it.
         let start = app.buttons["issueCardStart"]
         XCTAssertTrue(start.appears(timeout: 5))
         start.tap()
-        XCTAssertTrue(any("startWarning", app).appears(timeout: 3), "a ticket waits on octo/api#8")
+        XCTAssertTrue(any("startWarning", app).appears(timeout: 5), "a ticket waits on octo/api#8")
         any("startWarningCancel", app).tap()
-        XCTAssertTrue(start.appears(timeout: 3))
+        XCTAssertTrue(start.appears(timeout: 5))
+        XCTAssertFalse(any("startWarning", app).exists, "Cancel puts Start delivery back in the warning's place")
 
         spec.tap()
         XCTAssertTrue(any("delivery-start", app).appears(timeout: 5), "the spec's issue page, with its Delivery card")
@@ -1327,6 +1330,18 @@ final class LoftLegacyUITests: XCTestCase {
         let confirm = app.buttons["Delete agent and workspace"]
         XCTAssertTrue(confirm.appears(timeout: 5))
         XCTAssertLessThan(delete.frame.minY - confirm.frame.maxY, 150, "the confirmation sits just above Delete agent")
+    }
+
+    /// An agent message card's ticket chip opens the issue from the bottom of its 44pt touch area too (#1222): the
+    /// selectable text just under it took those taps.
+    func testTicketChipOpensFromTheBottomOfItsTouchArea() {
+        let app = launch()
+        openOrchestratorChat(app)
+        let chip = app.buttons["Issue #42 Implement settings functionality"].firstMatch
+        XCTAssertTrue(chip.appears(timeout: 5))
+        XCTAssertEqual(chip.frame.height, 44, accuracy: 1)
+        chip.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.9)).tap()
+        XCTAssertTrue(chip.disappears(timeout: 3), "the issue opens")
     }
 
     private func wait(_ done: () -> Bool) -> Bool {

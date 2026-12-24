@@ -9,6 +9,8 @@ struct IssuesSection: View {
     @AppStorage("boardType") private var type = BoardType.all
     @AppStorage("boardShowClosed") private var showClosed = false
     @AppStorage("boardShowDropped") private var showDropped = false
+    /// The Follow-ups column (#744): on unless turned off, kept on the Mac.
+    @AppStorage("boardShowFollowUps") private var showFollowUps = true
 
     private var stages: [SpecStage] { SpecStage.allCases.filter { $0 != .dropped || showDropped } }
 
@@ -42,6 +44,7 @@ struct IssuesSection: View {
                 .pickerStyle(.segmented)
                 .fixedSize()
                 .accessibilityIdentifier("boardType")
+                if type != .specs { Toggle("Show Follow-ups", isOn: $showFollowUps).accessibilityIdentifier("boardShowFollowUps") }
                 if type != .specs { Toggle("Show closed", isOn: $showClosed).accessibilityIdentifier("boardShowClosed") }
                 if type != .issues { Toggle("Show dropped", isOn: $showDropped).accessibilityIdentifier("boardShowDropped") }
                 Spacer()
@@ -51,7 +54,8 @@ struct IssuesSection: View {
             .padding(.vertical, 10)
             Divider()
             // As on the web, the columns share the width, at least 240 pt each; narrower, the board scrolls sideways.
-            let columns = (type != .specs ? 1 : 0) + (type != .issues ? stages.count : 0)
+            let followUps = type != .specs && showFollowUps
+            let columns = (type != .specs ? 1 : 0) + (followUps ? 1 : 0) + (type != .issues ? stages.count : 0)
             GeometryReader { geo in
                 let width = max(240, (geo.size.width - 32 - 12 * CGFloat(columns - 1)) / CGFloat(max(columns, 1)))
                 ScrollView(.horizontal) {
@@ -60,6 +64,13 @@ struct IssuesSection: View {
                             let issues = SpecViews.boardIssues(store.tasks, deliveries, showClosed: showClosed)
                             BoardColumn(title: "Issues", count: issues.count, id: "issues", width: width) {
                                 ForEach(issues) { IssueCard(task: $0) }
+                            }
+                        }
+                        if followUps {
+                            // After Issues: high, medium, low, then the most recently seen.
+                            let items = SpecViews.boardFollowUps(store.tasks, showClosed: showClosed)
+                            BoardColumn(title: "Follow-ups", count: items.count, id: "follow-ups", width: width) {
+                                ForEach(items) { FollowUpCard(task: $0) }
                             }
                         }
                         if type != .issues {
@@ -164,6 +175,49 @@ private struct IssueCard: View {
     }
 }
 
+/// A Follow-up's card (#744): its severity chip and title, then "Follow-up · Kiln Security on #416 · seen 3× · kiln · 40m".
+private struct FollowUpCard: View {
+    @Environment(LoftStore.self) private var store
+    let task: HBTask
+
+    var body: some View {
+        NavigationLink(value: task.id) {
+            Card {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        SeverityChip(severity: FollowUps.severity(task))
+                        Text(task.title).foregroundStyle(task.state.isClosed ? .secondary : .primary).lineLimit(3)
+                    }
+                    Text(FollowUps.cardLine(task, finder: task.followUp.flatMap { FollowUps.finder($0, current: store.agent($0.foundBy)?.name) },
+                                            age: FollowUps.age(task.createdAt)))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("followUpCard-\(task.title)")
+    }
+}
+
+/// DESIGN.md `severity-chip`: a mono pill with a 6px dot and the word, high in `Theme.failure`, medium in
+/// `Theme.attention`, low neutral. The dot and border take the tint; the word its ink, so it reads on white in light mode.
+struct SeverityChip: View {
+    let severity: FollowUps.Severity
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle().fill(severity.tint ?? WebTheme.fg3).frame(width: 6, height: 6)
+            Text(severity.word).foregroundStyle(severity.ink ?? WebTheme.fg2)
+        }
+        .chip(severity.tint)
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(severity.word) severity")
+    }
+}
+
 /// A spec's card: its title and Delivery badge, its tickets' progress, who is on which ticket, where it lives and its
 /// spec PR; below, a dot per ticket that opens the ticket list. A standalone ticket's card is a ticket's: no progress
 /// and no ticket dots, its Dev while it runs.
@@ -232,6 +286,7 @@ private struct SpecCard: View {
 /// without the spec parts.
 struct IssuePage: View {
     @Environment(LoftStore.self) private var store
+    @Environment(MacNav.self) private var nav
     let taskId: String
 
     var body: some View {
@@ -243,22 +298,45 @@ struct IssuePage: View {
                         HStack(spacing: 8) {
                             Text(SpecViews.isSpec(t) ? SpecViews.ref(t) : t.github.map { "\($0.repo)#\($0.number)" } ?? "Only in Loft")
                             Text(t.state.label)
-                            if let a = store.agent(t.agentId) { Text(a.name) }
-                            if let labels = t.labels, !labels.isEmpty { Text(labels.joined(separator: ", ")) }
+                            if FollowUps.isFollowUp(t) {
+                                // "Only in Loft · Open · Follow-up · kiln": its mark in place of the label.
+                                Text("Follow-up")
+                                if !t.project.isEmpty { Text(t.project) }
+                                let labels = FollowUps.otherLabels(t)
+                                if !labels.isEmpty { Text(labels.joined(separator: ", ")) }
+                            } else {
+                                if let a = store.agent(t.agentId) { Text(a.name) }
+                                if let labels = t.labels, !labels.isEmpty { Text(labels.joined(separator: ", ")) }
+                            }
                         }
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
                     }
                     if let g = t.github, let url = PushDestination.link(g.url, loftHost: store.api?.baseURL.host()) {
-                        Link("Open on GitHub", destination: url).foregroundStyle(Theme.accent).accessibilityIdentifier("issueGitHubLink")
+                        Link(destination: url) {
+                            // ↗: it leaves Loft for the issue's host.
+                            HStack(spacing: 3) { Text(OpenLabel.issue); Image(systemName: "arrow.up.right").imageScale(.small).accessibilityHidden(true) }
+                        }
+                        .foregroundStyle(Theme.accent).accessibilityIdentifier("issueGitHubLink")
                     }
                     if !t.description.isEmpty {
                         Text(t.description).textSelection(.enabled).font(.callout)
                     }
                     if t.state.isActive && !t.note.isEmpty { LabeledContent("Latest progress", value: t.note) }
-                    if !t.error.isEmpty { Text(t.error).foregroundStyle(Theme.failureInk) }
+                    if !t.error.isEmpty, !FollowUps.isFollowUp(t) { Text(t.error).foregroundStyle(Theme.failureInk) }
                 }
-                if t.hasDeliveryCard { DeliveryCard(task: t) }
+                if FollowUps.isFollowUp(t) { FollowUpBlock(task: t) }
+                if t.hasDeliveryCard {
+                    DeliveryCard(task: t)
+                } else if let found = SpecViews.ticketDesignWait(t, in: store.deliverySummaries) {
+                    // A spec's ticket waiting for the design: Skip design here frees only it (the spec's page frees them all).
+                    Section("Delivery") {
+                        DesignWaitRow(wait: found.wait, text: found.wait.text(started: false, standalone: true), spec: found.delivery.local ? nil : found.delivery.spec,
+                                      openChat: { nav.openChat($0) },
+                                      onSkip: { try await store.skipDesign(repo: found.delivery.repo, spec: found.delivery.spec, ticket: found.number) })
+                            .accessibilityIdentifier("ticketDesignWait")
+                    }
+                }
                 if SpecViews.isSpec(t) { SpecProgress(spec: t, underCard: t.hasDeliveryCard) }
                 let children = store.subtasks(of: t.id)
                 if !SpecViews.isSpec(t), !children.isEmpty {
@@ -278,9 +356,11 @@ struct IssuePage: View {
 }
 
 /// The Delivery card of an open spec or standalone ticket on GitHub, like the web's and the iPhone's: Start delivery
-/// until it started, then where it stands, who has which ticket, and Pause or Resume when they apply.
+/// until it started, then where it stands, who has which ticket, and Pause or Resume when they apply. While its tickets
+/// wait for the design it says who waits, with UI grill and Skip design: as "Needs you" when the wait is all that holds it.
 private struct DeliveryCard: View {
     @Environment(LoftStore.self) private var store
+    @Environment(MacNav.self) private var nav
     let task: HBTask
     @State private var busy: IssueDeliveryAction?
     @State private var said: (ok: Bool, text: String)?
@@ -290,14 +370,18 @@ private struct DeliveryCard: View {
         let number = task.github?.number ?? 0
         Section("Delivery") {
             VStack(alignment: .leading, spacing: 4) {
+                if let wait = d?.designHolds {
+                    // Only the design holds it: "Needs you" and who waits, in place of its state line, with the buttons under it.
+                    DesignNeedsYou(wait: wait) { waitRow(wait, text: nil) }.padding(.bottom, 6)
+                }
                 Text(intro(d, number)).foregroundStyle(.secondary)
                 ForEach(d?.runningLines ?? [], id: \.self) { Text($0).accessibilityIdentifier("deliveryRunning") }
                 if let line = SpecViews.waitingOnYouLine(d?.waitingOnYou) { Text(line).foregroundStyle(Theme.attentionInk) }
                 if let line = SpecViews.waitingLine(d?.waitingForLead) { Text(line).foregroundStyle(Theme.attentionInk).accessibilityIdentifier("deliveryWaiting") }
-                if let line = d?.line {
+                if let line = d?.line, d?.designHolds == nil {
                     Text(line.text).fontWeight(.medium).foregroundStyle(color(line.tone)).accessibilityIdentifier("deliveryState")
                 }
-                if let line = d?.designWaitLine { Text(line).foregroundStyle(.secondary).padding(.top, 4).accessibilityIdentifier("deliveryDesignWait") }
+                if let d, let wait = d.designWait, d.designHolds == nil { waitRow(wait, text: d.designWaitLine).padding(.top, 4) }
             }
             ForEach(d?.skippedTickets ?? [], id: \.number) { x in
                 Text("Skipped #\(x.number) \(x.title): it \(x.skipped), so it's being built elsewhere. It counts as done when it closes.")
@@ -316,6 +400,13 @@ private struct DeliveryCard: View {
         .task(id: task.id) { try? await store.loadDelivery(task.id) }
         .onAppear { store.showDeliveryCard(task.id) }
         .onDisappear { store.hideDeliveryCard(task.id) }
+    }
+
+    /// The design wait's buttons (with who waits, unless the card says it already): Skip design frees a standalone ticket,
+    /// or every ticket of a spec that waits.
+    private func waitRow(_ wait: IssueDelivery.DesignWait, text: String?) -> some View {
+        DesignWaitRow(wait: wait, text: text, spec: task.github?.number, openChat: { nav.openChat($0) },
+                      onSkip: { try await store.skipIssueDesign(task.id) })
     }
 
     private func intro(_ d: IssueDelivery?, _ n: Int) -> String {
@@ -426,9 +517,10 @@ private struct TicketLink: View {
             }
             if !ticket.verdicts.isEmpty {
                 HStack(spacing: 8) {
-                    ForEach(ticket.verdicts.sorted { $0.key < $1.key }, id: \.key) { role, v in
-                        Label("\(role) \(v == "pass" ? "passed" : "waiting")", systemImage: v == "pass" ? "checkmark.circle.fill" : "clock")
-                            .font(.caption2).foregroundStyle(v == "pass" ? Theme.working : .secondary)
+                    ForEach(ticket.orderedVerdicts, id: \.role) { role, v in
+                        let chip = SpecViews.VerdictChip(v)
+                        Label("\(SpecViews.verdictName(role)) \(chip.word)", systemImage: chip.symbol)
+                            .font(.caption2).foregroundStyle(chip == .passed ? Theme.working : chip == .changes ? Theme.failureInk : .secondary)
                     }
                 }
             }
@@ -484,6 +576,30 @@ private extension SpecStage {
         case .delivery: Theme.accent
         case .ready: Theme.attentionInk
         case .shipped: Theme.working
+        }
+    }
+}
+
+/// A started Delivery held only by the design, like the iPhone's: "Needs you" in the warn tone, who waits, then the
+/// wait's buttons (`buttons`).
+private struct DesignNeedsYou<Buttons: View>: View {
+    let wait: IssueDelivery.DesignWait
+    @ViewBuilder let buttons: Buttons
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "person")
+                .fontWeight(.semibold)
+                .foregroundStyle(Theme.attentionInk)
+                .frame(width: 28, height: 28)
+                .background(Theme.attention.opacity(0.18), in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Needs you").font(.headline)
+                Text(wait.reason(started: true)).foregroundStyle(Theme.attentionInk).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("deliveryState")
+                buttons.padding(.top, 6)
+            }
         }
     }
 }

@@ -352,9 +352,11 @@ struct ChatView: View {
                     if attachments.isEmpty, let action = CommandQuery.action(for: text, commands: commands), !onRound {
                         runCommand(action, text: text)
                     } else if !attachments.isEmpty {
-                        // A message with photos or a video is always plain chat.
-                        let meta = MessageQuote.meta(attached.map { .object(["task_id": .string($0.id)]) }, replyingTo: replyingTo)
-                        let files = attachments.compactMap(\.uploaded)
+                        // A message with photos, a video or files is always plain chat.
+                        let sent = attachments.filter(\.isFile).compactMap { d in d.uploaded.map { AttachedFile(file: $0, name: d.fileName ?? $0) } }
+                        let meta = FileAttachment.meta(MessageQuote.meta(attached.map { .object(["task_id": .string($0.id)]) }, replyingTo: replyingTo),
+                                                       files: sent)
+                        let files = attachments.filter { !$0.isFile }.compactMap(\.uploaded)
                         attached = nil
                         replyingTo = nil
                         attachments = []
@@ -507,9 +509,12 @@ struct ChatView: View {
             do { try await store.loadConversation(agentId); loadError = nil } catch { loadError = APIError.from(error) }
             loading = false
         }
-        .onChange(of: store.isLive) { _, live in
-            // History may have moved on while disconnected.
-            if live { Task { try? await store.loadConversation(agentId) } }
+        // While on screen, each refresh (a reconnect, the app coming back, a polling round) reloads it (#1310).
+        .onAppear { store.showChat(agentId) }
+        .onDisappear { store.hideChat(agentId) }
+        .onChange(of: agentId) { old, new in
+            store.hideChat(old)
+            store.showChat(new)
         }
     }
 }
@@ -840,6 +845,8 @@ extension ChatView {
 enum ChatItem: Identifiable, Hashable {
     case message(ChatMessage)
     case tools(id: Int64, [ChatMessage])
+    /// A message this agent sent another with `message_agent`, as the agent message card (#1212).
+    case sent(id: Int64, SentAgentMessage)
     case divider(id: Int64, text: String, date: Date)
     /// An allowed probe or watch command, where its approval card was.
     case allowed(id: Int64, PermissionRequest)
@@ -848,6 +855,7 @@ enum ChatItem: Identifiable, Hashable {
         switch self {
         case .message(let m): Self.key(message: m.id)
         case .tools(let id, _): "t\(id)"
+        case .sent(let id, _): Self.key(message: id)
         case .divider(let id, _, _): "d\(id)"
         case .allowed(let id, _): "p\(id)"
         }
@@ -859,6 +867,7 @@ enum ChatItem: Identifiable, Hashable {
     static func build(_ messages: [ChatMessage], permissions: [PermissionRequest] = []) -> [ChatItem] {
         var out: [ChatItem] = []
         var tools: [ChatMessage] = []
+        let sent = SentAgentMessage.all(in: messages)
         func flush() {
             if let first = tools.first { out.append(.tools(id: first.id, tools)) }
             tools.removeAll()
@@ -869,7 +878,13 @@ enum ChatItem: Identifiable, Hashable {
                 // Claude looking up which tools it has: bookkeeping, not work (the web chat hides it too).
                 continue
             case "tool_use":
-                tools.append(m)
+                if let s = sent[m.id] {
+                    // A message to another agent reads as a message, unless sending failed (web `SentToAgent`).
+                    flush()
+                    out.append(.sent(id: m.id, s))
+                } else {
+                    tools.append(m)
+                }
             case "permission":
                 // Pending approvals show as live cards at the bottom; an allowed probe or watch stays here as Allowed.
                 guard let rid = m.meta?["request_id"]?.stringValue,
@@ -949,6 +964,7 @@ private struct ChatItemView: View {
             }
         case .message(let m): MessageBubble(message: m, agent: agent, reply: m.isQuotable && !m.isCancelled ? reply : nil, copyToBox: copyToBox, jump: jump)
         case .tools(_, let calls): ToolGroup(calls: calls)
+        case .sent(_, let s): SentAgentMessageRow(sent: s, agent: agent)
         case .allowed(_, let p): AllowedApprovalCard(request: p, agent: agent)
         case .divider(_, let text, let date):
             HStack {
@@ -1010,6 +1026,21 @@ private struct MessageBubble: View {
 
     private var isUser: Bool { message.role == "user" && message.fromAgentName == nil }
     private var canSave: Bool { store.info?.supports(.saved) == true && Saved.canSave(message) }
+    /// The @-mentioned agents that still exist: a deleted one stays plain text in the note.
+    private var liveMentions: [(id: String, name: String)] { message.mentionedAgents.filter { store.agent($0.id) != nil } }
+    /// "Sent to QA Agent and Dev", each live agent's name a link to its chat.
+    private var mentionNote: AttributedString {
+        let names = message.mentionedAgents
+        let lead = message.mentionsOnly ? "Sent to " : "Also sent to "
+        var note = AttributedString(lead + ListFormatter.localizedString(byJoining: names.map(\.name)))
+        var from = note.index(note.startIndex, offsetByCharacters: lead.count)
+        for a in names {
+            guard let r = note[from...].range(of: a.name) else { continue }
+            if store.agent(a.id) != nil, let url = URL(string: "loft-mention://agent/\(a.id)") { note[r].link = url }
+            from = r.upperBound
+        }
+        return note
+    }
     @State private var cancelling = false
     @State private var cancelError: String?
 
@@ -1039,6 +1070,17 @@ private struct MessageBubble: View {
         Text(isUser ? message.createdAt.formatted(date: .omitted, time: .shortened)
              : "\(message.fromAgentName == nil && message.role != "user" ? agent.name + " · " : "")\(message.createdAt.formatted(date: .omitted, time: .shortened))")
             .foregroundStyle(.tertiary)
+    }
+
+    /// The long press opens this menu instead of text selection: keep Copy in it.
+    @ViewBuilder private var menu: some View {
+        if let reply {
+            Button { reply(message) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
+        }
+        Button { UIPasteboard.general.string = message.displayContent } label: { Label("Copy", systemImage: "doc.on.doc") }
+        if canSave {
+            Button { saving = true } label: { Label("Save", systemImage: "bookmark") }
+        }
     }
 
     @ViewBuilder private var footerActions: some View {
@@ -1127,6 +1169,9 @@ private struct MessageBubble: View {
                     ChatVideo(url: url).frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
                 }
             }
+            ForEach(message.files, id: \.self) { f in
+                ChatFile(file: f).frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+            }
             HStack(alignment: .bottom) {
                 if isUser { Spacer(minLength: 48) }
                 VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
@@ -1137,6 +1182,13 @@ private struct MessageBubble: View {
                             Text("\(from) · answering your mention").font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent)
                         }
                         .accessibilityElement(children: .combine)
+                    } else if message.isAgentMessage, let from = message.fromAgentName {
+                        AgentMessageCard(from: (message.fromAgentId ?? from, from), to: (agent.id, agent.name),
+                                         mark: message.agentMessageMark, ticket: message.ticketKey, text: message.displayContent,
+                                         cancelled: message.isCancelled)
+                            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: Theme.radius, style: .continuous))
+                            .contextMenu { menu }
+                            .sheet(isPresented: $saving) { SaveMessageSheet(message: message) { savedAs = $0.title } }
                     } else if let from = message.fromAgentName {
                         HStack(spacing: 6) {
                             Label("From \(from)", systemImage: "arrow.turn.down.right").font(.caption2.weight(.semibold)).foregroundStyle(Theme.accent)
@@ -1170,7 +1222,7 @@ private struct MessageBubble: View {
                     if let q = message.replyQuote {
                         QuoteBlock(quote: q) { jump(q.id) }
                     }
-                    if message.videos.isEmpty && message.photos.isEmpty || !message.displayContent.isEmpty {
+                    if !message.isAgentMessage, message.videos.isEmpty && message.photos.isEmpty && message.files.isEmpty || !message.displayContent.isEmpty {
                         CollapsibleText(text: message.displayContent, linkColor: isUser ? Theme.onAccent : nil)
                             .font(.body)
                             .strikethrough(message.isCancelled)
@@ -1181,16 +1233,7 @@ private struct MessageBubble: View {
                                         in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                             .opacity(message.isCancelled ? 0.5 : 1)
                             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
-                            .contextMenu {
-                                if let reply {
-                                    Button { reply(message) } label: { Label("Reply", systemImage: "arrowshape.turn.up.left") }
-                                }
-                                // The long press opens this menu instead of text selection: keep Copy in it.
-                                Button { UIPasteboard.general.string = message.displayContent } label: { Label("Copy", systemImage: "doc.on.doc") }
-                                if canSave {
-                                    Button { saving = true } label: { Label("Save", systemImage: "bookmark") }
-                                }
-                            }
+                            .contextMenu { menu }
                             .sheet(isPresented: $saving) { SaveMessageSheet(message: message) { savedAs = $0.title } }
                             // A Loft issue link opens the issue here, not in the browser (#798).
                             .environment(\.openURL, OpenURLAction { url in
@@ -1228,22 +1271,33 @@ private struct MessageBubble: View {
                     }
                     if !isUser && message.role == "assistant" { UnreadAloudNote(message: message) }
                     if isUser, !message.mentionedNames.isEmpty {
-                        Label("\(message.mentionsOnly ? "Sent to" : "Also sent to") \(ListFormatter.localizedString(byJoining: message.mentionedNames))",
-                              systemImage: "arrow.turn.up.right")
+                        Label { Text(mentionNote) } icon: { Image(systemName: "arrow.turn.up.right") }
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .tint(Theme.accent)
                             .accessibilityIdentifier("mentionNote")
+                            // Each name opens that agent's chat (#1267).
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard url.scheme == "loft-mention" else { return .systemAction }
+                                router.openChat(url.lastPathComponent)
+                                return .handled
+                            })
                     }
                 }
-                if !isUser { Spacer(minLength: 32) }
+                // An agent message card takes the full width.
+                if !isUser && !message.isAgentMessage { Spacer(minLength: 32) }
             }
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(isUser ? "You" : message.fromAgentName ?? agent.name)\(message.isFYI ? ", FYI" : ""): \(message.displayContent)")
+            .accessibilityLabel(message.rowSpoken(agentName: agent.name, tasks: store.tasks))
             .accessibilityValue(mark == .queued ? QueueMark.queuedText : mark == .held ? QueueMark.heldText : mark == .cancelled ? QueueMark.cancelledText : mark == .sentNow ? QueueMark.sentNowText : "")
             .accessibilityActions {
                 // Copy to box once cancelled. Cancel and Send now while queued come from the footer's buttons, which
                 // the combined row already lists: adding them here read each one twice (#743).
                 if mark == .cancelled { Button("Copy to box") { copyToBox(message) } }
+                // The combined row hides the note's links from VoiceOver: one action per agent instead.
+                if isUser {
+                    ForEach(liveMentions, id: \.id) { a in Button("Open \(a.name)’s chat") { router.openChat(a.id) } }
+                }
             }
             .accessibilityAction(named: "Read aloud") { if !isUser { speaker.speak(message) } }
             .accessibilityAction(named: "Reply") { reply?(message) }
@@ -1550,6 +1604,9 @@ private struct PendingBubble: View {
                     if photos > 0 {
                         Label(photos == 1 ? "Photo" : "\(photos) photos", systemImage: "photo").font(.caption).foregroundStyle(.secondary)
                     }
+                }
+                ForEach(message.files, id: \.self) { f in
+                    Label(f.name, systemImage: "doc.text").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if !message.text.isEmpty {
                     Text(message.text)

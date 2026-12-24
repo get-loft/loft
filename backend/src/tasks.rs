@@ -150,7 +150,7 @@ fn is_github_login(s: &str) -> bool {
     !s.is_empty() && s.len() <= 39 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !s.starts_with('-') && !s.ends_with('-') && !s.contains("--")
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
@@ -393,11 +393,16 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
     if again && !matches!(by, By::User) {
         return Err(ApiError(StatusCode::CONFLICT, format!("This issue is {}: only the user can send it again.", t.status)));
     }
-    if is_active(&t) && !again {
+    // An issue an agent got by message (`hand_by_message`) wasn't started from Loft: the user can still send it on.
+    let handed = matches!(by, By::User) && t.status == "in_progress" && got_by_message(state, &t);
+    if is_active(&t) && !again && !handed {
         return Err(ApiError(StatusCode::CONFLICT, "This task is already running. Cancel it first to restart it.".into()));
     }
     if is_closed(&t) {
         return Err(ApiError(StatusCode::CONFLICT, format!("This task is {}. Reopen it before running it again.", t.status)));
+    }
+    if t.asked.is_some() {
+        return Err(ApiError(StatusCode::CONFLICT, "Its Delivery waits for your answer to a question on this issue: reply to it instead.".into()));
     }
     refuse_spec(&t)?;
     let agent_id = agent_id.map(str::to_string).or(t.agent_id.clone()).ok_or_else(|| bad("Pick an agent to run this task."))?;
@@ -420,7 +425,7 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
     let previous = before.agent_id.as_deref().and_then(|id| state.db.get_agent(id).ok().flatten());
     let mut context = String::new();
     if again {
-        log_status(state, &t, by_id, &format!("Sent again to {} by you: it was {}", agent.name, before.status));
+        log(state, &t, by_id, "status", &format!("Sent again to {} by you: it was {}", agent.name, before.status), json!({ "status": t.status, "to_agent": agent.id }));
         let by_whom = previous.as_ref().map_or(String::new(), |p| if p.id == agent.id { " by you".to_string() } else { format!(" by {}", p.name) });
         let why = before.error.trim();
         context = format!("The user sends you this issue again: it was {}{by_whom}{}", before.status, if why.is_empty() { ".".to_string() } else { format!(", because: {why}") });
@@ -429,7 +434,7 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
             agents::enqueue_with(state, &p.id, Some(format!("[Task {}] {} was sent to {} by the user. Stop working on it.", t.id, t.title, agent.name)), json!({ "from_loft": true }), "user");
         }
     } else {
-        log_status(state, &t, by_id, &format!("Sent to {} by {}", agent.name, who(state, by_id)));
+        log(state, &t, by_id, "status", &format!("Sent to {} by {}", agent.name, who(state, by_id)), json!({ "status": t.status, "to_agent": agent.id }));
     }
     if !note.trim().is_empty() {
         log(state, &t, by_id, "comment", note.trim(), json!({ "to_agent": agent.id, "handoff": true }));
@@ -455,9 +460,60 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
     Ok((t, queued))
 }
 
+/// A needs-action message naming `ticket` (owner/repo#N or a Loft issue id) hands its Loft issue to `to` when
+/// nobody has it yet: no agent and no started Delivery. Only a standalone ticket in a project both agents work in:
+/// never a spec, a spec's ticket (its Delivery builds it) or a Follow-up (only the user starts one). The issue takes `to` as its agent and moves to in progress,
+/// as Run with an agent does, and its history says who handed it (`handed_by`, which the issue page reads). Later
+/// messages on the ticket find it has an agent and change nothing. Only a Dev takes it: a checker or the Designer is
+/// often asked about a ticket before it starts.
+pub fn hand_by_message(state: &AppState, from: &Agent, to: &Agent, ticket: &str) {
+    if to.role != "dev" {
+        return;
+    }
+    let t = match ticket.rsplit_once('#') {
+        Some((repo, n)) if repo.contains('/') => n.parse().ok().and_then(|n| state.db.task_of_issue(repo, n).ok().flatten()),
+        _ => state.db.get_task(ticket).ok().flatten(),
+    };
+    let Some(mut t) = t.filter(|t| {
+        t.agent_id.is_none()
+            && matches!(t.status.as_str(), "inbox" | "ready")
+            && refuse_spec(t).is_ok()
+            && !crate::follow_ups::is_follow_up(t)
+            && t.parent_id.is_none()
+            && from.has_project(&t.project)
+            && to.has_project(&t.project)
+    }) else {
+        return;
+    };
+    let of_spec = t.github.as_ref().and_then(|g| crate::delivery::of_ticket(state, &g.repo, g.number)).is_some_and(|d| !d.standalone);
+    if of_spec || crate::delivery::delivery_of_task(state, &t).is_some_and(|d| d.state != "planned") {
+        return;
+    }
+    let ts = now();
+    t.agent_id = Some(to.id.clone());
+    t.kind = "work".into();
+    t.status = "in_progress".into();
+    t.started_at = Some(ts.clone());
+    t.updated_at = ts;
+    if state.db.save_task(&t).is_err() {
+        return;
+    }
+    emit(state, &t);
+    log(state, &t, &from.id, "status", &format!("Handed to {} by {}", to.name, from.name), json!({ "status": t.status, "handed_by": from.id, "to_agent": to.id }));
+}
+
+/// Whether `t`'s agent got it by message: the newest status line that gave it to an agent (a hand-over, or a send
+/// from Loft) is a hand-over to that agent. Once sent from Loft, it's an ordinary running issue.
+fn got_by_message(state: &AppState, t: &Task) -> bool {
+    let comments = state.db.list_task_comments(&t.id, 200, None).unwrap_or_default();
+    let last = comments.iter().rev().find(|c| c.kind == "status" && c.meta["to_agent"].is_string());
+    last.is_some_and(|c| c.meta["handed_by"].is_string() && t.agent_id.as_deref().is_some_and(|a| c.meta["to_agent"] == a))
+}
+
 /// Report a subtask's outcome to the agent that delegated it.
 fn tell_delegator(state: &AppState, t: &Task, from: &Agent) {
-    if t.created_by == "user" || t.created_by == from.id {
+    // A Follow-up (or the ticket the Lead rewrote it as) was handed in by its finder, not delegated to anyone.
+    if t.created_by == "user" || t.created_by == from.id || t.follow_up.is_some() {
         return;
     }
     let Ok(Some(delegator)) = state.db.get_agent(&t.created_by) else { return };
@@ -487,6 +543,9 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/{id}", at_get(get).patch(update).delete(delete))
         .route("/{id}/execute", post(execute_task))
         .route("/{id}/cancel", post(cancel))
+        .route("/{id}/dismiss", post(crate::follow_ups::dismiss_route))
+        .route("/{id}/fix-choices", at_get(crate::follow_ups::fix_choices_route))
+        .route("/{id}/fix-in-delivery", post(crate::follow_ups::fix_route))
         .route("/{id}/comments", at_get(list_comments).post(add_comment))
         .route("/{id}/plan", at_get(plan))
         .route("/{id}/publish", post(crate::mirror::publish_route))
@@ -497,6 +556,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route("/{id}/pause-delivery", post(crate::delivery::pause_from_issue))
         .route("/{id}/reopen-delivery", post(crate::delivery::reopen_from_issue))
         .route("/{id}/take-over", post(crate::delivery::take_over_from_issue))
+        .route("/{id}/skip-design", post(crate::delivery::skip_design_from_issue))
         .route("/{id}/delivery", at_get(crate::delivery::issue_delivery))
         .route("/{id}/comments/{cid}/approve", post(crate::mirror::approve_route))
         .route("/{id}/comments/{cid}/keep", post(crate::mirror::keep_route))
@@ -543,6 +603,11 @@ pub async fn update(State(state): State<AppState>, Path(id): Path<String>, Json(
     if t.github.is_some() {
         sync_priority(&before, &mut t);
     }
+    // A Follow-up's severity, from its page: its thread says so.
+    let severity = match p.get("severity") {
+        Some(v) => crate::follow_ups::set_severity(&mut t, v.as_str().unwrap_or_default()).map_err(bad)?,
+        None => None,
+    };
     if let Some(s) = p.get("status").and_then(|v| v.as_str())
         && s != t.status
     {
@@ -554,10 +619,16 @@ pub async fn update(State(state): State<AppState>, Path(id): Path<String>, Json(
         }
         t.status = s.into();
         t.completed_at = (s == "done").then(now);
+        if is_closed(&before) && !is_closed(&t) {
+            crate::follow_ups::reopened(&mut t);
+        }
     }
     t.updated_at = now();
     state.db.save_task(&t)?;
     emit(&state, &t);
+    if let Some(line) = &severity {
+        log_status(&state, &t, "user", line);
+    }
     if t.status != before.status {
         let text = match t.status.as_str() {
             "done" => "Marked done by you".to_string(),
@@ -757,6 +828,9 @@ pub struct CommentBody {
     reopen: bool,
     /// On an issue with nobody on it: hand it to this agent and deliver the comment to it.
     agent_id: Option<String>,
+    /// The question an agent on a Delivery's step asked that this answers, by its Needs you item's id. Refused (409) once
+    /// that question isn't open.
+    question: Option<String>,
 }
 
 fn yes() -> bool {
@@ -778,8 +852,15 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
         return Ok((StatusCode::OK, Json(json!({ "comment": found.first(), "duplicate": true }))));
     }
     let mut agent = t.agent_id.as_deref().and_then(|a| state.db.get_agent(a).ok().flatten());
+    // An agent on a Delivery's step asked the user something here: a reply is the answer, and goes to that agent. One to a
+    // question that isn't open any more stops here: it's no answer to another one, nor a hand-off.
+    let stale = |e: &str| ApiError(StatusCode::CONFLICT, e.into());
+    let question = if b.send { crate::delivery::question_on(&state, &t, b.question.as_deref(), b.agent_id.as_deref()).map_err(stale)? } else { None };
+    if let Some((_, q)) = &question {
+        agent = state.db.get_agent(&q.agent)?;
+    }
     // Nobody on the issue: a picked agent takes it, as a hand-off does.
-    if let (None, true, Some(id)) = (&agent, b.send, &b.agent_id) {
+    if let (None, None, true, Some(id)) = (&question, &agent, b.send, &b.agent_id) {
         agent = Some(state.db.get_agent(id)?.ok_or_else(|| bad("unknown agent_id"))?);
     }
     // Answering a failed issue runs it again, so it has one clear action.
@@ -816,7 +897,29 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
     if let (true, Some(a)) = (deliver, &agent) {
         meta["to_agent"] = json!(a.id);
     }
-    let c = log(&state, &t, "user", "comment", text, meta).ok_or_else(|| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "couldn't save the comment".into()))?;
+    let unsaved = || ApiError(StatusCode::INTERNAL_SERVER_ERROR, "couldn't save the comment".into());
+    // The chat keeps what you wrote, as a task row (title, then your comment); the agent's prompt adds
+    // how to answer. Queued behind a running run like any message.
+    let row = |a: &Agent, c: &TaskComment| agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
+    if let Some((d, q)) = &question {
+        let queued = agent.as_ref().is_some_and(|a| is_running(&state, &a.id));
+        // In the thread only once it's taken: another device may have answered since.
+        let mut saved = None;
+        let before_wake = || {
+            saved = log(&state, &t, "user", "comment", text, meta);
+            if let (Some(a), Some(c)) = (&agent, &saved) {
+                row(a, c);
+            }
+        };
+        if !Box::pin(crate::delivery::answered(&state, d, q, text, before_wake)).await {
+            return Err(stale(crate::delivery::QUESTION_CLOSED));
+        }
+        let c = saved.ok_or_else(unsaved)?;
+        let to = agent.map(|a| a.id);
+        deliver_mentions(&state, &t, &c, &who, to.as_deref());
+        return Ok((StatusCode::CREATED, Json(json!({ "comment": c, "queued": queued, "delivered_to": to }))));
+    }
+    let c = log(&state, &t, "user", "comment", text, meta).ok_or_else(unsaved)?;
     let prompt = comment_prompt(&t, text);
     let mut t = t;
     let mut queued = false;
@@ -845,8 +948,6 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
     deliver_mentions(&state, &t, &c, &who, deliver.then_some(t.agent_id.as_deref()).flatten());
     if let (true, Some(a)) = (deliver, &agent) {
         queued = is_running(&state, &a.id);
-        // The chat keeps what you wrote, as a task row (title, then your comment); the agent's prompt adds
-        // how to answer. Queued behind a running run like any message.
         agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
         agents::wake_for_user(&state, &a.id, prompt);
     }
@@ -1024,7 +1125,7 @@ pub fn link(id: &str) -> String {
 /// The Loft issue id in `id`: the id itself, or its link, a path that is exactly `/issues/<id>` (relative or on any
 /// host). A GitHub issue's (`owner/repo/issues/5`) is no Loft issue's: it stays as it is and finds none. Lowercase,
 /// as Loft stores its ids (UUIDs) and as the web and iOS match them.
-fn id_of(id: &str) -> String {
+pub(crate) fn id_of(id: &str) -> String {
     let id = id.trim();
     let path = match id.split_once("://") {
         Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => rest.find('/').map_or("", |i| &rest[i..]),
@@ -1054,7 +1155,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "create_issue",
-            "description": "Create a Loft issue on the user's list, optionally a subtask (`parent_id`) assigned to another agent. With `start: true` the agent gets it right away; you're messaged when it is done, failed or blocked.",
+            "description": "Create a Loft issue on the user's list, optionally a subtask (`parent_id`) assigned to another agent. With `start: true` the agent gets it right away; you're messaged when it is done, failed or blocked. It's for delegating work: to report a problem you found, use `report_follow_ups` instead.",
             "inputSchema": { "type": "object", "properties": {
                 "title": { "type": "string" },
                 "description": { "type": "string" },
@@ -1068,9 +1169,9 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "update_issue",
-            "description": "Report progress on a Loft issue assigned to you (or that you created). `status`: in_progress | blocked | waiting_approval | done | failed. Add a short `note` for progress, a `summary` when done, an `error` when failed or blocked.",
+            "description": "Report progress on a Loft issue assigned to you (or that you created). `status`: in_progress | blocked | waiting_approval | done | failed. Add a short `note` for progress, a `summary` when done, an `error` when failed or blocked. On the step you're on in a Delivery it asks the user a question: `status` `blocked` with the question in `error`, and nothing else. Loft puts it in Needs you and wakes you on the step with the answer, so end your run after calling it.",
             "inputSchema": { "type": "object", "properties": {
-                "id": { "type": "string" },
+                "id": { "type": ["string", "integer"], "description": "The Loft issue's id. On a Delivery, what your brief gives: the ticket's GitHub issue number, or the PR's in the final round." },
                 "status": { "type": "string", "enum": AGENT_STATUSES },
                 "note": { "type": "string" },
                 "summary": { "type": "string" },
@@ -1313,7 +1414,17 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
 
+    /// The state tests share. Its database is in memory: one file per test wrote 5 GB per run of the suite (#847).
     pub(crate) fn state() -> AppState {
+        state_with(|_| ":memory:".into())
+    }
+
+    /// [`state`] with its database in a file (`loft.db` in its root), for a test that backs it up or opens it again.
+    pub(crate) fn state_on_file() -> AppState {
+        state_with(|root| root.join("loft.db"))
+    }
+
+    fn state_with(db: impl FnOnce(&std::path::Path) -> std::path::PathBuf) -> AppState {
         // Tests don't read the real disk: plenty is free unless a test sets `FAKE_FREE` itself.
         crate::sweep::FAKE_FREE.with(|f| f.set(Some(u64::MAX)));
         // Removed when the test's thread ends.
@@ -1322,8 +1433,8 @@ pub(crate) mod tests {
         let projects = dir.join("projects");
         std::fs::create_dir_all(&projects).unwrap();
         std::fs::write(dir.join("settings.json"), json!({ "projects_dir": projects }).to_string()).unwrap();
-        AppState {
-            db: crate::db::Db::open(&dir.join("loft.db")).unwrap(),
+        let st = AppState {
+            db: crate::db::Db::open(&db(&dir)).unwrap(),
             cfg: Arc::new(crate::state::Config {
                 port: 0,
                 root: dir.clone(),
@@ -1333,6 +1444,12 @@ pub(crate) mod tests {
                 xcode: crate::state::XcodeLookup { developer_dir: None, xcode_select: dir.join("no-xcode-select"), root: dir.clone() },
                 // Never the user's own; outside the checkout and at its real path, as the Sweep requires.
                 derived_data: Some(crate::sys::Canonical::canonical(crate::testdir::for_this_test("xcode").as_path()).unwrap().join("DerivedData")),
+                // No Simulator, as off the Mac: a fake `xcrun` turns it on (simulator::tests::fake_xcrun).
+                simulator: false,
+                // Never the user's own Claude Code folder.
+                transcripts: dir.join("claude-projects"),
+                // No other Lofts: a test that wants them points it at its own folder.
+                lofts: None,
             }),
             events: tokio::sync::broadcast::channel(64).0,
             rt: Arc::new(Mutex::new(Default::default())),
@@ -1352,7 +1469,11 @@ pub(crate) mod tests {
             listings: Arc::new(Default::default()),
             xcode: Arc::new(Default::default()),
             needs_you: Arc::new(Default::default()),
-        }
+            ci: Arc::new(Default::default()),
+        };
+        // A test that ends before its CI runs do (a failed assert) leaves none of their commands running.
+        crate::loft_ci::tests::end_commands_with_the_test(&st);
+        st
     }
 
     /// A saved agent with this name.
@@ -1367,6 +1488,16 @@ pub(crate) mod tests {
         .unwrap();
         st.db.save_agent(&a).unwrap();
         a
+    }
+
+    #[test]
+    fn the_shared_state_keeps_its_database_in_memory_unless_a_test_asks_for_the_file() {
+        let st = state();
+        agent(&st, "Worker");
+        assert_eq!(st.db.path(), None, "a file per test wrote 5 GB per run of the suite");
+        assert!(!st.cfg.root.join("loft.db").exists());
+        let on_file = state_on_file();
+        assert!(on_file.db.path().is_some_and(|p| p.is_file()));
     }
 
     #[test]
@@ -1418,12 +1549,12 @@ pub(crate) mod tests {
             mcp_call(&st, &a, "update_task", &json!({ "id": t.id, "note": note }), find).unwrap().unwrap();
         }
         mcp_call(&st, &a, "update_task", &json!({ "id": t.id, "status": "done", "summary": "Fixed." }), find).unwrap().unwrap();
-        let (_, Json(c)) = add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "Thanks!".into(), client_id: Some("c1".into()), send: false, github: None, reopen: false, agent_id: None })).await.unwrap();
+        let (_, Json(c)) = add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "Thanks!".into(), client_id: Some("c1".into()), send: false, github: None, reopen: false, agent_id: None, question: None })).await.unwrap();
         let c = c["comment"].clone();
         // A retried post isn't added twice.
-        let (code, Json(again)) = add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "Thanks!".into(), client_id: Some("c1".into()), send: false, github: None, reopen: false, agent_id: None })).await.unwrap();
+        let (code, Json(again)) = add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "Thanks!".into(), client_id: Some("c1".into()), send: false, github: None, reopen: false, agent_id: None, question: None })).await.unwrap();
         assert_eq!((code, again["comment"]["id"].clone()), (StatusCode::OK, c["id"].clone()));
-        assert!(add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "  ".into(), client_id: None, send: true, github: None, reopen: false, agent_id: None })).await.is_err());
+        assert!(add_comment(State(st.clone()), Path(t.id.clone()), Json(CommentBody { text: "  ".into(), client_id: None, send: true, github: None, reopen: false, agent_id: None, question: None })).await.is_err());
 
         let Json(thread) = list_comments(State(st.clone()), Path(t.id.clone()), Query(CommentsQuery { limit: None, before: None })).await.unwrap();
         let rows: Vec<(String, String)> = thread.as_array().unwrap().iter().map(|c| (c["kind"].as_str().unwrap().into(), c["text"].as_str().unwrap().into())).collect();
@@ -1448,7 +1579,7 @@ pub(crate) mod tests {
     }
 
     fn comment(text: &str, send: bool, reopen: bool) -> Json<CommentBody> {
-        Json(CommentBody { text: text.into(), client_id: None, send, github: None, reopen, agent_id: None })
+        Json(CommentBody { text: text.into(), client_id: None, send, github: None, reopen, agent_id: None, question: None })
     }
 
     fn status_of(st: &AppState, id: &str) -> String {
@@ -1848,6 +1979,57 @@ pub(crate) mod tests {
         assert_eq!(st.db.list_task_comments(&t.id, 50, None).unwrap().last().unwrap().text, "Cancelled by you");
         let _ = delete(State(st.clone()), Path(t.id.clone())).await.unwrap();
         assert!(st.db.list_task_comments(&t.id, 50, None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_follow_ups_severity_dismiss_and_reopen_from_its_page_are_in_its_thread() {
+        let st = state();
+        let app = axum::Router::new().nest("/api/issues", routes()).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let (mut fu, _) = create(&st, &json!({ "title": "Stale cache", "labels": ["follow-up"] }), "user").unwrap();
+        fu.follow_up = Some(crate::db::FollowUp { severity: "low".into(), found_by_name: "Kiln QA".into(), role: "qa".into(), ticket: 41, seen: 1, ..Default::default() });
+        st.db.save_task(&fu).unwrap();
+        let (plain, _) = create(&st, &json!({ "title": "Plain" }), "user").unwrap();
+        let lines = |id: &str| st.db.list_task_comments(id, 50, None).unwrap().into_iter().filter(|c| c.kind == "status").map(|c| c.text).collect::<Vec<_>>();
+
+        // The severity saves at once and its thread says so; the same again says nothing.
+        let r = http.patch(format!("{base}/api/issues/{}", fu.id)).json(&json!({ "severity": "high" })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((&v["follow_up"]["severity"], &v["follow_up"]["found_by_name"], &v["follow_up"]["ticket"]), (&json!("high"), &json!("Kiln QA"), &json!(41)));
+        let _ = http.patch(format!("{base}/api/issues/{}", fu.id)).json(&json!({ "severity": "high" })).send().await.unwrap();
+        assert_eq!(lines(&fu.id).last().unwrap(), "Severity changed from low to high by you");
+        assert_eq!(lines(&fu.id).iter().filter(|l| l.starts_with("Severity")).count(), 1);
+        // One that isn't a severity, or on an issue that isn't a Follow-up, is refused and changes nothing.
+        let r = http.patch(format!("{base}/api/issues/{}", fu.id)).json(&json!({ "severity": "urgent" })).send().await.unwrap();
+        assert_eq!(r.status(), 400);
+        assert_eq!(http.patch(format!("{base}/api/issues/{}", plain.id)).json(&json!({ "severity": "high" })).send().await.unwrap().status(), 400);
+        assert_eq!(st.db.get_task(&fu.id).unwrap().unwrap().follow_up.unwrap().severity, "high");
+
+        // Dismiss closes it as not planned with the reason, in its record and its thread.
+        let r = http.post(format!("{base}/api/issues/{}/dismiss", fu.id)).json(&json!({ "reason": "  Only debug builds log this. " })).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!((&v["status"], &v["state"]), (&json!("cancelled"), &json!("closed")));
+        assert_eq!((&v["follow_up"]["closed"]["by"], &v["follow_up"]["closed"]["reason"]), (&json!("user"), &json!("Only debug builds log this.")));
+        assert!(v["follow_up"]["closed"]["at"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(lines(&fu.id).last().unwrap(), "Dismissed by you: “Only debug builds log this.”");
+        // Once closed it can't be dismissed again, and an issue that isn't a Follow-up never is.
+        assert_eq!(http.post(format!("{base}/api/issues/{}/dismiss", fu.id)).json(&json!({})).send().await.unwrap().status(), 409);
+        assert_eq!(http.post(format!("{base}/api/issues/{}/dismiss", plain.id)).json(&json!({})).send().await.unwrap().status(), 400);
+        assert_eq!(st.db.get_task(&plain.id).unwrap().unwrap().status, "inbox");
+
+        // Reopen brings it back whole, and the thread says so.
+        let v: Value = http.patch(format!("{base}/api/issues/{}", fu.id)).json(&json!({ "status": "inbox" })).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&v["state"], &v["follow_up"]["closed"], &v["follow_up"]["severity"]), (&json!("open"), &Value::Null, &json!("high")));
+        assert_eq!(lines(&fu.id).last().unwrap(), "Reopened by you");
+        // Dismissed with no reason, the thread says just that.
+        let v: Value = http.post(format!("{base}/api/issues/{}/dismiss", fu.id)).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&v["status"], &v["follow_up"]["closed"]["reason"]), (&json!("cancelled"), &json!("")));
+        assert_eq!(lines(&fu.id).last().unwrap(), "Dismissed by you");
     }
 
     #[test]

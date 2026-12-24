@@ -31,6 +31,8 @@ const MAX_TEXT: usize = 500;
 const MAX_SPEAK: usize = 300;
 const MAX_RECOMMENDATION: usize = 500;
 const MAX_OPTIONS: usize = 6;
+/// The widths an HTML preview is designed at: a desktop page (the default) or a phone screen.
+const PREVIEW_WIDTHS: [u64; 2] = [1440, 390];
 const MAX_OPTION: usize = 80;
 const MAX_ANSWER: usize = 4000;
 /// Context size, in tokens, near the end of the smart zone (about 100k, past which models get noticeably
@@ -78,9 +80,18 @@ pub struct Session {
     #[serde(default, deserialize_with = "one_or_many")]
     pub published: Vec<Published>,
     /// The agent's projects whose GitHub repo was private as the grill started: their grill asks the CI mode
-    /// (see Planning: CI mode).
+    /// (see Planning: CI mode), unless they're in `loft_ci_repos`.
     #[serde(default)]
     pub private_repos: Vec<String>,
+    /// Those of `private_repos` that had a CI recipe on their base branch as the grill started: their grill doesn't
+    /// ask the CI mode, which doesn't count with Loft CI (see Planning: Loft CI).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loft_ci_repos: Vec<String>,
+    /// Those of `private_repos` whose user turned Loft CI on with no CI recipe on their base branch yet, as the grill
+    /// started: their CI mode is one of Loft CI's, waiting for its recipe, so their grill doesn't ask it either (see
+    /// Planning: Loft CI waiting for its recipe, #804).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_repos: Vec<String>,
     /// While preparing: when the sweep last saw the agent's run alive (RFC 3339). The preparation deadline counts
     /// from the later of this and `updated_at`, so it only runs while the agent has no run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +126,11 @@ fn normal_kind() -> String {
 }
 
 impl Session {
+    /// The private repos read as this grill started, and which of them have Loft CI.
+    pub fn private(&self) -> Private {
+        Private { repos: self.private_repos.clone(), loft_ci: self.loft_ci_repos.clone(), waiting: self.waiting_repos.clone() }
+    }
+
     pub fn is_ui(&self) -> bool {
         self.kind == UI
     }
@@ -158,7 +174,7 @@ impl GrillSpec {
     }
 
     /// What its UI grill is about, as a refusal names it: `ticket #42 of spec #40`, `spec #40`, `spec “Offline”`.
-    fn subject(&self) -> String {
+    pub(crate) fn subject(&self) -> String {
         match self.ticket {
             Some(t) if self.standalone() => format!("ticket #{t}"),
             Some(t) => format!("ticket #{t} of spec #{}", self.number),
@@ -257,6 +273,16 @@ pub struct Question {
     /// An image shown with the question (an upload's name): a mockup or a diagram the agent made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    /// An HTML page shown with the question (an upload's name): the Designer's mockup, drawn live on the web only.
+    /// Apart from `preview`, so clients that draw images never take it for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub html_preview: Option<String>,
+    /// An HTML page per option, like `option_previews`. Empty when no option has one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_html_previews: Vec<Option<String>>,
+    /// The width the HTML previews are designed at: 1440 (desktop) or 390 (phone). Set only with an HTML preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_width: Option<u32>,
     /// The agent's proposed answer; "yes" accepts it.
     #[serde(default)]
     pub recommendation: String,
@@ -371,28 +397,76 @@ fn record_published_locked(state: &AppState, agent_id: &str, repo: &str, spec: O
 /// How long a grill's start waits on GitHub for its repos' visibility: the user's message isn't saved until then.
 const PRIVATE_WAIT: Duration = Duration::from_secs(3);
 
+/// The agent's private repos as a grill starts (`private_projects`), and which of them have Loft CI.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Private {
+    /// The projects whose GitHub repo is private.
+    pub repos: Vec<String>,
+    /// Those of `repos` with a CI recipe on their base branch.
+    pub loft_ci: Vec<String>,
+    /// Those of `repos` whose `loft_ci` Project setting the user turned on, with no CI recipe on their base branch yet:
+    /// Loft CI waits for its recipe there.
+    pub waiting: Vec<String>,
+}
+
+impl Private {
+    /// `repos` private, none of them with Loft CI.
+    #[cfg(test)]
+    pub fn repos(repos: &[&str]) -> Private {
+        Private { repos: repos.iter().map(|r| r.to_string()).collect(), ..Private::default() }
+    }
+
+    /// The private repos whose grill asks the CI mode: those with Loft CI off, neither on nor waiting for its recipe.
+    pub fn asks(&self) -> Vec<String> {
+        self.repos.iter().filter(|p| !self.loft_ci.contains(p) && !self.waiting.contains(p)).cloned().collect()
+    }
+}
+
 /// The agent's projects whose GitHub repo is private, read as a grill starts: GitHub bills every Actions minute
-/// there, so the grill asks the project's CI mode (see Planning: CI mode). A repo GitHub can't tell about, or not
-/// within PRIVATE_WAIT, counts as public.
-pub async fn private_projects(state: &AppState, a: &Agent) -> Vec<String> {
+/// there, so the grill asks the project's CI mode (see Planning: CI mode), unless the project has Loft CI, told as
+/// the Delivery tells it (`loft_ci::is_on`: not turned off, and GitHub has the recipe on its base branch), where the
+/// CI mode doesn't count (see Planning: Loft CI). A repo GitHub can't tell about, or not within PRIVATE_WAIT, counts as
+/// public; one whose recipe Loft can't tell about in that time, and never could, counts as having none.
+pub async fn private_projects(state: &AppState, a: &Agent) -> Private {
     private_projects_within(state, a, PRIVATE_WAIT).await
 }
 
-pub(crate) async fn private_projects_within(state: &AppState, a: &Agent, wait: Duration) -> Vec<String> {
+pub(crate) async fn private_projects_within(state: &AppState, a: &Agent, wait: Duration) -> Private {
     if crate::github::token(state).is_none() {
-        return vec![];
+        return Private::default();
     }
     let projects = if a.projects.is_empty() { vec![a.project.trim().to_string()] } else { a.projects.clone() };
+    let deadline = tokio::time::Instant::now() + wait;
     // One lookup per project, all at once, each bounded on its own so a slow one doesn't hide the others.
     let checks = projects.into_iter().filter(|p| !p.is_empty()).map(|p| async move {
         let lookup = async {
             let slug = crate::repos::github_repo(state, &p).await.ok()?;
             crate::github::get(state, &format!("/repos/{slug}")).await.ok()
         };
-        let private = tokio::time::timeout(wait, lookup).await.ok().flatten().is_some_and(|m| m["private"] == true);
-        private.then_some(p)
+        let private = tokio::time::timeout_at(deadline, lookup).await.ok().flatten().is_some_and(|m| m["private"] == true);
+        if !private {
+            return None;
+        }
+        // Out of time, `is_on`'s own fallback: what Loft last could tell.
+        let loft_ci = match tokio::time::timeout_at(deadline, crate::loft_ci::is_on(state, &p)).await {
+            Ok(on) => on.unwrap_or(false),
+            Err(_) => crate::loft_ci::known_on(state, &p),
+        };
+        // Turned on by the user with no recipe (or none Loft can tell): Loft CI waits for its recipe there.
+        let waiting = !loft_ci && crate::project_settings::loft_ci_saved(state, &p) == Some(true);
+        Some((p, loft_ci, waiting))
     });
-    futures::future::join_all(checks).await.into_iter().flatten().collect()
+    let mut out = Private::default();
+    for (p, loft_ci, waiting) in futures::future::join_all(checks).await.into_iter().flatten() {
+        if loft_ci {
+            out.loft_ci.push(p.clone());
+        }
+        if waiting {
+            out.waiting.push(p.clone());
+        }
+        out.repos.push(p);
+    }
+    out
 }
 
 /// The private repos, as the subject of a sentence: "Your project's repo is", or for an agent with `several`
@@ -407,13 +481,30 @@ fn private_subject(private: &[String], several: bool) -> Option<String> {
     }
 }
 
-/// For the grill's start: the repos that are private, so the grill asks their CI mode.
-fn ci_mode_note(private: &[String], several: bool) -> String {
-    match private_subject(private, several) {
+/// "has", or "have" after a plural `subject` from `private_subject`.
+fn has(subject: &str) -> &'static str {
+    if subject.ends_with(" are") { "have" } else { "has" }
+}
+
+/// For the grill's start: the repos that are private, so the grill asks their CI mode, unless they have Loft CI.
+fn ci_mode_note(private: &Private, several: bool) -> String {
+    let ask = private.asks();
+    let asks = match private_subject(&ask, several) {
         None => String::new(),
         Some(which) if !several => format!(" {which} private: right after the Test seams question, ask its CI mode (see Planning: CI mode)."),
         Some(which) => format!(" {which} private: a spec there asks its CI mode right after the Test seams question (see Planning: CI mode)."),
-    }
+    };
+    let skips = match private_subject(&private.loft_ci, several) {
+        None => String::new(),
+        Some(which) if !several => format!(" {which} private and has Loft CI: don't ask its CI mode (see Planning: Loft CI)."),
+        Some(which) => format!(" {which} private and {} Loft CI: a spec there doesn't ask its CI mode (see Planning: Loft CI).", has(&which)),
+    };
+    let waits = match private_subject(&private.waiting, several) {
+        None => String::new(),
+        Some(which) if !several => format!(" {which} private and Loft CI waits for its CI recipe there: don't ask its CI mode (see Planning: Loft CI waiting for its recipe)."),
+        Some(which) => format!(" {which} private and Loft CI waits for a CI recipe there: a spec there doesn't ask its CI mode (see Planning: Loft CI waiting for its recipe)."),
+    };
+    asks + &skips + &waits
 }
 
 /// For an agent with several projects: the first round asks which one the grill is about (unless the user said),
@@ -475,7 +566,7 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
         .map(|p| {
             let delivery = delivery_of(p);
             // What the workflow check of a private repo found when the spec was published, when it warns.
-            let workflows = p.spec.as_ref().filter(|_| !p.repo.is_empty()).and_then(|sp| state.db.get_delivery(&p.repo, sp.number).ok().flatten()).and_then(|d| d.workflows);
+            let workflows = p.spec.as_ref().filter(|_| !p.repo.is_empty()).and_then(|sp| state.db.get_delivery(&p.repo, sp.number).ok().flatten()).and_then(|d| crate::workflows::json(state, &d));
             let mut entry = json!({
                 "repo": p.repo,
                 "spec": p.spec.as_ref().map(|i| link(p, i)),
@@ -483,7 +574,7 @@ fn end_card(state: &AppState, me: &Agent, s: &Session) -> Option<Value> {
                 "delivery": delivery,
             });
             if let Some(w) = workflows {
-                entry["workflows"] = json!(w);
+                entry["workflows"] = w;
             }
             if let (Some(d), Some(sp)) = (designer.as_ref().filter(|_| has_ui(p)), &p.spec) {
                 let message = if p.repo.is_empty() {
@@ -554,7 +645,7 @@ fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
     let (delivery, workflows) = if sp.repo.is_empty() {
         (d.map(|d| json!({ "repo": d.repo, "spec": d.spec, "local": true })), None)
     } else {
-        (d.as_ref().map(|_| json!({ "repo": sp.repo, "spec": sp.number })), d.and_then(|d| d.workflows))
+        (d.as_ref().map(|_| json!({ "repo": sp.repo, "spec": sp.number })), d.and_then(|d| crate::workflows::json(state, &d)))
     };
     let mut card = json!({
         "kind": UI,
@@ -568,7 +659,7 @@ fn ui_end_card(state: &AppState, s: &Session) -> Option<Value> {
     });
     // What the workflow check of a private repo found, when it warns, as on the Lead's card.
     if let Some(w) = workflows {
-        card["workflows"] = json!(w);
+        card["workflows"] = w;
     }
     Some(card)
 }
@@ -606,7 +697,7 @@ fn clip(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
-/// Whether `agent_id`'s running grill asked `project`'s CI mode (a private repo) and the user's sent answer to that
+/// Whether `agent_id`'s running grill asked `project`'s CI mode (a private repo without Loft CI) and the user's sent answer to that
 /// question, the one whose options are the two modes, is `mode` exactly: chosen or typed, or the recommendation
 /// accepted or left to the agent. `at_the_end`, `At the end` and `` `at-the-end` `` are the same answer.
 pub fn answered_ci_mode(state: &AppState, agent_id: &str, project: &str, mode: &str) -> bool {
@@ -614,7 +705,7 @@ pub fn answered_ci_mode(state: &AppState, agent_id: &str, project: &str, mode: &
     let words = |t: &str| t.trim().trim_matches('`').trim().to_lowercase().replace(['_', '-'], " ");
     let modes = [words(crate::project_settings::AT_THE_END), words(crate::project_settings::PER_TICKET)];
     let mode = words(mode);
-    s.private_repos.iter().any(|p| p == project)
+    s.private().asks().iter().any(|p| p == project)
         && s.rounds.iter().filter(|r| r.sent_at.is_some()).flat_map(|r| &r.questions).any(|q| {
             let mut options: Vec<String> = q.options.iter().map(|o| words(o)).collect();
             options.sort();
@@ -756,6 +847,9 @@ fn post_round(state: &AppState, s: &Session, r: &Round) {
     let mut text = format!("**{} {}**\n", say(s, "Round", "Rodada"), r.index);
     for (i, q) in r.questions.iter().enumerate() {
         text += &format!("\n{}. {}\n   _{rec}:_ {}\n", i + 1, q.text, q.recommendation);
+        if q.html_preview.is_some() || !q.option_html_previews.is_empty() {
+            text += &format!("   _{}_\n", say(s, "Preview on the web", "Prévia na web"));
+        }
     }
     let questions: Vec<Value> = r
         .questions
@@ -768,11 +862,46 @@ fn post_round(state: &AppState, s: &Session, r: &Round) {
             if !q.option_previews.is_empty() {
                 v["option_previews"] = json!(q.option_previews);
             }
+            if let Some(p) = &q.html_preview {
+                v["html_preview"] = json!(p);
+            }
+            if !q.option_html_previews.is_empty() {
+                v["option_html_previews"] = json!(q.option_html_previews);
+            }
+            if let Some(w) = q.preview_width {
+                v["preview_width"] = json!(w);
+            }
             v
         })
         .collect();
     let g = json!({ "session_id": s.id, "role": "round", "round": r.index, "topic": s.topic, "questions": questions });
     add_msg(state, &s.agent_id, None, "assistant", "text", text.trim_end(), json!({ "grill": g }));
+}
+
+/// Writes a sent round's answers into its chat message (`sent`, each question's answer as its `sent`, and the Round
+/// note), so the web shows each answer under its question. The message's text, which the agent, the iPhone and the Mac
+/// read, stays; so do the keys they decode (a question's `answer` and `state` are theirs).
+fn record_answers(state: &AppState, s: &Session, r: &Round) {
+    let mut m = match state.db.grill_round_message(&s.agent_id, &s.id, r.index) {
+        Ok(Some(m)) => m,
+        Ok(None) => return,
+        Err(e) => return tracing::error!("record_answers: {e}"),
+    };
+    let g = &mut m.meta["grill"];
+    for v in g["questions"].as_array_mut().into_iter().flatten() {
+        if let Some(q) = r.questions.iter().find(|q| v["id"] == q.id.as_str()) {
+            v["sent"] = json!({ "state": q.state, "text": q.answer, "accepted": q.accepted, "images": q.images });
+        }
+    }
+    g["sent"] = json!(true);
+    if let Some(n) = &r.note {
+        g["note"] = json!(n);
+    }
+    match state.db.set_message_body(&s.agent_id, m.id, &m.content, &m.meta) {
+        Ok(Some(m)) => state.emit(Event::Message { message: serde_json::to_value(&m).unwrap() }),
+        Ok(None) => {}
+        Err(e) => tracing::error!("record_answers: {e}"),
+    }
 }
 
 /// One question's answer, as the agent reads it.
@@ -878,6 +1007,10 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
                 .unwrap_or_default();
             let option_previews = if option_previews.iter().any(Option::is_some) { option_previews } else { vec![] };
             let preview = Some(s("preview")).filter(|p| !p.is_empty());
+            let preview_width = match &q["preview_width"] {
+                Value::Null => None,
+                w => Some(w.as_u64().filter(|w| PREVIEW_WIDTHS.contains(w)).ok_or("`preview_width` is 1440 (a desktop mockup) or 390 (a phone mockup)")? as u32),
+            };
             if options.len() > MAX_OPTIONS {
                 return Err(format!("at most {MAX_OPTIONS} options per question"));
             }
@@ -892,6 +1025,9 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
                 options,
                 option_previews,
                 preview,
+                html_preview: None,
+                option_html_previews: vec![],
+                preview_width,
                 recommendation,
                 state: "open".into(),
                 answer: None,
@@ -904,31 +1040,49 @@ fn parse_questions(v: &Value) -> Result<Vec<Question>, String> {
         .collect()
 }
 
-/// Copies each question's and option's preview, a local image path the agent gave, into its uploads and puts the
-/// upload's name in its place. A refused one fails the round, with what was already copied removed.
+/// Copies each question's and option's preview, a local image or `.html` path the agent gave, into its uploads and
+/// puts the upload's name in its place: an HTML one moves to `html_preview` / `option_html_previews`, with the
+/// question's `preview_width` (1440 unless given). A refused one fails the round, with what was already copied removed.
 fn import_previews(state: &AppState, agent_id: &str, qs: &mut [Question]) -> Result<(), String> {
     let mut copied: Vec<String> = vec![];
-    let mut import = |path: &mut Option<String>, what: String| -> Result<(), String> {
-        if let Some(p) = path.take() {
-            let f = crate::uploads::import_image(state, agent_id, &p).map_err(|e| format!("{what}'s preview: {e}"))?;
-            copied.push(f.clone());
-            *path = Some(f);
-        }
-        Ok(())
+    // The upload's name and whether it's HTML.
+    let mut import = |path: &str, what: String| -> Result<(String, bool), String> {
+        let html = crate::uploads::is_html_path(path);
+        let f = if html { crate::uploads::import_html(state, agent_id, path) } else { crate::uploads::import_image(state, agent_id, path) };
+        let f = f.map_err(|e| format!("{what}'s preview: {e}"))?;
+        copied.push(f.clone());
+        Ok((f, html))
     };
     let mut result = Ok(());
     'all: for (i, q) in qs.iter_mut().enumerate() {
-        if let Err(e) = import(&mut q.preview, format!("question {}", i + 1)) {
-            result = Err(e);
-            break;
-        }
-        for (k, p) in q.option_previews.iter_mut().enumerate() {
-            let label = q.options.get(k).map(String::as_str).unwrap_or("");
-            if let Err(e) = import(p, format!("question {}, option \"{label}\"", i + 1)) {
-                result = Err(e);
-                break 'all;
+        if let Some(p) = q.preview.take() {
+            match import(&p, format!("question {}", i + 1)) {
+                Ok((f, true)) => q.html_preview = Some(f),
+                Ok((f, false)) => q.preview = Some(f),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
         }
+        let paths = std::mem::take(&mut q.option_previews);
+        let (mut images, mut pages) = (vec![None; paths.len()], vec![None; paths.len()]);
+        for (k, p) in paths.into_iter().enumerate() {
+            let Some(p) = p else { continue };
+            let label = q.options.get(k).map(String::as_str).unwrap_or("");
+            match import(&p, format!("question {}, option \"{label}\"", i + 1)) {
+                Ok((f, true)) => pages[k] = Some(f),
+                Ok((f, false)) => images[k] = Some(f),
+                Err(e) => {
+                    result = Err(e);
+                    break 'all;
+                }
+            }
+        }
+        q.option_previews = if images.iter().any(Option::is_some) { images } else { vec![] };
+        q.option_html_previews = if pages.iter().any(Option::is_some) { pages } else { vec![] };
+        let html = q.html_preview.is_some() || !q.option_html_previews.is_empty();
+        q.preview_width = html.then(|| q.preview_width.unwrap_or(PREVIEW_WIDTHS[0] as u32));
     }
     if result.is_err() {
         crate::uploads::remove(state, agent_id, &copied);
@@ -956,6 +1110,8 @@ fn new_session(agent_id: &str, topic: &str, status: &str) -> Session {
         published: vec![],
         project: None,
         private_repos: vec![],
+        loft_ci_repos: vec![],
+        waiting_repos: vec![],
         run_seen_at: None,
         kind: NORMAL.into(),
         spec: None,
@@ -1003,10 +1159,10 @@ fn transcript(s: &Session) -> String {
         let mut block = format!("Round {}{}:", r.index, if r.sent_at.is_none() { " (waiting for the user)" } else { "" });
         for q in &r.questions {
             block += &format!("\n- [{}] {}", q.id, q.text);
-            if let Some(p) = &q.preview {
+            if let Some(p) = q.preview.as_ref().or(q.html_preview.as_ref()) {
                 block += &format!("\n  Preview: uploads/{p}");
             }
-            for (o, p) in q.options.iter().zip(&q.option_previews) {
+            for (o, p) in q.options.iter().zip(&q.option_previews).chain(q.options.iter().zip(&q.option_html_previews)) {
                 if let Some(p) = p {
                     block += &format!("\n  Option \"{o}\" preview: uploads/{p}");
                 }
@@ -1032,7 +1188,7 @@ fn round_prompt(s: &Session, r: &Round, context: Option<u64>) -> String {
         ),
         _ => String::new(),
     };
-    let ci = if s.private_repos.is_empty() { "" } else { ", and the user's CI mode as `ci_mode` (see Planning: CI mode)" };
+    let ci = if s.private().asks().is_empty() { "" } else { ", and the user's CI mode as `ci_mode` (see Planning: CI mode)" };
     let note = if r.note.is_some() {
         format!(" The user also sent a Round note: it answers no question, it opens new branches. Add its ideas and questions to your design tree and ask about them in round {}, as questions with recommendations like the others (look up the facts they need first).", r.index + 1)
     } else {
@@ -1040,11 +1196,11 @@ fn round_prompt(s: &Session, r: &Round, context: Option<u64>) -> String {
     };
     if s.is_ui() {
         let end = if s.spec.as_ref().is_some_and(|sp| sp.ticket.is_some()) {
-            "When every screen is settled, attach the design with `mcp__loft__attach_design` (no `spec`: the ticket's UI section in `tickets`, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets"
+            "When every screen is settled, attach the design with `mcp__loft__attach_design` (no `spec`: the ticket's UI section in `tickets`, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill), or, if the user answered in a round that the ticket needs no mockup, finish with `mcp__loft__grill_end` with `no_design: true` and no design. Don't offer a spec or tickets"
         } else if s.is_topic() {
             "When every screen is settled, ask in a last round whether to publish it as a UI ticket; once the user said yes in a round, publish it with `mcp__loft__publish_tickets` (one standalone ticket: no `spec`, `ui: true`), attach the design to it with `mcp__loft__attach_design` (no `spec`: the ticket's UI section in `tickets`, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec"
         } else {
-            "When every screen is settled, attach the design with `mcp__loft__attach_design` (the UI sections, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill). Don't offer a spec or tickets"
+            "When every screen is settled, attach the design with `mcp__loft__attach_design` (the UI sections, the final mockups and the DESIGN.md if the grill created or changed it), then finish with `mcp__loft__grill_end` and a summary per screen in the user's language (see Planning: UI grill), or, if the user answered in a round that the tickets need no mockup, finish with `mcp__loft__grill_end` with `no_design: true` and no design. Don't offer a spec or tickets"
         };
         return format!(
             "[UI grill {} on \"{}\": the user sent round {}]\n\n{}\n\nUpdate the screens with these answers. Questions left to you are decided: your recommendation stands. For each question the user wants to discuss, answer their comment in the new question's text and ask again.{note} Unanswered questions are carried into the next round unchanged by Loft: don't ask them again (pass their ids in `drop` if one no longer matters). If flows, states or copy are still open, render the mockups they need as previews and post every question whose prerequisites are now settled as round {} with `mcp__loft__grill_round`. {end}, and don't write a reply: the round or the summary is what the user sees.",
@@ -1078,7 +1234,7 @@ pub enum Routed {
 /// `on_user_message_with` for an agent with no private repo.
 #[cfg(test)]
 pub fn on_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, meta: Value) -> Result<Routed, ApiError> {
-    on_user_message_with(state, agent, text, grill, meta, &[])
+    on_user_message_with(state, agent, text, grill, meta, &Private::default())
 }
 
 /// Starts a grill on `agent` as the user's `text` would with /grill, for the new Project `project`, which
@@ -1092,7 +1248,7 @@ pub fn start_for_project(state: &AppState, agent: &Agent, text: &str, project: N
         let mut s = new_session(&agent.id, text, "preparing");
         s.project = Some(project);
         save(state, &mut s).map_err(internal)?;
-        let Routed::Handled { wake, .. } = route_user_message(state, agent, text, Some(&json!({ "role": "start_request" })), json!({}), &[])? else {
+        let Routed::Handled { wake, .. } = route_user_message(state, agent, text, Some(&json!({ "role": "start_request" })), json!({}), &Private::default())? else {
             return Err(internal("a start request is always handled".into()));
         };
         Ok(wake)
@@ -1197,9 +1353,11 @@ async fn ui_issue(state: &AppState, repo: &str, n: i64) -> Result<(GrillSpec, &'
         let tickets = if d.standalone {
             vec![GrillTicket { number: n, title: title.clone(), url: url.clone() }]
         } else {
-            // A ticket in another repo (a sub-issue there) lives in its own.
+            // A ticket in another repo (a sub-issue there) lives in its own. Once the Delivery started, a UI ticket that
+            // doesn't Need design may be built already: the grill is about the ones nobody has started.
             let url = |t: &crate::db::DeliveryTicket| format!("https://github.com/{}/issues/{}", if t.repo.is_empty() { repo } else { &t.repo }, t.number);
-            d.tickets.iter().filter(|t| crate::delivery::is_ui(state, &d, t)).map(|t| GrillTicket { number: t.number, title: t.title.clone(), url: url(t) }).collect()
+            let unstarted = |t: &crate::db::DeliveryTicket| d.state == "planned" || (t.state == "open" && t.agent.is_empty());
+            d.tickets.iter().filter(|t| crate::delivery::is_ui(state, &d, t) && unstarted(t)).map(|t| GrillTicket { number: t.number, title: t.title.clone(), url: url(t) }).collect()
         };
         let spec = GrillSpec { repo: repo.into(), number: n, title, id: String::new(), url, tickets, ticket: d.standalone.then_some(n) };
         return Ok((spec, lang(&i)));
@@ -1335,8 +1493,9 @@ fn topic_design_md_note(state: &AppState, agent: &Agent, repo: Option<&str>) -> 
 
 /// Routes a message the user sent to `agent`. Only the user's own messages reach this; messages from
 /// other agents, task briefs and wake-ups never count as answers. `private`: the agent's projects whose repo is
-/// private (`private_projects`), which the caller reads from GitHub when the message starts a grill.
-pub fn on_user_message_with(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, meta: Value, private: &[String]) -> Result<Routed, ApiError> {
+/// private, and which of them have Loft CI (`private_projects`), which the caller reads from GitHub when the message
+/// starts a grill.
+pub fn on_user_message_with(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, meta: Value, private: &Private) -> Result<Routed, ApiError> {
     locked(state, &agent.id, || route_user_message(state, agent, text, grill, meta, private))
 }
 
@@ -1347,7 +1506,7 @@ pub fn starts_grill(text: &str, grill: Option<&Value>) -> bool {
     role == "start_request" || (role.is_empty() && commands::is_start_request(text))
 }
 
-fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, mut meta: Value, private: &[String]) -> Result<Routed, ApiError> {
+fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option<&Value>, mut meta: Value, private: &Private) -> Result<Routed, ApiError> {
     let role = grill.and_then(|g| g["role"].as_str()).unwrap_or("");
     let conflict = |e: &str| ApiError(StatusCode::CONFLICT, e.into());
 
@@ -1361,7 +1520,7 @@ fn route_user_message(state: &AppState, agent: &Agent, text: &str, grill: Option
             }
             None => new_session(&agent.id, text, "preparing"),
         };
-        s.private_repos = private.to_vec();
+        (s.private_repos, s.loft_ci_repos, s.waiting_repos) = (private.repos.clone(), private.loft_ci.clone(), private.waiting.clone());
         save(state, &mut s).map_err(internal)?;
         meta["grill"] = json!({ "session_id": s.id, "role": "start_request" });
         // Images sent with `/grill` go to the agent with its start.
@@ -1500,8 +1659,10 @@ fn apply_command(state: &AppState, s: &mut Session, cmd: &str, question_id: Opti
                 q.state = "carried".into();
             }
             let r = r.clone();
+            record_answers(state, s, &r);
             let text = answers_text(s, &r);
-            let mut meta = json!({ "grill": { "session_id": s.id, "role": "answers", "round": r.index } });
+            let answered = r.questions.iter().filter(|q| q.state != "carried").count();
+            let mut meta = json!({ "grill": { "session_id": s.id, "role": "answers", "round": r.index, "answered": answered, "total": r.questions.len() } });
             if let Some(id) = tagged_message_id {
                 meta["grill"]["tagged_message_id"] = json!(id);
             }
@@ -1900,15 +2061,16 @@ pub fn mcp_tools() -> Vec<Value> {
             { "type": "string" },
             { "type": "object", "properties": {
                 "label": { "type": "string", "description": "The answer, shown on the chip and read aloud: at most 80 characters." },
-                "preview": { "type": "string", "description": "The local path of an image of this option (e.g. variant A's mockup)." }
+                "preview": { "type": "string", "description": "The local path of this option's mockup (e.g. variant A's): an `.html` page or an image, like the question's `preview`." }
             }, "required": ["label"] }
         ] }, "description": "Suggested answers (at most 6, each label at most 80 characters): a label, or `{ label, preview }`. Required for single_choice / multi_choice." },
-        "preview": { "type": "string", "description": "The local path of an image shown with the question (a mockup, a diagram) that you made: PNG, JPEG, GIF or WebP, at most 3.75 MB. Loft copies it into your uploads." }
+        "preview": { "type": "string", "description": "The local path of a mockup shown with the question that you made. Send a UI mockup as the `.html` page you wrote (at most 200000 characters, self-contained: inline its CSS, made-up data only): the web draws it live in a sealed frame, the iPhone and Mac say it's on the web. Anything else (a diagram) as a PNG, JPEG, GIF or WebP image, at most 3.75 MB. Loft copies it into your uploads." },
+        "preview_width": { "type": "integer", "enum": PREVIEW_WIDTHS, "description": "The width the question's and its options' `.html` previews are designed at: 1440 for a desktop page (the default), 390 for a phone screen. The web lays each out at this width and scales it to fit." }
     }, "required": ["text", "recommendation", "speak"] });
     vec![
         json!({
             "name": "grill_round",
-            "description": "Post a round of the grill in this chat: every question whose prerequisites are settled, each with a recommendation. The first round starts the grill. Questions the user sent unanswered are carried into it unchanged by Loft, before yours. Loft holds the user's answers and wakes you once, with all of them, when the user sends the round. A question and each option can carry a preview image the user opens full screen; in voice mode nothing shows it, so the text, the `speak` and every option's label must make sense without the image.",
+            "description": "Post a round of the grill in this chat: every question whose prerequisites are settled, each with a recommendation. The first round starts the grill. Questions the user sent unanswered are carried into it unchanged by Loft, before yours. Loft holds the user's answers and wakes you once, with all of them, when the user sends the round. A question and each option can carry a preview, an `.html` mockup or an image, the user opens full screen; in voice mode nothing shows it, so the text, the `speak` and every option's label must make sense without it.",
             "inputSchema": { "type": "object", "properties": {
                 "topic": { "type": "string", "description": "A few words, shown on the round bar. First round only." },
                 "goal": { "type": "string", "description": "What the grill should decide. First round only." },
@@ -1934,10 +2096,17 @@ pub fn mcp_tools() -> Vec<Value> {
             "description": "Finish the grill. `summary` (Markdown, the user's language) is posted in chat: decisions, open questions, what was left unanswered.",
             "inputSchema": { "type": "object", "properties": {
                 "summary": { "type": "string" },
-                "docs_pr": { "type": "string", "description": "The URL of the docs PR you opened for this grill's glossary and ADR changes. Leave it out when the grill resolved no terms or decisions: then there is no PR." }
+                "docs_pr": { "type": "string", "description": "The URL of the docs PR you opened for this grill's glossary and ADR changes. Leave it out when the grill resolved no terms or decisions: then there is no PR." },
+                "no_design": { "type": "boolean", "description": "A UI grill on a spec or a ticket only: end it with no design, because the user answered in a round that its tickets need no mockup. It counts as Skip design: Loft records that the UI grill decided it in each ticket's thread, and the Delivery builds them without mockups (the Designer still reviews them). Only after the user's answer in a round, never on your own, and not after `attach_design`. Leave it out otherwise: a UI grill that ends with neither a design nor this leaves its tickets waiting for the design." }
             }, "required": ["summary"] }
         }),
     ]
+}
+
+/// The grill `grill_end` ends for agent `agent_id`: the running one, or one the user just stopped that still needs its
+/// summary.
+pub fn to_end(state: &AppState, agent_id: &str) -> Option<Session> {
+    active(state, agent_id).or_else(|| state.db.list_grills(agent_id).ok()?.into_iter().next().filter(|s| s.status == "ended" && !s.summarized && s.end_reason.as_deref() != Some("superseded")))
 }
 
 /// What an MCP call did. Never wakes the caller: it is the one running.
@@ -2044,10 +2213,7 @@ pub fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Optio
             Ok("Posted. Reply with nothing; the grill continues.".into())
         }
         "grill_end" => {
-            // The running grill, or one the user just stopped that still needs its summary.
-            let mut s = active(state, &me.id)
-                .or_else(|| state.db.list_grills(&me.id).ok()?.into_iter().next().filter(|s| s.status == "ended" && !s.summarized && s.end_reason.as_deref() != Some("superseded")))
-                .ok_or("No grill is running.")?;
+            let mut s = to_end(state, &me.id).ok_or("No grill is running.")?;
             let me = &scope(me, &s);
             let summary = args["summary"].as_str().unwrap_or("").trim();
             if summary.is_empty() {
@@ -2109,9 +2275,10 @@ When the user asks for an issue or a plan without a grill ("create an issue for 
 - Never start a grill unasked. Ask at most one short question in normal chat when something essential is missing; otherwise go ahead with sensible choices.
 - Before writing a spec or tickets, call `mcp__loft__planning_guide` for their templates and rules, and follow it.
 - One slice (a color, a copy change, one small behaviour): publish it as a single standalone ticket with `mcp__loft__publish_tickets` and no `spec`, then reply with its link.
-- Several slices: write a spec from the conversation and show the tickets in chat (titles, what each delivers, blockers), then ask "Publish these N tickets?" with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Only after the user's yes, publish the spec with `mcp__loft__publish_spec`, then the tickets.
+- Several slices: write a spec from the conversation and show the tickets in chat (titles, what each delivers, blockers, and for a UI ticket whether it Needs design), then ask "Publish these N tickets?" with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Only after the user's yes, publish the spec with `mcp__loft__publish_spec`, then the tickets.
 - When the request looks big (many decisions still open), suggest a grill in one line ("This has a lot of open decisions: type `/grill <topic>` and I'll grill you on it."). Only the user starts a grill: Loft then sends you its instructions.
-- Work the user sends you as a task stays a task: don't open issues for it."###
+- Work the user sends you as a task stays a task: don't open issues for it.
+- Asked for Loft CI or the workflows' draft PR, a Lead follows the Loft CI steps of `mcp__loft__planning_guide`."###
 }
 
 /// What a grill needs the agent to know, sent with the first grill run in a context (see `with_brief`).
@@ -2244,7 +2411,8 @@ Once the spec is published, split it into tickets the team can pick up.
 - New Project only (a folder with no git repo when its grill started: Loft says "it is a new project"): the first ticket is a walking skeleton. The project builds, runs one end-to-end test and has a CI workflow that passes, with only as much of the product as that takes. Every other ticket of the spec is blocked by it, so the Delivery builds the skeleton first and every later ticket lands on a working base. The breakdown round lists it first. Every other project keeps the rules above unchanged, with no skeleton ticket.
 - Other specs: when the grill makes several specs (one per repo, say), a ticket can need a ticket of another spec. Decide each such blocker from what that ticket needs, never from the repos' names or a fixed order, and name it in `blocked_by` as `owner/repo#n`. In the breakdown round list every blocker that crosses specs ("<ticket> waits on <repo>#<n>") so the user can confirm or drop it, and publish the specs in dependency order (the one that blocks first, its tickets included) so you have the real numbers. Blockers can't form a loop.
 - UI tickets: a ticket is a UI ticket when it changes what users see (screens, components, their states or copy). Mark each one with `ui: true` when you publish it, so Loft labels it `ui`: only UI tickets get the Designer's UI grill and review.
-- Approve first: put the breakdown to the user, listing every ticket's title, its repo, what it delivers, what blocks it and whether it's a UI ticket, and ask "Publish these N tickets?": in a grill as one round question (recommendation: yes), outside one with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Publish nothing before their yes; if they want changes, change the breakdown and ask again.
+- Needs design: when the project's LoftFlow has its Design step on, a UI ticket marked Needs design waits for the user's approval of its mockups in a UI grill before the Delivery builds it; one without the mark is built at once from DESIGN.md and the existing screens, and the Designer still reviews it. Propose the mark for a UI ticket that adds a screen or a flow, or changes a layout or an interaction enough that the user should see mockups first; leave it off for a small change that follows what's there (a field in a form, a copy or color tweak). Mark it with `needs_design: true` when you publish it, so Loft labels it `needs-design` too. The user decides: the breakdown round shows your proposal.
+- Approve first: put the breakdown to the user, listing every ticket's title, its repo, what it delivers, what blocks it, whether it's a UI ticket and, for a UI ticket, whether it Needs design, and ask "Publish these N tickets?": in a grill as one round question (recommendation: yes), outside one with `mcp__loft__ask_user`, offering Publish (recommended) and Change something. Publish nothing before their yes; if they want changes, change the breakdown and ask again.
 - Write each ticket in the glossary's terms, in the user's language, with this template (no Parent for a standalone ticket; don't list blockers, Loft links them):
 
   ```md
@@ -2265,30 +2433,160 @@ Once the spec is published, split it into tickets the team can pick up.
 
 - Publish them with `mcp__loft__publish_tickets`: the spec's number as `spec` (or the Loft issue id `publish_spec` gave, for a plan kept in Loft), and every ticket with `blocked_by` naming the titles of the tickets that block it (or `owner/repo#n` for one outside this list, which Loft links and the Delivery waits for) and, when it isn't the spec's repo, its `project`; a UI ticket also gets `ui: true`. A ticket in another repo is created there, still a sub-issue of the spec and linked to its blockers across repos. Loft creates them blockers first as sub-issues of the spec, labelled `ready-for-agent` (plus `ui` for a UI ticket) and assigned to the user, and links the blockers as GitHub dependencies. Under a spec with a spec PR it adds a `## Branch` section to each ticket naming the spec branch and PR, so don't write one yourself. Without a GitHub repo they become Loft issues under the spec, with the blockers as their dependencies. After a failure, tell the user what went wrong and call it again with the same tickets: what's published is skipped. Never create issues with `gh`."#;
 
-/// The CI mode question, only in the instructions of a grill on a private repo, where GitHub bills every Actions
-/// minute: `{WHICH}` names the repo.
+/// The Lead's two steps toward Loft CI (ADR 0012), in the planning guide: the first CI recipe, and the PR that has the
+/// heavy workflow jobs skip the draft PR. Loft never edits the workflows itself.
+pub const LOFT_CI: &str = r#"# Loft CI: the recipe and the workflows PR
+Loft CI runs a project's checks itself, on the machine Loft runs on, from its **CI recipe**: `loft-ci.toml` at the root of the repo, read from the base branch. Each ticket of a Delivery then closes on its reviewers and a green CI run, and GitHub's CI is checked once, on the ready spec PR. Only the project's Lead does these steps: the two PRs each time the user asks for them, and the first recipe of a Delivery when its start asks for it.
+
+## The first CI recipe
+When the user asks for Loft CI on a project (in chat, or with Ask for a recipe on its project page):
+1. Read the repo's `.github/workflows/` and the scripts its jobs call (`package.json` scripts, a `Makefile`, `scripts/`): the commands that check the code on a pull request (lint, types, tests, a build that tests need), and the ones that prepare the machine for them (install dependencies, start a database or another service). Leave out deploys, releases, scheduled jobs, jobs only another operating system runs, and steps that need the repo's secrets.
+2. Write `loft-ci.toml`: `[[prepare]]` commands first, then `[[check]]` commands (at least one). Each has a unique `name`, the `run` script (bash, from the repo's root, stopping at its first line that fails; several lines are fine) and a `timeout` (`90s`, `10m`, `1h30m`) with room above what the job takes on GitHub. A command can list `outputs` (see CI output below). A `[[check]]` can also have `paths` (see Checks by path below). No other key is allowed. A command that runs tests prints the name of each test with its result, the ones that pass too: the reviewers search the CI run's log for a test (`mcp__loft__ci_run` with `search`) instead of building and running it again. Some runners do by default (`cargo test`); others print only a count, or the names of the files, until you ask (`go test -v`, `pytest -v`, `jest --verbose`, `vitest run --reporter=verbose`). A command that starts a service (a database, a server) stops it in a `trap ... EXIT` it sets just before starting it (`trap 'pg_ctl -D "$db" stop -m fast || true' EXIT`): when Loft cancels the CI run or the command runs past its timeout, it sends SIGTERM, lets that trap run for up to 10 seconds, and then kills the command, and a service in a session of its own (`pg_ctl start`) that no trap stops runs on with no owner. Put the trap in the command's own `run`, not in a script that `make` or `npm` calls: both pass SIGTERM on to the process they started, which then gets it twice, and the second can cut the trap short (a script called directly, `bash scripts/ci.sh`, runs its trap to the end). The trap runs when its command ends too, so start the service in the command that uses it; one that a prepare command starts for the checks after it runs in the background (`server &`), never as a daemon, and Loft stops it as the run ends.
+
+   ```toml
+   [[prepare]]
+   name = "install"
+   run = "npm ci"
+   timeout = "10m"
+
+   [[check]]
+   name = "test"
+   run = "npm test"
+   timeout = "20m"
+   ```
+
+3. Try it with `mcp__loft__try_ci_recipe` before you open the PR: Loft shows the user the whole recipe, and once they allow it, runs it on the head of the base branch and answers with each command's result. Each new recipe asks the user again, so fix what you can before trying again; when the user denies one, ask them what they'd change. Fix the recipe until it passes. When a command fails because of the code on the base branch, not the recipe, keep it and say so in the PR. When it fails because the machine lacks a tool, tell the user what to install.
+4. Open the PR (`gh pr create`) from a branch of your own off the base branch, adding only `loft-ci.toml`. Its description lists each command with where it came from (the workflow file, its job and step, or the script) and gives the CI run's result: each command's result and duration, and the end of the log of any that failed. Never merge it.
+5. Tell the user, with the PR's link, that Loft CI starts only once they merge it: until then the project's Deliveries wait for its CI on GitHub as before. Loft ignores the recipe while the project's `loft_ci` Project setting is `off` (`mcp__loft__project_settings`): then ask the user, and with their yes turn it `on` with `set_project_setting`. Only the user turns it off.
+
+## The first CI recipe in a Delivery
+When a Delivery starts in a project on GitHub that turned Loft CI on (its `loft_ci` Project setting) and has no `loft-ci.toml` on its base branch, Loft's brief asks you to propose the recipe first, ahead of handing out the tickets, once:
+1. Write it and try it with `mcp__loft__try_ci_recipe` as in steps 1 to 3 above.
+2. Instead of a PR of its own, commit only `loft-ci.toml` on the spec branch (a commit ending with `Refs #<spec>`), push it, and call `mcp__loft__propose_ci_recipe` with the spec. Loft asks the user to approve it in Needs you; approved, the Delivery's tickets submitted after that get CI runs, and the recipe reaches the base branch when the spec PR merges.
+3. When you can't make one that passes, commit nothing and call `mcp__loft__propose_ci_recipe` with the spec and `none`, saying why: the Delivery goes on with the CI on GitHub.
+4. Either way, hand out the ready tickets right after: they don't wait for the user's approval.
+
+## Checks by path
+A `[[check]]` can list the `paths` it covers, so a ticket's CI run skips it when no file the whole branch changed, compared with its base, is in them (a deleted file counts, and a renamed one by both its paths):
+
+   ```toml
+   [[check]]
+   name = "backend"
+   run = "cargo test --locked"
+   timeout = "45m"
+   paths = ["backend/**", "Cargo.lock"]
+   ```
+
+1. Propose `paths` for a slow check only one part of the repo can break, and only when every Loft of the team is up to date: an older Loft doesn't know `paths` and refuses the whole recipe, so its Deliveries stop. Ask the user before you add the first one.
+2. List everything that can break the check, not only its folder: lock files, shared code, its config, the scripts it calls. When in doubt, leave `paths` out: a check without them always runs.
+3. A path is read from the repo's root: `*` is any characters in a name, `?` is one, `**` alone between `/` is any folders. `backend/**` is everything in `backend`, `**/*.sql` every `.sql` file, and a plain `Cargo.lock` that one file (or everything in the folder of that name). Brackets, braces, `!`, a `/` at the start or the end, and an empty list are refused, and so is a path a TOML escape changes.
+4. `[[prepare]]` commands always run and can't have `paths`. Every check runs when the branch changes `loft-ci.toml`, when Loft can't compare the branch with its base, and in a Delivery with no final Code Review.
+5. The final review always runs every check, so a path the list misses is found there. A CI run that skipped a check never counts as a green run of the whole recipe.
+
+Like any change to the recipe, `paths` count only once the user approves them.
+
+## CI output
+A command can list the files it delivers in `outputs`, such as the built app. Once it passes, Loft copies them into a folder of that CI run, and reviewers start the app from there instead of building it.
+
+   ```toml
+   [[check]]
+   name = "build"
+   run = "pnpm build"
+   timeout = "10m"
+   outputs = ["dist"]
+   ```
+
+1. Propose `outputs` when a command of the recipe already builds the app the reviewers run, and only when every Loft of the team is up to date: an older Loft doesn't know `outputs` and refuses the whole recipe. List only what running the app needs, never a whole build folder (`target`, `node_modules`).
+2. A path is written like one of `paths`, from the repo's root, and names a file or a whole folder. An empty list, a path outside the checkout and `**` alone are refused.
+3. The command must leave each file as this commit's: one a cached build leaves in place is fine, one from an older build isn't.
+
+## CI locks
+With more than one CI slot, Loft runs CI runs of different projects at once, so a check that uses something the whole machine shares (a fixed port, a database or a server already running, a simulator) can meet another project's CI run using it.
+1. Prefer a service each CI run isolates: a port the command picks free (port `0`) or reads from its environment, a database it creates in a folder or under a name of its own, started and stopped in its own command (with its `trap`). Then the runs share nothing and still run together.
+2. Only when that isn't possible, propose a **CI lock** to the user: a name for what the runs share, like `port:5432` or `db:test`, the same name every project that uses it lists (`mcp__loft__project_settings` shows the project's CI locks and which other projects list each one). CI runs of two projects that list the same name never run together. A name has 1 to 64 characters, letters, numbers and `. _ - : / @ +`, starting with a letter or a number, and a project lists at most 16.
+3. With the user's yes, save the whole list with `set_project_setting` (`ci_locks`, like `["port:5432"]`). CI locks aren't in the recipe: a change needs no approval, applies at once to the CI runs waiting, and keeps the green CI runs.
+
+## The PR that has the heavy jobs skip the draft
+Where each ticket waits for GitHub's CI (the CI mode GitHub per ticket, or Loft CI and GitHub), Loft's warning that the workflows run heavy jobs on the draft spec PR offers the user to ask you for this PR (Ask <Lead> for the PR), or the user asks in chat:
+1. Change only when the heavy jobs run, never what they check: each named job skips a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types so it runs once the PR is ready), and a `push` trigger that runs on every branch is limited to the base branch (a draft filter doesn't skip a `push` run). Never remove, rename or change a step, a command, a matrix entry or a job, and never let a job continue on an error.
+2. Open it as a PR (`gh pr create`) from a branch of your own off the base branch, saying which jobs now skip the draft and run once, on the ready spec PR, while each ticket still waits for the rest. Never merge it: the user does.
+
+Loft never edits the workflows by itself, and you change them only in this PR, when the user asks for it."#;
+
+/// The CI mode's four values, each with what it does and what it costs, as the user's Project settings show them
+/// ([`crate::project_settings::CI_MODES`], #803): `{MODES}` in the grill's CI sections and the planning guide.
+fn ci_modes() -> String {
+    crate::project_settings::CI_MODES.iter().map(|(_, label, does, cost)| format!("- **{label}**: {does} Actions: {cost}.")).collect::<Vec<_>>().join("\n")
+}
+
+/// The CI mode in the planning guide (#804): its four values, and who changes it.
+pub fn ci_mode_guide() -> String {
+    CI_MODE_GUIDE.replace("{MODES}", &ci_modes())
+}
+
+const CI_MODE_GUIDE: &str = r#"# Planning: CI mode
+How each ticket of a Delivery is checked, and what that costs in GitHub Actions minutes, is the project's CI mode: one choice of its Project settings › Delivery, among four:
+{MODES}
+- Loft CI's two modes need a CI recipe (`loft-ci.toml`) on the base branch. Chosen without one, the next Delivery starts with the Lead proposing it, and until it applies the tickets wait for GitHub's CI.
+- With Loft CI or At the end, every commit the Delivery pushes ends with `skip-checks: true`, so GitHub runs no workflow on the draft spec PR. With GitHub per ticket or Loft CI and GitHub, each ticket waits for GitHub's CI, so every push runs the workflows.
+- A Delivery keeps the CI mode it started with: a change counts from the next one.
+- `mcp__loft__project_settings` shows it. A Lead sets GitHub's two with `set_project_setting` (`ci_mode`: `per_ticket` or `at_the_end`, which count while Loft CI is off), and turns Loft CI on (`loft_ci`) only after the user's yes. Only the user turns Loft CI off."#;
+
+/// The CI mode question, only in the instructions of a grill on a private repo without Loft CI, where GitHub bills
+/// every Actions minute: `{WHICH}` names the repo.
 const CI_MODE: &str = r#"
 # Planning: CI mode
-{WHICH} private, so GitHub bills every Actions minute its workflows spend, and each ticket's pushes run them on the draft spec PR.
-- Right after the Test seams question, ask the project's CI mode as a `single_choice` round question whose options are exactly `per_ticket` and `at_the_end`, with one of them as your recommendation: `per_ticket` (each ticket closes only once its CI is green, Loft's default) or `at_the_end` (tickets close on their reviewers, and the CI is checked once, when the spec PR is ready). First read the repo's `.github/workflows` and the project's `ci_mode` Project setting (`mcp__loft__project_settings`): recommend `at_the_end` when the workflows are heavy (jobs of several minutes, a matrix, mobile builds) and `per_ticket` when they're light, and when the setting was already changed, ask whether to keep it.
-- In the same question, suggest the draft pattern for the workflows: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types), so each ticket's pushes only run the light jobs (Loft counts a skipped job as green). Loft never changes the workflows: the user does, if they want to.
+{WHICH} private, so GitHub bills every Actions minute its workflows spend. Its CI mode (Project settings › Delivery) says how each ticket of a Delivery is checked and what that costs, one of four:
+{MODES}
+Loft CI is off there (turned off, or never turned on and no CI recipe, `loft-ci.toml`, on its base branch), so its CI mode is GitHub per ticket or At the end.
+- Right after the Test seams question, ask the project's CI mode as a `single_choice` round question whose options are exactly `per_ticket` and `at_the_end`, with one of them as your recommendation: `per_ticket` (GitHub per ticket: each ticket closes only once its CI on GitHub is green, Loft's default) or `at_the_end` (At the end: tickets close on their reviewers, the draft spends no Actions minutes, and GitHub's CI runs once, on the ready spec PR). First read the repo's `.github/workflows` and the project's `ci_mode` Project setting (`mcp__loft__project_settings`): recommend `at_the_end` when the workflows are heavy (jobs of several minutes, a matrix, mobile builds) and `per_ticket` when they're light, and when the setting was already changed, ask whether to keep it.
+- In the same question, suggest the draft pattern for the workflows with `per_ticket`: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types), so each ticket's pushes only run the light jobs (Loft counts a skipped job as green). Loft never changes the workflows: the user does, if they want to.
+- Say in the same question that the user can choose Loft CI or Loft CI and GitHub in the CI mode of its Project settings, that the next Delivery's start then has the Lead propose its first CI recipe when it has none, and that once the user approves it, the tickets submitted from then on close on Loft CI (their reviewers and their CI run).
 - Pass the answer as `ci_mode` to `mcp__loft__publish_spec`: Loft saves it in the project's Project settings with `set_project_setting`, as changed by you. When the user left it unanswered, leave `ci_mode` out.
+"#;
+
+/// Instead of the CI mode question, in the instructions of a grill on a private repo with Loft CI: `{WHICH}` names the
+/// repo and `{HAS}` agrees with it.
+const LOFT_CI_GRILL: &str = r#"
+# Planning: Loft CI
+{WHICH} private and {HAS} Loft CI: a CI recipe (`loft-ci.toml`) on its base branch. Its CI mode (Project settings › Delivery) says how each ticket of a Delivery is checked and what that costs, one of four:
+{MODES}
+With Loft CI on, its CI mode is Loft CI or Loft CI and GitHub: each ticket closes on its reviewers and its CI run. With Loft CI, every commit the Delivery pushes ends with `skip-checks: true`, so the draft spends no Actions minutes and GitHub's CI runs once, on the ready spec PR. With Loft CI and GitHub, each ticket also waits for GitHub's CI.
+- Don't ask its CI mode, and leave `ci_mode` out of `mcp__loft__publish_spec`.
+- Ask no question just to say so: when it matters to the plan, say in one line of a question's text (right after the Test seams question is a good place) how the tickets close in its CI mode, which `mcp__loft__project_settings` shows.
+- Only with Loft CI and GitHub, suggest in that line the draft pattern for the workflows, since each ticket's pushes run them: heavy jobs skip a draft PR (`if: github.event.pull_request.draft == false`, with `ready_for_review` among the `pull_request` types). Loft never changes the workflows: the user does, if they want to.
+"#;
+
+/// Instead of the CI mode question, in the instructions of a grill on a private repo whose user turned Loft CI on with
+/// no CI recipe yet (#804): `{WHICH}` names the repo.
+const LOFT_CI_WAITING: &str = r#"
+# Planning: Loft CI waiting for its recipe
+{WHICH} private, and Loft CI waits for its CI recipe there: the user chose Loft CI or Loft CI and GitHub as its CI mode (`mcp__loft__project_settings` shows which), and there's no CI recipe (`loft-ci.toml`) on its base branch yet. Its CI mode (Project settings › Delivery) says how each ticket of a Delivery is checked and what that costs, one of four:
+{MODES}
+The next Delivery starts with the Lead proposing its first CI recipe. Until it applies, the tickets wait for GitHub's CI, so each ticket's pushes run the workflows on the draft spec PR.
+- Don't ask its CI mode, and leave `ci_mode` out of `mcp__loft__publish_spec`: the user already chose it.
+- Ask no question just to say so: when it matters to the plan, say in one line of a question's text (right after the Test seams question is a good place) that the next Delivery's Lead proposes the CI recipe first, and that until it applies the tickets wait for GitHub's CI.
 "#;
 
 /// The grill instructions in full, for a grill on no private repo.
 #[cfg(test)]
 pub fn brief() -> String {
-    brief_for(&[], false)
+    brief_for(&Private::default(), false)
 }
 
-/// The grill instructions in full; with the CI mode question when `private` names the agent's projects whose repo
-/// is private, out of `several` or just one.
-pub fn brief_for(private: &[String], several: bool) -> String {
-    let ci = match private_subject(private, several) {
+/// The grill instructions in full, out of `several` of the agent's projects or just one: with the CI mode question
+/// for those whose repo is `private` with Loft CI off, what Loft CI means instead for those with it, and what happens
+/// until its recipe applies for those where it waits for one.
+pub fn brief_for(private: &Private, several: bool) -> String {
+    let ask = private.asks();
+    let section = |repos: &[String], text: &str| match private_subject(repos, several) {
         None => String::new(),
-        Some(which) if !several => CI_MODE.replace("{WHICH}", &which),
-        Some(which) => CI_MODE.replace("{WHICH}", &which) + "- On a spec for another of your projects, skip this.\n",
+        Some(which) => {
+            let s = text.replace("{HAS}", has(&which)).replace("{WHICH}", &which).replace("{MODES}", &ci_modes());
+            if several { s + "- On a spec for another of your projects, skip this.\n" } else { s }
+        }
     };
+    let ci = section(&ask, CI_MODE) + &section(&private.loft_ci, LOFT_CI_GRILL) + &section(&private.waiting, LOFT_CI_WAITING);
     BRIEF.replace("{SPEC}", SPEC).replace("{CI_MODE}", &ci).replace("{TICKETS}", TICKETS)
 }
 
@@ -2317,7 +2615,7 @@ pub fn with_brief(state: &AppState, agent_id: &str, prompt: String) -> String {
     if ui {
         return format!("{}\n\n{prompt}", ui_brief(kind));
     }
-    let private = s.map(|s| s.private_repos).unwrap_or_default();
+    let private = s.map(|s| s.private()).unwrap_or_default();
     format!("{}\n\n{prompt}", brief_for(&private, several))
 }
 
@@ -2329,20 +2627,24 @@ pub fn ui_brief(kind: &str) -> String {
         UI_TICKET => (UI_TICKET_ORIGIN, UI_TICKET_READ, UI_SPEC_PLAN, UI_TICKET_END),
         _ => (UI_SPEC_ORIGIN, UI_SPEC_READ, UI_SPEC_PLAN, UI_SPEC_END),
     };
-    UI_BRIEF.replace("{ORIGIN}", origin).replace("{READ}", read).replace("{PLAN}", plan).replace("{END}", end)
+    let end = if kind == UI_TOPIC { end.to_string() } else { format!("{end}\n{UI_NO_DESIGN}") };
+    UI_BRIEF.replace("{ORIGIN}", origin).replace("{READ}", read).replace("{PLAN}", plan).replace("{END}", &end)
 }
+
+/// How a UI grill on a spec or a ticket ends with no design: Skip design, decided by the user in a round.
+const UI_NO_DESIGN: &str = "- No design: when the user answers in a round that the tickets need no mockup (the change is too small to draw, or they'd rather skip it), end with `mcp__loft__grill_end` with `no_design: true` and a summary of what was decided, without `mcp__loft__attach_design`. It counts as Skip design: Loft records in each ticket's thread that the UI grill decided it, and the Delivery builds them without mockups (the Designer still reviews them). Use it only after that answer from the user in a round, never on your own judgment: ask it as a question first when you think the screens need no mockup. A grill that ends, or is stopped, with neither a design nor `no_design` leaves its tickets waiting for the design.";
 
 const UI_SPEC_ORIGIN: &str = "How it started: the user started this grill from the Lead's end-of-planning card, or typed `/grill-ui #N` on the spec (Loft's start message says which). The spec and its tickets are published, and the user wants to decide the screens of its UI tickets with you before the Delivery builds them.";
 const UI_SPEC_READ: &str = "the spec and every UI ticket Loft named";
 const UI_SPEC_PLAN: &str = "- No new plan: don't offer a spec or tickets, and never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`: the plan is already published. No docs branch or Docs PR either.";
-const UI_SPEC_END: &str = "- The end: when every screen is settled, attach the design with `mcp__loft__attach_design`: the spec's UI section and each UI ticket's (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the sections name them, and the DESIGN.md as `design_md` when the grill created or changed it. Each section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the sections on the spec and its tickets (calling it again replaces them), keeps the mockups outside the repo for the Dev and the reviewers, and commits the DESIGN.md on the spec branch. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user Start delivery.";
+const UI_SPEC_END: &str = "- The end: when every screen is settled, attach the design with `mcp__loft__attach_design`: the spec's UI section and each UI ticket's (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as the local `.html` files you wrote (images work too) named as the sections name them, and the DESIGN.md as `design_md` when the grill created or changed it. Each section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the sections on the spec and its tickets (calling it again replaces them), keeps the mockups outside the repo for the Dev and the reviewers, and commits the DESIGN.md on the spec branch. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user Start delivery.";
 const UI_TICKET_ORIGIN: &str = "How it started: the user typed `/grill-ui #N` on one published ticket (Loft's start message names it, and its spec when it has one). Nobody is building it yet, and the user wants to decide its screens with you before the Delivery builds it.";
 const UI_TICKET_READ: &str = "the ticket, and its spec when it has one (only for context: the spec isn't changed)";
-const UI_TICKET_END: &str = "- The end: when every screen is settled, attach the design with `mcp__loft__attach_design`: leave out `spec`, and give the ticket's UI section in `tickets` (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the section names them, and the DESIGN.md as `design_md` when the grill created or changed it. The section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the section on the ticket only, never on its spec (calling it again replaces it), keeps the mockups outside the repo (beside its spec's mockups, so it refuses a name those already use: Loft's start message lists them; or in the ticket's own folder for a standalone ticket) for the Dev and the reviewers, and commits the DESIGN.md on the spec branch (on a standalone ticket's branch, which it creates for it and the ticket's Delivery builds on). Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user Start delivery.";
+const UI_TICKET_END: &str = "- The end: when every screen is settled, attach the design with `mcp__loft__attach_design`: leave out `spec`, and give the ticket's UI section in `tickets` (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as the local `.html` files you wrote (images work too) named as the section names them, and the DESIGN.md as `design_md` when the grill created or changed it. The section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the section on the ticket only, never on its spec (calling it again replaces it), keeps the mockups outside the repo (beside its spec's mockups, so it refuses a name those already use: Loft's start message lists them; or in the ticket's own folder for a standalone ticket) for the Dev and the reviewers, and commits the DESIGN.md on the spec branch (on a standalone ticket's branch, which it creates for it and the ticket's Delivery builds on). Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user Start delivery.";
 const UI_TOPIC_ORIGIN: &str = "How it started: the user typed `/grill-ui` on a free topic (Loft's start message names it): a UI change small enough to skip a planning grill, so there is no spec or ticket yet. You decide its screens with the user, and the grill ends in one standalone UI ticket that the Delivery builds.";
 const UI_TOPIC_READ: &str = "the code of the screens the topic touches";
 const UI_TOPIC_PLAN: &str = "- One ticket, no spec: never call `mcp__loft__publish_spec`, and publish nothing before the screens are settled and the user said yes. No docs branch or Docs PR either.";
-const UI_TOPIC_END: &str = "- The end: when every screen is settled, the last round asks \"Publish this as a UI ticket?\", with the ticket's title and what it builds (recommendation: yes). After the user's yes, publish it with `mcp__loft__publish_tickets` as one standalone ticket: no `spec`, `ui: true`, and a body in the user's language with `Repo: <project>`, a `## What to build` section (the change end to end, from the user's side) and a `## Acceptance criteria` checklist of behaviours someone can check. Then attach the design to it with `mcp__loft__attach_design`: leave out `spec`, and give the ticket's UI section in `tickets` (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as local image files named as the section names them, and the DESIGN.md as `design_md` when the grill created or changed it. The section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the section on the ticket (calling it again replaces it), keeps the mockups outside the repo in the ticket's own folder for the Dev and the reviewers, and commits the DESIGN.md on the ticket's branch, which it creates for it and the ticket's Delivery builds on. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user the ticket's Start delivery. If the user says no to the ticket, finish with `mcp__loft__grill_end` and the summary, publishing nothing.";
+const UI_TOPIC_END: &str = "- The end: when every screen is settled, the last round asks \"Publish this as a UI ticket?\", with the ticket's title and what it builds (recommendation: yes). After the user's yes, publish it with `mcp__loft__publish_tickets` as one standalone ticket: no `spec`, `ui: true`, and a body in the user's language with `Repo: <project>`, a `## What to build` section (the change end to end, from the user's side) and a `## Acceptance criteria` checklist of behaviours someone can check. Then attach the design to it with `mcp__loft__attach_design`: leave out `spec`, and give the ticket's UI section in `tickets` (per screen: its flow, its states, its copy, the components to reuse and the names of its mockups), with the final mockups as the local `.html` files you wrote (images work too) named as the section names them, and the DESIGN.md as `design_md` when the grill created or changed it. The section names the tokens and components it uses as the DESIGN.md names them (`{colors.primary}`, `button-primary`), and ends with an **Open** list (“Em aberto” in Portuguese): what the grill didn't decide, or \"nothing\". Loft writes the section on the ticket (calling it again replaces it), keeps the mockups outside the repo in the ticket's own folder for the Dev and the reviewers, and commits the DESIGN.md on the ticket's branch, which it creates for it and the ticket's Delivery builds on. Then finish with `mcp__loft__grill_end` and a summary per screen; its card offers the user the ticket's Start delivery. If the user says no to the ticket, finish with `mcp__loft__grill_end` and the summary, publishing nothing.";
 
 /// What a UI grill needs its agent to know, sent with its first run in a context instead of the planning brief: all of
 /// it, so any agent can run one, not only a Designer. `{ORIGIN}`, `{READ}`, `{PLAN}` and `{END}` say how it started and
@@ -2354,7 +2656,7 @@ pub const UI_BRIEF: &str = r#"[Loft: UI grill instructions. Follow them until th
 - Start from what's written: before the first round, read {READ}, the project's DESIGN.md when it has one (else its existing UI: screens, components, styles) and its docs (`GLOSSARY.md`, `docs/adr/`, `CLAUDE.md`), and take them as facts. Never ask what they already answer, and never ask the user for a fact you can look up.
 - Sub-agents finish inside the run: look facts up with your own sub-agents in the foreground (the `Agent` tool without `run_in_background`; several in one message run in parallel), or wait for each one's report before your turn ends. Don't wait with `sleep`. A reply with only text ends the run, and nothing wakes you again: while you prepare a round, end your turn only with `mcp__loft__grill_round`.
 - What to ask: for each screen, the flow (how the user gets there and where each action leads), the states (empty, loading, error, and full) and the copy (titles, labels, buttons, messages), and which existing components to reuse. One decision per question, most fundamental first; each round asks every question whose prerequisites are settled, and nothing that depends on an open one. Post each round with `mcp__loft__grill_round` (at most 12 questions).
-- Miniatures: make each mockup as a small HTML page with made-up data (never real user data, names, emails or secrets) and render it to a PNG with a headless browser, in your workspace. Pass it as the question's `preview`, and when you offer variants, one per option (`{ label, preview }`: variant A, B, C). The question's text, its `speak` and every option's label must make sense without the image: the user may answer by voice.
+- Miniatures: make each mockup as a small, self-contained HTML page (its CSS inline) with made-up data (never real user data, names, emails or secrets), in your workspace. Pass the `.html` file itself as the question's `preview`, and when you offer variants, one per option (`{ label, preview }`: variant A, B, C), each kept to the part that differs so it reads as a thumbnail; don't screenshot it, the web draws it live. Set the question's `preview_width`: 1440 for a desktop page (the default), 390 for a phone screen. Images still work for anything that isn't a mockup. The question's text, its `speak` and every option's label must make sense without the preview: the user may answer by voice, or on the iPhone or Mac, which only say it's on the web.
 - Recommendations: give every question your recommended answer, and word it so that "yes" accepts it. Give every question a short, plain `speak` version, recommendation included.
 - Decisions only in rounds: a decision counts only when the user answered it in a round. A claude.ai artifact is optional, only to show an interactive version; never decide there.
 {PLAN}
@@ -2434,7 +2736,7 @@ pub(crate) mod tests {
     fn the_ci_mode_is_the_exact_answer_to_the_ci_mode_question_only() {
         let st = state();
         let a = planner(&st, "Dev");
-        on_user_message_with(&st, &a, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &["ci-x".into()]).unwrap();
+        on_user_message_with(&st, &a, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &Private::repos(&["ci-x"])).unwrap();
         mcp_call(&st, &a, "grill_round", &json!({ "topic": "CI", "questions": [q("When does it ship?"), ci_question()] })).unwrap().unwrap();
         let ids = qids(&st, &a);
         answer(&st, &a, &ids[0], "At the end of the week");
@@ -2448,7 +2750,7 @@ pub(crate) mod tests {
 
         // An answer that only mentions a mode, to a question that isn't the CI mode's, counts for nothing.
         let b = planner(&st, "Dev2");
-        on_user_message_with(&st, &b, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &["ci-x".into()]).unwrap();
+        on_user_message_with(&st, &b, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &Private::repos(&["ci-x"])).unwrap();
         round(&st, &b, &["When does it ship?", "CI mode?"]).unwrap();
         let ids = qids(&st, &b);
         answer(&st, &b, &ids[0], "At the end of the week");
@@ -2458,7 +2760,7 @@ pub(crate) mod tests {
 
         // A comment to discuss the CI-mode question isn't a choice, even when it's a mode's exact words.
         let c = planner(&st, "Dev3");
-        on_user_message_with(&st, &c, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &["ci-x".into()]).unwrap();
+        on_user_message_with(&st, &c, "grill me", Some(&json!({ "role": "start_request" })), json!({}), &Private::repos(&["ci-x"])).unwrap();
         ci_round(&st, &c);
         let s = active(&st, &c.id).unwrap();
         let qid = s.rounds[0].questions[0].id.clone();
@@ -2731,7 +3033,7 @@ pub(crate) mod tests {
         assert!(wake.contains(&format!("\"\", with images: uploads/{logo}")), "{wake}");
         assert!(wake.contains(&format!("wants to discuss first: \"\", with images: uploads/{mock}")), "{wake}");
         for f in [&shot, &logo, &mock] {
-            assert!(wake.contains(&format!("[loft-image:{f}]")), "{wake}");
+            assert!(wake.contains(&crate::uploads::marker(f)), "{wake}");
         }
         assert!(crate::uploads::stdin_line(&st, &o.id, &wake).await.unwrap().contains("\"type\":\"image\""));
         // The chat's copy of the answers says how many images each had.
@@ -2762,7 +3064,7 @@ pub(crate) mod tests {
         assert_eq!(woken.len(), 1, "{woken:?}");
         assert!(woken[0].starts_with("Grill me on the PR card\n\n[Grill mode:"), "{}", woken[0]);
         for f in [&shot, &mock] {
-            assert!(woken[0].contains(&format!("[loft-image:{f}]")), "{}", woken[0]);
+            assert!(woken[0].contains(&crate::uploads::marker(f)), "{}", woken[0]);
         }
         assert!(crate::uploads::stdin_line(&st, &o.id, &woken[0]).await.unwrap().contains("\"type\":\"image\""));
 
@@ -2847,7 +3149,7 @@ pub(crate) mod tests {
         let mut s = active(&st, &o.id).unwrap();
         set_note(&st, &mut s, Some(&RoundNote { text: String::new(), images: vec![shot.clone()] })).unwrap();
         let wake = apply_command(&st, &mut s, "send", None, None).unwrap().unwrap();
-        assert!(wake.contains(&format!("\"\", with images: uploads/{shot}")) && wake.contains(&format!("[loft-image:{shot}]")), "{wake}");
+        assert!(wake.contains(&format!("\"\", with images: uploads/{shot}")) && wake.contains(&crate::uploads::marker(&shot)), "{wake}");
 
         // An empty note is none: the round, its echo, prompt and saved form are as before.
         round(&st, &o, &["Offer a trial?"]).unwrap();
@@ -2862,6 +3164,43 @@ pub(crate) mod tests {
         assert!(serde_json::to_value(&s.rounds[1]).unwrap().get("note").is_none());
         let echo = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().rfind(|m| m.meta["grill"]["role"] == "answers").unwrap();
         assert_eq!(echo.content, "Answers to round 2:\n\n1. (no answer)\n2. (no answer)");
+    }
+
+    #[test]
+    fn a_sent_round_s_message_carries_its_answers_and_note_and_keeps_its_text() {
+        let st = state();
+        let o = planner(&st, "Lead");
+        round(&st, &o, &["Charge monthly?", "Offer a trial?", "Teams?", "Euros?", "Refunds?"]).unwrap();
+        let ids = qids(&st, &o);
+        let posted = || st.db.list_messages(&o.id, 50, None).unwrap().into_iter().find(|m| m.meta["grill"]["role"] == "round").unwrap();
+        let before = posted();
+        let shot = upload(&st, &o);
+        answer(&st, &o, &ids[0], "Yes");
+        let s = active(&st, &o.id).unwrap();
+        on_user_message(&st, &o, "Only 14 days", Some(&json!({ "role": "answer", "session_id": s.id, "question_id": ids[1] })), json!({ "images": [shot] })).unwrap();
+        on_user_message(&st, &o, "What about seats?", Some(&json!({ "role": "answer", "session_id": s.id, "question_id": ids[2], "discuss": true })), json!({})).unwrap();
+        apply_command(&st, &mut active(&st, &o.id).unwrap(), "decide", Some(&ids[3]), None).unwrap();
+        let mut s = active(&st, &o.id).unwrap();
+        set_note(&st, &mut s, Some(&RoundNote { text: "And VAT?".into(), images: vec![] })).unwrap();
+        apply_command(&st, &mut s, "send", None, None).unwrap();
+
+        let after = posted();
+        assert_eq!((after.id, after.content.as_str()), (before.id, before.content.as_str()), "the same message, its text unchanged");
+        let g = &after.meta["grill"];
+        let a: Vec<Value> = g["questions"].as_array().unwrap().iter().map(|q| q["sent"].clone()).collect();
+        assert_eq!(a[0], json!({ "state": "answered", "text": "rec for Charge monthly?", "accepted": true, "images": [] }));
+        assert_eq!(a[1], json!({ "state": "answered", "text": "Only 14 days", "accepted": false, "images": [shot] }));
+        assert_eq!((a[2]["state"].clone(), a[2]["text"].clone()), (json!("discuss"), json!("What about seats?")));
+        assert_eq!((a[3]["state"].clone(), a[4]["state"].clone()), (json!("decided"), json!("carried")));
+        assert_eq!((g["sent"].clone(), g["note"].clone()), (json!(true), json!({ "text": "And VAT?", "images": [] })));
+        let sent = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().find(|m| m.meta["grill"]["role"] == "answers").unwrap();
+        assert_eq!((sent.meta["grill"]["answered"].clone(), sent.meta["grill"]["total"].clone()), (json!(4), json!(5)));
+        assert!(sent.content.starts_with("Answers to round 1:"), "{}", sent.content);
+
+        // A round replaced without being sent keeps no answers.
+        round(&st, &o, &["Annual discount?"]).unwrap();
+        let next = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().rfind(|m| m.meta["grill"]["role"] == "round").unwrap();
+        assert!(next.meta["grill"].get("sent").is_none() && next.meta["grill"]["questions"][0].get("sent").is_none());
     }
 
     #[test]
@@ -3024,6 +3363,96 @@ pub(crate) mod tests {
         assert!(e.contains("every option needs a `label`"), "{e}");
     }
 
+    /// An `.html` mockup is imported like an image but kept apart from the image previews, with its design width, so
+    /// clients that draw `preview` as an image never get one; it's served as text, never as a page on Loft's origin.
+    #[tokio::test]
+    async fn html_previews_are_imported_apart_from_images_with_their_width_and_served_as_text() {
+        let st = state();
+        let o = planner(&st, "Designer");
+        let page = made(&st, &o, "home.html", "<main>Héllo</main>".as_bytes());
+        let a = made(&st, &o, "a.HTML", b"<p>A</p>");
+        let jpg = made(&st, &o, "b.jpg", b"\xFF\xD8\xFFrest");
+        let qs = json!([
+            { "text": "Which home?", "speak": "Which home?", "recommendation": "A", "kind": "single_choice", "preview": page, "preview_width": 390,
+              "options": [{ "label": "A", "preview": a }, { "label": "B", "preview": jpg }, "C"] },
+            { "text": "Header?", "speak": "Header?", "recommendation": "Yes", "preview": page },
+            q("Copy?"),
+        ]);
+        mcp_call(&st, &o, "grill_round", &json!({ "topic": "Home", "questions": qs })).unwrap().unwrap();
+
+        let s = active(&st, &o.id).unwrap();
+        let (q0, q1, q2) = (&s.rounds[0].questions[0], &s.rounds[0].questions[1], &s.rounds[0].questions[2]);
+        let html = q0.html_preview.clone().unwrap();
+        let oa = q0.option_html_previews[0].clone().unwrap();
+        let ob = q0.option_previews[1].clone().unwrap();
+        assert!(html.ends_with(".html") && oa.ends_with(".html") && ob.ends_with(".jpg"), "{q0:?}");
+        assert_eq!((q0.preview.clone(), q0.option_previews.clone(), q0.option_html_previews.clone(), q0.preview_width), (None, vec![None, Some(ob.clone()), None], vec![Some(oa.clone()), None, None], Some(390)));
+        assert_eq!((q1.html_preview.is_some(), q1.preview_width), (true, Some(1440)), "1440 unless given");
+        assert_eq!((q2.html_preview.clone(), q2.preview_width), (None, None), "no width without an HTML preview");
+        assert_eq!(std::fs::read_to_string(crate::uploads::dir(&st, &o.id).join(&html)).unwrap(), "<main>Héllo</main>");
+
+        // The round, the loaded round and the history say which previews are HTML, and their width.
+        let posted = st.db.list_messages(&o.id, 50, None).unwrap().into_iter().rfind(|m| m.meta["grill"]["role"] == "round").unwrap();
+        let pq = &posted.meta["grill"]["questions"][0];
+        assert_eq!((pq.get("preview"), pq["html_preview"].clone(), pq["option_html_previews"].clone(), pq["option_previews"].clone(), pq["preview_width"].clone()), (None, json!(html), json!([oa, null, null]), json!([null, ob, null]), json!(390)));
+        assert!(posted.content.contains("_Preview on the web_"), "clients without cards (the Mac) say it's on the web: {}", posted.content);
+        assert_eq!(posted.content.matches("Preview on the web").count(), 2, "{}", posted.content);
+        let v = view(&s);
+        assert_eq!((v["questions"][0]["html_preview"].clone(), v["questions"][0]["preview_width"].clone()), (json!(html), json!(390)));
+        assert!(v["questions"][0].get("preview").is_none() && v["questions"][2].get("html_preview").is_none() && v["questions"][2].get("preview_width").is_none());
+        let t = mcp_call(&st, &o, "grill_state", &json!({})).unwrap().unwrap();
+        assert!(t.contains(&format!("Preview: uploads/{html}")) && t.contains(&format!("Option \"A\" preview: uploads/{oa}")) && t.contains(&format!("Option \"B\" preview: uploads/{ob}")), "{t}");
+
+        // Served as plain text the page can't sniff into HTML, sandboxed if opened directly.
+        let req = axum::http::Request::new(axum::body::Body::empty());
+        let res = crate::uploads::get(State(st.clone()), Path((o.id.clone(), html.clone())), req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let hd = res.headers();
+        assert_eq!((hd["content-type"].to_str().unwrap(), hd["x-content-type-options"].to_str().unwrap(), hd["content-security-policy"].to_str().unwrap()), ("text/plain; charset=utf-8", "nosniff", "sandbox"));
+
+        // Carried unanswered, it keeps them.
+        send(&st, &o);
+        round(&st, &o, &["More?"]).unwrap();
+        let s = active(&st, &o.id).unwrap();
+        let c0 = &s.rounds[1].questions[0];
+        assert_eq!((c0.html_preview.clone(), c0.option_html_previews.clone(), c0.preview_width), (Some(html), vec![Some(oa), None, None], Some(390)));
+    }
+
+    #[test]
+    fn an_html_preview_thats_missing_too_long_or_has_a_bad_width_refuses_the_round_and_copies_nothing() {
+        let st = state();
+        let o = planner(&st, "Designer");
+        let good = made(&st, &o, "ok.html", b"<p>ok</p>");
+        // Characters, not bytes: the cap in multi-byte text passes, one more fails.
+        let max = made(&st, &o, "max.html", "é".repeat(crate::uploads::MAX_HTML_CHARS).as_bytes());
+        let long = made(&st, &o, "long.html", "x".repeat(crate::uploads::MAX_HTML_CHARS + 1).as_bytes());
+        let binary = made(&st, &o, "bin.html", b"\xFF\xFE\x00<p>");
+        let with = |preview: &str, option: bool| {
+            let mut q = q("Which?");
+            if option {
+                q["kind"] = json!("single_choice");
+                q["options"] = json!([{ "label": "A", "preview": good }, { "label": "B", "preview": preview }]);
+            } else {
+                q["preview"] = json!(preview);
+            }
+            mcp_call(&st, &o, "grill_round", &json!({ "questions": [q] })).unwrap()
+        };
+        for (path, why) in [(&long, "is over 200000 characters"), (&binary, "isn't UTF-8 text"), (&"mocks/gone.html".to_string(), "no file at mocks/gone.html")] {
+            let e = with(path, false).unwrap_err();
+            assert!(e.contains("question 1's preview") && e.contains(why), "{e}");
+            let e = with(path, true).unwrap_err();
+            assert!(e.contains("question 1, option \"B\"'s preview") && e.contains(why), "{e}");
+        }
+        let mut q = q("Which?");
+        q["preview"] = json!(good);
+        q["preview_width"] = json!(768);
+        let e = mcp_call(&st, &o, "grill_round", &json!({ "questions": [q] })).unwrap().unwrap_err();
+        assert!(e.contains("`preview_width` is 1440 (a desktop mockup) or 390 (a phone mockup)"), "{e}");
+        assert!(uploads_in(&st, &o).is_empty(), "a refused round leaves no copies behind");
+        assert!(active(&st, &o.id).is_none_or(|s| s.rounds.is_empty()), "no round went up");
+        with(&max, false).unwrap();
+    }
+
     #[test]
     fn text_options_and_grills_saved_before_previews_still_work() {
         let st = state();
@@ -3035,10 +3464,10 @@ pub(crate) mod tests {
         // A question stored by an older Loft has no preview fields.
         let old: Question = serde_json::from_value(json!({ "id": "q1", "text": "A?", "kind": "single_choice", "options": ["x", "y"], "recommendation": "x", "state": "open" })).unwrap();
         assert_eq!((old.preview, old.option_previews), (None, vec![]));
-        // The tool tells the agent the text must stand without the image.
+        // The tool tells the agent the text must stand without the preview.
         let tools = mcp_tools();
         let d = tools[0]["description"].as_str().unwrap();
-        assert!(d.contains("must make sense without the image"), "{d}");
+        assert!(d.contains("must make sense without it"), "{d}");
     }
 
     #[test]
@@ -3343,7 +3772,7 @@ pub(crate) mod tests {
         assert_eq!(old.iter().find(|s| s.kind == NORMAL).and_then(|s| s.end_reason.clone()).as_deref(), Some("superseded"));
         let brief = with_brief(&st, &d.id, "round 1".into());
         assert!(brief.starts_with(&ui_brief(UI)) && brief.ends_with("round 1"), "{brief}");
-        for want in ["the flow", "the states (empty, loading, error, and full)", "the copy", "`preview`", "never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`", "Decisions only in rounds", "`mcp__loft__attach_design`", "How it started: the user started this grill from the Lead's end-of-planning card, or typed `/grill-ui #N` on the spec"] {
+        for want in ["the flow", "the states (empty, loading, error, and full)", "the copy", "`preview`", "Pass the `.html` file itself as the question's `preview`", "don't screenshot it", "`preview_width`: 1440 for a desktop page (the default), 390 for a phone screen", "never call `mcp__loft__publish_spec` or `mcp__loft__publish_tickets`", "Decisions only in rounds", "`mcp__loft__attach_design`", "How it started: the user started this grill from the Lead's end-of-planning card, or typed `/grill-ui #N` on the spec"] {
             assert!(brief.contains(want), "missing {want}");
         }
         // No Delivery to say which project or branch: the spec's repo and "the spec branch".

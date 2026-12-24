@@ -15,6 +15,7 @@ struct TaskDetailView: View {
     @State private var notice: String?
     /// Opened from a link or a push before the app has this task (a cold start, or a new task): look it up first.
     @State private var lookedUp = false
+    @State private var watching = false
 
     var body: some View {
         if let task = store.task(taskId) {
@@ -23,6 +24,14 @@ struct TaskDetailView: View {
                 .task(id: task.state == .done) {
                     if task.state == .done { await store.issueOpened(task.id) }
                 }
+                // A spec's open ticket follows the Deliveries: while it waits for the design its page offers Skip design.
+                .onAppear {
+                    guard Self.watchesDeliveries(task), !watching else { return }
+                    watching = true
+                    store.deliveryWatchers += 1
+                    store.loadDeliveries()
+                }
+                .onDisappear { if watching { watching = false; store.deliveryWatchers -= 1 } }
         } else if !lookedUp {
             ProgressView()
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -40,16 +49,23 @@ struct TaskDetailView: View {
         }
     }
 
+    private static func watchesDeliveries(_ t: HBTask) -> Bool { !t.hasDeliveryCard && !SpecViews.isSpec(t) && !t.state.isClosed }
+
     private func content(_ t: HBTask) -> some View {
         let children = store.subtasks(of: t.id)
         let agent = store.agent(t.agentId)
+        // A Follow-up (#744) has its own section, its badge in place of the priority one, and none of a task's actions.
+        let followUp = FollowUps.isFollowUp(t)
+        let labels = followUp ? FollowUps.otherLabels(t) : t.labels ?? []
         return List {
             Section {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(t.title).font(.title3.weight(.semibold))
                     HStack {
                         StatusBadge(t.state)
-                        if t.priorityLevel != .normal {
+                        if followUp {
+                            StatusBadge(text: "Follow-up", symbol: "arrow.turn.down.right", color: .secondary).accessibilityIdentifier("followUpBadge")
+                        } else if t.priorityLevel != .normal {
                             StatusBadge(text: t.priorityLevel.label, symbol: t.priorityLevel.symbol ?? "arrow.down",
                                         color: t.priorityLevel.rank <= 1 ? Theme.failure : .secondary,
                                         ink: t.priorityLevel.rank <= 1 ? Theme.failureInk : nil)
@@ -58,7 +74,7 @@ struct TaskDetailView: View {
                             StatusBadge(text: "Personal", symbol: "person", color: .secondary)
                         }
                     }
-                    if let labels = t.labels, !labels.isEmpty {
+                    if !labels.isEmpty {
                         IssueLabels(labels: labels)
                     }
                     // A spec's project sits up here too, not only under Details.
@@ -77,7 +93,13 @@ struct TaskDetailView: View {
                 }
             }
 
-            if t.hasDeliveryCard { DeliveryCardSection(task: t) }
+            if followUp { FollowUpSection(task: t) }
+
+            if t.hasDeliveryCard {
+                DeliveryCardSection(task: t)
+            } else if let found = SpecViews.ticketDesignWait(t, in: store.deliverySummaries) {
+                SpecTicketWaitSection(found: found)
+            }
             if SpecViews.isSpec(t) { SpecDeliverySection(spec: t, underCard: t.hasDeliveryCard) }
 
             // Where it lives. GitHub owns the title, description, labels, owner and open/closed of a mirrored issue.
@@ -85,15 +107,20 @@ struct TaskDetailView: View {
                 if let g = t.github {
                     // Only a trusted web link: a malformed stored value can't open another app's scheme or page.
                     if let url = PushDestination.link(g.url, loftHost: store.api?.baseURL.host()) {
+                        // The repo reference, then the action: no host named (#1159).
                         Link(destination: url) {
-                            LabeledContent("On GitHub") { IssueOriginMark(link: g) }
+                            LabeledContent {
+                                HStack(spacing: 3) { Text(OpenLabel.issue); Image(systemName: "arrow.up.right").imageScale(.small) }
+                                    .fontWeight(.semibold).foregroundStyle(Theme.accent)
+                            } label: {
+                                Text("\(g.repo)#\(g.number)\(g.state == "closed" ? " · Closed" : "")").foregroundStyle(Color.primary)
+                            }
                         }
                         .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("Open \(g.shortName) on GitHub")
+                        .accessibilityLabel("\(OpenLabel.issue) \(g.repo)#\(g.number)\(g.state == "closed" ? ", closed" : "")")
                         .accessibilityAddTraits(.isLink)
                         .accessibilityIdentifier("issueGitHubLink")
                     }
-                    LabeledContent("State on GitHub", value: g.state == "closed" ? "Closed" : "Open")
                     if let sub = g.subIssues, !SpecViews.isSpec(t) { LabeledContent("Sub-issues", value: sub) }
                 } else {
                     LabeledContent("Only in Loft", value: t.project.isEmpty ? "No project" : t.project)
@@ -129,13 +156,21 @@ struct TaskDetailView: View {
             if !t.summary.isEmpty {
                 Section("Summary") { CollapsibleText(text: t.summary).font(.subheadline) }
             }
-            if t.state.canSendAgain {
-                // Why it stopped, up front, with Send to… beside it.
-                Section(t.state == .failed ? "Failed" : "Blocked") {
+            if followUp {
+                // Its section says why it waits (the Lead's question) and how it closed.
+                EmptyView()
+            } else if t.state.canSendAgain {
+                // Why it stopped, up front, with Send to… beside it. A question from an agent on its Delivery's step
+                // is answered in the thread instead.
+                let asker = t.asked.map { store.agent($0.by)?.name ?? "An agent" }
+                Section(asker.map { "\($0) asks you" } ?? (t.state == .failed ? "Failed" : "Blocked")) {
                     Label(t.error.isEmpty ? "No reason given." : t.error, systemImage: "exclamationmark.triangle.fill")
                         .font(.subheadline)
                         .foregroundStyle(t.state == .failed ? Theme.failureInk : Theme.attentionInk)
-                    if !SpecViews.isSpec(t) {
+                    if asker != nil {
+                        Text("Its Delivery waits for your answer: reply in the thread below.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    } else if !SpecViews.isSpec(t) {
                         Button { pickAgent = true } label: { Label("Send to…", systemImage: "person.badge.plus") }
                             .disabled(!store.canWrite || busy)
                             .accessibilityIdentifier("sendAgain")
@@ -149,7 +184,7 @@ struct TaskDetailView: View {
                 }
             }
 
-            Section { actions(t) }
+            if !followUp || !store.canWrite { Section { actions(t) } }
 
             Section("Assignment") {
                 if let agent {
@@ -262,7 +297,9 @@ struct TaskDetailView: View {
     @ViewBuilder private func actions(_ t: HBTask) -> some View {
         let writable = store.canWrite && !busy
         let agent = store.agent(t.agentId)
-        if t.state.canExecute {
+        // A Follow-up is started, dismissed and reopened from its own section, never run, done or cancelled as a task.
+        let tasky = !FollowUps.isFollowUp(t)
+        if tasky && t.state.canExecute {
             if let a = store.agent(t.agentId) {
                 Button { run(t, agentId: a.id) } label: {
                     Label(t.state == .failed ? "Retry with \(a.name)" : "Run with \(a.name)", systemImage: t.state == .failed ? "arrow.clockwise" : "play.fill")
@@ -283,7 +320,7 @@ struct TaskDetailView: View {
                 .accessibilityIdentifier("delegateTask")
             }
         }
-        if t.state.isActive {
+        if tasky && t.state.isActive {
             Button(role: .destructive) { confirmCancel = true } label: { Label("Cancel issue", systemImage: "xmark.circle").failureInkWhenEnabled() }
                 .disabled(!writable)
                 .confirmationDialog("Cancel this issue?", isPresented: $confirmCancel, titleVisibility: .visible) {
@@ -296,13 +333,13 @@ struct TaskDetailView: View {
                     Text(agent.map { "\($0.name) is told to drop it. Stopping the run also ends anything else it is doing right now." } ?? "")
                 }
         }
-        if !t.state.isActive && !t.state.isClosed {
+        if tasky && !t.state.isActive && !t.state.isClosed {
             Button { act { try await store.updateTask(t.id, ["status": "done"]) } } label: {
                 Label("Mark as done", systemImage: "checkmark.circle")
             }
             .disabled(!writable)
         }
-        if t.state.isClosed {
+        if tasky && t.state.isClosed {
             Button { act { try await store.updateTask(t.id, ["status": "inbox"]) } } label: {
                 Label("Reopen", systemImage: "arrow.uturn.backward.circle")
             }

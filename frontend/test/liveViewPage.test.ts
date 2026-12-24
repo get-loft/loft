@@ -556,6 +556,42 @@ test("?team= (the link from an agent's chat) glides the board to that team and r
   }
 });
 
+test("?team= glides once: it leaves the URL, so Back from a chat returns to the view kept, not a new glide", async () => {
+  const board = (div: Element) => (div.querySelector("[data-board]") as HTMLElement).style.transform;
+  const { default: LiveViewPage } = await mod("/src/pages/LiveView.tsx");
+  const { Routes, Route, useLocation, useNavigate } = await mod("/test/withRouter.ts");
+  // Where the router is, and its Back.
+  let at = "";
+  let back = () => {};
+  const Where = () => {
+    const l = useLocation();
+    const navigate = useNavigate();
+    at = l.pathname + l.search;
+    back = () => navigate(-1);
+    return null;
+  };
+  sessionStorage.clear();
+  const { div, done } = await render((R) =>
+    h(R, { initialEntries: ["/live?team=acme"] }, h(Where), h(Routes, null, h(Route, { path: "/live", element: h(LiveViewPage) }), h(Route, { path: "/agents/:id", element: h("p", null, "chat") }))),
+  );
+  try {
+    await glided();
+    assert.equal(at, "/live", "the param is used up, replacing the entry");
+    key("-");
+    const kept = board(div);
+    act(() => (div.querySelector('a[href="/agents/Builder"]') as HTMLElement).click());
+    await settle();
+    assert.equal(at, "/agents/Builder");
+    act(() => back());
+    await glided();
+    assert.equal(at, "/live");
+    assert.equal(board(div), kept, "Back returns to the view kept");
+    assert.equal(div.querySelector("section[data-lit]"), null, "and rings nothing");
+  } finally {
+    done();
+  }
+});
+
 // #1026: Live view has no tab or setting. A saved "Show Live view" either way is ignored; /live opens it with the Agents tab lit.
 for (const saved of [false, true]) {
   test(`with "Show Live view" saved ${saved ? "on" : "off"} from before, /live opens Live view under a lit Agents tab, with no Live view tab and a back link`, async () => {

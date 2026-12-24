@@ -33,6 +33,8 @@ pub enum Event {
     Issues { project: String },
     /// A Delivery changed: its state, its tickets or who has them.
     Delivery { repo: String, spec: i64 },
+    /// Loft CI's queue moved, or its estimates did: `GET /api/loft-ci/queue` has it as it is now (loft_ci.rs).
+    LoftCi,
     /// The "needs you" list changed: its size, how many are urgent, how many of each the user hasn't seen
     /// (`new`, `new_urgent`: the counter), and the item ids.
     NeedsYou { count: u64, urgent: u64, new: u64, new_urgent: u64, ids: Vec<serde_json::Value> },
@@ -62,6 +64,14 @@ pub struct Config {
     /// Xcode's DerivedData folder, whose entries made from the agents' workspaces the Sweep and Clean remove
     /// (derived_data.rs); None off the Mac. Tests point it at a temp folder.
     pub derived_data: Option<PathBuf>,
+    /// Whether this Loft runs agents' Simulator devices: on a Mac, not hosted. Tests with a fake `xcrun` turn it on.
+    pub simulator: bool,
+    /// Claude Code's `projects` folder, where each workspace's session transcripts are (sessions.rs). Tests point it at
+    /// a temp folder.
+    pub transcripts: PathBuf,
+    /// The folder that holds each Loft's data folder on this machine (`<data home>/loft`, storage.rs), where Clean all
+    /// lists the other Lofts' (sweep.rs); None when unknown. Tests point it at a temp folder.
+    pub lofts: Option<PathBuf>,
 }
 
 /// Where Xcode is looked for when `xcode-select` points at the Command Line Tools, which have no `simctl`.
@@ -145,6 +155,8 @@ pub struct Runtime {
     pub running: HashMap<String, Arc<Notify>>,
     /// `repo#spec` -> when Loft last read the Actions minutes of that Delivery's branch
     pub actions_read: HashMap<String, std::time::Instant>,
+    /// project -> when Loft last asked whether it has Loft CI, for the branches whose commits it marks (skip_checks.rs)
+    pub loft_ci_asked: HashMap<String, std::time::Instant>,
     /// GitHub repo, or `org:<owner>` for an org's billing -> when Loft last read its Actions minutes this month
     pub actions_month_read: HashMap<String, std::time::Instant>,
     /// agent id -> user messages that arrived while a run was in progress
@@ -195,9 +207,24 @@ pub struct Runtime {
     /// agent id -> what its workspace's `notes/` and `scratch/` take together, as sweep::measure_notes last measured:
     /// Needs you shows `notes_big` for one past Settings → Disk's `notes_warn_mb`
     pub notes_bytes: HashMap<String, u64>,
-    /// agent id -> the tickets ("#7") whose end queued a Sweep of its workspace, run once it is out of a run
+    /// What Loft keeps on disk by category, as sweep::measure_total last measured: Needs you shows `loft_big` once its
+    /// total passes Settings → Disk's `loft_warn_gb`
+    pub loft_disk: Option<crate::sweep::LoftDisk>,
+    /// What was written to the disk in the last 8 days, with Loft's and its agents' parts (disk_writes.rs): Needs you
+    /// shows `disk_writes` on a day whose total passes Settings → Disk's `disk_writes_day_gb`
+    pub disk_writes: crate::disk_writes::Monitor,
+    /// How many cleans and sweeps have ended; `total_after`, how many had when the kept `loft_disk`'s measure began.
+    /// Behind, `GET /api/workspaces` waits for a new total rather than show one from before a removal (sweep::total)
+    pub removals: u64,
+    pub total_after: u64,
+    /// `GET /api/workspaces` is measuring Loft's total again in the background: one at a time, however often it's asked
+    pub totaling: bool,
+    /// agent id -> the tickets whose end queued a Sweep of its workspace, run once it is out of a run
     /// (sweep::ticket_ended): one per agent, however many tickets ended meanwhile
-    pub sweep_queue: Vec<(String, Vec<String>)>,
+    pub sweep_queue: Vec<(String, Vec<crate::sweep::Ended>)>,
+    /// Agents of an ended Delivery's team whose Simulator device is shut down and erased when their current run ends
+    /// (simulator::delivery_ended)
+    pub device_erases: std::collections::HashSet<String>,
     /// Why the agents' workspaces didn't move out of the checkout on start (storage.rs): Needs you shows
     /// `workspaces_not_moved` with it
     pub workspaces_not_moved: Option<String>,
@@ -257,6 +284,8 @@ pub struct AppState {
     pub xcode: Arc<crate::simulator::XcodeCache>,
     /// What Needs you last listed and last told clients (needs_you.rs).
     pub needs_you: Arc<crate::needs_you::Watch>,
+    /// Loft CI's turn and checkout locks (loft_ci.rs).
+    pub ci: Arc<crate::loft_ci::Ci>,
 }
 
 impl AppState {

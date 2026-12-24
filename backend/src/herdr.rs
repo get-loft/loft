@@ -331,19 +331,15 @@ mod tests {
     fn the_plugin_is_found_in_the_checkout_not_beside_the_workspaces() {
         let st = crate::tasks::tests::state();
         let elsewhere = crate::testdir::for_this_test("data").join("loft/loft-1a2b3c4d/agent-local-storage");
-        let st = AppState { cfg: std::sync::Arc::new(crate::state::Config { port: 0, root: st.cfg.root.clone(), storage_dir: elsewhere, xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), derived_data: st.cfg.derived_data.clone() }), ..st };
+        let st = AppState { cfg: std::sync::Arc::new(crate::state::Config { port: 0, root: st.cfg.root.clone(), storage_dir: elsewhere, xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator, transcripts: st.cfg.transcripts.clone(), lofts: st.cfg.lofts.clone() }), ..st };
         assert_eq!(plugin_dir(&st), st.cfg.root.join("herdr"));
         assert_eq!(crate::voice::helper(&st), st.cfg.root.join("ios/LoftKit/.build/release/loft-transcribe"));
     }
 
-    /// An empty folder for a socket, unique per test.
+    /// An empty folder for a socket, unique per test. Its name and the socket's are short: macOS takes a socket's path
+    /// of 103 bytes at most, and its TMPDIR alone has 49.
     fn temp() -> PathBuf {
-        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("loft-herdr-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::testdir::for_this_test("h")
     }
 
     /// A fake Herdr on a socket in a temp folder: answers `pane.list` with these panes and records `pane.focus`.
@@ -357,7 +353,7 @@ mod tests {
     #[cfg(unix)]
     async fn fake_herdr_counting(panes: Value) -> (PathBuf, std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::sync::Arc<std::sync::Mutex<u32>>) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let path = temp().join("herdr.sock");
+        let path = temp().join("s");
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let focused = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
         let seen = focused.clone();
@@ -413,7 +409,7 @@ mod tests {
 
     #[tokio::test]
     async fn says_when_herdr_isnt_running() {
-        let err = focus_pane(&temp().join("herdr.sock"), "a1", None).await.unwrap_err();
+        let err = focus_pane(&temp().join("s"), "a1", None).await.unwrap_err();
         assert_eq!((err.0, err.1.as_str()), (StatusCode::CONFLICT, "Herdr isn't running."));
     }
 

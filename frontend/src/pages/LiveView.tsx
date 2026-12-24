@@ -57,7 +57,10 @@ export default function LiveViewPage() {
   const permissions = usePermissions().items;
   const now = useNow(30_000);
   const phone = useMedia("(max-width: 639px)");
-  const focus = useSearchParams()[0].get("team");
+  const [params, setParams] = useSearchParams();
+  const focus = params.get("team");
+  // Used once: the param goes (replacing this entry), so Back from a chat returns to the kept view, not a new glide.
+  const focused = useCallback(() => setParams((p) => (p.delete("team"), p), { replace: true }), [setParams]);
   const asks = useMemo(() => pendingAsks(permissions ?? []), [permissions]);
   const { work: live } = useLiveWork(agents);
   const work = useMemo(() => deliveryWork(live), [live]);
@@ -75,7 +78,7 @@ export default function LiveViewPage() {
         />
       </div>
       {ready ? (
-        <Board teams={teams} phone={phone} now={now} focus={focus} />
+        <Board teams={teams} phone={phone} now={now} focus={focus} onFocused={focused} />
       ) : (
         <div className="relative min-h-0 flex-1 overflow-hidden border-t border-line bg-ink-900">
           {failed && !agents ? (
@@ -114,7 +117,7 @@ function Centered({ children }: { children: ReactNode }) {
 }
 
 /** The canvas and the frames on it, placed in the columns that give the largest Fit, and its view. */
-function Board({ teams, phone, now, focus }: { teams: LiveTeam[]; phone: boolean; now: number; focus: string | null }) {
+function Board({ teams, phone, now, focus, onFocused }: { teams: LiveTeam[]; phone: boolean; now: number; focus: string | null; onFocused: () => void }) {
   const canvasRef = useRef<HTMLDivElement>(null);
   const [canvas, setCanvas] = useState<Size>({ w: 0, h: 0 });
   const spec = phone ? FRAME.phone : FRAME.desktop;
@@ -197,17 +200,17 @@ function Board({ teams, phone, now, focus }: { teams: LiveTeam[]; phone: boolean
   }, [view]);
 
   // `?team=`: once the canvas is measured, glide to that team (over a kept view) and ring its frame for 2 s. A team
-  // that's gone leaves the board as it opens.
+  // that's gone leaves the board as it opens. Either way the param is used up.
   const [lit, setLit] = useState<string | null>(null);
-  const focused = useRef<string | null>(null);
   useEffect(() => {
-    if (!focus || focused.current === focus || !canvas.w || !canvas.h) return;
-    focused.current = focus;
+    if (!focus || !canvas.w || !canvas.h) return;
     const i = teams.findIndex((t) => t.team === focus);
-    if (i < 0) return;
-    zoomToTeam(i);
-    setLit(focus);
-  }, [focus, canvas.w, canvas.h, teams, zoomToTeam]);
+    if (i >= 0) {
+      zoomToTeam(i);
+      setLit(focus);
+    }
+    onFocused();
+  }, [focus, canvas.w, canvas.h, teams, zoomToTeam, onFocused]);
   useEffect(() => {
     if (!lit) return;
     const t = setTimeout(() => setLit(null), 2000);

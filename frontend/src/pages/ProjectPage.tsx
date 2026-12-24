@@ -4,7 +4,7 @@ import { ArrowUpRight, Globe, Lock, Settings as SettingsIcon } from "lucide-reac
 import { api, type Commit, type Contributor, type GithubInfo, type GithubItem, type ProjectActions, type Repo } from "../lib/api";
 import { cx, fmtNum } from "../lib/format";
 import { errorText } from "../lib/useAction";
-import { relTimeShort } from "../lib/time";
+import { fmtSpan, relTimeShort } from "../lib/time";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { useRepos, useTasks } from "../hooks/lists";
 import { useGithubInfo } from "../hooks/useGithubInfo";
@@ -16,6 +16,15 @@ import { GithubUser } from "../components/GithubUser";
 import { StatusChips, sum } from "../components/ProjectCard";
 import { byContributor, initial, monthOnly, projectDeliveries, projectSettingsHref, resetDay, codeParts, shortPath } from "../lib/projectPage";
 import { percentText, usagePercent, usageTone } from "../lib/includedUsage";
+import { ThumbScroll } from "../components/ScrollThumb";
+import { OPEN } from "../lib/openLabels";
+import { historyTitle, queueOf, type CiRecipe } from "../lib/loftCi";
+import { modeLine, PANEL_CHIP, panelOff, panelState, panelWaiting } from "../lib/ciMode";
+import { AskLead } from "../components/AskLead";
+import { CiQueueRows, LOFT_CI_CARD } from "../components/LoftCiQueue";
+import { ErrorLine } from "../components/Callout";
+import { LoftCiHistory } from "../components/LoftCiHistory";
+import { useCiHistory, useCiQueue } from "../hooks/useCiQueue";
 
 /** A read a panel waits on: null while loading, then its value or why it failed. */
 type Read<T> = { value: T | null; failed: string | null };
@@ -45,7 +54,7 @@ export default function ProjectPage() {
   const gh = github.gh[name];
 
   return (
-    <div className="motion-calm h-full overflow-y-auto">
+    <ThumbScroll frame="h-full" className="motion-calm">
       <div className="mx-auto max-w-[1600px] space-y-6 px-4 pb-28 pt-8 sm:px-5">
         <header>
           <div className="flex flex-wrap items-end justify-between gap-4">
@@ -64,7 +73,7 @@ export default function ProjectPage() {
               </Link>
               {r?.github && (
                 <a href={`https://github.com/${r.github}`} target="_blank" rel="noreferrer" className="btn text-[12.5px]">
-                  Open on GitHub <ArrowUpRight className="size-3.5" />
+                  {OPEN.repository} <ArrowUpRight className="size-3.5" />
                 </a>
               )}
             </div>
@@ -82,7 +91,7 @@ export default function ProjectPage() {
           <OverviewSkeleton />
         )}
       </div>
-    </div>
+    </ThumbScroll>
   );
 }
 
@@ -103,6 +112,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
   const activity = useRead(() => api.activity(r.name), r.name);
   const deliveries = useRead(() => api.deliverySummaries(), "");
   const actions = useRead(() => api.projectActions(r.name), r.name);
+  const loftCi = useRead(() => api.loftCiRecipe(r.name), r.name);
   const [who, setWho] = useState<Contributor | null>(null);
   // Where the heatmap doesn't fit (phones), it opens on the newest weeks.
   const heatScroll = useRef<HTMLDivElement>(null);
@@ -226,6 +236,9 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
               )}
             </div>
           </Panel>
+
+          {/* Keyed: what it sent to one project's Lead never shows on another's page. */}
+          <LoftCiPanel key={r.name} index={next()} project={r.name} read={loftCi} />
 
           <ActionsPanel index={next()} project={r.name} read={actions} />
 
@@ -383,6 +396,123 @@ function CommitRow({ c, lit }: { c: Commit; lit: boolean | null }) {
         </div>
       </div>
     </div>
+  );
+}
+
+/** What's wrong with the CI recipe: its first line as a sentence, the lines after it (TOML's diagram, with its caret
+ *  under the column) as they are, in mono, scrolling sideways rather than wrapping. */
+function InvalidRecipe({ why }: { why: string }) {
+  const [lead, ...diagram] = why.split("\n");
+  return (
+    <div className="text-[12.5px] text-bad" data-loft-ci-invalid>
+      <p className="[overflow-wrap:anywhere]">{codeParts(lead).map((t, n) => (n % 2 ? <span key={n} className="font-mono">{t}</span> : t))}</p>
+      {diagram.length > 0 && <pre className="mt-1.5 overflow-x-auto whitespace-pre font-mono text-[11.5px] leading-[1.5]">{diagram.join("\n")}</pre>}
+    </div>
+  );
+}
+
+/** The project's Loft CI: first its CI runs in Loft CI's queue, live, with a link to the whole queue on Settings › This
+ *  Mac (at the panel's foot when it has none there). Then one of three states. On: the CI recipe on its base branch, its commands under PREPARE and
+ *  CHECK with their usual times and timeouts, and the paths a check covers (what's wrong with it, in their place, when it isn't valid). Waiting for a
+ *  recipe: what that means, and the button that asks the Lead for one. Off: that Loft runs no recipe, turned on in the CI
+ *  mode. Then the last 30 days, whatever the state, and the project's CI mode and what it does, with Change to Project
+ *  settings › Delivery. */
+function LoftCiPanel({ index, project, read }: { index: number; project: string; read: ReturnType<typeof useRead<CiRecipe>> }) {
+  const c = read.value;
+  const state = c && panelState(c);
+  const chip = state && (
+    <span className="chip" data-loft-ci={state}>
+      {state === "waiting" ? (
+        <span className="size-2 rounded-full border-[1.5px] border-warn" aria-hidden />
+      ) : (
+        <span className={cx("size-[7px] rounded-full", state === "on" ? "bg-good" : "bg-fg-3")} aria-hidden />
+      )}
+      {PANEL_CHIP[state]}
+    </span>
+  );
+  const history = useCiHistory(project);
+  const usual = history.value?.usual;
+  let body: React.ReactNode = null;
+  if (c && state === "on") {
+    const groups = [{ phase: "Prepare", steps: c.prepare ?? [] }, { phase: "Check", steps: c.check ?? [] }].filter((g) => g.steps.length);
+    const columns = "grid grid-cols-[52px_minmax(0,1fr)_44px_34px] items-baseline gap-2";
+    body = (
+      <>
+        <div className="mb-2.5 font-mono text-[11px] text-fg-3 [overflow-wrap:anywhere]">CI recipe{c.branch && ` on ${c.branch}`} · {c.file}</div>
+        {c.invalid ? (
+          <InvalidRecipe why={c.invalid} />
+        ) : (
+          <>
+            {groups.map((g, n) => (
+              <div key={g.phase} className={n ? "mt-2" : undefined}>
+                <div className={cx(columns, "mb-0.5")}>
+                  <span className="eyebrow col-span-2 text-[9.5px]">{g.phase}</span>
+                  {n === 0 && ["usual", "limit"].map((t) => <span key={t} className="eyebrow text-right text-[9.5px] tracking-[0.04em]">{t}</span>)}
+                </div>
+                {g.steps.map((s) => (
+                  <div key={s.name} className={cx(columns, "py-1 text-[12.5px]")} data-loft-ci-step={s.name}>
+                    <span className="truncate" title={s.name}>{s.name}</span>
+                    <span className="truncate font-mono text-[11.5px] text-fg-2" title={s.run}>{s.run}</span>
+                    {/* Blank until it's read: a dash says there's none. */}
+                    <span className={cx("text-right font-mono text-[10.5px] whitespace-nowrap tabular-nums", usual?.[s.name] == null && "text-fg-3")}>{usual && (usual[s.name] == null ? "–" : fmtSpan(usual[s.name] / 1000))}</span>
+                    <span className="text-right font-mono text-[10.5px] whitespace-nowrap text-fg-3">{s.timeout}</span>
+                    {s.paths && s.paths.length > 0 && <span className="col-span-3 col-start-2 -mt-1.5 text-[12px] text-fg-3" data-loft-ci-paths>only for <span className="font-mono text-[11px] [overflow-wrap:anywhere]">{s.paths.join(", ")}</span></span>}
+                  </div>
+                ))}
+              </div>
+            ))}
+            {usual && groups.some((g) => g.steps.some((s) => usual[s.name] == null)) && <p className="mt-1.5 text-[12px] text-fg-3" data-loft-ci-no-usual>The usual time shows after 3 CI runs that passed.</p>}
+          </>
+        )}
+      </>
+    );
+  } else if (c && state === "waiting") {
+    const ask = c.ask_lead;
+    const [what, who] = panelWaiting(project, ask?.agent_name);
+    body = (
+      <>
+        <p className="text-[12.5px] text-fg-2">{what}</p>
+        <p className="mt-1.5 text-[12.5px] text-fg-3">{who}</p>
+        {ask && <AskLead ask={ask} className="mt-3" label={<>Ask {ask.agent_name} now</>} data="ask-lead-recipe" />}
+      </>
+    );
+  } else if (c) {
+    body = panelOff(project, c.has_recipe).map((t, n) => (
+      <p key={n} className={cx("text-[12.5px]", n ? "mt-1.5 text-fg-3" : "text-fg-2")}>{t}</p>
+    ));
+  }
+  const line = c && modeLine(c.mode);
+  const { queue, failed, retry } = useCiQueue();
+  const mine = queue && queueOf(queue, project);
+  const runs = mine ? [...mine.running, ...mine.waiting] : [];
+  const whole = <Link to={LOFT_CI_CARD} className="hit-44 inline-block rounded-sm text-[12.5px] text-accent hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent" data-loft-ci-whole>See the whole line →</Link>;
+  return (
+    <Panel index={index} eyebrow="Loft CI" aside={chip} className="pb-5">
+      {(runs.length > 0 || failed) && (
+        <div className="mb-3 border-b border-line px-5 pb-3" data-loft-ci-now>
+          {failed ? <ErrorLine error={`Couldn't read Loft CI's queue: ${failed}`} onRetry={retry} /> : <CiQueueRows runs={runs} own />}
+          {runs.length > 0 && <div className="mt-1">{whole}</div>}
+        </div>
+      )}
+      {read.failed || !c ? (
+        <Body busy="Loading Loft CI" loading={!c && !read.failed} failed={read.failed && `Couldn't read the CI recipe: ${read.failed}`} onRetry={read.retry} empty={false}>{null}</Body>
+      ) : (
+        <div className="px-5">{body}</div>
+      )}
+      <div className="mt-3 border-t border-line pt-3" data-loft-ci-history>
+        <div className="eyebrow px-5">{historyTitle(history.value)}</div>
+        <Body busy="Loading the last 30 days" loading={!history.value && !history.failed} failed={history.failed && `Couldn't read the last 30 days: ${history.failed}`} onRetry={history.retry} empty={false}>
+          <div className="mt-2 px-5">{history.value && <LoftCiHistory history={history.value} />}</div>
+        </Body>
+      </div>
+      {line && (
+        <div className="mt-3 border-t border-line px-5 pt-3 text-[12.5px] text-fg-2" data-ci-mode-line>
+          <span className="text-fg">{line.mode}</span> {line.does}{" "}
+          <Link to={projectSettingsHref(project, "delivery")} className="text-accent hover:underline">Change</Link>
+        </div>
+      )}
+      {runs.length === 0 && <div className="mt-1.5 px-5">{whole}</div>}
+    </Panel>
   );
 }
 

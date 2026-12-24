@@ -46,7 +46,7 @@ public struct AgentDraft: Equatable {
     public static let efforts = [("", "Default"), ("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh"), ("max", "max")]
     public static let intervals = [(0, "Manual only"), (15, "Every 15 min"), (60, "Hourly"), (360, "Every 6 hours"), (1440, "Daily")]
     public static let permissionModes = [("auto", "Auto"), ("default", "Ask"), ("acceptEdits", "Accept edits"), ("plan", "Plan only"), ("bypassPermissions", "Bypass")]
-    public static let freshContexts = [("above_80k", "Above 80k (default)"), ("above_100k", "Above 100k"), ("above_120k", "Above 120k"),
+    public static let freshContexts = [("above_80k", "Above 80k"), ("above_100k", "Above 100k"), ("above_120k", "Above 120k"),
                                        ("above_150k", "Above 150k"), ("above_180k", "Above 180k"), ("above_200k", "Above 200k"),
                                        ("always", "Always"), ("off", "Off")]
 }

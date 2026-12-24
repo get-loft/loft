@@ -7,7 +7,7 @@ import { cx } from "../lib/format";
  *  `wide`: it may grow past its column at xl (`data-wide`, the column decides). */
 export function SettingsCard({ id, title, description, action, error, loading, wide, stackAction, children }: {
   id?: string;
-  title: string;
+  title: ReactNode;
   description?: ReactNode;
   action?: ReactNode;
   error?: string | null;
