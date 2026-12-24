@@ -2301,7 +2301,9 @@ mod tests {
             assert!(!st.rt.lock().unwrap().update_hold);
             assert!(st.update.lock().unwrap().before_restart.is_none());
             drop(other);
-            assert!(crate::sweep::RUNNING.try_lock().is_ok() && crate::sweep::CLEANING.try_lock().is_ok(), "no lock left held");
+            // Other tests take the same locks for a moment: one the restart left held never comes free.
+            let free = async { (crate::sweep::RUNNING.lock().await, crate::sweep::CLEANING.lock().await) };
+            assert!(tokio::time::timeout(Duration::from_secs(60), free).await.is_ok(), "no lock left held");
         }
     }
 
