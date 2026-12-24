@@ -4351,11 +4351,12 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let again = |s: &Vec<(String, crate::db::Agent)>| s.iter().filter(|(r, _)| !kept.contains(r)).cloned().collect::<Vec<_>>();
     let first = steps.iter().position(|s| !again(s).is_empty());
     let reviewers = first.map(|i| again(&steps[i])).unwrap_or_default();
-    // With Loft CI its CI run starts now, on the commit delivered, beside its reviews; the one it had before is cancelled.
+    // With Loft CI its CI run starts now, on the commit delivered (or the branch's newest: [`ci_commit`]), beside its
+    // reviews; the one it had before is cancelled.
     let replaced = t.loft_ci.clone();
-    let loft = match commits.last().filter(|_| !d.local) {
-        Some(sha) => ask_loft_ci(state, &d, n, sha, &replaced).await,
-        None => None,
+    let (loft, elsewhere) = match commits.last().filter(|_| !d.local) {
+        Some(last) => ask_loft_ci(state, &d, n, last, &replaced).await.unzip(),
+        None => (None, None),
     };
     // A plan kept in Loft has no GitHub CI to follow, and with the CI mode `at the end`, or Loft CI, it's followed once
     // the PR is ready.
@@ -4402,6 +4403,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         Some(Err(why)) => loft_ci_cant(state, &d, n, why),
         _ => String::new(),
     };
+    let elsewhere = elsewhere.filter(|why| cant.is_empty() && !why.is_empty()).map(|why| format!(" Its CI run is {why}.")).unwrap_or_default();
     let d = state.db.get_delivery(&slug, d.spec).ok().flatten().unwrap_or(d);
     let loft = loft.is_some();
     let keep = if kept.is_empty() {
@@ -4429,9 +4431,9 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         let followed = follow_cis_or(state, &d, &format!(" Loft closes it when {}, and wakes you if it fails.", words.green.trim_start_matches(" and "))).await;
         let only = words.waited;
         if !kept.is_empty() {
-            return Ok(format!("Submitted {name}. The fix changes only {what}, so {keep} and only {only} waited for.{mapped}{cant}{followed}{next}"));
+            return Ok(format!("Submitted {name}. The fix changes only {what}, so {keep} and only {only} waited for.{mapped}{elsewhere}{cant}{followed}{next}"));
         }
-        return Ok(format!("Submitted {name}. No reviewer reviews each ticket here, so only {only} waited for.{mapped}{cant}{followed}{next}"));
+        return Ok(format!("Submitted {name}. No reviewer reviews each ticket here, so only {only} waited for.{mapped}{elsewhere}{cant}{followed}{next}"));
     }
     let t = d.ticket(n).expect("just saved");
     for (role, a) in &reviewers {
@@ -4445,7 +4447,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let keep = if kept.is_empty() { String::new() } else { format!(" {keep}: the fix changes only {what}.") };
     // A CI run of the same content may have passed before: its verdict is in at once.
     let ran = if loft && cant.is_empty() { follow_loft_ci(state, &d).await.unwrap_or_default() } else { String::new() };
-    Ok(format!("Submitted {name}: {names} are reviewing it{and_ci}.{keep}{then} Loft wakes you if they ask for changes{fails}, and closes it when they pass{green}.{mapped}{cant}{ran}{next}"))
+    Ok(format!("Submitted {name}: {names} are reviewing it{and_ci}.{keep}{then} Loft wakes you if they ask for changes{fails}, and closes it when they pass{green}.{mapped}{elsewhere}{cant}{ran}{next}"))
 }
 
 /// The words of a reply for the CIs a ticket waits for besides its reviewers: its CI on GitHub (`github`), its CI run
@@ -6648,17 +6650,50 @@ async fn ci_failed(state: &AppState, d: &Delivery, t: &DeliveryTicket, head: &st
     Ok(format!("\nThe CI failed on {name} ({checks}).{posted}{back}"))
 }
 
-/// What Loft CI says to commit `sha` of a ticket of `d`: None when its project has no Loft CI; else its CI run (one of
-/// the same content already green, queued or running, or a new one queued), or why Loft couldn't ask for it, also when
-/// Loft can't tell whether the project has Loft CI: the ticket then waits for the user's Resume, never closing without
-/// the CI run it may need (ADR 0012). A new run takes the place in the queue of run `replaces`, the ticket's before.
-async fn ask_loft_ci(state: &AppState, d: &Delivery, n: i64, sha: &str, replaces: &str) -> Option<Result<crate::loft_ci::CiRun, String>> {
+/// What Loft CI says to a submit of ticket #n of `d` whose last commit is `last`: None when its project has no Loft CI;
+/// else its CI run (one of the same content already green, queued or running, or a new one queued), or why Loft couldn't
+/// ask for it, also when Loft can't tell whether the project has Loft CI: the ticket then waits for the user's Resume,
+/// never closing without the CI run it may need (ADR 0012). A new run takes the place in the queue of run `replaces`,
+/// the ticket's before. With it, why it runs on another commit than `last`, empty when it doesn't ([`ci_commit`]).
+async fn ask_loft_ci(state: &AppState, d: &Delivery, n: i64, last: &str, replaces: &str) -> Option<(Result<crate::loft_ci::CiRun, String>, String)> {
     match loft_ci_on(state, d).await {
         Ok(true) => {}
         Ok(false) => return None,
-        Err(e) => return Some(Err(format!("Loft couldn't tell whether project {} has Loft CI: {}", d.project.trim(), e.trim_end_matches('.')))),
+        Err(e) => return Some((Err(format!("Loft couldn't tell whether project {} has Loft CI: {}", d.project.trim(), e.trim_end_matches('.'))), String::new())),
     }
-    Some(loft_ci_request(state, d, n, sha, Replaces::run(replaces), false).await)
+    let (sha, why) = ci_commit(state, d, last).await;
+    Some((loft_ci_request(state, d, n, &sha, Replaces::run(replaces), false).await, why))
+}
+
+/// The commit a ticket's CI run takes when the last one its Dev listed is `last`: that one, unless it is behind the base
+/// of `d`'s PR. The base merged after it, its recipe may use files only that merge brought (#884), so the run takes the
+/// branch's newest commit on GitHub, which [`refuse_behind`] and [`refuse_unpushed`] hold to have both. When Loft can't
+/// tell (no PR, or GitHub didn't answer), `last`. With it, why it isn't `last`: "on `<sha>`, …", else empty.
+async fn ci_commit(state: &AppState, d: &Delivery, last: &str) -> (String, String) {
+    let listed = (last.to_string(), String::new());
+    let Some(base) = pr_base(state, d).filter(|_| !d.branch.is_empty()) else { return listed };
+    let read = async {
+        let v = crate::github::get(state, &format!("/repos/{}/compare/{base}...{last}", d.repo)).await.map_err(|e| e.to_string())?;
+        let behind = v["behind_by"].as_i64().unwrap_or(0);
+        Ok::<_, String>((behind, if behind > 0 { branch_head(state, d).await? } else { String::new() }))
+    };
+    match read.await {
+        Ok((behind, head)) if behind > 0 && !head.starts_with(&last.to_ascii_lowercase()) => {
+            let why = format!(
+                "on `{}`, the newest commit of `{}`, not on `{}`: that one is {behind} commit{} behind origin/{base}, whose CI recipe may need files it doesn't have",
+                short(&head),
+                d.branch,
+                short(last),
+                if behind == 1 { "" } else { "s" },
+            );
+            (head, why)
+        }
+        Ok(_) => listed,
+        Err(e) => {
+            tracing::warn!("delivery {}#{}: couldn't tell whether `{}` has `{base}`, so its CI run is on it: {e}", d.repo, d.spec, short(last));
+            listed
+        }
+    }
 }
 
 /// Loft CI's run of commit `sha` of `d`'s branch, which ticket #n delivers: with the base branch's recipe, or the
@@ -7159,9 +7194,9 @@ async fn follow_loft_ci(state: &AppState, d: &Delivery) -> Result<String, String
     Ok(out)
 }
 
-/// Asks Loft CI again for ticket #n's CI run, on the commit of its last one (or its newest commit, when that one's
-/// record is gone): Loft stopped in the middle of it, or couldn't run it. One Loft can't ask for stalls the Delivery
-/// again. The line for the reply.
+/// Asks Loft CI again for ticket #n's CI run, on the commit of its last one (or, with none recorded, the one a submit
+/// would take: [`ci_commit`]): Loft stopped in the middle of it, or couldn't run it. One Loft can't ask for stalls the
+/// Delivery again. The line for the reply.
 async fn ask_loft_ci_again(state: &AppState, d: &Delivery, n: i64) -> Result<String, String> {
     let Some(t) = d.ticket(n) else { return Ok(String::new()) };
     // Loft couldn't tell at the submit whether the project has Loft CI, and it has none: the ticket waits as it would
@@ -7186,7 +7221,11 @@ async fn ask_loft_ci_again(state: &AppState, d: &Delivery, n: i64) -> Result<Str
         }
         return Ok(format!("\nProject {} has no Loft CI, so {name} needs no CI run: it waits for {}.", d.project.trim(), still_waits(t)));
     }
-    let Some(sha) = crate::loft_ci::get(state, &t.loft_ci).map(|r| r.sha).or_else(|| t.commits.last().cloned()) else { return Ok(String::new()) };
+    let (sha, why) = match (crate::loft_ci::get(state, &t.loft_ci), t.commits.last()) {
+        (Some(run), _) => (run.sha, String::new()),
+        (None, Some(last)) => ci_commit(state, d, last).await,
+        (None, None) => return Ok(String::new()),
+    };
     let asked = loft_ci_request(state, d, n, &sha, Replaces::run(""), false).await;
     let d = update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
@@ -7196,7 +7235,8 @@ async fn ask_loft_ci_again(state: &AppState, d: &Delivery, n: i64) -> Result<Str
     .ok_or("The Delivery record couldn't be saved.")?;
     let name = d.ticket(n).map(|t| tag(&d, t)).unwrap_or_default();
     Ok(match asked {
-        Ok(_) => format!("\nLoft CI runs the checks of {name} again, on `{}`.", short(&sha)),
+        Ok(_) if why.is_empty() => format!("\nLoft CI runs the checks of {name} again, on `{}`.", short(&sha)),
+        Ok(_) => format!("\nLoft CI runs the checks of {name} again, {why}."),
         Err(why) => loft_ci_cant(state, &d, n, &why),
     })
 }
@@ -7330,8 +7370,10 @@ async fn loft_ci_failed(state: &AppState, d: &Delivery, n: i64, run: &crate::lof
             Err(e) => format!(" Couldn't post it on #{pr}: {e}."),
         };
     }
+    // The branch's newest commit, or another with the same content, isn't the ticket's own.
+    let whose = if t.commits.iter().any(|c| run.sha.starts_with(&c.to_ascii_lowercase())) { "the ticket's commit" } else { "which has the ticket's code" };
     let notes = format!(
-        "Loft CI failed on `{}`, the ticket's commit: {checks}.{again} Run the command in your clone to see it fail, fix it, and submit again.\n\n{}",
+        "Loft CI failed on `{}`, {whose}: {checks}.{again} Run the command in your clone to see it fail, fix it, and submit again.\n\n{}",
         short(&run.sha),
         logs
     );

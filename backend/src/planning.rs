@@ -17828,6 +17828,187 @@ if [ -f store.rs ]; then exit 1; fi";
         assert_eq!(standing(&st, slug, 41).0, "closed");
     }
 
+    /// The spec PR of `slug` goes to `main`, which the spec branch has: GitHub says so, and that `behind` commits of it
+    /// aren't in the ticket's commit `last`. The branch's newest commit on GitHub is `tip`.
+    fn main_merged(st: &AppState, fake: &Fake, slug: &str, last: &str, behind: i64, tip: &str) {
+        behind_main(st, fake, slug);
+        let status = if behind > 0 { "diverged" } else { "ahead" };
+        fake.route("GET", &format!("/repos/{slug}/compare/main...spec/40-rounds"), 200, json!({ "status": "ahead", "ahead_by": 2, "behind_by": 0 }));
+        fake.route("GET", &format!("/repos/{slug}/compare/main...{last}"), 200, json!({ "status": status, "ahead_by": 1, "behind_by": behind }));
+        fake.route("GET", &format!("/repos/{slug}/compare/{last}...{tip}"), 200, json!({ "status": "ahead" }));
+        fake.route("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), 200, json!({ "object": { "sha": tip } }));
+    }
+
+    /// Commits `files` on `main` and merges it into the spec branch, pushed, as a Dev does before a submit: the merge.
+    fn merge_main_with(repo: &crate::loft_ci::tests::Repo, files: &[(&str, &str)]) -> String {
+        use crate::loft_ci::tests::sh;
+        sh(&repo.work, &["checkout", "-q", "main"]);
+        repo.commit(files, "On main");
+        sh(&repo.work, &["checkout", "-q", "spec/40-rounds"]);
+        sh(&repo.work, &["-c", "user.name=t", "-c", "user.email=t@t", "merge", "-q", "--no-ff", "--no-edit", "main"]);
+        sh(&repo.work, &["push", "-q", "origin", "spec/40-rounds"]);
+        sh(&repo.work, &["rev-parse", "HEAD"])
+    }
+
+    /// A recipe whose check runs a script of the repo, `check.sh`.
+    fn runs_check_sh() -> String {
+        crate::loft_ci::tests::recipe(&[], &[("test", "sh check.sh", "1m")])
+    }
+
+    /// What a reply says of a CI run on `tip` and not on `last`, `behind` ("1 commit").
+    fn on_the_merge(tip: &str, last: &str, behind: &str) -> String {
+        format!("on `{}`, the newest commit of `spec/40-rounds`, not on `{}`: that one is {behind} behind origin/main, whose CI recipe may need files it doesn't have.", &tip[..7], &last[..7])
+    }
+
+    /// #884, as #877 met it: `main`'s recipe calls a script that came to the branch only with the merge after the Dev's commit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ticket_whose_last_commit_is_from_before_the_merge_of_the_base_gets_its_ci_run_on_the_branchs_newest_commit() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-merged", "octo/lci-merged");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        let tip = merge_main_with(&repo, &[(crate::loft_ci::RECIPE_FILE, &runs_check_sh()), ("check.sh", "test -f store.rs\n")]);
+        main_merged(&st, &fake, slug, &sha, 1, &tip);
+
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        let run = ci_run_ended(&st, slug, 41).await;
+        assert_eq!((run.state.as_str(), run.sha.as_str()), ("passed", tip.as_str()), "{run:?}");
+        assert!(out.contains(&format!(" Its CI run is {}", on_the_merge(&tip, &sha, "1 commit"))), "{out}");
+
+        // The ticket's commits, and those its reviewers get, are the Dev's alone.
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().commits, [sha.clone()]);
+        let qa = woken(&st, &team[0]).last().unwrap().clone();
+        assert!(qa.contains(&format!("submitted as `{}` on the spec branch", &sha[..7])) && !qa.contains(&tip[..7]), "{qa}");
+        crate::delivery::follow_all(&st).await;
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        assert_eq!(standing(&st, slug, 41).0, "closed");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_red_ci_run_on_the_branchs_newest_commit_doesnt_call_it_the_tickets_commit() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-merged-red", "octo/lci-merged-red");
+        let (dev, _) = building(&st, &fake, name, &[]).await;
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        let tip = merge_main_with(&repo, &[(crate::loft_ci::RECIPE_FILE, &runs_check_sh()), ("check.sh", "exit 1\n")]);
+        main_merged(&st, &fake, slug, &sha, 1, &tip);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        assert_eq!(ci_run_ended(&st, slug, 41).await.state, "failed");
+        crate::delivery::follow_all(&st).await;
+        let round = woken(&st, &dev).last().unwrap().clone();
+        assert!(round.contains(&format!("Loft CI failed on `{}`, which has the ticket's code: ", &tip[..7])), "{round}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ticket_whose_last_commit_has_the_base_gets_its_ci_run_on_it_though_the_branch_has_newer_ones() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-has-base", "octo/lci-has-base");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        let tip = repo.commit(&[("other.rs", "another Dev's\n")], "Another ticket's");
+        main_merged(&st, &fake, slug, &sha, 0, &tip);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        assert_eq!(ci_run_ended(&st, slug, 41).await.sha, sha);
+        assert!(!out.contains("Its CI run is on"), "{out}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn when_github_cant_compare_the_last_commit_with_the_base_the_submit_is_taken_and_its_ci_run_is_on_it() {
+        // GitHub fails on the compare, or on the branch's newest commit once the compare said it's behind.
+        for (name, compare_fails) in [("lci-no-compare", true), ("lci-no-head", false)] {
+            let st = state();
+            let fake = own_fake(&st);
+            let slug = &format!("octo/{name}");
+            let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+            let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
+            let sha = delivered(&fake, slug, &repo, "store.rs");
+            let tip = merge_main_with(&repo, &[("notes.md", "main\n")]);
+            main_merged(&st, &fake, slug, &sha, 1, &tip);
+            let down = json!({ "message": "Server Error" });
+            if compare_fails {
+                fake.route("GET", &format!("/repos/{slug}/compare/main...{sha}"), 500, down);
+            } else {
+                // The first read is the check that the commit is on the branch.
+                fake.in_turn("GET", &format!("/repos/{slug}/git/ref/heads/spec/40-rounds"), vec![(200, json!({ "object": { "sha": tip } })), (500, down)]);
+            }
+            let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+            assert!(out.starts_with("Submitted #41") && !out.contains("Its CI run is on"), "{name}: {out}");
+            assert!(!fake.seen(&format!("/repos/{slug}/compare/main...{sha}")).is_empty(), "{name}: asked");
+            assert_eq!(ci_run_ended(&st, slug, 41).await.sha, sha, "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fix_of_only_tests_with_the_base_merged_after_it_keeps_the_passes_and_runs_on_the_merge() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-merged-fix", "octo/lci-merged-fix");
+        let (dev, team) = building(&st, &fake, name, &["qa", "security"]).await;
+        fake.route("POST", &format!("/repos/{slug}/issues/41/labels"), 200, json!([]));
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
+        let first = delivered(&fake, slug, &repo, "store.rs");
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [first] })).await.unwrap();
+        ci_run_ended(&st, slug, 41).await;
+        crate::delivery::follow_all(&st).await;
+        tool(&st, &team[1], "review_ticket", json!({ "number": 41, "verdict": "pass", "notes": "ok" })).await.unwrap();
+        tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "No test for an empty store." })).await.unwrap();
+
+        let fix = delivered(&fake, slug, &repo, "store_test.go");
+        commit_files(&fake, slug, &fix, &["store_test.go"]);
+        // The merge brings product code, which isn't the fix's.
+        let tip = merge_main_with(&repo, &[("product.rs", "main\n")]);
+        commit_files(&fake, slug, &tip, &["product.rs"]);
+        main_merged(&st, &fake, slug, &fix, 1, &tip);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [first, fix] })).await.unwrap();
+        assert!(out.contains("Security keeps its pass: the fix changes only tests.") && out.contains(&on_the_merge(&tip, &fix, "1 commit")), "{out}");
+        assert_eq!(verdicts(&st, slug, 41), json!({ "loft_ci": "pending", "qa": "pending", "security": "pass" }));
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().commits, [first, fix]);
+        assert_eq!(ci_run_ended(&st, slug, 41).await.sha, tip);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_of_a_ci_run_loft_couldnt_ask_for_takes_the_branchs_newest_commit_when_the_tickets_is_behind_the_base() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-merged-resume", "octo/lci-merged-resume");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        let broken = "[[check]]\nname = \"test\"\nrun = \"true\"\ntimeout = \"ten minutes\"\n";
+        let repo = loft_ci_project(&st, &fake, name, broken).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        let tip = merge_main_with(&repo, &[("check.sh", "test -f store.rs\n"), ("more.md", "main\n")]);
+        main_merged(&st, &fake, slug, &sha, 2, &tip);
+        let out = tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        assert!(out.contains("Loft CI couldn't run the CI run of #41") && !out.contains("Its CI run is on"), "{out}");
+        assert!(delivery(&st, slug).ticket(41).unwrap().loft_ci.is_empty(), "none recorded");
+
+        crate::loft_ci::tests::sh(&repo.work, &["checkout", "-q", "main"]);
+        repo.commit(&[(crate::loft_ci::RECIPE_FILE, &runs_check_sh())], "Fix the recipe");
+        let line = crate::delivery::resume(&st, slug, 40).await.unwrap();
+        assert!(line.contains(&format!("Loft CI runs the checks of #41 again, {}", on_the_merge(&tip, &sha, "2 commits"))), "{line}");
+        let run = ci_run_ended(&st, slug, 41).await;
+        assert_eq!((run.state.as_str(), run.sha.as_str()), ("passed", tip.as_str()), "{run:?}");
+    }
+
+    #[tokio::test]
+    async fn without_loft_ci_a_submit_from_before_the_merge_of_the_base_is_as_before() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("no-lci-merged", "octo/no-lci-merged");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        main_merged(&st, &fake, slug, "fed4321abc", 1, CI_HEAD);
+        let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        assert_eq!(out, "Submitted #41: qa agent (QA) are reviewing it, and Loft follows its CI. Loft wakes you if they ask for changes or the CI fails, and closes it when they pass and the CI is green.");
+        assert!(fake.seen(&format!("/repos/{slug}/compare/main...fed4321abc")).is_empty(), "GitHub isn't asked about it");
+        assert!(delivery(&st, slug).ticket(41).unwrap().loft_ci.is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_reviewer_woken_with_no_ci_run_to_read_is_sent_to_the_one_resume_asks_for() {
         let (fake, st) = (fake_github(), state());
