@@ -114,7 +114,7 @@ pub enum HeldBy {
 /// How long a full sweep (daily or before an update) spares the next update its own.
 const SWEPT_RECENTLY: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// The commit this binary was built from (empty when it was built outside a git checkout).
+/// The commit this binary was built from (empty outside a git checkout and for disposable Loft CI tests).
 pub const BUILT_FROM: &str = env!("LOFT_COMMIT");
 
 /// Whether the build on disk was made after this process started, so it isn't the one running.
@@ -1196,6 +1196,10 @@ mod tests {
 
     #[test]
     fn the_running_commit_is_the_one_built_in() {
+        if cfg!(loft_ci_test_build) {
+            assert!(super::BUILT_FROM.is_empty(), "Loft CI tracks the commit on the run");
+            return;
+        }
         if super::BUILT_FROM.is_empty() {
             return;
         }

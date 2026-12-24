@@ -109,7 +109,7 @@ One execution of a project's CI recipe by the Loft CI, recorded for one exact co
 _Avoid_: Run (alone: that is an agent's), check run (that is GitHub's), job
 
 **CI output**:
-The files a CI recipe says one of its commands delivers, such as a built app, that the Loft CI copies out of its checkout when that command ran in a CI run and keeps for that run, so a reviewer starts the app the CI run built instead of compiling it. A run that skipped the command keeps none. It is Disposable: it goes when its ticket closes, when the Delivery ends and in the Sweep.
+The files a CI recipe says one of its commands delivers, such as a built app, that Loft CI copies out of its checkout once that command passes. Reviewers can start the app from the same CI output. A run that skipped the command keeps none. It is Disposable. Loft keeps it for open tickets and the final Code Review, including while that review selects its CI run. It goes when no review needs it, when the Delivery ends and in the Sweep.
 _Avoid_: Artifact (that is GitHub Actions'), build output (that is a workspace's)
 
 **CI slot**:

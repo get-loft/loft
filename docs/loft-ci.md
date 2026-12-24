@@ -192,8 +192,7 @@ only once every Loft of the team is up to date. Loft's own recipe has none yet f
 
 ### The CI output
 
-To see a ticket run, the QA and the Designer would build the app Loft CI already built from the same commit. A command
-can list the files it delivers instead, and the CI run keeps them:
+Reviewers can run the app Loft CI has already built. A command lists the files it delivers in `outputs`, and the CI run keeps them.
 
 ```toml
 [[check]]
@@ -218,9 +217,9 @@ outputs = ["target/debug/app", "web/dist"]
 - **The same content** that reuses a green CI run has that run's CI output, while it is there.
 - **It goes** as its ticket closes or its Delivery ends (see [On disk](#on-disk)).
 
-Like `paths`, a change to `outputs` is a change to the recipe you approve, one a TOML escape changes can't be approved, and a Loft
-from before the key refuses the recipe: use it in a project only once every Loft of the team is up to date. Loft's own
-recipe has none yet for that reason.
+Like `paths`, a change to `outputs` is a change to the recipe you approve. A path changed by a TOML escape can't be
+approved. Older Lofts refuse the entire recipe if they don't understand `outputs`. Upgrade every Loft on the team
+before adopting a recipe that uses it, including Loft's own.
 
 ### Loft's own recipe
 
@@ -229,6 +228,17 @@ tests (the backend with the `whisper` feature) and the web build and tests. The 
 Mac's build never has whisper.cpp (`backend/build.rs`), so they would compile the backend a second time, with the same
 code, to run tests the backend tests check already ran. There the check passes at once, and its log says it was skipped
 and why. On Linux and Windows it runs, and GitHub's CI runs the voice tests on both.
+
+The **backend tests** build the Loft executable for the integration tests. `scripts/ci-review-app.mjs` reads Cargo's
+build messages and stages that executable with a hard link under `backend/target/loft-ci-review/`. Loft CI saves it when
+the check passes, before the voice check can replace it. Reviewers pass the saved path to
+[`scripts/test-loft.sh` with `LOFT_BIN`](test-loft.md) and use separate folders and ports. On macOS the shared
+test app keeps Cargo's ad-hoc signature so it never writes a signed copy next to the shared file. If the file system
+doesn't support hard links, the check still runs and `ci_run` reports the missing app.
+
+Both Cargo checks set `LOFT_CI_TEST_BUILD=1`. With `LOFT_CI=1` and the debug profile, `backend/build.rs` leaves
+the commit ID to the CI run. Moving Git HEAD alone no longer forces a rebuild. Cargo still tracks source changes
+and runs the tests. Developer and release builds still embed the commit for the updater.
 
 ## A CI run
 
@@ -482,6 +492,8 @@ Loft CI's checkout, CI outputs and logs are Disposable (ADR 0013): they hold no 
 - **The CI output** of a CI run stays while an open ticket of a Delivery under way has that run, or its final review does,
   and so does that of the run it replaced, which a reviewer may still have open. It is deleted, with no Check of what is
   in it, as the ticket closes or the Delivery ends. If its run is another open ticket's too, it waits for that one.
+  When the last ticket closes, Loft keeps the remaining output until the final review has selected its CI run.
+  If the PR needs a different run, Loft releases the ticket's output then.
 - **Logs** of a CI run are deleted 7 days after it ended. Its record stays: each command's result and duration, and
   whether its content is green.
 - **The daily Sweep** deletes a checkout left with no Delivery of its project under way (Loft stopped before it could),
@@ -747,9 +759,8 @@ Their briefs change in a project with Loft CI:
   fails without the change, and any whose "What this reviewer can fix" isn't nothing) is also told to put all its
   changes together in one build. It's advice: Loft neither blocks a reviewer that compiles nor asks you about it.
 - **QA**: tries the behaviour the ticket changes, with no word on running the tests on the commit as it is.
-- **QA** and **Designer**, on a ticket whose CI run keeps a CI output (or will, while it's queued or running): start the
-  app from it instead of building it, and build only when a file they need isn't there or to run code they changed.
-  With none, or once its files are deleted, they build the app when they need to see it run.
+- **Every reviewer** who needs to run the app starts it from the ticket's CI output when available. Each uses their own
+  workspace for data. They build locally if a file they need is unavailable or they need to run code they changed.
 - **Code reviewer**, in the final review: the same as on a ticket, with the CI run of the PR's last commit; a red one
   there is a finding.
 

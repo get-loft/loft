@@ -215,7 +215,7 @@ pub fn record_local_standalone(state: &AppState, project: &str, id: &str, title:
 /// Changes the Delivery of spec #spec on `repo`, if it has one, and saves it. An ended one keeps no spec mockups and no
 /// design: also one attached while it ended, and, when it is reopened, one it kept from a build before this rule. One
 /// that pauses or stops being under way cancels its tickets' CI runs, and the last of its project to stop being under
-/// way has Loft CI's checkout of it removed. A ticket that closes has the CI output of its CI runs removed.
+/// way has Loft CI's checkout of it removed. Closing a ticket releases any CI output no review still needs.
 pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Delivery)) -> Option<Delivery> {
     let saved = locked(repo, spec, || {
         let mut d = state.db.get_delivery(repo, spec).ok()??;
@@ -266,7 +266,7 @@ pub fn update(state: &AppState, repo: &str, spec: i64, f: impl FnOnce(&mut Deliv
         crate::loft_ci::delivery_ended(state, &d.project);
     }
     if ticket_closed {
-        crate::loft_ci::ticket_closed(state);
+        crate::loft_ci::release_outputs(state);
     }
     changed(state, &d);
     Some(d)
@@ -3200,7 +3200,7 @@ pub(crate) async fn review_brief(state: &AppState, d: &Delivery, t: &DeliveryTic
         format!(
             "- Loft CI runs this project's CI recipe (its lint, type checks and whole test suite) on these commits, so don't run them yourself. {} A red CI run already goes back to the Dev with its log, so don't ask for that again. {SKIPS}{}\n",
             from_ci_run(&ticket_arg(d, t), role == "qa" || fixes != "nothing"),
-            if matches!(role, "qa" | "designer") { output_brief(state, d, t) } else { String::new() },
+            output_brief(state, d, t, matches!(role, "qa" | "designer")),
         )
     };
     let (who, job) = match role {
@@ -3258,20 +3258,21 @@ fn from_ci_run(arg: &str, changes_code: bool) -> String {
     )
 }
 
-/// What the QA's and the Designer's brief on ticket `t` add on running the app: start it from the CI output its CI run
-/// keeps or, when it keeps none (no `outputs` in the recipe, their commands skipped or failed, or the files deleted since),
-/// build it.
-fn output_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket) -> String {
-    let run = Some(t.loft_ci.as_str()).filter(|id| !id.is_empty()).and_then(|id| crate::loft_ci::get(state, id));
+/// Every reviewer can use the ticket's CI output. Only QA and the Designer are asked to try the app
+/// even when the recipe keeps none. Resolve the actual files through ci_run, as they may still be building.
+fn output_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket, tries_app: bool) -> String {
+    let run = crate::loft_ci::get(state, &t.loft_ci);
     let outputs: Vec<String> = run.iter().flat_map(|r| crate::loft_ci::outputs_to_start_from(state, r)).map(|p| format!("`{p}`")).collect();
     if outputs.is_empty() {
-        return " This ticket's CI run keeps no built app, so build the app when you need to see it run.".into();
+        return if tries_app { " This ticket's CI run keeps no built app, so build the app when you need to see it run.".into() } else { String::new() };
     }
-    format!(
-        " To see the app run, don't build it: this ticket's CI run keeps what it built, its CI output ({}). Read the code first, then `mcp__loft__ci_run` with {} (`wait` true while it runs) gives where each file is: start the app from there, with its data in your own workspace. Build it yourself only when it says a file you need isn't there, or to run code you changed.",
-        outputs.join(", "),
-        ticket_arg(d, t)
-    )
+    format!(" {}", app_from_ci(&ticket_arg(d, t), &outputs))
+}
+
+/// A search gives test results only. Ask for the paths separately, always by ticket or PR number.
+fn app_from_ci(arg: &str, outputs: &[String]) -> String {
+    let paths = if outputs.is_empty() { String::new() } else { format!(" ({})", outputs.join(", ")) };
+    format!("To run the app, use the CI output{paths} from `mcp__loft__ci_run` with {arg}, `wait` true and no `search`. Keep its data in your own workspace. Build locally only if the app is unavailable or incompatible, or to run code you changed.")
 }
 
 pub fn mcp_tools() -> Vec<Value> {
@@ -3924,6 +3925,10 @@ pub(crate) async fn final_loft_ci(state: &AppState, d: &Delivery) -> Result<crat
         cancel_ci_runs(state, [run.id.as_str()].into_iter(), "its Delivery left the final review");
     } else if before != run.id {
         cancel_ci_runs(state, [before.as_str()].into_iter(), "a newer commit of the spec PR replaced it");
+        // The PR's run now owns the output it needs. Release any ticket output held for the handoff.
+        if before.is_empty() {
+            crate::loft_ci::release_outputs(state);
+        }
     }
     Ok(run)
 }
@@ -3997,7 +4002,7 @@ fn takes_final_run(d: &Delivery) -> bool {
 
 /// Whether a final Code Review ends `d` ([`begin_final_review`]): its CI run is of the whole recipe, so the tickets' may
 /// skip checks by their paths. Without one they run every check, since nothing would after them.
-fn final_review_ahead(state: &AppState, d: &Delivery) -> bool {
+pub(crate) fn final_review_ahead(state: &AppState, d: &Delivery) -> bool {
     crate::loftflow::has_final_review(state, &d.project, &flow_group(state, d)) && team_role(state, d, "code_reviewer").is_some()
 }
 
@@ -10013,7 +10018,9 @@ pub(crate) fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent)
         own = own_rules("review it", &final_arg(d)),
         no_wait = no_ci_wait(d, "give your verdict"),
         loft_ci = if used_loft_ci(d) {
-            format!("- This project has Loft CI: Loft runs its CI recipe (its lint, type checks and whole test suite) on the {pname}'s last commit for this review. Don't run them yourself. {read} A red CI run is a finding, with the end of its log. It runs every check, also those the tickets' CI runs skipped by their `paths`: wait for its result before you pass.\n{recipe}", pname = pr_name(d), read = from_ci_run(&pr.to_string(), cr.fixes() != "nothing"), recipe = recipe_brief(d))
+            // The final CI run starts alongside this wake. Its id may still be the previous round's.
+            let arg = pr.to_string();
+            format!("- This project has Loft CI: Loft runs its CI recipe (its lint, type checks and whole test suite) on the {pname}'s last commit for this review. Don't run them yourself. {read} A red CI run is a finding, with the end of its log. It runs every check, also those the tickets' CI runs skipped by their `paths`: wait for its result before you pass.\n- {app}\n{recipe}", pname = pr_name(d), read = from_ci_run(&arg, cr.fixes() != "nothing"), app = app_from_ci(&arg, &[]), recipe = recipe_brief(d))
         } else {
             recipe_brief(d)
         },
