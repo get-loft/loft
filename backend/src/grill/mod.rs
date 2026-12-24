@@ -411,6 +411,7 @@ pub struct Private {
 
 impl Private {
     /// `repos` private, none of them with Loft CI.
+    #[cfg(test)]
     pub fn repos(repos: &[&str]) -> Private {
         Private { repos: repos.iter().map(|r| r.to_string()).collect(), ..Private::default() }
     }

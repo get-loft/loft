@@ -36,7 +36,7 @@ export type CiRunBrief = {
   environment?: string | null;
   /** It is the run of another commit with the same content: nothing ran again. */
   reused?: boolean;
-  /** The ticket's own last commit. */
+  /** The commit Loft asked it for: the ticket's last one, or the branch's newest when that one is behind the base. */
   commit?: string | null;
   /** While it waits in Loft CI's queue: where, and why. */
   queue?: CiQueue | null;
@@ -227,7 +227,7 @@ export function runHead(run: CiRun, brief: CiRunBrief | null | undefined, now = 
   const commit = short(run.sha);
   const ended = run.ended_at ? relTime(run.ended_at, now) : "";
   const done = (word: string, tone: Tone) => ({ word, tone, rest: [commit, run.duration_ms != null ? fmtDuration(run.duration_ms) : "", ended].filter(Boolean).join(" · ") });
-  // Reused, the ticket's own commit leads, and the note says which commit ran it.
+  // Reused, the commit it was asked for leads, and the note says which commit ran it.
   const reusedRest = (r: { word: string; tone: Tone }) => ({ ...r, rest: [short(brief?.commit), run.duration_ms != null ? fmtDuration(run.duration_ms) : ""].filter(Boolean).join(" · ") });
   // Waiting in line (queued, or to run again alone): its place and when it should start.
   if (run.queue) return { word: placeText(run.queue, now), tone: "plain", rest: commit };

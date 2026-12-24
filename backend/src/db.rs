@@ -654,6 +654,10 @@ pub struct DeliveryTicket {
     /// or while Loft couldn't ask for it (`loft_ci_error` says why).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loft_ci: String,
+    /// The commit Loft asked that CI run for: the last one listed, or the branch's newest when that one is behind the
+    /// base (#884). The run's own commit is another when it was reused. Empty without a CI run, or recorded before this.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loft_ci_commit: String,
     /// Why Loft CI couldn't run its CI run: the Delivery stalled on it until the user's Resume asks for it again.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loft_ci_error: String,
@@ -3383,6 +3387,14 @@ impl Db {
         let c = self.0.lock().unwrap();
         let mut q = c.prepare("SELECT data FROM deliveries WHERE repo = ?1 AND (?2 = 0 OR state NOT IN ('ready', 'settled', 'merged')) ORDER BY spec")?;
         let rows = q.query_map(params![repo, unsettled], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.iter().map(|d| serde_json::from_str(d)).collect::<serde_json::Result<_>>()?)
+    }
+
+    /// The Deliveries whose PR is #pr of `repo` (its name in any case), a spec's or a standalone ticket's.
+    pub fn deliveries_of_pr(&self, repo: &str, pr: i64) -> Result<Vec<Delivery>> {
+        let c = self.0.lock().unwrap();
+        let mut q = c.prepare("SELECT data FROM deliveries WHERE repo = ?1 COLLATE NOCASE AND json_extract(data, '$.pr') = ?2 ORDER BY spec")?;
+        let rows = q.query_map(params![repo, pr], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows.iter().map(|d| serde_json::from_str(d)).collect::<serde_json::Result<_>>()?)
     }
 

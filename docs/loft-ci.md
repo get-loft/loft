@@ -46,7 +46,10 @@ the Loft CI steps of its planning guide (`mcp__loft__planning_guide`):
    `loft-ci/tries/<run>`, removed when it ends, so nothing it leaves reaches the checkout the project's CI runs use;
    without a recipe on the base branch, Loft's checkout goes too. A tried recipe holds the one CI turn of the Loft, so
    each of its commands stops after 30 minutes whatever its timeout, and trying another recipe cancels the Lead's
-   earlier try still queued or running. Only a Lead can call it, for its own projects.
+   earlier try still queued or running. One call waits up to 10 minutes for the run, and answers within the 16 minutes
+   a tool call may take, your time to allow it included: when the run isn't done by then it says so, with how long it
+   waited, and the Lead calls it again with the same recipe to wait for the same run, without asking you again. Only a
+   Lead can call it, for its own projects.
 3. Opens a PR that adds only `loft-ci.toml`, saying which workflow step or script each command came from and how the
    CI run went. It never merges it.
 
@@ -613,8 +616,12 @@ In a project with Loft CI (its repo has the recipe on its base branch), a Delive
 repo's CI on GitHub, ticket by ticket:
 
 - Each submit of a ticket asks for a CI run of the commit it delivers (its last), at once, while its reviewers review
-  it. A reviewer's commits with its verdict get a CI run of their own. Content that already has a green CI run reuses
-  it. These runs can skip a check by its paths ([Checks by path](#checks-by-path)); the final Code Review's never does.
+  it. When that commit is behind the PR's base, because the base was merged after it, the run takes the branch's newest
+  commit on GitHub instead, since the base's recipe may need files only the merge brought, and the submit's answer says
+  so; when GitHub can't say, the run is of the last commit listed. The ticket's commits stay those the Dev listed, and
+  its row says the run was reused only when it is another commit's than the one it was asked for. A reviewer's commits
+  with its verdict get a CI run of their own. Content that already has a green CI run reuses it. These runs can skip a
+  check by its paths ([Checks by path](#checks-by-path)); the final Code Review's never does.
 - The ticket closes once its reviewers passed and its CI run is green. When only the CI run is left, the Delivery
   shows the ticket as **waiting for Loft CI**, with no agent on it.
 - A red CI run is Loft CI's part of the ticket's Change round, in the one list the Dev gets with the reviewers' notes:
