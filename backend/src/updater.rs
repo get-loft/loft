@@ -492,7 +492,9 @@ async fn build_frontend(frontend: &Path, tool: &(dyn Fn(&str) -> PathBuf + Sync)
     if modules.is_dir() && stale_modules(modules.join(".modules.yaml").is_file()) {
         std::fs::remove_dir_all(&modules)?;
     }
-    run_file(frontend, pm, &file, &[&pre[..], &["install", "--frozen-lockfile", "--ignore-workspace"]].concat()).await?;
+    // With no terminal, pnpm aborts instead of asking to recreate a node_modules made for another store (a moved
+    // home or disk): say yes up front.
+    run_file(frontend, pm, &file, &[&pre[..], &["install", "--frozen-lockfile", "--ignore-workspace", "--config.confirmModulesPurge=false"]].concat()).await?;
     run_file(frontend, pm, &file, &[&pre[..], &["run", "build"]].concat()).await?;
     Ok(())
 }
@@ -1783,13 +1785,13 @@ mod tests {
             fake(name);
         }
         super::build_frontend(&frontend, &tool).await.unwrap();
-        assert_eq!(log(), "pnpm --version\npnpm install --frozen-lockfile --ignore-workspace\npnpm run build");
+        assert_eq!(log(), "pnpm --version\npnpm install --frozen-lockfile --ignore-workspace --config.confirmModulesPurge=false\npnpm run build");
         remove("pnpm");
         super::build_frontend(&frontend, &tool).await.unwrap();
-        assert_eq!(log(), "corepack pnpm --version\ncorepack pnpm install --frozen-lockfile --ignore-workspace\ncorepack pnpm run build");
+        assert_eq!(log(), "corepack pnpm --version\ncorepack pnpm install --frozen-lockfile --ignore-workspace --config.confirmModulesPurge=false\ncorepack pnpm run build");
         remove("corepack");
         super::build_frontend(&frontend, &tool).await.unwrap();
-        assert_eq!(log(), "npm exec --yes pnpm@9.1.0 -- install --frozen-lockfile --ignore-workspace\nnpm exec --yes pnpm@9.1.0 -- run build");
+        assert_eq!(log(), "npm exec --yes pnpm@9.1.0 -- install --frozen-lockfile --ignore-workspace --config.confirmModulesPurge=false\nnpm exec --yes pnpm@9.1.0 -- run build");
     }
 
     /// The step is cleared once install ends, and also when the task running it panics.
