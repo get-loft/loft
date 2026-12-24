@@ -618,9 +618,10 @@ repo's CI on GitHub, ticket by ticket:
 - Each submit of a ticket asks for a CI run of the commit it delivers (its last), at once, while its reviewers review
   it. When that commit is behind the PR's base, because the base was merged after it, the run takes the branch's newest
   commit on GitHub instead, since the base's recipe may need files only the merge brought, and the submit's answer says
-  so; when GitHub can't say, the run is of the last commit listed. The ticket's commits stay those the Dev listed. A
-  reviewer's commits with its verdict get a CI run of their own. Content that already has a green CI run reuses it.
-  These runs can skip a check by its paths ([Checks by path](#checks-by-path)); the final Code Review's never does.
+  so; when GitHub can't say, the run is of the last commit listed. The ticket's commits stay those the Dev listed, and
+  its row says the run was reused only when it is another commit's than the one it was asked for. A reviewer's commits
+  with its verdict get a CI run of their own. Content that already has a green CI run reuses it. These runs can skip a
+  check by its paths ([Checks by path](#checks-by-path)); the final Code Review's never does.
 - The ticket closes once its reviewers passed and its CI run is green. When only the CI run is left, the Delivery
   shows the ticket as **waiting for Loft CI**, with no agent on it.
 - A red CI run is Loft CI's part of the ticket's Change round, in the one list the Dev gets with the reviewers' notes:

@@ -15451,10 +15451,11 @@ pub(crate) mod tests {
         let tools = crate::mcp::tools(&st);
         let about = tools.as_array().unwrap().iter().find(|t| t["name"] == "ci_run").expect("the agents get the tool")["description"].as_str().unwrap().to_string();
         assert!(about.contains("Every reviewer uses it, the QA, the Code reviewer, Security and the Designer, on a ticket and in the final review: to know whether a test passes on that commit, search the CI run for it (`search`)"), "{about}");
+        assert!(about.contains("of a ticket's last submitted commit (or of the branch's newest one, when that commit is behind the base branch: the answer names the commit it ran on)"), "{about}");
 
         // Before the submit, there's no CI run yet.
         let out = tool(&st, &dev, "ci_run", json!({ "number": 41 })).await.unwrap();
-        assert_eq!(out, "ticket #41 has no CI run yet: Loft CI runs one on its last commit each time the Dev submits it.");
+        assert_eq!(out, "ticket #41 has no CI run yet: Loft CI runs one each time the Dev submits it, on its last commit, or on the branch's newest one when that is behind the base branch.");
 
         // Another CI run of the project runs first: the ticket's waits for it, and the tool says so.
         let base = crate::loft_ci::tests::sh(&repo.work, &["rev-parse", "main"]).trim().to_string();
@@ -15615,7 +15616,7 @@ if [ -f store.rs ]; then exit 1; fi";
         let brief = crate::delivery::dev_brief(&st, &d, d.ticket(41).unwrap()).await;
         for want in [
             "resolve any conflicts and run the tests your change touches (Loft CI runs the whole suite), then pull the branch again",
-            "- This project has Loft CI: on each submit Loft runs its CI recipe (`loft-ci.toml`: its lint, type checks and whole test suite) on your last commit, so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with 41 shows your ticket's last CI run whenever you need it. Loft's git hooks end each commit you make on `spec/40-rounds` with `skip-checks: true`, so GitHub runs no workflow on it before the PR is ready: leave it in, and if Loft refuses a push for a commit without it, add it as the refusal says. ",
+            "- This project has Loft CI: on each submit Loft runs its CI recipe (`loft-ci.toml`: its lint, type checks and whole test suite) on your last commit (or on the branch's newest one, when yours is behind the base branch), so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with 41 shows your ticket's last CI run whenever you need it. Loft's git hooks end each commit you make on `spec/40-rounds` with `skip-checks: true`, so GitHub runs no workflow on it before the PR is ready: leave it in, and if Loft refuses a push for a commit without it, add it as the refusal says. ",
             "- When the commits are on GitHub and the tests you ran for what you built pass, call `mcp__loft__submit_ticket`",
             SKIPS,
         ] {
@@ -17860,6 +17861,12 @@ if [ -f store.rs ]; then exit 1; fi";
         format!("on `{}`, the newest commit of `spec/40-rounds`, not on `{}`: that one is {behind} behind origin/main, whose CI recipe may need files it doesn't have.", &tip[..7], &last[..7])
     }
 
+    /// Ticket #41's CI run as its row shows it: the commit it ran on, the one it was asked for, and whether it was reused.
+    fn ran_on(st: &AppState, slug: &str) -> (Value, Value, Value) {
+        let run = ci_row(st, slug)["loft_ci_run"].clone();
+        (run["sha"].clone(), run["commit"].clone(), run["reused"].clone())
+    }
+
     /// #884, as #877 met it: `main`'s recipe calls a script that came to the branch only with the merge after the Dev's commit.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_ticket_whose_last_commit_is_from_before_the_merge_of_the_base_gets_its_ci_run_on_the_branchs_newest_commit() {
@@ -17876,6 +17883,9 @@ if [ -f store.rs ]; then exit 1; fi";
         let run = ci_run_ended(&st, slug, 41).await;
         assert_eq!((run.state.as_str(), run.sha.as_str()), ("passed", tip.as_str()), "{run:?}");
         assert!(out.contains(&format!(" Its CI run is {}", on_the_merge(&tip, &sha, "1 commit"))), "{out}");
+
+        // It ran on that commit: its row doesn't call it another commit's, reused.
+        assert_eq!(ran_on(&st, slug), (json!(tip), json!(tip), json!(false)));
 
         // The ticket's commits, and those its reviewers get, are the Dev's alone.
         assert_eq!(delivery(&st, slug).ticket(41).unwrap().commits, [sha.clone()]);
@@ -17994,6 +18004,29 @@ if [ -f store.rs ]; then exit 1; fi";
         assert!(line.contains(&format!("Loft CI runs the checks of #41 again, {}", on_the_merge(&tip, &sha, "2 commits"))), "{line}");
         let run = ci_run_ended(&st, slug, 41).await;
         assert_eq!((run.state.as_str(), run.sha.as_str()), ("passed", tip.as_str()), "{run:?}");
+        assert_eq!(ran_on(&st, slug), (json!(tip), json!(tip), json!(false)));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_ci_run_of_the_branchs_newest_commit_reused_from_a_third_one_says_so() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-merged-reused", "octo/lci-merged-reused");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", "true", "1m")])).await;
+        let sha = delivered(&fake, slug, &repo, "store.rs");
+        let merge = merge_main_with(&repo, &[("notes.md", "main\n")]);
+        let (green, _) = crate::loft_ci::request(&st, name, &merge, None).await.unwrap();
+        assert_eq!(ci_run_done(&st, &green.id).await.state, "passed");
+
+        // The branch's newest commit has the merge's content, which passed already.
+        crate::loft_ci::tests::sh(&repo.work, &["commit", "-q", "--allow-empty", "-m", "Same code"]);
+        crate::loft_ci::tests::sh(&repo.work, &["push", "-q", "origin", "HEAD"]);
+        let tip = crate::loft_ci::tests::sh(&repo.work, &["rev-parse", "HEAD"]).trim().to_string();
+        main_merged(&st, &fake, slug, &sha, 1, &tip);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        assert_eq!(delivery(&st, slug).ticket(41).unwrap().loft_ci, green.id);
+        assert_eq!(ran_on(&st, slug), (json!(merge), json!(tip), json!(true)));
     }
 
     #[tokio::test]
@@ -18793,6 +18826,12 @@ if [ -f store.rs ]; then exit 1; fi";
         tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [second] })).await.unwrap();
         let run = ci_row(&st, slug)["loft_ci_run"].clone();
         assert_eq!((&run["id"], &run["state"], &run["sha"], &run["commit"], &run["reused"]), (&json!(green.id), &json!("passed"), &json!(first), &json!(second), &json!(true)));
+
+        // Recorded before Loft kept the commit it asked for: held against the ticket's own.
+        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(41).unwrap().loft_ci_commit.clear()).unwrap();
+        assert_eq!(ran_on(&st, slug), (json!(first), json!(second), json!(true)));
+        crate::delivery::update(&st, slug, 40, |d| d.ticket_mut(41).unwrap().commits.insert(0, first.clone())).unwrap();
+        assert_eq!(ran_on(&st, slug), (json!(first), json!(second), json!(false)));
     }
 
     // ---- Loft CI's queue and disk (#708) ----

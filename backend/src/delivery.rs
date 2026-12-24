@@ -2227,7 +2227,7 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
         tested = if loft { "the tests you ran for what you built pass" } else { "your local tests pass" },
         loft_ci = if loft {
             format!(
-                "- This project has Loft CI: on each submit Loft runs its CI recipe (`{file}`: its lint, type checks and whole test suite) on your last commit, so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with {arg} shows your ticket's last CI run whenever you need it.{mark} {SKIPS}\n",
+                "- This project has Loft CI: on each submit Loft runs its CI recipe (`{file}`: its lint, type checks and whole test suite) on your last commit (or on the branch's newest one, when yours is behind the base branch), so don't run the whole suite before you submit: run only what you need to build and check your work. A red CI run comes back to you with the end of its log, and `mcp__loft__ci_run` with {arg} shows your ticket's last CI run whenever you need it.{mark} {SKIPS}\n",
                 file = crate::loft_ci::RECIPE_FILE,
                 arg = ticket_arg(d, t),
                 mark = if crate::skip_checks::skips_github(state, d, true) { format!(" {}", hooks_line(d)) } else { String::new() },
@@ -3322,7 +3322,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "verdict", "notes"] }
     }), json!({
         "name": "ci_run",
-        "description": "On a Delivery whose project has Loft CI (a CI recipe, `loft-ci.toml`): read the CI run Loft CI made of a ticket's last submitted commit or, with the spec PR's number in the final Code Review, of the PR's last commit. Loft, never an agent, runs the recipe (lint, type checks, the test suite) and records each CI run, so read its result here instead of running them again yourself. Every reviewer uses it, the QA, the Code reviewer, Security and the Designer, on a ticket and in the final review: to know whether a test passes on that commit, search the CI run for it (`search`), waiting for one still queued or running (`wait`), rather than compile the same code again. It answers with the run's state, each command's result and the end of the log of each that failed, or says that the run is still queued or running. To know whether a test ran on that commit and how it ended, give its name as `search`: it answers with the lines of the log that match instead, of every command, those that passed too. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed: it says which and why. The final review's runs every check. When a command of the recipe lists the files it delivers (`outputs`, such as the built app), it says where the CI run kept each, its CI output: start the app from there instead of building it. Only the agents of the Delivery's team read its CI runs.",
+        "description": "On a Delivery whose project has Loft CI (a CI recipe, `loft-ci.toml`): read the CI run Loft CI made of a ticket's last submitted commit (or of the branch's newest one, when that commit is behind the base branch: the answer names the commit it ran on) or, with the spec PR's number in the final Code Review, of the PR's last commit. Loft, never an agent, runs the recipe (lint, type checks, the test suite) and records each CI run, so read its result here instead of running them again yourself. Every reviewer uses it, the QA, the Code reviewer, Security and the Designer, on a ticket and in the final review: to know whether a test passes on that commit, search the CI run for it (`search`), waiting for one still queued or running (`wait`), rather than compile the same code again. It answers with the run's state, each command's result and the end of the log of each that failed, or says that the run is still queued or running. To know whether a test ran on that commit and how it ended, give its name as `search`: it answers with the lines of the log that match instead, of every command, those that passed too. A ticket's CI run can skip a check whose `paths` in the recipe cover nothing the branch changed: it says which and why. The final review's runs every check. When a command of the recipe lists the files it delivers (`outputs`, such as the built app), it says where the CI run kept each, its CI output: start the app from there instead of building it. Only the agents of the Delivery's team read its CI runs.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number; for the final Code Review, the spec PR's number." },
             "wait": { "type": "boolean", "description": "true to wait up to 10 minutes for a queued or running CI run to end before answering." },
@@ -3877,7 +3877,7 @@ async fn ci_run(state: &AppState, me: &crate::db::Agent, args: &Value, wait: std
         if t.loft_ci.is_empty() {
             return Ok(match loft_ci_on(state, &d).await? {
                 false => none(),
-                true => format!("{what} has no CI run yet: Loft CI runs one on its last commit each time the Dev submits it."),
+                true => format!("{what} has no CI run yet: Loft CI runs one each time the Dev submits it, on its last commit, or on the branch's newest one when that is behind the base branch."),
             });
         }
         (crate::loft_ci::get(state, &t.loft_ci).ok_or_else(|| format!("The CI run of {what} isn't recorded any more."))?, what)
@@ -4354,7 +4354,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     // With Loft CI its CI run starts now, on the commit delivered (or the branch's newest: [`ci_commit`]), beside its
     // reviews; the one it had before is cancelled.
     let replaced = t.loft_ci.clone();
-    let (loft, elsewhere) = match commits.last().filter(|_| !d.local) {
+    let (loft, on) = match commits.last().filter(|_| !d.local) {
         Some(last) => ask_loft_ci(state, &d, n, last, &replaced).await.unzip(),
         None => (None, None),
     };
@@ -4381,9 +4381,9 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             if ci {
                 t.verdicts.insert("ci".into(), "pending".into());
             }
-            (t.loft_ci, t.loft_ci_error) = (String::new(), String::new());
-            if let Some(run) = &loft {
-                set_loft_ci(t, run);
+            (t.loft_ci, t.loft_ci_commit, t.loft_ci_error) = Default::default();
+            if let (Some(run), Some((sha, _))) = (&loft, &on) {
+                set_loft_ci(t, sha, run);
             }
             t.submitted_at = crate::db::now();
             // New commits: whether a CI runs on them is for their own CI to say.
@@ -4403,7 +4403,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
         Some(Err(why)) => loft_ci_cant(state, &d, n, why),
         _ => String::new(),
     };
-    let elsewhere = elsewhere.filter(|why| cant.is_empty() && !why.is_empty()).map(|why| format!(" Its CI run is {why}.")).unwrap_or_default();
+    let elsewhere = on.filter(|(_, why)| cant.is_empty() && !why.is_empty()).map(|(_, why)| format!(" Its CI run is {why}.")).unwrap_or_default();
     let d = state.db.get_delivery(&slug, d.spec).ok().flatten().unwrap_or(d);
     let loft = loft.is_some();
     let keep = if kept.is_empty() {
@@ -5388,7 +5388,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let current = crate::loft_ci::get(state, &t.loft_ci).filter(|r| r.state != "cancelled").map(|r| r.sha);
     let asked = match mine.last().filter(|_| rerun) {
         Some((sha, _)) if current.is_some() && crate::loft_ci::contains(state, &d.project, current.as_deref().unwrap_or_default(), sha).await => None,
-        Some((sha, _)) => Some(loft_ci_request(state, &d, n, sha, Replaces::run(&t.loft_ci), false).await),
+        Some((sha, _)) => Some((sha, loft_ci_request(state, &d, n, sha, Replaces::run(&t.loft_ci), false).await)),
         None => None,
     };
     let pull = format!("{notes}\n\n{} committed on the {} `{}`: {shown}. Pull it before you fix.", me.name, branch_name(&d), d.branch).trim().to_string();
@@ -5413,8 +5413,8 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
                 t.asks.remove("ci");
                 t.no_ci.clear();
             }
-            if let Some(run) = &asked {
-                set_loft_ci(t, run);
+            if let Some((sha, run)) = &asked {
+                set_loft_ci(t, sha, run);
             }
             // The roles a product commit reaches: with a pass they review it now; with changes, any verdict of theirs,
             // given before it or after, doesn't stand at the Dev's next submit.
@@ -5450,7 +5450,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     }
     let with = if mine.is_empty() { String::new() } else { format!(", with your commits {shown}") };
     let cant = match &asked {
-        Some(Err(why)) => loft_ci_cant(state, &d, n, why),
+        Some((_, Err(why))) => loft_ci_cant(state, &d, n, why),
         _ => String::new(),
     };
     let d = state.db.get_delivery(&slug, d.spec).ok().flatten().unwrap_or(d);
@@ -6654,15 +6654,15 @@ async fn ci_failed(state: &AppState, d: &Delivery, t: &DeliveryTicket, head: &st
 /// else its CI run (one of the same content already green, queued or running, or a new one queued), or why Loft couldn't
 /// ask for it, also when Loft can't tell whether the project has Loft CI: the ticket then waits for the user's Resume,
 /// never closing without the CI run it may need (ADR 0012). A new run takes the place in the queue of run `replaces`,
-/// the ticket's before. With it, why it runs on another commit than `last`, empty when it doesn't ([`ci_commit`]).
-async fn ask_loft_ci(state: &AppState, d: &Delivery, n: i64, last: &str, replaces: &str) -> Option<(Result<crate::loft_ci::CiRun, String>, String)> {
+/// the ticket's before. With it, the commit it was asked for and why that isn't `last` ([`ci_commit`]).
+async fn ask_loft_ci(state: &AppState, d: &Delivery, n: i64, last: &str, replaces: &str) -> Option<(Result<crate::loft_ci::CiRun, String>, (String, String))> {
     match loft_ci_on(state, d).await {
         Ok(true) => {}
         Ok(false) => return None,
-        Err(e) => return Some((Err(format!("Loft couldn't tell whether project {} has Loft CI: {}", d.project.trim(), e.trim_end_matches('.'))), String::new())),
+        Err(e) => return Some((Err(format!("Loft couldn't tell whether project {} has Loft CI: {}", d.project.trim(), e.trim_end_matches('.'))), Default::default())),
     }
     let (sha, why) = ci_commit(state, d, last).await;
-    Some((loft_ci_request(state, d, n, &sha, Replaces::run(replaces), false).await, why))
+    Some((loft_ci_request(state, d, n, &sha, Replaces::run(replaces), false).await, (sha, why)))
 }
 
 /// The commit a ticket's CI run takes when the last one its Dev listed is `last`: that one, unless it is behind the base
@@ -7089,7 +7089,7 @@ async fn onto_first_recipe(state: &AppState, d: &Delivery) -> String {
                     t.verdicts.remove("ci");
                     t.no_ci.clear();
                 }
-                set_loft_ci(t, &asked);
+                set_loft_ci(t, &sha, &asked);
             }
         }) else {
             continue;
@@ -7141,13 +7141,14 @@ fn github_of(d: &Delivery) -> Option<&str> {
     (!d.local).then_some(d.repo.as_str())
 }
 
-/// Ticket `t` waits for CI run `run` now, or, when Loft couldn't ask for one, for the user's Resume.
-fn set_loft_ci(t: &mut DeliveryTicket, run: &Result<crate::loft_ci::CiRun, String>) {
+/// Ticket `t` waits for CI run `run` now, asked for on commit `sha`, or, when Loft couldn't ask for one, for the user's
+/// Resume.
+fn set_loft_ci(t: &mut DeliveryTicket, sha: &str, run: &Result<crate::loft_ci::CiRun, String>) {
     t.verdicts.insert(LOFT_CI.into(), "pending".into());
     t.asks.remove(LOFT_CI);
-    (t.loft_ci, t.loft_ci_error) = match run {
-        Ok(r) => (r.id.clone(), String::new()),
-        Err(why) => (String::new(), why.clone()),
+    (t.loft_ci, t.loft_ci_commit, t.loft_ci_error) = match run {
+        Ok(r) => (r.id.clone(), sha.to_string(), String::new()),
+        Err(why) => (String::new(), String::new(), why.clone()),
     };
 }
 
@@ -7229,7 +7230,7 @@ async fn ask_loft_ci_again(state: &AppState, d: &Delivery, n: i64) -> Result<Str
     let asked = loft_ci_request(state, d, n, &sha, Replaces::run(""), false).await;
     let d = update(state, &d.repo, d.spec, |d| {
         if let Some(t) = d.ticket_mut(n) {
-            set_loft_ci(t, &asked);
+            set_loft_ci(t, &sha, &asked);
         }
     })
     .ok_or("The Delivery record couldn't be saved.")?;
@@ -9540,13 +9541,15 @@ fn tickets_json(state: &AppState, d: &Delivery) -> Value {
 }
 
 /// Ticket `t`'s CI run as its row shows it, null without one: [`ci_run_brief`], and whether it is the run of another
-/// commit with the same content, reused (`reused`), with `commit` the ticket's own last commit.
+/// commit than the one Loft asked it for (`commit`), with the same content, reused (`reused`). A run recorded without
+/// that commit is held against the ticket's own.
 fn loft_ci_run_json(state: &AppState, t: &DeliveryTicket) -> Value {
     let Some(mut v) = ci_run_brief(state, &t.loft_ci) else { return Value::Null };
     let sha = v["sha"].as_str().unwrap_or_default().to_string();
     let same = |c: &String| c.starts_with(sha.as_str()) || sha.starts_with(c.as_str());
-    v["reused"] = json!(!t.commits.is_empty() && !t.commits.iter().any(same));
-    v["commit"] = json!(t.commits.last());
+    let asked = if t.loft_ci_commit.is_empty() { t.commits.as_slice() } else { std::slice::from_ref(&t.loft_ci_commit) };
+    v["reused"] = json!(!asked.is_empty() && !asked.iter().any(same));
+    v["commit"] = json!(asked.last());
     v
 }
 

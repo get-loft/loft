@@ -654,6 +654,10 @@ pub struct DeliveryTicket {
     /// or while Loft couldn't ask for it (`loft_ci_error` says why).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loft_ci: String,
+    /// The commit Loft asked that CI run for: the last one listed, or the branch's newest when that one is behind the
+    /// base (#884). The run's own commit is another when it was reused. Empty without a CI run, or recorded before this.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub loft_ci_commit: String,
     /// Why Loft CI couldn't run its CI run: the Delivery stalled on it until the user's Resume asks for it again.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub loft_ci_error: String,
