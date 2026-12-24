@@ -4302,7 +4302,7 @@ pub(crate) mod tests {
     }
 
     /// How long a test's looping CI command runs at most: past it, the loop fails by itself (exit 124), even when nothing
-    /// ends it. Well past every test's deadline (90 s), so no test sees it.
+    /// ends it. Well past every test's deadline (180 s at most), so no test sees it.
     pub(crate) const LOOP_SECS: u32 = 300;
 
     /// The bash loop `while {cond}; do {body}; done` of a test's CI command, which fails once its command has run
