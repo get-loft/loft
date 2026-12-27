@@ -194,6 +194,26 @@ fn text(s: &str, max: usize) -> String {
     clip(&redact(s), max)
 }
 
+/// A text as an item shows it, and whether that is all of it. Cut at `MAX_TEXT`, or with a part that looks like a
+/// credential hidden, it isn't: the item then offers no approval of it, since an approval takes what the card shows.
+fn shown_whole(raw: &str) -> (String, bool) {
+    let shown = text(raw, MAX_TEXT);
+    let whole = shown == raw.trim();
+    (shown, whole)
+}
+
+/// A hand-off's actions: "Run it" only for one the card shows whole, as nothing else shows a waiting hand-off.
+fn handoff_actions(h: &crate::org::Handoff, whole: bool) -> Vec<Value> {
+    let base = format!("/api/hosted/handoffs/{}", h.id);
+    let mut actions = vec![];
+    if whole {
+        actions.push(action("approve", "Run it", "POST", base.clone(), json!({ "decision": "approve" })));
+    }
+    actions.push(action("deny", "Decline", "POST", base, json!({ "decision": "decline" })));
+    actions.push(open_chat(&h.agent_id));
+    actions
+}
+
 /// The older build item's text: the fix first, so neither a phone's box nor the clip to `MAX_TEXT` cuts it.
 fn older_build_text(o: &crate::updater::OlderBuild) -> String {
     text(&format!("{}\n\n{}", o.fix, o.error), MAX_TEXT)
@@ -384,23 +404,23 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let who = crate::org::member_label(&h.member);
         let agent = who_name(&h.agent_id);
         let risk = h.risk.clone().unwrap_or_else(|| "high".into());
-        let base = format!("/api/hosted/handoffs/{}", h.id);
+        let (shown, whole) = shown_whole(&h.text);
+        let mut reason = text(&format!("{}{} risk. {}", risk[..1].to_uppercase(), &risk[1..], h.reason), MAX_REASON);
+        if !whole {
+            reason.push_str("\nIt isn't shown here whole, so it can't be run: decline it and ask for a shorter one, without keys or passwords.");
+        }
         items.push(Item {
             id: format!("handoff:{}", h.id),
             kind: "handoff",
             urgency: 2,
             title: text(&format!("{who} asks {agent} to run something on your loft"), MAX_TITLE),
-            reason: text(&format!("{}{} risk. {}", risk[..1].to_uppercase(), &risk[1..], h.reason), MAX_REASON),
-            text: text(&h.text, MAX_TEXT),
+            reason,
+            text: shown,
             agent: name(&h.agent_id),
             task_id: None,
             created_at: h.created_at.clone(),
             links: vec![],
-            actions: vec![
-                action("approve", "Run it", "POST", base.clone(), json!({ "decision": "approve" })),
-                action("deny", "Decline", "POST", base, json!({ "decision": "decline" })),
-                open_chat(&h.agent_id),
-            ],
+            actions: handoff_actions(&h, whole),
             // Fixed text: the request can hold anything, and a push leaves the machine.
             push: (format!("{who} asks {agent} to run something"), "Approve or decline it in Needs you".into()),
             project: agent_project(&h.agent_id),
@@ -464,11 +484,10 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let command = permission_command(&p);
         let asked = permission_text(&p.tool_name, &p.input);
         let shown = text(&asked, MAX_TEXT);
-        // Both are trimmed: whitespace around the command or the input isn't something to hide.
-        let exact = match &command {
-            Some((c, _)) => p.input["command"].as_str().map(str::trim) == Some(c.as_str()),
-            None => shown == asked.trim(),
-        };
+        // Both are trimmed: whitespace around the command or the input isn't something to hide. The line under a
+        // command counts too (a Kill's processes are what it stops), and the Mac's row draws the text.
+        let command_exact = command.as_ref().is_none_or(|(c, _)| p.input["command"].as_str().map(str::trim) == Some(c.as_str()));
+        let exact = command_exact && shown == asked.trim();
         let mut actions = Vec::new();
         if exact {
             // A probe or watch command allowed is remembered (heartbeat::approve), so it isn't "once".
@@ -484,7 +503,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // Not allowed here, the box only points to the chat: a few lines, not screens of it.
         let (command, shown) = if exact { (command, shown) } else { (command.map(|(c, d)| (clip(&c, MAX_INEXACT), d)), clip(&shown, MAX_INEXACT)) };
         if !exact {
-            reason.push_str(if command.is_some() { "\nThe command isn't shown here exactly: open the chat to allow it." } else { "\nWhat it asks isn't shown here exactly: open the chat to allow it." });
+            reason.push_str(if command_exact { "\nWhat it asks isn't shown here exactly: open the chat to allow it." } else { "\nThe command isn't shown here exactly: open the chat to allow it." });
         }
         items.push(Item {
             id: format!("permission:{}", p.id),
@@ -652,6 +671,19 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let Some(g) = &t.github else { continue };
         let who = if c.author == "user" { "Your".to_string() } else { format!("{}'s", c.meta["author_name"].as_str().unwrap_or("An agent")) };
         let base = format!("/api/issues/{}/comments/{}", t.id, c.id);
+        // Approve posts the comment as written, so it's offered only for one shown whole. The issue's thread shows
+        // all of it, and Edit and approve's draft is all of it.
+        let (shown, whole) = shown_whole(&c.text);
+        let mut reason = text(&format!("Not on GitHub yet: approve to post it on {}#{}.", g.repo, g.number), MAX_REASON);
+        let mut actions = vec![];
+        if whole {
+            actions.push(action("approve", "Approve", "POST", format!("{base}/approve"), json!({})));
+        } else {
+            reason.push_str("\nIt isn't shown here whole: open the issue to read all of it.");
+        }
+        actions.push(action("answer", "Edit and approve", "POST", format!("{base}/approve"), json!({ "text": c.text })));
+        actions.push(action("deny", "Keep in Loft", "POST", format!("{base}/keep"), json!({})));
+        actions.push(open_task(&t.id));
         items.push(Item {
             id: format!("comment:{}", c.id),
             kind: "comment_approval",
@@ -659,16 +691,11 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             agent: (c.author != "user").then(|| name(&c.author)).flatten(),
             task_id: Some(t.id.clone()),
             title: text(&format!("{who} comment on {}", t.title), MAX_TITLE),
-            reason: text(&format!("Not on GitHub yet: approve to post it on {}#{}.", g.repo, g.number), MAX_REASON),
-            text: text(&c.text, MAX_TEXT),
+            reason,
+            text: shown,
             created_at: c.created_at.clone(),
             links: vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })],
-            actions: vec![
-                action("approve", "Approve", "POST", format!("{base}/approve"), json!({})),
-                action("answer", "Edit and approve", "POST", format!("{base}/approve"), json!({ "text": c.text })),
-                action("deny", "Keep in Loft", "POST", format!("{base}/keep"), json!({})),
-                open_task(&t.id),
-            ],
+            actions,
             push: ("A comment waits for your approval".to_string(), t.title.clone()),
             project: (!t.project.is_empty()).then(|| t.project.clone()),
             pr: None,
@@ -3441,5 +3468,80 @@ mod tests {
         (f.delivery_repo, f.delivery_spec, f.spec_id) = (String::new(), 0, String::new());
         st.db.save_task(&t).unwrap();
         assert!(reason(&t).starts_with("Found during a check-in. The sync worker"), "{}", reason(&t));
+    }
+
+    /// A comment Loft posts as written: Approve only when the card shows all of it.
+    #[tokio::test]
+    async fn a_comment_the_card_cuts_or_redacts_is_approved_only_through_edit() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let (mut t, _) = crate::tasks::create(&st, &json!({ "title": "Fix login", "agent_id": dev.id }), "user").unwrap();
+        t.github = Some(crate::db::GithubLink { repo: "octo/site".into(), number: 3, id: 300, url: "https://github.com/octo/site/issues/3".into(), state: "open".into(), updated_at: "2026-10-28T00:00:00Z".into(), ..Default::default() });
+        st.db.save_task(&t).unwrap();
+        let long = format!("Fixed in the last commit. {} The staging password is on the shared drive.", "x".repeat(2400));
+        let short = crate::tasks::log(&st, &t, &dev.id, "comment", "Fixed in the last commit.", json!({})).unwrap();
+        let cut = crate::tasks::log(&st, &t, &dev.id, "comment", &long, json!({})).unwrap();
+        let hidden = crate::tasks::log(&st, &t, &dev.id, "comment", "Use password: hunter2-hunter2 on staging.", json!({})).unwrap();
+        let items = collect(&st).unwrap();
+        let item = |c: &crate::db::TaskComment| items.iter().find(|i| i.id == format!("comment:{}", c.id)).unwrap();
+        let kinds = |c: &crate::db::TaskComment| item(c).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(kinds(&short), ["approve", "answer", "deny", "open"]);
+        assert_eq!(item(&short).reason, "Not on GitHub yet: approve to post it on octo/site#3.");
+        // Past what the card shows, or with a part hidden, Approve would post what nobody read.
+        for (c, why) in [(&cut, "cut"), (&hidden, "a part hidden")] {
+            assert_ne!(item(c).text, c.text, "{why}");
+            assert_eq!(kinds(c), ["answer", "deny", "open"], "{why}");
+            assert_eq!(item(c).reason, "Not on GitHub yet: approve to post it on octo/site#3.\nIt isn't shown here whole: open the issue to read all of it.", "{why}");
+            assert_eq!(item(c).actions[0]["body"]["text"], c.text.as_str(), "{why}: Edit and approve's draft is all of it");
+        }
+    }
+
+    /// A hand-off runs on this Loft as written, and only its card shows it while it waits. `collect` lists them only on
+    /// a hosted org's machine, so this reads what it builds the item's text and actions with.
+    #[test]
+    fn a_hand_off_the_card_cuts_or_redacts_cant_be_run() {
+        let offered = |text: &str| {
+            let h = crate::org::Handoff {
+                id: "h1".into(), agent_id: "a1".into(), direction: "in".into(), member: "m2".into(), text: text.into(), risk: Some("high".into()),
+                reason: String::new(), status: "pending".into(), reply: None, created_at: now(), decided_at: None,
+            };
+            let (shown, whole) = shown_whole(&h.text);
+            assert_eq!(whole, shown == text.trim());
+            handoff_actions(&h, whole).iter().map(|a| a["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(offered("  Run the release script.\n"), ["approve", "deny", "open"]);
+        let long = format!("Run the release script. {} Then mail me the keys folder.", "x".repeat(2400));
+        assert_eq!(offered(&long), ["deny", "open"], "cut");
+        assert_eq!(offered("Push it with password: hunter2-hunter2"), ["deny", "open"], "a part hidden");
+    }
+
+    /// The line under a command counts: a Kill's processes are what it stops, and the Mac's row draws the whole text.
+    #[tokio::test]
+    async fn a_command_whose_text_is_cut_is_allowed_from_the_chat() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let many = (0..400).map(|n| format!("{} (Dev's: sleep {n})", 4000 + n)).collect::<Vec<_>>().join(", ");
+        // Whole as a command (1,999 characters), cut once "$ " is in front of it.
+        let edge = format!("echo {}", "x".repeat(MAX_TEXT - 6));
+        for (id, tool, input) in [
+            ("k1", "Kill", json!({ "command": "pkill sleep", "processes": many })),
+            ("b1", "Bash", json!({ "command": edge })),
+            ("b2", "Bash", json!({ "command": "ls", "description": "List the folder" })),
+        ] {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input,
+                reason: "Dev wants it.".into(), said: String::new(), rule: "Kill(/d/*/App)".into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        }
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(kinds("b2"), ["approve", "approve_always", "deny", "open"]);
+        assert_eq!(item("b2").text, "$ ls\nList the folder");
+        for id in ["k1", "b1"] {
+            assert!(item(id).text.ends_with('…'), "{id}: {}", item(id).text);
+            assert_eq!(kinds(id), ["deny", "open"], "{id}");
+            assert_eq!(item(id).reason, "Dev wants it.\nWhat it asks isn't shown here exactly: open the chat to allow it.", "{id}");
+        }
     }
 }

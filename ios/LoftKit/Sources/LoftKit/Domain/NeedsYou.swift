@@ -158,7 +158,7 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
 
     /// A row that offers an approval shows the item's `text` whole, focused or not: what Allow or Approve takes is what
     /// the row shows (the URL, the file, a tool's input, the comment to post). The server sends no approval for a text
-    /// it had to cut, so such a row stays short.
+    /// it had to cut or hide a part of (needs_you.rs `shown_whole`), so such a row stays short.
     public var approvesText: Bool { actions.contains { $0.kind == "approve" || $0.kind == "approve_always" } }
 
     /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen, and no Approve for a
