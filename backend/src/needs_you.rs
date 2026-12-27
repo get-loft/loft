@@ -487,7 +487,13 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // Both are trimmed: whitespace around the command or the input isn't something to hide. The line under a
         // command counts too (a Kill's processes are what it stops), and the Mac's row draws the text.
         let command_exact = command.as_ref().is_none_or(|(c, _)| p.input["command"].as_str().map(str::trim) == Some(c.as_str()));
-        let exact = command_exact && shown == asked.trim();
+        // A Bash command's description is the agent's words about it, not what runs, and `redact` is broad ("the token
+        // count"): a word hidden in the description doesn't hold Allow back, a cut does.
+        let whole = match p.tool_name.as_str() {
+            "Bash" | crate::heartbeat::PROBE_TOOL => shown == text(&asked, usize::MAX),
+            _ => shown == asked.trim(),
+        };
+        let exact = command_exact && whole;
         let mut actions = Vec::new();
         if exact {
             // A probe or watch command allowed is remembered (heartbeat::approve), so it isn't "once".
@@ -501,7 +507,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         actions.push(open_chat(&p.agent_id));
         let mut reason = permission_reason_shown(&p, MAX_PERMISSION_REASON);
         // Not allowed here, the box only points to the chat: a few lines, not screens of it.
-        let (command, shown) = if exact { (command, shown) } else { (command.map(|(c, d)| (clip(&c, MAX_INEXACT), d)), clip(&shown, MAX_INEXACT)) };
+        let (command, shown) = if exact { (command, shown) } else { (command.map(|(c, d)| (clip(&c, MAX_INEXACT), d.map(|d| clip(&d, MAX_INEXACT)))), clip(&shown, MAX_INEXACT)) };
         if !exact {
             reason.push_str(if command_exact { "\nWhat it asks isn't shown here exactly: open the chat to allow it." } else { "\nThe command isn't shown here exactly: open the chat to allow it." });
         }
@@ -3527,6 +3533,13 @@ mod tests {
             ("k1", "Kill", json!({ "command": "pkill sleep", "processes": many })),
             ("b1", "Bash", json!({ "command": edge })),
             ("b2", "Bash", json!({ "command": "ls", "description": "List the folder" })),
+            // A word `redact` hides in the agent's description: the command, which is what runs, is whole.
+            ("b3", "Bash", json!({ "command": "pnpm test", "description": "Show the token count in the header" })),
+            // The description alone pushes the text past the cut.
+            ("b4", "Bash", json!({ "command": "ls", "description": "x ".repeat(MAX_TEXT) })),
+            // Hidden words in what a Kill stops, or in another tool's input, are a part of what Allow takes.
+            ("k2", "Kill", json!({ "command": "pkill curl", "processes": "4000 (Dev's: curl -H bearer abcdef)" })),
+            ("m1", "mcp__notes__add", json!({ "note": "password: hunter2hunter2" })),
         ] {
             st.db.save_permission(&PermissionRequest {
                 id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input,
@@ -3538,10 +3551,21 @@ mod tests {
         let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
         assert_eq!(kinds("b2"), ["approve", "approve_always", "deny", "open"]);
         assert_eq!(item("b2").text, "$ ls\nList the folder");
-        for id in ["k1", "b1"] {
+        assert_eq!(kinds("b3"), ["approve", "approve_always", "deny", "open"], "an ordinary word in the description");
+        assert_eq!(item("b3").text, "$ pnpm test\nShow the token [redacted] in the header");
+        for id in ["k1", "b1", "b4"] {
             assert!(item(id).text.ends_with('…'), "{id}: {}", item(id).text);
             assert_eq!(kinds(id), ["deny", "open"], "{id}");
             assert_eq!(item(id).reason, "Dev wants it.\nWhat it asks isn't shown here exactly: open the chat to allow it.", "{id}");
+        }
+        for id in ["k2", "m1"] {
+            assert!(item(id).text.contains("[redacted]"), "{id}: {}", item(id).text);
+            assert_eq!(kinds(id), ["deny", "open"], "{id}");
+        }
+        // Not allowed here, the row only points to the chat: the line under the command is a few lines too.
+        for id in ["k1", "b4"] {
+            let under = item(id).command.as_ref().and_then(|c| c.1.as_ref()).unwrap();
+            assert!(under.chars().count() <= MAX_INEXACT && under.ends_with('…'), "{id}: {} characters", under.chars().count());
         }
     }
 }
