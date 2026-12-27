@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { ArrowRight, Check, ExternalLink, Inbox, Palette, Play, Send, SkipForward, X } from "lucide-react";
 import { api } from "../lib/api";
@@ -42,6 +42,28 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
   const [msg, setMsg] = useState<string | null>(null);
   const [answering, setAnswering] = useState(false);
   const [answer, setAnswer] = useState("");
+  // The comment being edited is on screen whole: its box is as tall as its text, so the page scrolls, never the box,
+  // and Approve comes after the last line. Fitted again as it is typed in and when the box changes width (a resize, a
+  // rotation, a zoom) or the fonts load.
+  const editor = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    const el = editor.current;
+    if (!el || !draft || !answering) return;
+    const fit = () => {
+      el.style.height = "auto";
+      el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+    };
+    fit();
+    let width = el.clientWidth;
+    const seen = new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      fit();
+    });
+    seen.observe(el);
+    document.fonts?.ready.then(fit);
+    return () => seen.disconnect();
+  }, [answer, answering, draft]);
   // A Follow-up's Dismiss asks why first, and its Fix in this Delivery which spec, in the dialogs of its page.
   const [dismissing, setDismissing] = useState(false);
   const [fixing, setFixing] = useState(false);
@@ -135,8 +157,9 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
               className="btn"
               disabled={busy}
               onClick={() => {
-                // "Edit and approve" edits the comment itself: what is sent is posted in its place.
-                setAnswer((typed) => typed || draft);
+                // "Edit and approve" edits the comment itself, each time from the comment: what is sent is posted in
+                // its place. A reply keeps what was typed.
+                setAnswer((typed) => draft || typed);
                 setAnswering(true);
               }}
             >
@@ -173,27 +196,32 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
         </div>
         {view.answer && answering && (
           <form
-            className="flex items-end gap-2"
+            // A comment's editor takes the card's width, with its buttons under it: beside them it is a few words wide
+            // on a phone.
+            className={draft ? "space-y-2" : "flex items-end gap-2"}
             onSubmit={(e) => {
               e.preventDefault();
               if (answer.trim()) send(view.answer!, answerBody(view.answer!, answer.trim()), draft ? "Approved." : "Sent.");
             }}
           >
             <textarea
+              ref={editor}
               autoFocus
-              rows={draft ? 8 : 2}
+              rows={2}
               value={answer}
               onChange={(e) => setAnswer(e.target.value)}
               aria-label={draft ? "The comment to post" : undefined}
               placeholder={draft ? "The comment to post" : item.agent ? `Reply to ${item.agent.name}` : "Your reply"}
-              className="min-w-0 flex-1 resize-y rounded-lg border border-line bg-ink-900 px-3 py-2 text-[13px] outline-none focus:border-line-strong"
+              className={cx("min-w-0 rounded-lg border border-line bg-ink-900 px-3 py-2 text-[13px] outline-none focus:border-line-strong", draft ? "block w-full resize-none" : "flex-1 resize-y")}
             />
-            <ActionButton type="submit" icon={<Send className="size-3.5" />} pending={pending(view.answer)} pendingLabel={draft ? "Approving…" : "Sending…"} disabled={busy || !answer.trim()}>
-              {draft ? "Approve" : "Send"}
-            </ActionButton>
-            <button type="button" className="btn-ghost text-[12px]" onClick={() => setAnswering(false)}>
-              Cancel
-            </button>
+            <div className={draft ? "flex items-center gap-2" : "contents"}>
+              <ActionButton type="submit" icon={<Send className="size-3.5" />} pending={pending(view.answer)} pendingLabel={draft ? "Approving…" : "Sending…"} disabled={busy || !answer.trim()}>
+                {draft ? "Approve" : "Send"}
+              </ActionButton>
+              <button type="button" className="btn-ghost text-[12px]" onClick={() => setAnswering(false)}>
+                Cancel
+              </button>
+            </div>
           </form>
         )}
         {msg && <p className="text-[12px] text-good">{msg}</p>}

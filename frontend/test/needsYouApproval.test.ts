@@ -11,6 +11,15 @@ const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/"
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
 for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", "CustomEvent", "localStorage", "matchMedia"]) Object.assign(globalThis, { [k]: (dom.window as any)[k] });
 
+// jsdom lays nothing out: the editor's text height and width are what these say, and `resized` is the page telling the
+// editor its box changed.
+let tall = 0;
+let wide = 600;
+let resized: () => void = () => {};
+Object.defineProperty(dom.window.HTMLTextAreaElement.prototype, "scrollHeight", { configurable: true, get: () => tall });
+Object.defineProperty(dom.window.HTMLTextAreaElement.prototype, "clientWidth", { configurable: true, get: () => wide });
+Object.assign(globalThis, { ResizeObserver: class { constructor(f: () => void) { resized = f; } observe() {} disconnect() {} } });
+
 let calls: { url: string; body: unknown }[] = [];
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
@@ -58,6 +67,11 @@ function render(i: NeedsYouItem) {
   return { div, button, shown: div.querySelector("[data-needs-you-text]"), unmount: () => act(() => root.unmount()) };
 }
 const click = (b: Element) => act(() => b.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })));
+const type = (el: HTMLTextAreaElement, value: string) =>
+  act(() => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!.call(el, value);
+    el.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
 const before_ = (a: Element, b: Element) => !!(a.compareDocumentPosition(b) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING);
 
 test("the rule: an item with Allow or Approve shows its text; an answer's draft is its body's text", () => {
@@ -127,6 +141,36 @@ test("while a comment is edited, the card's one Approve is the box's", () => {
   unmount();
 });
 
+test("the comment's editor is as tall as its text and as wide as the card, with Approve under it", () => {
+  [tall, wide] = [1206, 600];
+  const { div, button, unmount } = render(comment({ text: COMMENT.slice(0, 200) + "…", actions: [edit, keep] }));
+  click(button("Edit and approve")!);
+  const box = div.querySelector("textarea")!;
+  assert.equal(box.style.height, "1206px", "all of it on screen: the page scrolls, not the box");
+  assert.ok(/\bw-full\b/.test(box.className) && !/flex-1|resize-y|overflow-hidden|max-h-/.test(box.className), box.className);
+  const form = div.querySelector("form")!;
+  assert.ok(!/\bflex\b/.test(form.className), "the buttons aren't beside the box, where it would be a few words wide on a phone");
+  assert.ok(before_(box, button("Approve")!) && before_(box, button("Cancel")!), "Approve comes after the last line");
+  // Typing more, and a narrower window that wraps it onto more lines, both fit again.
+  tall = 1500;
+  type(box, COMMENT + "\nOne more line.");
+  assert.equal(box.style.height, "1500px");
+  [tall, wide] = [2400, 300];
+  act(() => resized());
+  assert.equal(box.style.height, "2400px");
+  unmount();
+});
+
+test("an edit given up with Cancel is gone: the editor starts from the comment again", () => {
+  const { div, button, unmount } = render(comment());
+  click(button("Edit and approve")!);
+  type(div.querySelector("textarea")!, "Something else");
+  click(button("Cancel")!);
+  click(button("Edit and approve")!);
+  assert.equal(div.querySelector("textarea")!.value, COMMENT);
+  unmount();
+});
+
 test("a reply still starts empty, to the agent, with Send", () => {
   const reply: NeedsYouAction = { kind: "answer", label: "Answer", method: "POST", path: "/api/agents/a1/messages", body: { text: "" } };
   const { div, button, unmount } = render(item({ id: "question:1", type: "question", title: "Dev asks", reason: "Which branch?", text: "Which branch?", actions: [reply] }));
@@ -135,5 +179,7 @@ test("a reply still starts empty, to the agent, with Send", () => {
   assert.equal(box.value, "");
   assert.equal(box.getAttribute("placeholder"), "Reply to Dev");
   assert.ok(button("Send") && !button("Approve"));
+  assert.equal(box.style.height, "", "a reply's box is the small one it was, beside Send");
+  assert.ok(/\bflex\b/.test(div.querySelector("form")!.className) && /flex-1/.test(box.className));
   unmount();
 });
