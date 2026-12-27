@@ -50,8 +50,13 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
     const el = editor.current;
     if (!el || !draft || !answering) return;
     const fit = () => {
+      // "auto" first, to read the text's own height. The form keeps its height meanwhile: a page that gets shorter for
+      // a moment loses its scroll position, on every key.
+      const form = el.form;
+      if (form) form.style.minHeight = `${form.offsetHeight}px`;
       el.style.height = "auto";
       el.style.height = `${el.scrollHeight + el.offsetHeight - el.clientHeight}px`;
+      if (form) form.style.minHeight = "";
     };
     fit();
     let width = el.clientWidth;

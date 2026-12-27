@@ -16,7 +16,16 @@ for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", 
 let tall = 0;
 let wide = 600;
 let resized: () => void = () => {};
-Object.defineProperty(dom.window.HTMLTextAreaElement.prototype, "scrollHeight", { configurable: true, get: () => tall });
+// `held`: the form's min-height each time the editor's text height is read.
+let held: string[] = [];
+Object.defineProperty(dom.window.HTMLTextAreaElement.prototype, "scrollHeight", {
+  configurable: true,
+  get(this: HTMLTextAreaElement) {
+    held.push(this.form?.style.minHeight ?? "no form");
+    return tall;
+  },
+});
+Object.defineProperty(dom.window.HTMLFormElement.prototype, "offsetHeight", { configurable: true, get: () => 1300 });
 Object.defineProperty(dom.window.HTMLTextAreaElement.prototype, "clientWidth", { configurable: true, get: () => wide });
 Object.assign(globalThis, { ResizeObserver: class { constructor(f: () => void) { resized = f; } observe() {} disconnect() {} } });
 
@@ -158,6 +167,18 @@ test("the comment's editor is as tall as its text and as wide as the card, with 
   [tall, wide] = [2400, 300];
   act(() => resized());
   assert.equal(box.style.height, "2400px");
+  unmount();
+});
+
+test("fitting the editor never makes the page shorter: the form keeps its height while the text is measured", () => {
+  [tall, wide] = [1206, 600];
+  const { div, button, unmount } = render(comment({ text: COMMENT.slice(0, 200) + "…", actions: [edit, keep] }));
+  click(button("Edit and approve")!);
+  const box = div.querySelector("textarea")!;
+  held = [];
+  type(box, COMMENT.replace("Line 20", "Line twenty"));
+  assert.ok(held.length > 0 && held.every((h) => h === "1300px"), `held while measured: ${JSON.stringify(held)}`);
+  assert.equal(div.querySelector("form")!.style.minHeight, "", "and let go after, so a shorter text makes a shorter card");
   unmount();
 });
 
