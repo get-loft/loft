@@ -43,6 +43,13 @@ final class NeedsYouCommandTests: XCTestCase {
         XCTAssertEqual(empty.shownActions([]).map(\.kind), ["deny", "open"], "an empty `command`, request not loaded")
     }
 
+    func testARowThatOffersAnApprovalShowsItsTextWhole() throws {
+        XCTAssertTrue(try item("").approvesText, "Allow once: the URL, the file or the tool's input is what it allows")
+        var cut = try item("")
+        cut.actions.removeAll { $0.kind == "approve" }
+        XCTAssertFalse(cut.approvesText, "only Deny and the chat, as for a text the server cut: the row stays short")
+    }
+
     func testTheTitleNeverDecides() throws {
         var i = try item(#""command": "","#)
         i.title = "Backend Agent asks to run a heartbeat check"

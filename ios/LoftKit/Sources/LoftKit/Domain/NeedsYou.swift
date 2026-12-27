@@ -156,6 +156,11 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
         return command != nil || permissions.contains { "permission:\($0.id)" == id && $0.toolName == "Probe" }
     }
 
+    /// A row that offers an approval shows the item's `text` whole, focused or not: what Allow or Approve takes is what
+    /// the row shows (the URL, the file, a tool's input, the comment to post). The server sends no approval for a text
+    /// it had to cut, so such a row stays short.
+    public var approvesText: Bool { actions.contains { $0.kind == "approve" || $0.kind == "approve_always" } }
+
     /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen, and no Approve for a
     /// change to the CI recipe whose diff can't be shown, so no recipe counts unseen.
     public func shownActions(_ permissions: [PermissionRequest]) -> [NeedsYouAction] {

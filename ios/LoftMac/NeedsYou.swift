@@ -127,7 +127,7 @@ struct NeedsYouRow: View {
             }
             Text(item.text.isEmpty ? item.reason : item.text)
                 .foregroundStyle(WebTheme.fg2)
-                .lineLimit(showsText ? nil : 4)
+                .lineLimit(showsText || item.approvesText ? nil : 4)
                 .font(showsText ? .body.monospaced() : nil)
                 .textSelection(.enabled)
             // A change to the CI recipe: its diff whole, above Approve, which makes exactly this count.
