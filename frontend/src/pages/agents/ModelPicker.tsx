@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 
 import { Check, ChevronDown } from "lucide-react";
 import { api, harnessOf, type Agent, type Harness } from "../../lib/api";
 import { canEditShared, useOrg } from "../../lib/org";
-import { formatCombo, loadCombo } from "../../lib/shortcuts";
+import { formatCombo, loadCombos } from "../../lib/shortcuts";
 import { errorText } from "../../lib/useAction";
 import { cx } from "../../lib/format";
 import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
@@ -67,8 +67,8 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
       .then(() => {})
       .catch((e) => {
         onError(errorText(e));
-        // The error shows under the chat box, behind the panel.
-        setOpen(false);
+        // The error shows under the chat box, behind the panel. Already closed: the focus stays where it went.
+        if (panel.current) close();
       })
       .finally(() => {
         if (--s.left === 0) setPending({});
@@ -98,7 +98,7 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
 
   return (
     <div ref={box} className="relative ml-auto max-w-full shrink-0 font-sans">
-      <Tip up name={locked ? LOCKED : "Model and effort"} keys={locked ? undefined : formatCombo(loadCombo("model"))} off={open} className="max-w-full">
+      <Tip up name={locked ? LOCKED : "Model and effort"} keys={locked ? undefined : formatCombo(loadCombos().model) || undefined} off={open} className="max-w-full">
         <button
           ref={btn}
           type="button"
@@ -125,9 +125,13 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
           ref={panel}
           role="menu"
           aria-label="Model"
+          // A click between the choices keeps the focus in the panel, so the keys still work.
+          tabIndex={-1}
           onKeyDown={onKeyDown}
+          // `/` takes the focus to the chat box.
+          onBlur={(e) => e.relatedTarget && !box.current?.contains(e.relatedTarget) && setOpen(false)}
           style={{ maxHeight: maxH }}
-          className="absolute bottom-full right-0 z-50 mb-2 w-[22rem] overflow-y-auto overscroll-contain rounded-2xl border border-line-strong bg-ink-800/95 p-2 text-fg shadow-xl backdrop-blur max-sm:w-[calc(100vw-3rem)]"
+          className="absolute bottom-full right-0 z-50 mb-2 w-[22rem] overflow-y-auto overscroll-contain rounded-2xl border border-line-strong bg-ink-800/95 p-2 text-fg shadow-xl outline-none backdrop-blur max-sm:w-[calc(100vw-3rem)]"
         >
           <Group label="Harness">
             <Segments>

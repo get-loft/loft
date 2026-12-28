@@ -149,6 +149,40 @@ test("⌥M again closes it, and a held key doesn't flicker", async () => {
   assert.equal(document.activeElement, box);
 });
 
+// On nodes `===`, not assert.equal: a failure would print all of jsdom, for minutes.
+test("a click between the choices keeps the keys working, and / closes it for the chat box", async () => {
+  harnesses = [claude("Opus 9.2")];
+  const { button, box, menu } = await chat();
+  act(() => button.click());
+  act(() => (menu() as HTMLElement).focus());
+  assert.ok(document.activeElement === menu(), "the panel itself takes the focus");
+  press("ArrowDown");
+  assert.equal(focused(), "Claude Code");
+  press("/");
+  assert.ok(document.activeElement === box);
+  assert.ok(!menu());
+});
+
+test("when an older binding holds the model's keys, nothing shows them as the model's and Settings says why", async (t) => {
+  localStorage.setItem("loft:shortcut:next", "Alt+M");
+  t.after(() => localStorage.removeItem("loft:shortcut:next"));
+  const { ShortcutSettings } = await vite.ssrLoadModule("/src/pages/Settings.tsx");
+  const { loadCombos, formatCombo } = await vite.ssrLoadModule("/src/lib/shortcuts.ts");
+  const keys = formatCombo("Alt+M");
+  const div = await mount(h(ShortcutSettings));
+  const rows = [...div.querySelectorAll("kbd")].slice(0, 3).map((k) => k.textContent);
+  assert.deepEqual(rows.slice(1), [keys, "None"]);
+  assert.ok(div.textContent!.includes(`${keys} already does “Next agent that needs you”, so choosing the model has no keys.`));
+  const sheet: { keys: string; label: string }[] = mods.shortcutRows(loadCombos(), { simulator: false, voice: false });
+  assert.deepEqual(sheet.filter((r) => r.keys === keys).map((r) => r.label), ["Next agent that needs you"]);
+  assert.ok(!sheet.some((r) => r.label === "Choose the model in a chat"));
+  unmount();
+  harnesses = [claude("Opus 9.2")];
+  const { button } = await chat();
+  act(() => button.focus());
+  assert.ok(!document.body.textContent!.includes(keys), "not in the button's tooltip");
+});
+
 test("a harness that isn't installed says so and can't be picked; an installed one shows its models", async () => {
   harnesses = [claude("Opus 9.2"), codex(false)];
   const { button, menu } = await chat();
@@ -204,6 +238,26 @@ test("a refused pick goes back and closes the panel, so its error shows", async 
   assert.equal(errors.at(-1), "No such model");
 });
 
+test("a refused pick puts the focus back in the chat box, unless it went elsewhere meanwhile", async () => {
+  harnesses = [claude("Opus 9.2")];
+  refuse = true;
+  const { box, button, menu } = await chat();
+  box.focus();
+  altM();
+  press("ArrowUp");
+  press("Enter");
+  await settle();
+  assert.ok(!menu());
+  assert.ok(document.activeElement === box);
+  altM();
+  press("ArrowUp");
+  press("Enter");
+  press("Escape");
+  button.focus();
+  await settle();
+  assert.ok(document.activeElement === button, "the panel was already closed");
+});
+
 test("the settings name the version, describe the model under the field and keep a full model name", async () => {
   harnesses = [claude("Opus 9.2")];
   const div = await mount(h(mods.Inspector, { agent: { ...agent, subagent_model: "claude-opus-9-1" }, groups: [], projects: [], perms: [], lastOfTeam: false, onCleared: () => {} }));
@@ -218,4 +272,21 @@ test("the settings name the version, describe the model under the field and keep
   assert.equal(field("Effort").shown, "High");
   assert.deepEqual(field("Subagent model").options, ["Default", "Sonnet 9.2", "Opus 9.2", "Opus 9.1"]);
   assert.equal(field("Subagent model").shown, "Opus 9.1");
+});
+
+test("under Subagent model there's no description, and a name Loft doesn't know is written out whole", async () => {
+  harnesses = [claude("Opus 9.2")];
+  const hint = async (over: object, name: string) => {
+    const div = await mount(h(mods.Inspector, { agent: { ...agent, ...over }, groups: [], projects: [], perms: [], lastOfTeam: false, onCleared: () => {} }));
+    const label = [...div.querySelectorAll("label")].find((l) => l.querySelector(".eyebrow")?.textContent === name)!;
+    const text = label.querySelector("select")!.nextElementSibling?.textContent;
+    unmount();
+    return text;
+  };
+  const long = "claude-something-experimental-20261228";
+  assert.equal(await hint({ subagent_model: "opus" }, "Subagent model"), undefined);
+  assert.equal(await hint({ subagent_model: "" }, "Subagent model"), undefined);
+  assert.equal(await hint({ subagent_model: long }, "Subagent model"), long);
+  assert.equal(await hint({ model: long }, "Model"), long);
+  assert.equal(await hint({}, "Model"), "For complex work");
 });

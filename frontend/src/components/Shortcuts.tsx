@@ -91,9 +91,9 @@ export function Shortcuts() {
   );
 }
 
-/** Every shortcut with its current keys, for the sheet and Settings. */
+/** Every shortcut that has keys, with its current ones, for the sheet. */
 export function shortcutRows(combos: Combos, offers: { simulator: boolean; voice: boolean }): { keys: string; label: string }[] {
-  return [...REBINDABLE.map((r) => ({ keys: formatCombo(combos[r.id]), label: r.label })), ...fixedShortcuts(offers)];
+  return [...REBINDABLE.filter((r) => combos[r.id]).map((r) => ({ keys: formatCombo(combos[r.id]), label: r.label })), ...fixedShortcuts(offers)];
 }
 
 export function Keys({ keys }: { keys: string }) {
