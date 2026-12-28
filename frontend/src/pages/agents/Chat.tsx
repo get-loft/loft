@@ -328,11 +328,12 @@ export function Chat({
     setMenuIndex(0);
   }, [text]);
 
-  // `keep`: the text left in the composer, like the rest of a message /clear was sent in.
-  const clearContext = (keep = "") =>
+  // `keep`: the text a command leaves in the composer, like the rest of a message /clear was sent in. A button gives
+  // none, and the composer isn't touched.
+  const clearContext = (keep?: string) =>
     act(clear, async () => {
       await api.resetSession(agent.id);
-      putText(agent.id, keep);
+      if (keep !== undefined) putText(agent.id, keep);
       stick.current = true;
     });
 
@@ -346,11 +347,11 @@ export function Chat({
     composer.current?.focus();
   }, [agent.id]);
 
-  const compactContext = async (instructions: string, keep = "") => {
+  const compactContext = async (instructions: string, keep?: string) => {
     clearErrors();
     try {
       await api.compact(agent.id, instructions);
-      putText(agent.id, keep);
+      if (keep !== undefined) putText(agent.id, keep);
       stick.current = true;
     } catch (e) {
       setCmdError(errorText(e));
@@ -446,7 +447,7 @@ export function Chat({
       return;
     }
     if (name === "/clear") return clearContext(keep);
-    if (name === "/compact") return compactContext("");
+    if (name === "/compact") return compactContext("", "");
     if (name === "/code") return openEditor(keep);
     if (name === "/loop") {
       // Picked from the menu: leave room for the interval and prompt; Enter again starts it.
@@ -518,7 +519,7 @@ export function Chat({
       return;
     }
     if (cmd && known?.tag === "terminal") return runCommand(cmd.command, cmd.rest);
-    if (cmd?.command === "/compact") return compactContext(cmd.rest);
+    if (cmd?.command === "/compact") return compactContext(cmd.rest, "");
     if (cmd?.command === "/loop") return loopCommand(cmd.rest);
     if (cmd?.command === "/schedule") return scheduleCommand(cmd.rest);
     if (cmd && INFO_COMMANDS.includes(cmd.command)) return infoCommand(cmd.command.slice(1), cmd.rest);
@@ -660,7 +661,7 @@ export function Chat({
               <Clock className="size-3" /> {fmtSchedule(agent)}
               {agent.next_run_at && agent.interval_minutes > 0 && <> · {nextRunText(agent.next_run_at)}</>}
             </span>
-            <ContextSize session={agent.session_id != null} tokens={agent.context_tokens ?? null} running={running} onCompact={harnessOf(agent) === "codex" ? undefined : () => compactContext("", text)} onClear={() => clearContext(text)} onResume={() => setResuming(true)} />
+            <ContextSize session={agent.session_id != null} tokens={agent.context_tokens ?? null} running={running} onCompact={harnessOf(agent) === "codex" ? undefined : () => compactContext("")} onClear={() => clearContext()} onResume={() => setResuming(true)} />
             <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-fg-3" title="API list-price equivalent">est. ${agent.total_cost_usd.toFixed(2)} spent</span>
           </div>
         </div>
@@ -702,7 +703,7 @@ export function Chat({
               icon={<RotateCcw className="size-3.5" />}
               pending={clear.busy}
               aria-label={clear.busy ? "Clearing context…" : "Clear context"}
-              onClick={() => clearContext(text)}
+              onClick={() => clearContext()}
               disabled={running}
             />
           </Tip>

@@ -21,9 +21,12 @@ const LOG = { file: "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.log", name: "build.log
 let sent: { text: string; images: string[] }[] = [];
 /** What Loft was asked to run: each other POST's path under the agent, with its body. */
 let ran: [string, unknown][] = [];
+/** While set, what Loft was asked to run isn't answered until it resolves. */
+let held: Promise<void> | null = null;
 globalThis.fetch = (async (url: string, init?: RequestInit) => {
   if (init?.method === "POST" && url.endsWith("/messages")) sent.push(JSON.parse(init.body as string));
   else if (init?.method === "POST" && url.includes("a1/")) ran.push([url.split("a1/")[1], init.body ? JSON.parse(init.body as string) : null]);
+  if (held && /\/(reset-session|compact)$/.test(url)) await held;
   return new Response(JSON.stringify(url.endsWith("/commands") ? COMMANDS : url.endsWith("/messages") ? { ok: true, queued: false } : url.endsWith("/harnesses") ? [] : null), { status: 200 });
 }) as typeof fetch;
 
@@ -56,7 +59,7 @@ async function chat(harness: string, draft: object, use: (div: HTMLElement, box:
   const root = createRoot(div);
   const agent = {
     id: "a1", name: "Worker", harness, model: "", effort: "", project: "", projects: [], group: "", role: "", queued: [],
-    status: "idle", status_text: "", total_cost_usd: 0, session_cost_usd: 0, avatar: { svg: "", seed: "a" },
+    status: "idle", status_text: "", session_id: "s1", total_cost_usd: 0, session_cost_usd: 0, avatar: { svg: "", seed: "a" },
   };
   act(() => root.render(h(MemoryRouter as any, null, h(Chat as any, { agent, agents: [agent], messages: [], perms: new Map(), prs: [], grill: null }))));
   const box = div.querySelector("textarea")!;
@@ -134,9 +137,47 @@ test("one of Claude Code's own commands, and a message with none, go with the im
   }
 });
 
-test("the Clear context button leaves what is in the message box", async () => {
-  const r = await chat("", { text: "half a thought", images: ["shot.png"], files: [LOG] }, async (div) => {
-    await act(async () => div.querySelector<HTMLElement>('[aria-label="Clear context"]')!.click());
+/** Clicks the Clear context button, or Compact in the context size's menu. */
+async function press(div: HTMLElement, button: string) {
+  const click = (el: HTMLElement) => act(async () => el.click());
+  if (button === "Clear context") return click(div.querySelector<HTMLElement>('[aria-label="Clear context"]')!);
+  await click([...div.querySelectorAll<HTMLElement>('[aria-haspopup="menu"]')].find((b) => b.textContent!.startsWith("context"))!);
+  await click([...div.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((b) => b.textContent!.startsWith("Compact"))!);
+}
+
+for (const [button, path] of [["Clear context", "reset-session"], ["Compact", "compact"]]) {
+  test(`the ${button} button leaves what is in the message box`, async () => {
+    const draft = { text: "half a thought", images: ["shot.png"], files: [LOG] };
+    const r = await chat("", draft, (div) => press(div, button));
+    assert.deepEqual([r.ran.map(([p]) => p), r.left], [[path], draft]);
   });
-  assert.deepEqual([r.ran.length, r.left], [1, { text: "half a thought", images: ["shot.png"], files: [LOG] }]);
-});
+
+  /** Presses the button, runs `use` while Loft hasn't answered, then lets it answer. */
+  const whileHeld = (use: (box: HTMLTextAreaElement, enter: () => Promise<void>) => Promise<void>) =>
+    chat("", { text: "hello" }, async (div, box, enter) => {
+      let answer = () => {};
+      held = new Promise((r) => (answer = r));
+      try {
+        await press(div, button);
+        await use(box, enter);
+        await settle();
+        assert.deepEqual(ran.map(([p]) => p), [path], "asked, not answered yet");
+      } finally {
+        held = null;
+        await act(async () => answer());
+      }
+    });
+
+  test(`words typed while the ${button} button's request runs stay`, async () => {
+    const r = await whileHeld((box) => act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLTextAreaElement.prototype, "value")!.set!.call(box, "typed while it ran");
+      box.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    }));
+    assert.equal(r.left.text, "typed while it ran");
+  });
+
+  test(`a message sent while the ${button} button's request runs doesn't come back in the box`, async () => {
+    const r = await whileHeld((_box, enter) => enter());
+    assert.deepEqual([r.sent, r.left.text], [[{ text: "hello", images: [] }], ""]);
+  });
+}
