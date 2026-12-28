@@ -135,10 +135,12 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
         permissions.contains { "permission:\($0.id)" == id && $0.isQuestions }
     }
 
-    /// A permission's reason, shown above its command where a row shows the command in its place (the Mac list): what
-    /// Loft says it asks, and for a probe or watch that Allow remembers it. Nil when there's no command, or none to say.
+    /// The reason of an item whose approval is of its text, shown above that text where a row shows the text in the
+    /// reason's place (the Mac list). A permission: what Loft says it asks, and for a probe or watch that Allow remembers
+    /// it. A comment: where Approve posts it. A comment or a hand-off: why it offers no approval when the server couldn't
+    /// show it whole. Nil when there's no text, or nothing to say.
     public func reasonAboveText(_ permissions: [PermissionRequest]) -> String? {
-        guard type == "permission", !text.isEmpty, !reason.isEmpty, !asksQuestions(permissions) else { return nil }
+        guard ["permission", "comment_approval", "handoff"].contains(type), !text.isEmpty, !reason.isEmpty, !asksQuestions(permissions) else { return nil }
         return reason
     }
 
@@ -155,6 +157,11 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
         guard type == "permission" else { return false }
         return command != nil || permissions.contains { "permission:\($0.id)" == id && $0.toolName == "Probe" }
     }
+
+    /// A row that offers an approval shows the item's `text` whole, focused or not: what Allow or Approve takes is what
+    /// the row shows (the URL, the file, a tool's input, the comment to post). The server sends no approval for a text
+    /// it had to cut or hide a part of (needs_you.rs `shown_whole`), so such a row stays short.
+    public var approvesText: Bool { actions.contains { $0.kind == "approve" || $0.kind == "approve_always" } }
 
     /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen, and no Approve for a
     /// change to the CI recipe whose diff can't be shown, so no recipe counts unseen.
