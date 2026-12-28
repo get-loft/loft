@@ -269,11 +269,15 @@ async fn answer_of(child: &mut tokio::process::Child) -> Option<Vec<Named>> {
     // One too old to read it may be gone already: what it printed says so.
     let _ = stdin.write_all(format!("{question}\n").as_bytes()).await;
     drop(stdin);
-    let mut lines = tokio::io::BufReader::new(child.stdout.take()?).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if line.contains("control_response") {
-            return claude_models_in(&line);
+    let mut out = tokio::io::BufReader::new(child.stdout.take()?);
+    let mut line = vec![];
+    // Bytes, not `lines()`: that one stops at a line that isn't UTF-8, and the answer may come after it.
+    while out.read_until(b'\n', &mut line).await.is_ok_and(|n| n > 0) {
+        let text = String::from_utf8_lossy(&line);
+        if text.contains("control_response") {
+            return claude_models_in(&text);
         }
+        line.clear();
     }
     None
 }
@@ -546,5 +550,13 @@ mod tests {
         install(&st, &format!("sleep 300 & echo $! > \"$root/child\"\n{}", says("Opus 9.1")));
         assert_eq!(ask(&st, Duration::from_secs(10)).await.unwrap()[0].label, "Opus 9.1");
         assert!(child_is_gone(&st).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_line_that_isnt_utf8_before_the_answer_is_skipped() {
+        let st = crate::tasks::tests::state();
+        install(&st, &format!("printf '\\377\\n'\n{}", says("Opus 9.1")));
+        assert_eq!(ask(&st, Duration::from_secs(10)).await.unwrap()[0].label, "Opus 9.1");
     }
 }
