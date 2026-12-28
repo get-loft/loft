@@ -171,7 +171,7 @@ export function Chat({
   /** A line right under the header, e.g. the phone's agent counts. */
   belowHeader?: React.ReactNode;
 }) {
-  const { text, setText, attachments, setAttachments, images, files, taskId, setTaskId, reply, setReply, putDraft, removeImage } = useDraft(agent.id);
+  const { text, setText, attachments, setAttachments, images, files, taskId, setTaskId, reply, setReply, putDraft, putText, removeImage } = useDraft(agent.id);
   // The file types Settings allows besides images and videos; read again each time the chat opens.
   const [uploadTypes, setUploadTypes] = useState<string[]>([]);
   useEffect(() => {
@@ -328,11 +328,11 @@ export function Chat({
     setMenuIndex(0);
   }, [text]);
 
-  // `keep`: the rest of a message /clear was sent in, left in the composer.
+  // `keep`: the text left in the composer, like the rest of a message /clear was sent in.
   const clearContext = (keep = "") =>
     act(clear, async () => {
       await api.resetSession(agent.id);
-      putDraft(agent.id, { ...EMPTY_DRAFT, text: keep });
+      putText(agent.id, keep);
       stick.current = true;
     });
 
@@ -346,11 +346,11 @@ export function Chat({
     composer.current?.focus();
   }, [agent.id]);
 
-  const compactContext = async (instructions: string) => {
+  const compactContext = async (instructions: string, keep = "") => {
     clearErrors();
     try {
       await api.compact(agent.id, instructions);
-      putDraft(agent.id, EMPTY_DRAFT);
+      putText(agent.id, keep);
       stick.current = true;
     } catch (e) {
       setCmdError(errorText(e));
@@ -365,7 +365,7 @@ export function Chat({
     try {
       if ("stop" in l) await api.loopStop(agent.id);
       else await api.loopStart(agent.id, l.interval, l.prompt);
-      putDraft(agent.id, EMPTY_DRAFT);
+      putText(agent.id, "");
     } catch (e) {
       setCmdError(errorText(e));
     }
@@ -376,19 +376,19 @@ export function Chat({
     stick.current = true;
     try {
       await api.scheduleAdd(agent.id, rest);
-      putDraft(agent.id, EMPTY_DRAFT);
+      putText(agent.id, "");
     } catch (e) {
       setCmdError(errorText(e));
     }
   };
 
-  /** /model, /effort, /cost and /status: Loft answers with a notice in the chat. */
+  /** /model, /effort, /cost, /status and /login: Loft answers with a notice in the chat. Only the first two use `arg`. */
   const infoCommand = async (name: string, arg: string) => {
     clearErrors();
     stick.current = true;
     try {
       await api.agentCommand(agent.id, name, arg);
-      putDraft(agent.id, EMPTY_DRAFT);
+      putText(agent.id, name === "model" || name === "effort" ? "" : arg);
     } catch (e) {
       setCmdError(errorText(e));
     }
@@ -398,7 +398,7 @@ export function Chat({
     clearErrors();
     try {
       const r = await api.openEditor(agent.id);
-      putDraft(agent.id, { ...loadDraft(agent.id), text: keep });
+      putText(agent.id, keep);
       setCmdNote(r.url ? `Opening ${r.path} in VS Code over Remote-SSH` : `Opened ${r.path} in VS Code`);
     } catch (e) {
       setCmdError(errorText(e));
@@ -408,12 +408,10 @@ export function Chat({
   // The composer's images go with a grill's start, and leave the composer with its text.
   const startGrill = (topic: string) => {
     const sent = images;
-    // The composer's files don't go with a grill: they're cleared with its text.
-    const dropped = files.map((f) => f.file);
     stick.current = true;
     return act(sending, async () => {
       await api.grillStart(agent.id, topic ? `Grill me on ${topic}` : "Grill me", sent);
-      putDraft(agent.id, afterGrillStart(loadDraft(agent.id), [...sent, ...dropped]));
+      putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
     });
   };
 
@@ -428,12 +426,10 @@ export function Chat({
       return;
     }
     const sent = images;
-    // The composer's files don't go with a grill: they're cleared with its text.
-    const dropped = files.map((f) => f.file);
     stick.current = true;
     return act(sending, async () => {
       const r = await api.uiGrillStart(agent.id, c.topic, sent);
-      if (!r.busy) putDraft(agent.id, afterGrillStart(loadDraft(agent.id), [...sent, ...dropped]));
+      if (!r.busy) putDraft(agent.id, afterGrillStart(loadDraft(agent.id), sent));
     });
   };
 
@@ -510,10 +506,10 @@ export function Chat({
     if (uploading || failed) return;
     // The message's one command, leading or picked wherever it sits: /compact, /grill and /grill-ui take the rest as
     // their instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
-    // the picked word's place still holds. /grill and /grill-ui take the images too; any other goes as a message with them
-    // (not on Codex: see `sendRoute`).
+    // the picked word's place still holds. Where images go: see `sendRoute`.
     const cmd = splitCommand(t, commandNames, pick);
-    const route = sendRoute(cmd?.command, images.length > 0, harnessOf(agent) === "codex");
+    const known = cmd && findCommand(commands, cmd.command);
+    const route = sendRoute(cmd?.command, images.length > 0, { loft: known?.tag === "loft", codex: harnessOf(agent) === "codex" });
     if (cmd && route === "grill") return startGrill(cmd.rest);
     if (cmd && route === "grill-ui") return startUiGrill(cmd.rest);
     if (route === "message") {
@@ -521,7 +517,6 @@ export function Chat({
       await act(sending, () => sendText(v, images, files));
       return;
     }
-    const known = cmd && findCommand(commands, cmd.command);
     if (cmd && known?.tag === "terminal") return runCommand(cmd.command, cmd.rest);
     if (cmd?.command === "/compact") return compactContext(cmd.rest);
     if (cmd?.command === "/loop") return loopCommand(cmd.rest);
@@ -665,7 +660,7 @@ export function Chat({
               <Clock className="size-3" /> {fmtSchedule(agent)}
               {agent.next_run_at && agent.interval_minutes > 0 && <> · {nextRunText(agent.next_run_at)}</>}
             </span>
-            <ContextSize session={agent.session_id != null} tokens={agent.context_tokens ?? null} running={running} onCompact={harnessOf(agent) === "codex" ? undefined : () => compactContext("")} onClear={() => clearContext()} onResume={() => setResuming(true)} />
+            <ContextSize session={agent.session_id != null} tokens={agent.context_tokens ?? null} running={running} onCompact={harnessOf(agent) === "codex" ? undefined : () => compactContext("", text)} onClear={() => clearContext(text)} onResume={() => setResuming(true)} />
             <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-fg-3" title="API list-price equivalent">est. ${agent.total_cost_usd.toFixed(2)} spent</span>
           </div>
         </div>
@@ -707,7 +702,7 @@ export function Chat({
               icon={<RotateCcw className="size-3.5" />}
               pending={clear.busy}
               aria-label={clear.busy ? "Clearing context…" : "Clear context"}
-              onClick={() => clearContext()}
+              onClick={() => clearContext(text)}
               disabled={running}
             />
           </Tip>

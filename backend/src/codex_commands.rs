@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
@@ -136,11 +137,15 @@ const MAX_FOLDERS: usize = 2000;
 const MAX_NAME: usize = 64;
 /// The most files, folders and links one walk looks at.
 const MAX_ENTRIES: usize = 20_000;
+/// How long the walk of one root goes on: a link can be slow to resolve.
+const MAX_WALK: Duration = Duration::from_secs(2);
 
 /// The folders under `root` that hold a `SKILL.md`, in order. An agent writes in its workspace's skills, so the walk is
 /// bounded: each real folder once, however many links lead to it, down to Codex's own limits. Dot folders are skipped.
-/// A level is cut to its first folders before any link in it is resolved: resolving is the slow part.
-fn skill_folders(root: &Path) -> Vec<PathBuf> {
+/// A level is cut to its first folders before any link in it is resolved: resolving is the slow part. After `limit`,
+/// the walk ends with what it has found.
+fn skill_folders(root: &Path, limit: Duration) -> Vec<PathBuf> {
+    let started = Instant::now();
     let mut seen = HashSet::new();
     let mut left = MAX_ENTRIES;
     let mut out = vec![];
@@ -148,6 +153,9 @@ fn skill_folders(root: &Path) -> Vec<PathBuf> {
     for _ in 0..=MAX_DEPTH {
         let mut next = vec![];
         for dir in level {
+            if started.elapsed() >= limit {
+                break;
+            }
             let Ok(real) = crate::sys::canonical(&dir) else { continue };
             if seen.len() >= MAX_FOLDERS || !seen.insert(real) {
                 continue;
@@ -256,7 +264,7 @@ fn skills(codex_home: &Path, home: &Path, workspace: &Path) -> Vec<Skill> {
     let off = skills_off(codex_home);
     let mut out: Vec<Skill> = vec![];
     for root in skill_roots(codex_home, home, workspace) {
-        for dir in skill_folders(&root) {
+        for dir in skill_folders(&root, MAX_WALK) {
             let path = dir.join("SKILL.md");
             let Some(text) = read(&path, MAX_FRONT) else { continue };
             let Some((mut keys, _)) = front_matter(&text) else { continue };
@@ -407,13 +415,19 @@ fn expand(body: &str, args: &str, agents: &[Agent]) -> Result<String, String> {
     let names = arg_names(body);
     let mut named: HashMap<&str, &str> = HashMap::new();
     if !names.is_empty() {
+        let longest = agents.iter().map(|a| a.name.split_whitespace().count()).max().unwrap_or(0);
         let mut i = 0;
         while let Some(w) = words.get(i) {
             // An `@Agent` mention is no argument: Loft sends that agent the message itself. A name can be several words.
             if w.starts_with('@')
-                && let (found, true) = crate::mentions::parse(&words[i..].join(" "), agents, "")
+                && let (found, true) = crate::mentions::parse(&words[i..words.len().min(i + longest)].join(" "), agents, "")
             {
-                i += found[0].name.split_whitespace().count();
+                // A quoted name is one of `words`, whole.
+                let mut left = found[0].name.split_whitespace().count();
+                while left > 0 {
+                    left = left.saturating_sub(words[i].split_whitespace().count());
+                    i += 1;
+                }
                 continue;
             }
             i += 1;
@@ -576,9 +590,9 @@ mod tests {
         for n in ["Clear", "prompts:ship"] {
             write(root.join(n.replace(':', "-")).join("SKILL.md"), &format!("---\nname: {n}\ndescription: Not Loft's\n---\n"));
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let menu = list(&st, &a);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         let deep: Vec<_> = menu.iter().filter(|c| c.name == "/deep").collect();
         assert!(deep.len() == 1 && deep[0].description.chars().count() == MAX_DESCRIPTION, "{}", deep.len());
         assert!(!menu.iter().any(|c| c.name == "/Clear" || c.name == "/prompts:ship"), "no skill passes for one of Loft's or a prompt");
@@ -608,7 +622,28 @@ mod tests {
         for i in 0..MAX_FOLDERS {
             std::os::unix::fs::symlink(&away, root.join(format!("l{i}"))).unwrap();
         }
-        assert_eq!(skill_folders(&root), [root.join("a-first")]);
+        assert_eq!(skill_folders(&root, MAX_WALK), [root.join("a-first")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_of_slow_links_stops_at_its_limit_with_the_skills_found_by_then() {
+        let (st, _) = codex_agent();
+        let (root, away) = (st.cfg.storage_dir.join("skills"), st.cfg.storage_dir.join("away"));
+        skill(root.join("a-first"), "x");
+        std::fs::create_dir_all(away.join("d")).unwrap();
+        // Each goes through the one before it, the long way round.
+        let far = "d/../".repeat(150);
+        std::os::unix::fs::symlink("d", away.join("l0")).unwrap();
+        for i in 1..30 {
+            std::os::unix::fs::symlink(format!("{far}l{}", i - 1), away.join(format!("l{i}"))).unwrap();
+        }
+        for i in 0..MAX_FOLDERS {
+            std::os::unix::fs::symlink(away.join("l29"), root.join(format!("l{i}"))).unwrap();
+        }
+        let started = Instant::now();
+        assert_eq!(skill_folders(&root, Duration::from_millis(200)), [root.join("a-first")]);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     }
 
     /// The runtime has one worker: while the scan holds it, nothing else runs.
@@ -696,13 +731,24 @@ mod tests {
         let (st, a) = codex_agent();
         crate::tasks::tests::agent(&st, "Web Dev");
         write(st.cfg.storage_dir.join(".codex/prompts/ship.md"), "Ship $BRANCH to $TARGET.");
-        for args in ["BRANCH=x TARGET=y @Web Dev", "@web dev, BRANCH=x TARGET=y", "BRANCH=x @Web Dev TARGET=y"] {
+        for args in ["BRANCH=x TARGET=y @Web Dev", "@web dev, BRANCH=x TARGET=y", "BRANCH=x @Web Dev TARGET=y", r#""@Web Dev" BRANCH=x TARGET=y"#, r#"BRANCH=x "@Web Dev", TARGET=y"#] {
             assert_eq!(prompt(&st, &a, &format!("/prompts:ship {args}")).unwrap(), "Ship x to y.", "{args}");
         }
         assert_eq!(prompt(&st, &a, r#"/prompts:ship BRANCH=x TARGET="@Web Dev""#).unwrap(), "Ship x to @Web Dev.", "in a value it stays");
         for (args, found) in [("BRANCH=x TARGET=y @Nobody", "@Nobody"), ("BRANCH=x TARGET=y @Web Dev please", "please")] {
             assert!(prompt(&st, &a, &format!("/prompts:ship {args}")).unwrap_err().to_string().contains(&format!("found '{found}'")), "{args}");
         }
+    }
+
+    #[test]
+    fn many_mentions_among_named_arguments_are_skipped_fast() {
+        let (st, a) = codex_agent();
+        crate::tasks::tests::agent(&st, "Web Dev");
+        write(st.cfg.storage_dir.join(".codex/prompts/ship.md"), "Ship $BRANCH.");
+        let text = format!("/prompts:ship {}BRANCH=x", "@Web Dev ".repeat(10_000));
+        let started = Instant::now();
+        assert_eq!(prompt(&st, &a, &text).unwrap(), "Ship x.");
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     }
 
     /// What a fake Codex reads on stdin when the user sends `text`, or the error the run ends with.
