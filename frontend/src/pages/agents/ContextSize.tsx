@@ -32,7 +32,7 @@ export function ContextSize({ session, tokens, running, onCompact, onClear, onRe
   };
 
   return (
-    <span ref={root} className="relative shrink-0">
+    <span ref={root} className="relative flex shrink-0">
       <button
         type="button"
         className={cx("rounded font-mono text-[11px] tabular-nums hover:text-fg-2", tokens != null && contextWarns(tokens) ? "text-warn" : "text-fg-3")}

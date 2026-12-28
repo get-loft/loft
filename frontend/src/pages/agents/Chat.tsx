@@ -633,10 +633,12 @@ export function Chat({
         </div>
       )}
       {/* header */}
-      <div className="flex items-center gap-4 border-b border-line px-6 py-4 max-md:gap-3 max-md:px-4 max-md:py-3">
+      {/* On a phone the status line leaves the name's column (`contents`) for a row of its own under the buttons: beside
+          them it has no room for the context size and the estimate. */}
+      <div className="flex items-center gap-4 border-b border-line px-6 py-4 max-md:flex-wrap max-md:gap-x-3 max-md:gap-y-1 max-md:px-4 max-md:py-3" data-testid="chat-header">
         <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={52} className="max-md:!size-9" />
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1 max-md:contents">
+          <div className="flex items-center gap-2 max-md:min-w-0 max-md:flex-1">
             <h2 className="min-w-[7ch] truncate text-[17px] font-medium tracking-tight">{agent.name}</h2>
             <span className="truncate text-[13px] text-fg-3 max-md:hidden">{roleLabel(agent.role)}</span>
             {teamOf(agent) && (
@@ -651,7 +653,7 @@ export function Chat({
             )}
           </div>
           {/* Wraps on a phone when the Goal active chip leaves no room for the context size. */}
-          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
+          <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 max-md:order-last max-md:mt-0 max-md:basis-full">
             <StatusPill agent={agent} elapsed />
             <GoalChip agent={agent} />
             {/* The schedule and run time are details: on a phone the context size gets the room, to warn. */}
@@ -663,6 +665,7 @@ export function Chat({
               {agent.next_run_at && agent.interval_minutes > 0 && <> · {nextRunText(agent.next_run_at)}</>}
             </span>
             <ContextSize session={agent.session_id != null} tokens={agent.context_tokens ?? null} running={running} onCompact={harnessOf(agent) === "codex" ? undefined : () => compactContext("")} onClear={() => clearContext()} onResume={() => setResuming(true)} />
+            <span className="shrink-0 whitespace-nowrap font-mono text-[11px] tabular-nums text-fg-3" title="API list-price equivalent">est. ${agent.total_cost_usd.toFixed(2)} spent</span>
           </div>
         </div>
         {/* On a phone each button gets a 44px slot, and `hit-44` a 44px hit area that fills it: the icons stay small. */}
@@ -1008,7 +1011,6 @@ export function Chat({
           <ResultLine said={cmdNote ? { ok: true, text: cmdNote } : null} className="mt-2 truncate" />
           {/* One line of the keys people need; ↵, ⇧↵ and ⌘K are in the shortcuts sheet. The session id is in the side panel. */}
           <div className="mt-2 flex items-center justify-between gap-4 font-mono text-[10.5px] text-fg-3">
-            <ModelPicker key={agent.id} agent={agent} onError={setCmdError} />
             <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap max-xl:hidden">
               <Key k="/" /> commands · <Key k="@" /> mention · <Key k="#" /> tag ·{" "}
               {/* Mouse down keeps focus in the chat box, so it returns there when the sheet closes. */}
@@ -1016,7 +1018,7 @@ export function Chat({
                 <Key k="?" /> all shortcuts
               </button>
             </span>
-            <span className="ml-auto shrink-0 whitespace-nowrap" title="API list-price equivalent">est. ${agent.total_cost_usd.toFixed(2)} spent</span>
+            <ModelPicker key={agent.id} agent={agent} onError={setCmdError} />
           </div>
         </div>
       </div>

@@ -11,7 +11,7 @@ import { Tip } from "../../components/HoverTip";
 
 const LOCKED = "Shared with your org: only whoever shared it, or an owner, changes its model";
 
-/** Under the chat box: a button with the agent's model and effort, opening a panel above it with the harness (Claude
+/** At the right end of the row under the chat box: a button with the agent's model and effort, opening a panel above it with the harness (Claude
  *  Code or Codex), that harness's models and the model's efforts. Each pick is saved at once and applies from the next
  *  run; a new harness starts a new session. The panel stays open for the next pick; Escape, Tab or a click outside
  *  closes it. ⌥M (Shortcuts.tsx) clicks the button. */
@@ -97,8 +97,8 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
   };
 
   return (
-    <div ref={box} className="relative min-w-0 font-sans">
-      <Tip up left name={locked ? LOCKED : "Model and effort"} keys={locked ? undefined : formatCombo(loadCombo("model"))} off={open} className="max-w-full">
+    <div ref={box} className="relative ml-auto max-w-full shrink-0 font-sans">
+      <Tip up name={locked ? LOCKED : "Model and effort"} keys={locked ? undefined : formatCombo(loadCombo("model"))} off={open} className="max-w-full">
         <button
           ref={btn}
           type="button"
@@ -127,7 +127,7 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
           aria-label="Model"
           onKeyDown={onKeyDown}
           style={{ maxHeight: maxH }}
-          className="absolute bottom-full left-0 z-50 mb-2 w-[22rem] overflow-y-auto overscroll-contain rounded-2xl border border-line-strong bg-ink-800/95 p-2 text-fg shadow-xl backdrop-blur max-sm:w-[calc(100vw-3rem)]"
+          className="absolute bottom-full right-0 z-50 mb-2 w-[22rem] overflow-y-auto overscroll-contain rounded-2xl border border-line-strong bg-ink-800/95 p-2 text-fg shadow-xl backdrop-blur max-sm:w-[calc(100vw-3rem)]"
         >
           <Group label="Harness">
             <Segments>
