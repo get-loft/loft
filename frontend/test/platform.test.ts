@@ -68,7 +68,7 @@ test("the machine is \"this Mac\" only on a Mac", () => {
   assert.equal(machine(onMac(null, OTHER_BUILD)), "computer");
 });
 
-const combos = { switcher: "Mod+K", next: "Mod+J" };
+const combos = { switcher: "Mod+K", next: "Mod+J", model: "Alt+M" };
 const key = (k: string) => ({ key: k, code: `Key${k.toUpperCase()}`, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false });
 
 test("g m goes to the Simulator only where the server offers it", () => {

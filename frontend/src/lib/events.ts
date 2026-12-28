@@ -1,5 +1,5 @@
 import { useEffect, useSyncExternalStore } from "react";
-import type { Agent, GrillSession, Message, Task, TaskComment, PermissionRequest, PullRequest, SystemReading, UpdateStatus } from "./api";
+import type { Agent, GrillSession, Harness, Message, Task, TaskComment, PermissionRequest, PullRequest, SystemReading, UpdateStatus } from "./api";
 
 export type ServerEvent =
   | { type: "resync" }
@@ -20,6 +20,7 @@ export type ServerEvent =
   | { type: "delivery"; repo: string; spec: number }
   | { type: "loft_ci" }
   | { type: "needs_you"; count: number; urgent: number; new: number; new_urgent: number; ids: string[] }
+  | { type: "harnesses"; harnesses: Harness[] }
   | { type: "handoffs" };
 
 type Listener = (e: ServerEvent) => void;

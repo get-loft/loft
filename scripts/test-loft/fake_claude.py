@@ -13,6 +13,7 @@ In <test loft folder>/claude it keeps:
                    answers it: it waits "sleep" seconds, calls each of "tools" on Loft's MCP server
                    (the name without mcp__loft__), then says "reply" ({prompt} is the prompt's first
                    80 characters). Without a match: the built-in rules below.
+  models.json      optional: the models it says it has when Loft asks (as Claude Code lists them), instead of MODELS.
 
 Standard library only.
 """
@@ -28,6 +29,16 @@ BUILT_IN = [
     {"when": r"[Hh]eartbeat|scheduled wake|\[Loft: wake", "reply": "HEARTBEAT_OK",
      "tools": [{"name": "heartbeat_ok", "arguments": {"note": "Nothing to do (fake Claude)"}}]},
     {"when": "", "reply": "Fake reply to: {prompt}"},
+]
+
+# Made up, but shaped like Claude Code's: the aliases with their version, then an older model by its full name.
+MODELS = [
+    {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Opus 5.6 · For complex work and everyday tasks"},
+    {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6", "description": "For complex work and everyday tasks"},
+    {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable 5.2", "description": "For your toughest challenges"},
+    {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet 5.6", "description": "Most efficient for simpler tasks"},
+    {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5", "description": "Fastest for quick answers"},
+    {"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "For complex work and everyday tasks", "overflow": True},
 ]
 
 
@@ -48,6 +59,24 @@ def prompt_of(line):
     if isinstance(content, list):
         return "".join(c.get("text", "") for c in content if isinstance(c, dict))
     return str(content)
+
+
+def answer_control(line, dir):
+    """Answers Loft's question about the models (harness.rs), which is no prompt; False when `line` is one."""
+    try:
+        request = json.loads(line)
+        if request["type"] != "control_request":
+            return False
+    except (ValueError, KeyError, TypeError):
+        return False
+    models = MODELS
+    try:
+        with open(os.path.join(dir, "models.json")) as f:
+            models = json.load(f)
+    except (OSError, ValueError):
+        pass
+    out({"type": "control_response", "response": {"subtype": "success", "request_id": request.get("request_id"), "response": {"models": models}}})
+    return True
 
 
 def call_tool(mcp, name, arguments):
@@ -77,7 +106,10 @@ def main():
     kit = arg(args, "--kit") or "."
     dir = os.path.join(kit, "claude")
     os.makedirs(os.path.join(dir, "prompts"), exist_ok=True)
-    prompt = prompt_of(sys.stdin.readline())
+    line = sys.stdin.readline()
+    if answer_control(line, dir):
+        return
+    prompt = prompt_of(line)
     agent = arg(args, "--name") or ""
     n = "%d-%d" % (time.time() * 1000, os.getpid())
     with open(os.path.join(dir, "prompts", n + ".txt"), "w") as f:
