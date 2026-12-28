@@ -1132,6 +1132,10 @@ final class LoftLegacyUITests: XCTestCase {
             XCTAssertTrue(shown.exists, "\(row): the reason too")
             XCTAssertTrue(shown.label.hasPrefix(reason), shown.label)
         }
+        // A row that offers an approval shows what it approves, without being the focused one.
+        let asked = any("needsYou-permission", app).staticTexts["needsYouText"].firstMatch
+        XCTAssertTrue(asked.exists, "what Allow once allows is on the row")
+        XCTAssertTrue(asked.label.hasPrefix("$ git push"), asked.label)
     }
 
     /// #176: Settings › Backups shows the last backup and its error, Back up now clears it, and iCloud Drive is one

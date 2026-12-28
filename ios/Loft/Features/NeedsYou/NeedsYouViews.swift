@@ -226,7 +226,7 @@ struct NeedsYouRow: View {
                     .accessibilityLabel("Command: \(cmd)")
                     .accessibilityIdentifier("needsYouCommand")
                 if let d = item.description, !d.isEmpty { Text(d).font(.footnote).foregroundStyle(.secondary) }
-            } else if showsText, !item.text.isEmpty {
+            } else if showsText || item.approvesText, !item.text.isEmpty {
                 Text(item.text).font(.footnote.monospaced()).textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8).background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
