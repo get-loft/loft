@@ -47,6 +47,11 @@ export function useDraft(agent: string) {
     saveDraft(id, d);
     if (shown.current === id) showDraft(id, d);
   };
+  // After a command: `left`, the words it didn't use, is the text, and what's attached stays, uploads still running too.
+  const putText = (id: string, left: string) => {
+    if (shown.current === id) setText(left);
+    else saveDraft(id, { ...loadDraft(id), text: left });
+  };
 
   const images = attachments.flatMap((a) => (a.file && a.name === undefined ? [a.file] : []));
   const files: AttachedFile[] = attachments.flatMap((a) => (a.file && a.name !== undefined ? [{ file: a.file, name: a.name, size: a.size ?? 0 }] : []));
@@ -70,5 +75,5 @@ export function useDraft(agent: string) {
   const removeImage = (key: string) =>
     setAttachments((a) => a.filter((x) => (x.key === key ? (URL.revokeObjectURL(x.preview), false) : true)));
 
-  return { text, setText, attachments, setAttachments, images, files, taskId, setTaskId, reply, setReply, putDraft, removeImage };
+  return { text, setText, attachments, setAttachments, images, files, taskId, setTaskId, reply, setReply, putDraft, putText, removeImage };
 }

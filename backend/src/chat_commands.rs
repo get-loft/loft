@@ -78,7 +78,8 @@ pub async fn run(State(state): State<AppState>, Path(id): Path<String>, Json(b):
             let now = "Model (Codex): Codex default. Codex lists its other models once it has run on this machine.";
             match b.arg.trim() {
                 "" => now.into(),
-                x => format!("{x} wasn't set. {now}"),
+                // An error, so what was typed stays in the message box.
+                x => return Err(bad(format!("{x} wasn't set. {now}"))),
             }
         }
         "model" => {
@@ -143,7 +144,7 @@ mod tests {
         let a = crate::tasks::tests::agent(&st, "Worker");
         st.db.update_agent(&a.id, |x| (x.harness, x.model) = ("codex".into(), String::new())).unwrap();
         assert!(call(&st, &a.id, "model", "").await.unwrap().starts_with("Model (Codex): Codex default."));
-        let text = call(&st, &a.id, "model", "gpt-9").await.unwrap();
+        let text = call(&st, &a.id, "model", "gpt-9").await.unwrap_err();
         assert!(text.starts_with("gpt-9 wasn't set.") && text.contains("once it has run"), "{text}");
         assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().model, "");
     }
