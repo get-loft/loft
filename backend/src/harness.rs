@@ -49,8 +49,11 @@ pub fn label(harness: &str) -> &'static str {
     if harness == CODEX { "Codex" } else { "Claude Code" }
 }
 
-/// Codex's home: `CODEX_HOME`, else `~/.codex`.
+/// Codex's home: `CODEX_HOME`, else `~/.codex`. Tests get one that doesn't exist, never this machine's.
 pub(crate) fn codex_home() -> PathBuf {
+    if cfg!(test) {
+        return std::env::temp_dir().join("loft-test-no-codex-home");
+    }
     std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".codex"))
 }
 

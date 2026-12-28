@@ -510,9 +510,10 @@ export function Chat({
     if (uploading || failed) return;
     // The message's one command, leading or picked wherever it sits: /compact, /grill and /grill-ui take the rest as
     // their instructions or topic, the others run and leave the rest in the composer. Cut from the untrimmed text, so
-    // the picked word's place still holds. /grill and /grill-ui take the images too; any other goes as a message with them.
+    // the picked word's place still holds. /grill and /grill-ui take the images too; any other goes as a message with them
+    // (not on Codex: see `sendRoute`).
     const cmd = splitCommand(t, commandNames, pick);
-    const route = sendRoute(cmd?.command, images.length > 0);
+    const route = sendRoute(cmd?.command, images.length > 0, harnessOf(agent) === "codex");
     if (cmd && route === "grill") return startGrill(cmd.rest);
     if (cmd && route === "grill-ui") return startUiGrill(cmd.rest);
     if (route === "message") {
@@ -531,7 +532,7 @@ export function Chat({
     stick.current = true;
     // On Codex, Loft runs only a command the message starts with: one picked further in goes first.
     const body = known && harnessOf(agent) === "codex" ? `${known.name} ${cmd.rest}`.trim() : v;
-    await act(sending, () => sendText(body, [], files));
+    await act(sending, () => sendText(body, images, files));
   };
   // A quote whose message is gone is dropped, so the next send goes through; the error says why.
   const sendText = async (v: string, imgs: string[], fs: AttachedFile[] = []) => {
