@@ -152,6 +152,19 @@ export function answerBody(a: NeedsYouAction, text: string): Record<string, unkn
   return { ...(a.body ?? {}), text };
 }
 
+/** Whether an item offers an approval of its text (a permission's Allow, a comment's Approve, a hand-off's Run it): its
+ *  card then shows the text whole above the buttons, never behind Details (LoftKit's `approvesText`). */
+export function approvesText(i: Pick<NeedsYouItem, "actions">): boolean {
+  return i.actions.some((a) => a.kind === "approve" || a.kind === "approve_always");
+}
+
+/** The text an answer's box starts with: a comment's "Edit and approve" carries the comment (`body.text`), and what is
+ *  sent is posted in its place; a reply carries none. */
+export function answerDraft(a: NeedsYouAction): string {
+  const text = a.body?.text;
+  return typeof text === "string" ? text : "";
+}
+
 /** How urgent an item is, in words and colour. */
 export function urgencyOf(u: number): { label: string; tone: "bad" | "warn" | "accent" | "muted" } {
   if (u >= 3) return { label: "Blocks an agent", tone: "bad" };
