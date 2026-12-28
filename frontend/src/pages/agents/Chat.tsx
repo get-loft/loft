@@ -1008,7 +1008,7 @@ export function Chat({
           <ResultLine said={cmdNote ? { ok: true, text: cmdNote } : null} className="mt-2 truncate" />
           {/* One line of the keys people need; ↵, ⇧↵ and ⌘K are in the shortcuts sheet. The session id is in the side panel. */}
           <div className="mt-2 flex items-center justify-between gap-4 font-mono text-[10.5px] text-fg-3">
-            <ModelPicker agent={agent} onError={setCmdError} />
+            <ModelPicker key={agent.id} agent={agent} onError={setCmdError} />
             <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap max-xl:hidden">
               <Key k="/" /> commands · <Key k="@" /> mention · <Key k="#" /> tag ·{" "}
               {/* Mouse down keeps focus in the chat box, so it returns there when the sheet closes. */}

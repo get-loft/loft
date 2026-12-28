@@ -140,6 +140,10 @@ each tool on the test Loft's MCP server (the Loft tool's name without `mcp__loft
 (`{prompt}` stands for the prompt's first 80 characters). The file is read on every run, so you can change it
 between steps.
 
+Loft also asks it which models it has, when its file changes and once an hour. That is no prompt, so it isn't logged.
+To play a Claude Code update, write the new list to `claude/models.json` (as `MODELS` in `fake_claude.py`) and
+`touch bin/claude`: Loft shows the new names within a minute.
+
 ## Sample projects
 
 Each folder in `scripts/test-loft/projects/` becomes a project on the first `up`: a git repo with its files in one

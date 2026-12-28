@@ -373,6 +373,7 @@ async fn serve() -> anyhow::Result<()> {
         xcode: Arc::new(Default::default()),
         needs_you: Arc::new(Default::default()),
         ci: Arc::new(Default::default()),
+        claude_models: Arc::new(Default::default()),
     };
     // Needs you says why, until the move happens.
     state.rt.lock().unwrap().workspaces_not_moved = not_moved;
@@ -426,6 +427,7 @@ async fn serve() -> anyhow::Result<()> {
         tokio::spawn(updater::updater(state.clone(), root.clone()));
     }
     tokio::spawn(system::sampler(state.clone()));
+    tokio::spawn(harness::watcher(state.clone()));
     // A hosted machine's disk isn't the user's to spare: nothing reads its writes there, and the apps hide them.
     if !hosted::on() {
         tokio::spawn(disk_writes::sampler(state.clone()));

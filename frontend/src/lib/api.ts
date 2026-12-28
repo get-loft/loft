@@ -1191,8 +1191,9 @@ export type HarnessId = "claude" | "codex";
 /** A model a harness offers, and the efforts it takes (lightest first; none: it takes none). */
 export type HarnessModel = { id: string; label: string; description: string; efforts: string[] };
 
-/** A CLI an agent's runs can go through, whether it's on this machine, and its models. */
-export type Harness = { id: HarnessId; label: string; installed: boolean; models: HarnessModel[] };
+/** A CLI an agent's runs can go through, whether it's on this machine, and its models. `names`: what it calls models it
+ *  doesn't offer, by full model name (missing from older servers). */
+export type Harness = { id: HarnessId; label: string; installed: boolean; models: HarnessModel[]; names?: Record<string, string> };
 
 /** The agent's harness: Claude Code unless it says Codex (older servers say nothing). */
 export const harnessOf = (a: Pick<Agent, "harness">): HarnessId => (a.harness === "codex" ? "codex" : "claude");

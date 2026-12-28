@@ -38,6 +38,8 @@ pub enum Event {
     /// The "needs you" list changed: its size, how many are urgent, how many of each the user hasn't seen
     /// (`new`, `new_urgent`: the counter), and the item ids.
     NeedsYou { count: u64, urgent: u64, new: u64, new_urgent: u64, ids: Vec<serde_json::Value> },
+    /// Claude Code named its models anew: the harnesses as `GET /api/harnesses` lists them (harness.rs).
+    Harnesses { harnesses: serde_json::Value },
     /// Hosted, in an org: a hand-off between copies of a shared agent changed (org.rs).
     Handoffs,
 }
@@ -286,6 +288,8 @@ pub struct AppState {
     pub needs_you: Arc<crate::needs_you::Watch>,
     /// Loft CI's turn and checkout locks (loft_ci.rs).
     pub ci: Arc<crate::loft_ci::Ci>,
+    /// What Claude Code last said its models are (harness.rs).
+    pub claude_models: Arc<crate::harness::ClaudeModels>,
 }
 
 impl AppState {
