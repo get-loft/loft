@@ -1470,6 +1470,7 @@ pub(crate) mod tests {
             xcode: Arc::new(Default::default()),
             needs_you: Arc::new(Default::default()),
             ci: Arc::new(Default::default()),
+            claude_models: Arc::new(Default::default()),
         };
         // A test that ends before its CI runs do (a failed assert) leaves none of their commands running.
         crate::loft_ci::tests::end_commands_with_the_test(&st);

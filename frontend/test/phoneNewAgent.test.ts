@@ -86,3 +86,22 @@ test("on a phone, every chat header button gets a 44px hit area in a 44px slot",
   for (const child of row.children) assert.equal(child.tagName, "SPAN", "a Tip wraps each button");
   document.body.innerHTML = "";
 });
+
+// #1332: the estimate is in the header after the context size, and nowhere else; the model button ends the row under the chat box.
+test("the chat header has the money estimate after the context size, and the model button is last under the chat box", async () => {
+  const { createRoot } = await import("react-dom/client");
+  const { MemoryRouter, Routes, Route } = await vite.ssrLoadModule("/test/withRouter.ts");
+  const { default: AgentsPage } = await vite.ssrLoadModule("/src/pages/agents/AgentsPage.tsx");
+  const div = document.body.appendChild(document.createElement("div"));
+  act(() => createRoot(div).render(h(MemoryRouter, { initialEntries: ["/agents/a1"] }, h(Routes, null, h(Route, { path: "/agents/:id", element: h(AgentsPage) })))));
+  await settle();
+
+  const estimates = [...div.querySelectorAll('[title="API list-price equivalent"]')];
+  assert.deepEqual(estimates.map((e) => e.textContent), ["est. $0.00 spent"]);
+  assert.ok(estimates[0].closest('[data-testid="chat-header"]'));
+  assert.equal(estimates[0].previousElementSibling!.textContent, "no session");
+  const button = div.querySelector("[data-model-button]")!;
+  const row = [...div.querySelectorAll("button")].find((b) => b.textContent!.includes("all shortcuts"))!.parentElement!.parentElement!;
+  assert.ok(row.lastElementChild!.contains(button), "the key hints stay on the left");
+  document.body.innerHTML = "";
+});

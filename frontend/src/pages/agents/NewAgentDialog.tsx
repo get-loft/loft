@@ -5,7 +5,7 @@ import { applyPick, createPayload, currentPick, EMPTY_FORM, refillTemplate, role
 import { RoleField } from "./RolePicker";
 import { INTERVALS, PROJECTS_SUB, roleHint } from "./Inspector";
 import { useFreshRepos } from "../../hooks/lists";
-import { harnessIn, useHarnesses } from "../../hooks/useHarnesses";
+import { harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
 import type { HarnessId } from "../../lib/api";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { teamOf, withTyped } from "../../lib/team";
@@ -123,7 +123,7 @@ export function NewAgentDialog({ groups, projects, onClose, onImport, onCreated 
           <span className="eyebrow">Standing instructions</span>
           <textarea className="input min-h-[96px] resize-none" placeholder="What does this agent own? What should it do when it wakes up?" value={form.prompt} onChange={(e) => set("prompt", e.target.value)} />
         </label>
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid gap-3 sm:grid-cols-2">
           <label className="space-y-1.5">
             <span className="eyebrow">Harness</span>
             <select className="input" value={harness.id} onChange={(e) => {
@@ -142,9 +142,9 @@ export function NewAgentDialog({ groups, projects, onClose, onImport, onCreated 
               setModelPicked(true);
               set("model", e.target.value);
             }}>
-              {harness.models.map((m) => <option key={m.id} value={m.id}>{m.label}{m.description ? ` · ${m.description}` : ""}</option>)}
-              {!harness.models.some((m) => m.id === model) && <option value={model}>{model}</option>}
+              {modelsWith(harness, model).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select>
+            <span className="block text-[11.5px] text-fg-3">{modelIn(harness, model).description}</span>
           </label>
         </div>
         <div className="grid grid-cols-2 gap-3">

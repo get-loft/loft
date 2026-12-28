@@ -19,7 +19,7 @@ import { useOffered } from "../hooks/useOffered";
 
 const G_WINDOW_MS = 1500;
 
-/** The web app's keyboard shortcuts, from any page: ⌘K switcher, ⌘J next agent that needs you, `g` + letter, `/` and `?`. */
+/** The web app's keyboard shortcuts, from any page: ⌘K switcher, ⌘J next agent that needs you, ⌥M the chat's model, `g` + letter, `/` and `?`. */
 export function Shortcuts() {
   const navigate = useNavigate();
   const [open, setOpen] = useState<"switcher" | "sheet" | null>(null);
@@ -43,11 +43,17 @@ export function Shortcuts() {
       // Plain keys don't act on the page behind any open dialog (Glossary, a confirm, Talk itself).
       const a = shortcutAction(e, { combos: combos.current, typing: isTyping(e.target), afterG, dialog: !!document.querySelector('[role="dialog"]'), simulator: offers.current.simulator, voice: offers.current.voice });
       if (!a) return;
+      // Only the chat has it: anywhere else the key is left alone.
+      const model = a.type === "model" ? document.querySelector<HTMLElement>("[data-model-button]") : null;
+      if (a.type === "model" && !model) return;
       const shown = document.querySelector<HTMLElement>('[role="dialog"][data-shortcuts]');
       e.preventDefault();
       if (a.type === "switcher" || a.type === "sheet") {
         if (a.type === "switcher" && shown?.getAttribute("aria-label") === SWITCHER) close();
         else setOpen(a.type);
+      }
+      else if (a.type === "model") {
+        if (!e.repeat) model?.click();
       }
       else if (a.type === "g") gAt.current = Date.now();
       else if (a.type === "go") navigate(a.path);
@@ -85,9 +91,9 @@ export function Shortcuts() {
   );
 }
 
-/** Every shortcut with its current keys, for the sheet and Settings. */
+/** Every shortcut that has keys, with its current ones, for the sheet. */
 export function shortcutRows(combos: Combos, offers: { simulator: boolean; voice: boolean }): { keys: string; label: string }[] {
-  return [...REBINDABLE.map((r) => ({ keys: formatCombo(combos[r.id]), label: r.label })), ...fixedShortcuts(offers)];
+  return [...REBINDABLE.filter((r) => combos[r.id]).map((r) => ({ keys: formatCombo(combos[r.id]), label: r.label })), ...fixedShortcuts(offers)];
 }
 
 export function Keys({ keys }: { keys: string }) {

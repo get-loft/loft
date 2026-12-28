@@ -74,7 +74,14 @@ pub async fn run(State(state): State<AppState>, Path(id): Path<String>, Json(b):
     let text = match b.name.as_str() {
         // The choices are the agent's harness's: its models, and the efforts its model takes.
         // Before Codex's first run Loft knows none of its models by name.
-        "model" if crate::harness::models(a.harness()).iter().all(|m| m.id.is_empty()) => "Model (Codex): Codex default. Codex lists its other models once it has run on this machine.".into(),
+        "model" if crate::harness::models(a.harness()).iter().all(|m| m.id.is_empty()) => {
+            let now = "Model (Codex): Codex default. Codex lists its other models once it has run on this machine.";
+            match b.arg.trim() {
+                "" => now.into(),
+                // An error, so what was typed stays in the message box.
+                x => return Err(bad(format!("{x} wasn't set. {now}"))),
+            }
+        }
         "model" => {
             let models: Vec<String> = crate::harness::models(a.harness()).into_iter().map(|m| m.id).filter(|m| !m.is_empty()).collect();
             let what = format!("Model ({})", crate::harness::label(a.harness()));
@@ -129,6 +136,17 @@ mod tests {
         assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().effort, "");
         let notices = st.db.list_messages(&a.id, 50, None).unwrap().iter().filter(|m| m.kind == "notice").count();
         assert_eq!(notices, 6, "each answer is a notice in the chat");
+    }
+
+    #[tokio::test]
+    async fn a_model_named_before_codex_lists_any_is_said_not_to_be_set() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        st.db.update_agent(&a.id, |x| (x.harness, x.model) = ("codex".into(), String::new())).unwrap();
+        assert!(call(&st, &a.id, "model", "").await.unwrap().starts_with("Model (Codex): Codex default."));
+        let text = call(&st, &a.id, "model", "gpt-9").await.unwrap_err();
+        assert!(text.starts_with("gpt-9 wasn't set.") && text.contains("once it has run"), "{text}");
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().model, "");
     }
 
     #[tokio::test]

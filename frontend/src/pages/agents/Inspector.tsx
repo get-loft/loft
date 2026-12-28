@@ -4,8 +4,8 @@ import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
   Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
 } from "lucide-react";
-import { api, harnessOf, ROLES, roleLabel, type Agent, type FileEntry, type HarnessId, type PermissionRequest } from "../../lib/api";
-import { harnessIn, modelIn, useHarnesses } from "../../hooks/useHarnesses";
+import { api, harnessOf, ROLES, roleLabel, type Agent, type FileEntry, type HarnessId, type HarnessModel, type PermissionRequest } from "../../lib/api";
+import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
 import { pendingClick, redrawBusy, redrawClick, type RedrawClick } from "../../lib/redraw";
 import { cx, fmtBytes } from "../../lib/format";
 import { Sticker } from "../../components/Sticker";
@@ -24,13 +24,6 @@ import { Tip } from "../../components/HoverTip";
 import { errorText, useAction } from "../../lib/useAction";
 
 type Tab = "config" | "autonomy" | "permissions" | "memory" | "commands" | "workspace";
-
-export const MODELS = [
-  { value: "sonnet", label: "Sonnet · balanced" },
-  { value: "opus", label: "Opus · most capable" },
-  { value: "fable", label: "Fable" },
-  { value: "haiku", label: "Haiku · fastest" },
-];
 
 export const INTERVALS = [
   { value: 0, label: "Manual only" },
@@ -115,10 +108,13 @@ function Field({ label, sub, hint, children }: { label: string; sub?: string; hi
       <span className="eyebrow">{label}</span>
       {sub && <span className="block text-[11.5px] text-fg-3">{sub}</span>}
       {children}
-      {hint && <span className="block text-[11.5px] text-fg-3">{hint}</span>}
+      {hint && <span className="block break-words text-[11.5px] text-fg-3">{hint}</span>}
     </label>
   );
 }
+
+/** The full name of a model Loft doesn't know, for under its field: a select cuts a long one off. */
+const unknownName = (m: HarnessModel) => (m.label === m.id ? m.id : undefined);
 
 /** What a project is, under the Projects label of the agent's settings and the New agent dialog. */
 export const PROJECTS_SUB = "Folders or git repositories from your projects folder";
@@ -269,40 +265,44 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
         </select>
       </Field>
 
-      <div className="grid grid-cols-2 gap-3">
-        <Field label="Model">
-          <select className="input" value={model.id} onChange={(e) => pickModel(e.target.value)}>
-            {harness.models.map((m) => <option key={m.id} value={m.id}>{m.label}{m.description ? ` · ${m.description}` : ""}</option>)}
-            {!harness.models.some((m) => m.id === model.id) && <option value={model.id}>{model.label}</option>}
-          </select>
-        </Field>
-        <Field label="Effort">
-          <select className="input" value={draft.effort} disabled={model.efforts.length === 0} onChange={(e) => set("effort", e.target.value)}>
-            <option value="">Default</option>
-            {model.efforts.map((e) => <option key={e} value={e}>{e}</option>)}
-          </select>
-        </Field>
-      </div>
+      {/* A field per row: half of the panel cuts a full model name off. */}
+      <Field label="Model" hint={model.description || unknownName(model)}>
+        <select className="input" value={model.id} onChange={(e) => pickModel(e.target.value)}>
+          {modelsWith(harness, model.id).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+        </select>
+      </Field>
 
-      {draft.harness === "claude" && <div className="grid grid-cols-2 gap-3">
-        <Field label="Subagent model" hint="Every subagent it spawns, Explore included. A cheaper model here keeps searches and side jobs cheap.">
-          <select className="input" value={draft.subagent_model} onChange={(e) => set("subagent_model", e.target.value)}>
-            <option value="">Claude Code default</option>
-            {MODELS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-        </Field>
-        <Field label="Subagents at once" hint="How many can run in parallel. Off removes the Agent tool.">
-          <select
-            className="input"
-            value={draft.max_subagents ?? ""}
-            onChange={(e) => set("max_subagents", e.target.value === "" ? null : Number(e.target.value))}
+      <Field label="Effort">
+        <select className="input" value={draft.effort} disabled={model.efforts.length === 0} onChange={(e) => set("effort", e.target.value)}>
+          {["", ...model.efforts].map((e) => <option key={e} value={e}>{effortLabel(e)}</option>)}
+        </select>
+      </Field>
+
+      {draft.harness === "claude" && (
+        <>
+          <Field
+            label="Subagent model"
+            sub="Every subagent it spawns, Explore included. A cheaper model here keeps searches and side jobs cheap."
+            hint={unknownName(modelIn(harness, draft.subagent_model))}
           >
-            <option value="">Default (20)</option>
-            <option value={0}>Off</option>
-            {[1, 2, 3, 5, 10].map((n) => <option key={n} value={n}>{n}</option>)}
-          </select>
-        </Field>
-      </div>}
+            <select className="input" value={draft.subagent_model} onChange={(e) => set("subagent_model", e.target.value)}>
+              <option value="">Default</option>
+              {(draft.subagent_model ? modelsWith(harness, draft.subagent_model) : harness.models).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+            </select>
+          </Field>
+          <Field label="Subagents at once" hint="How many can run in parallel. Off removes the Agent tool.">
+            <select
+              className="input"
+              value={draft.max_subagents ?? ""}
+              onChange={(e) => set("max_subagents", e.target.value === "" ? null : Number(e.target.value))}
+            >
+              <option value="">Default (20)</option>
+              <option value={0}>Off</option>
+              {[1, 2, 3, 5, 10].map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </Field>
+        </>
+      )}
 
       <Field label="Role" hint={roleHint(team)}>
         <select className="input" value={draft.role} onChange={(e) => set("role", e.target.value)}>

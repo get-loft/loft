@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
 import { api, type Harness, type HarnessId, type HarnessModel } from "../lib/api";
+import { createLiveList } from "./liveList";
 
 const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
@@ -18,33 +18,27 @@ export const CLAUDE_ONLY: Harness[] = [
   },
 ];
 
-let cached: Harness[] | null = null;
-let loading: Promise<Harness[]> | null = null;
+// The server sends the whole list when Claude Code names its models anew, after an update, say.
+const harnessesList = createLiveList<Harness>(api.harnesses, (hs, e) => (e.type === "harnesses" ? e.harnesses : hs));
 
-function load(): Promise<Harness[]> {
-  loading ??= api
-    .harnesses()
-    .catch(() => CLAUDE_ONLY)
-    .then((hs) => (cached = hs.length ? hs : CLAUDE_ONLY));
-  return loading;
-}
-
-/** The harnesses and their models, read once per page load and shared by every picker. Claude Code alone until read. */
+/** The harnesses and their models, kept current and shared by every picker. Claude Code alone until read. */
 export function useHarnesses(): Harness[] {
-  const [hs, setHs] = useState<Harness[]>(cached ?? CLAUDE_ONLY);
-  useEffect(() => {
-    let live = true;
-    void load().then((h) => live && setHs(h));
-    return () => {
-      live = false;
-    };
-  }, []);
-  return hs;
+  const { items } = harnessesList.use();
+  return items?.length ? items : CLAUDE_ONLY;
 }
 
 export const harnessIn = (hs: Harness[], id: HarnessId): Harness => hs.find((h) => h.id === id) ?? hs[0];
 
-/** The model `id` of `h`: one it lists, or a stand-in for one it doesn't (a full Claude model name set by hand). */
+/** The model `id` of `h`: one it lists, or a stand-in for one it doesn't (a full Claude model name set by hand), named
+ *  as Claude Code names it when it knows it. */
 export function modelIn(h: Harness, id: string): HarnessModel {
-  return h.models.find((m) => m.id === id) ?? { id, label: id || "Default", description: "", efforts: h.id === "claude" ? CLAUDE_EFFORTS : [] };
+  const name = h.names?.[id];
+  return h.models.find((m) => m.id === id) ?? { id, label: name ?? (id || "Default"), description: name ? id : "", efforts: h.id === "claude" ? CLAUDE_EFFORTS : [] };
 }
+
+/** The models to pick from on `h`: the ones it lists, and the current one when it isn't among them. */
+export const modelsWith = (h: Harness, current: string): HarnessModel[] =>
+  h.models.some((m) => m.id === current) ? h.models : [...h.models, modelIn(h, current)];
+
+/** An effort as the pickers show it; "" is the model's own. */
+export const effortLabel = (e: string) => (e === "" ? "Default" : e === "xhigh" ? "Extra high" : e[0].toUpperCase() + e.slice(1));

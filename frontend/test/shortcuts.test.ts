@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  comboFromEvent, formatCombo, isReserved, isTyping, loadCombo, normalizeCombo, loadCombos, loadRecent, matchesCombo, nextNeedsYou, saveCombo, saveRecent,
+  comboFromEvent, comboTaken, formatCombo, isReserved, isTyping, loadCombo, normalizeCombo, loadCombos, loadRecent, matchesCombo, nextNeedsYou, saveCombo, saveRecent,
   fixedShortcuts, OPEN_SHORTCUT, openShortcut, searchRows, shortcutAction, switcherAgents,
 } from "../src/lib/shortcuts.ts";
 import { roleLabel } from "../src/lib/api.ts";
@@ -15,7 +15,7 @@ type Mods = Partial<Record<"ctrlKey" | "altKey" | "shiftKey" | "metaKey", boolea
 const key = (code: string, mods: Mods = {}, k = code.replace(/^(Key|Digit)/, "").toLowerCase()) => ({
   key: k, code, ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, ...mods,
 });
-const defaults = { switcher: "Mod+K", next: "Mod+J" };
+const defaults = { switcher: "Mod+K", next: "Mod+J", model: "Alt+M" };
 
 test("⌘K and ⌘J on a Mac, Ctrl+K and Ctrl+J elsewhere", () => {
   assert.ok(matchesCombo(key("KeyK", { metaKey: true }), "Mod+K", true));
@@ -55,7 +55,7 @@ test("each combination survives a reload; a broken one falls back to its default
   assert.deepEqual(loadCombos(s), defaults);
   // Free on every system: Ctrl+Shift+N is a new private window off the Mac.
   saveCombo("next", "Ctrl+Alt+N", s);
-  assert.deepEqual(loadCombos(s), { switcher: "Mod+K", next: "Ctrl+Alt+N" });
+  assert.deepEqual(loadCombos(s), { switcher: "Mod+K", next: "Ctrl+Alt+N", model: "Alt+M" });
   saveCombo("switcher", comboFromEvent(key("KeyP", { metaKey: true, shiftKey: true }))!, s);
   assert.equal(loadCombo("switcher", s), "Shift+Meta+P", "⇧⌘P is stored with Shift first and must survive");
   saveCombo("switcher", "Shift+K", s);
@@ -84,6 +84,50 @@ test("recording ⌘K on a Mac or Ctrl+K elsewhere stores the default, so Reset h
   assert.equal(normalizeCombo("Ctrl+K", false), "Mod+K");
   assert.equal(normalizeCombo("Ctrl+K", true), "Ctrl+K", "⌃K on a Mac is not ⌘K");
   assert.equal(normalizeCombo("Ctrl+Shift+K", false), "Ctrl+Shift+K");
+});
+
+test("⌥M opens the model while typing, but not behind a dialog", () => {
+  const m = key("KeyM", { altKey: true }, "µ");
+  for (const mac of [true, false]) {
+    const o = { combos: defaults, typing: true, afterG: false, mac };
+    assert.deepEqual(shortcutAction(m, o), { type: "model" });
+    assert.equal(shortcutAction(m, { ...o, dialog: true }), null);
+  }
+  assert.equal(shortcutAction(key("KeyM"), { combos: defaults, typing: true, afterG: false, mac: true }), null, "a plain m is typing");
+});
+
+test("a default with no Mod is recorded, reset and shown like the others", () => {
+  const rec = normalizeCombo(comboFromEvent(key("KeyM", { altKey: true }, "µ"))!, true);
+  assert.equal(rec, "Alt+M", "recording it again is the default, so Reset hides");
+  assert.deepEqual([formatCombo("Alt+M", true), formatCombo("Alt+M", false)], ["⌥M", "Alt+M"]);
+  assert.ok(!isReserved("Alt+M", true) && !isReserved("Alt+M", false));
+  const s = memory();
+  saveCombo("model", "Alt+Shift+M", s);
+  assert.equal(loadCombo("model", s), "Alt+Shift+M");
+  saveCombo("model", "Alt+M", s);
+  assert.equal(loadCombo("model", s), "Alt+M");
+});
+
+test("a shortcut that had ⌥M before the model's keeps it, and the model's has no keys until it's freed", () => {
+  for (const id of ["switcher", "next"] as const) {
+    const s = memory();
+    saveCombo(id, "Alt+M", s);
+    const combos = loadCombos(s);
+    assert.deepEqual(combos, { ...defaults, [id]: "Alt+M", model: "" });
+    assert.deepEqual(shortcutAction(key("KeyM", { altKey: true }), { combos, typing: true, afterG: false, mac: true }), { type: id });
+    saveCombo("model", "Alt+Shift+M", s);
+    assert.equal(loadCombos(s).model, "Alt+Shift+M", "its own keys work");
+    saveCombo("model", "Alt+M", s);
+    saveCombo(id, defaults[id], s);
+    assert.deepEqual(loadCombos(s), defaults);
+  }
+});
+
+test("a combination is refused when any other shortcut has it", () => {
+  assert.equal(comboTaken("switcher", "Alt+M", defaults, true)?.id, "model");
+  assert.equal(comboTaken("model", "Meta+K", defaults, true)?.id, "switcher");
+  assert.equal(comboTaken("model", "Meta+J", defaults, true)?.id, "next");
+  assert.equal(comboTaken("model", "Alt+M", defaults, true), undefined, "its own");
 });
 
 test("text fields count as typing; buttons and checkboxes don't", () => {

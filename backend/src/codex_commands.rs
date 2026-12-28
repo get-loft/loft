@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 
@@ -132,12 +133,19 @@ const MAX_DESCRIPTION: usize = 1000;
 /// Codex's own limits on its walk of a skills folder.
 const MAX_DEPTH: usize = 6;
 const MAX_FOLDERS: usize = 2000;
+/// Codex refuses a skill whose name is longer.
+const MAX_NAME: usize = 64;
 /// The most files, folders and links one walk looks at.
 const MAX_ENTRIES: usize = 20_000;
+/// How long the walk of one root goes on: a link can be slow to resolve.
+const MAX_WALK: Duration = Duration::from_secs(2);
 
 /// The folders under `root` that hold a `SKILL.md`, in order. An agent writes in its workspace's skills, so the walk is
 /// bounded: each real folder once, however many links lead to it, down to Codex's own limits. Dot folders are skipped.
-fn skill_folders(root: &Path) -> Vec<PathBuf> {
+/// A level is cut to its first folders before any link in it is resolved: resolving is the slow part. After `limit`,
+/// the walk ends with what it has found.
+fn skill_folders(root: &Path, limit: Duration) -> Vec<PathBuf> {
+    let started = Instant::now();
     let mut seen = HashSet::new();
     let mut left = MAX_ENTRIES;
     let mut out = vec![];
@@ -145,6 +153,9 @@ fn skill_folders(root: &Path) -> Vec<PathBuf> {
     for _ in 0..=MAX_DEPTH {
         let mut next = vec![];
         for dir in level {
+            if started.elapsed() >= limit {
+                break;
+            }
             let Ok(real) = crate::sys::canonical(&dir) else { continue };
             if seen.len() >= MAX_FOLDERS || !seen.insert(real) {
                 continue;
@@ -157,12 +168,13 @@ fn skill_folders(root: &Path) -> Vec<PathBuf> {
                 let name = e.file_name();
                 if name == "SKILL.md" {
                     out.push(dir.clone());
-                } else if !name.to_string_lossy().starts_with('.') && e.path().is_dir() {
+                } else if !name.to_string_lossy().starts_with('.') && e.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink()) {
                     next.push(e.path());
                 }
             }
         }
         next.sort();
+        next.truncate(MAX_FOLDERS);
         level = next;
     }
     out.sort();
@@ -252,7 +264,7 @@ fn skills(codex_home: &Path, home: &Path, workspace: &Path) -> Vec<Skill> {
     let off = skills_off(codex_home);
     let mut out: Vec<Skill> = vec![];
     for root in skill_roots(codex_home, home, workspace) {
-        for dir in skill_folders(&root) {
+        for dir in skill_folders(&root, MAX_WALK) {
             let path = dir.join("SKILL.md");
             let Some(text) = read(&path, MAX_FRONT) else { continue };
             let Some((mut keys, _)) = front_matter(&text) else { continue };
@@ -260,7 +272,7 @@ fn skills(codex_home: &Path, home: &Path, workspace: &Path) -> Vec<Skill> {
             let name = keys.remove("name").filter(|n| !n.is_empty()).unwrap_or(folder);
             let Some(description) = keys.remove("description").filter(|d| !d.is_empty()) else { continue };
             // `prompts:` is the custom prompts'.
-            let mentionable = !name.is_empty() && !name.to_ascii_lowercase().starts_with("prompts:") && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'));
+            let mentionable = !name.is_empty() && name.len() <= MAX_NAME && !name.to_ascii_lowercase().starts_with("prompts:") && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'));
             if mentionable && !off.iter().any(|o| *o == name || Path::new(o) == path) && !out.iter().any(|s| s.name == name) {
                 out.push(Skill { name, description: description.chars().take(MAX_DESCRIPTION).collect() });
             }
@@ -327,7 +339,7 @@ pub fn prompt(state: &AppState, a: &Agent, text: &str) -> Result<String> {
         let Some(p) = all.iter().find(|p| p.name == wanted).or_else(|| all.iter().find(|p| p.name.eq_ignore_ascii_case(wanted))) else {
             bail!("Codex has no custom prompt named {wanted} in {}.", codex_home.join("prompts").display());
         };
-        let text = expand(&p.body, rest).map_err(|e| anyhow::anyhow!("/{name}: {e}"))?;
+        let text = expand(&p.body, rest, &state.db.list_agents()?).map_err(|e| anyhow::anyhow!("/{name}: {e}"))?;
         // A prompt that itself starts with a `/` is text: the line break keeps it from being read as a command again.
         return Ok(if text.starts_with('/') { format!("\n{text}") } else { text });
     }
@@ -397,17 +409,33 @@ fn arg_names(body: &str) -> Vec<&str> {
 
 /// A custom prompt's text with its arguments, as Codex's terminal app expanded it: with named placeholders each is
 /// given as `NAME=value`, else `$1` to `$9` are the words and `$ARGUMENTS` all of them. `$$` stays as it is.
-fn expand(body: &str, args: &str) -> Result<String, String> {
+/// `agents` are those an `@` mention can name.
+fn expand(body: &str, args: &str, agents: &[Agent]) -> Result<String, String> {
     let words = words(args);
     let names = arg_names(body);
     let mut named: HashMap<&str, &str> = HashMap::new();
     if !names.is_empty() {
-        for w in &words {
+        let longest = agents.iter().map(|a| a.name.split_whitespace().count()).max().unwrap_or(0);
+        let mut i = 0;
+        while let Some(w) = words.get(i) {
+            // An `@Agent` mention is no argument: Loft sends that agent the message itself. A name can be several words.
+            if w.starts_with('@')
+                && let (found, true) = crate::mentions::parse(&words[i..words.len().min(i + longest)].join(" "), agents, "")
+            {
+                // A quoted name is one of `words`, whole.
+                let mut left = found[0].name.split_whitespace().count();
+                while left > 0 {
+                    left = left.saturating_sub(words[i].split_whitespace().count());
+                    i += 1;
+                }
+                continue;
+            }
+            i += 1;
             match w.split_once('=') {
                 Some((k, v)) if !k.is_empty() => named.insert(k, v),
                 // A `#` tag or a link to a Loft issue or saved item is no argument: Loft describes it after the prompt.
                 _ if ["#", "/issues/", "/tasks/", "/saved/", "loft://task/"].iter().any(|l| w.contains(l)) => continue,
-                _ => return Err(format!("expected NAME=value but found '{w}'. Put a value with spaces in double quotes.")),
+                _ => return Err(format!("expected NAME=value but found '{}'. Put a value with spaces in double quotes.", crate::uploads::plain_markers(w))),
             };
         }
         let missing: Vec<&str> = names.iter().copied().filter(|n| !named.contains_key(n)).collect();
@@ -562,12 +590,86 @@ mod tests {
         for n in ["Clear", "prompts:ship"] {
             write(root.join(n.replace(':', "-")).join("SKILL.md"), &format!("---\nname: {n}\ndescription: Not Loft's\n---\n"));
         }
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let menu = list(&st, &a);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         let deep: Vec<_> = menu.iter().filter(|c| c.name == "/deep").collect();
         assert!(deep.len() == 1 && deep[0].description.chars().count() == MAX_DESCRIPTION, "{}", deep.len());
         assert!(!menu.iter().any(|c| c.name == "/Clear" || c.name == "/prompts:ship"), "no skill passes for one of Loft's or a prompt");
+    }
+
+    #[test]
+    fn a_skill_with_a_name_longer_than_codex_takes_is_left_out() {
+        let (st, a) = codex_agent();
+        let (fits, long) = ("a".repeat(64), "b".repeat(65));
+        for n in [&fits, &long] {
+            write(st.cfg.storage_dir.join(".agents/skills").join(&n[..5]).join("SKILL.md"), &format!("---\nname: {n}\ndescription: x\n---\n"));
+        }
+        let menu = list(&st, &a);
+        let has = |n: &str| menu.iter().any(|c| c.name[1..] == *n);
+        assert!(has(&fits) && !has(&long));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_level_is_cut_to_its_first_folders_before_its_links_are_resolved() {
+        let (st, _) = codex_agent();
+        let (root, away) = (st.cfg.storage_dir.join("skills"), st.cfg.storage_dir.join("away"));
+        std::fs::create_dir_all(&away).unwrap();
+        skill(root.join("a-first"), "x");
+        skill(root.join("z-last"), "x");
+        // All lead to one folder, so they'd count once if they were resolved first.
+        for i in 0..MAX_FOLDERS {
+            std::os::unix::fs::symlink(&away, root.join(format!("l{i}"))).unwrap();
+        }
+        assert_eq!(skill_folders(&root, MAX_WALK), [root.join("a-first")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_of_slow_links_stops_at_its_limit_with_the_skills_found_by_then() {
+        let (st, _) = codex_agent();
+        let (root, away) = (st.cfg.storage_dir.join("skills"), st.cfg.storage_dir.join("away"));
+        skill(root.join("a-first"), "x");
+        std::fs::create_dir_all(away.join("d")).unwrap();
+        // Each goes through the one before it, the long way round.
+        let far = "d/../".repeat(150);
+        std::os::unix::fs::symlink("d", away.join("l0")).unwrap();
+        for i in 1..30 {
+            std::os::unix::fs::symlink(format!("{far}l{}", i - 1), away.join(format!("l{i}"))).unwrap();
+        }
+        for i in 0..MAX_FOLDERS {
+            std::os::unix::fs::symlink(away.join("l29"), root.join(format!("l{i}"))).unwrap();
+        }
+        let started = Instant::now();
+        assert_eq!(skill_folders(&root, Duration::from_millis(200)), [root.join("a-first")]);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    /// The runtime has one worker: while the scan holds it, nothing else runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn sending_a_command_leaves_the_runtime_free_during_its_skill_scan() {
+        let (st, a) = codex_agent();
+        for i in 0..500 {
+            skill(st.cfg.storage_dir.join(format!(".agents/skills/s{i}")), "x");
+        }
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        });
+        // Refused, so Codex isn't started.
+        let during = tokio::spawn(async move {
+            let before = ticks.load(std::sync::atomic::Ordering::SeqCst);
+            crate::agents::enqueue_chat(&st, &a.id, "/diff".into(), serde_json::json!({}));
+            ticks.load(std::sync::atomic::Ordering::SeqCst) - before
+        });
+        let during = during.await.unwrap();
+        ticker.abort();
+        assert!(during > 0, "nothing else ran while the message was sent");
     }
 
     #[test]
@@ -605,7 +707,7 @@ mod tests {
 
     #[test]
     fn prompts_expand_as_in_codexs_terminal_app() {
-        let ok = |body: &str, args: &str| expand(body, args).unwrap();
+        let ok = |body: &str, args: &str| expand(body, args, &[]).unwrap();
         assert_eq!(ok("Review $1 for $2$3", r#"src/a.rs "two words""#), "Review src/a.rs for two words");
         assert_eq!(ok("Do: $ARGUMENTS!", r#"a  "b c" d"#), "Do: a b c d!");
         assert_eq!(ok("Do: $ARGUMENTS", "don't lose this"), "Do: don't lose this", "an apostrophe is no open quote");
@@ -613,9 +715,40 @@ mod tests {
         assert_eq!(ok("$USER on $BRANCH, $USER", r#"BRANCH=main USER="Ann Lee""#), "Ann Lee on main, Ann Lee");
         assert_eq!(ok("$$USER costs $5 and $x", ""), "$$USER costs  and $x");
         assert_eq!(ok("$A then $$A and $1 é$A", "A=1"), "1 then $$A and $1 é1");
-        assert!(expand("$USER on $BRANCH", "USER=x").unwrap_err().contains("missing BRANCH"));
+        assert!(expand("$USER on $BRANCH", "USER=x", &[]).unwrap_err().contains("missing BRANCH"));
         assert_eq!(ok("$A", "#18 A=#2 octo/web#3 http://mac:7420/issues/x"), "#2", "tags and issue links are no arguments");
-        assert!(expand("$USER", "x").unwrap_err().contains("found 'x'"));
+        assert!(expand("$USER", "x", &[]).unwrap_err().contains("found 'x'"));
+    }
+
+    #[test]
+    fn an_error_about_named_arguments_shows_an_image_marker_without_its_token() {
+        let error = expand("$USER", &format!("USER=x{}", crate::uploads::marker("a.png")), &[]).unwrap_err();
+        assert!(error.contains("found '[Image attached: uploads/a.png]'") && !error.contains("loft-image"), "{error}");
+    }
+
+    #[test]
+    fn an_agent_mentioned_among_named_arguments_is_no_argument() {
+        let (st, a) = codex_agent();
+        crate::tasks::tests::agent(&st, "Web Dev");
+        write(st.cfg.storage_dir.join(".codex/prompts/ship.md"), "Ship $BRANCH to $TARGET.");
+        for args in ["BRANCH=x TARGET=y @Web Dev", "@web dev, BRANCH=x TARGET=y", "BRANCH=x @Web Dev TARGET=y", r#""@Web Dev" BRANCH=x TARGET=y"#, r#"BRANCH=x "@Web Dev", TARGET=y"#] {
+            assert_eq!(prompt(&st, &a, &format!("/prompts:ship {args}")).unwrap(), "Ship x to y.", "{args}");
+        }
+        assert_eq!(prompt(&st, &a, r#"/prompts:ship BRANCH=x TARGET="@Web Dev""#).unwrap(), "Ship x to @Web Dev.", "in a value it stays");
+        for (args, found) in [("BRANCH=x TARGET=y @Nobody", "@Nobody"), ("BRANCH=x TARGET=y @Web Dev please", "please")] {
+            assert!(prompt(&st, &a, &format!("/prompts:ship {args}")).unwrap_err().to_string().contains(&format!("found '{found}'")), "{args}");
+        }
+    }
+
+    #[test]
+    fn many_mentions_among_named_arguments_are_skipped_fast() {
+        let (st, a) = codex_agent();
+        crate::tasks::tests::agent(&st, "Web Dev");
+        write(st.cfg.storage_dir.join(".codex/prompts/ship.md"), "Ship $BRANCH.");
+        let text = format!("/prompts:ship {}BRANCH=x", "@Web Dev ".repeat(10_000));
+        let started = Instant::now();
+        assert_eq!(prompt(&st, &a, &text).unwrap(), "Ship x.");
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     }
 
     /// What a fake Codex reads on stdin when the user sends `text`, or the error the run ends with.

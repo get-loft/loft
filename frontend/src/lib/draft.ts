@@ -42,12 +42,10 @@ const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((f): f is
 const files = (v: unknown): AttachedFile[] =>
   Array.isArray(v) ? v.filter((f) => typeof f?.file === "string" && typeof f?.name === "string" && typeof f?.size === "number") : [];
 
-/** The composer's Draft once a grill started from it with the `sent` uploads: its text and those images and files gone
- * (a grill takes no files, so they're cleared, not kept for a later message), any added while it started kept, with its
- * task and quote. */
+/** The composer's Draft once a grill started from it with the `sent` images: its text and those images gone, any added
+ * while it started kept, with its files (a grill takes none), task and quote. */
 export function afterGrillStart(d: Draft, sent: string[]): Draft {
-  const left = d.files?.filter((f) => !sent.includes(f.file));
-  return { ...d, text: "", images: d.images.filter((f) => !sent.includes(f)), ...(left ? { files: left } : {}) };
+  return { ...d, text: "", images: d.images.filter((f) => !sent.includes(f)) };
 }
 
 export function loadDraft(agent: string, storage?: Store): Draft {

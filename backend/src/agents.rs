@@ -804,13 +804,22 @@ pub fn enqueue_chat(state: &AppState, agent_id: &str, text: String, meta: Value)
     enqueue_message(state, agent_id, Some(text), meta, "user", cancellable)
 }
 
+/// Runs `f`, which blocks, with the runtime's other tasks moved off this worker thread. A single-threaded runtime
+/// (tests) has no other thread to move them to.
+fn off_worker<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
 fn enqueue_message(state: &AppState, agent_id: &str, text: Option<String>, meta: Value, trigger: &'static str, cancellable: bool) -> Option<Message> {
     // On Codex, a command in the message is resolved before the quote, attachments and headers go around it: they are
     // no part of its arguments. One Codex can't run stays bare, and the run refuses it.
     let on_codex = text.as_deref().filter(|t| t.starts_with('/')).and_then(|_| state.db.get_agent(agent_id).ok().flatten()).filter(|a| a.harness() == crate::harness::CODEX);
     let prompt = text.as_ref().map(|t| {
         let resolved = match &on_codex {
-            Some(a) => match crate::codex_commands::prompt(state, a, t) {
+            Some(a) => match off_worker(|| crate::codex_commands::prompt(state, a, t)) {
                 Ok(p) => p,
                 Err(_) => return t.clone(),
             },

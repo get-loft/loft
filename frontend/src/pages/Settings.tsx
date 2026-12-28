@@ -31,7 +31,7 @@ import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSC
 import { DiskSettings } from "./DiskSettings";
 import { LoftCiSettings } from "./LoftCiSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
-import { comboFromEvent, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
+import { comboFromEvent, comboTaken, fixedShortcuts, formatCombo, isReserved, loadCombos, loadCombo, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
 import { usePoll } from "../hooks/usePoll";
 import { useInfo, useMachine, useOffered } from "../hooks/useOffered";
@@ -381,18 +381,25 @@ function Spend() {
   );
 }
 
-/** The keyboard shortcuts: ⌘K and ⌘J can be recorded anew or reset, kept in this browser and used at once (no Save needed); the rest are fixed. */
-function ShortcutSettings() {
+/** The keyboard shortcuts: ⌘K, ⌘J and ⌥M can be recorded anew or reset, kept in this browser and used at once (no Save needed); the rest are fixed. */
+export function ShortcutSettings() {
   const offers = useOffered();
   const [combos, setCombos] = useState(loadCombos);
   const [listening, setListening] = useState<Rebindable | null>(null);
   const [hint, setHint] = useState<string | null>(null);
 
-  const use = (id: Rebindable, c: string) => {
+  /** Saves `c` for `id`, or says which other shortcut has it. */
+  const use = (id: Rebindable, c: string): boolean => {
+    const other = comboTaken(id, c, loadCombos());
+    if (other) {
+      setHint(`${formatCombo(c)} already does “${other.label}”. Pick another.`);
+      return false;
+    }
     saveCombo(id, c);
     setCombos(loadCombos());
     setHint(null);
     window.dispatchEvent(new Event(SHORTCUTS_CHANGED));
+    return true;
   };
 
   useEffect(() => {
@@ -406,10 +413,7 @@ function ShortcutSettings() {
       const c = comboFromEvent(e);
       if (!c) return setHint("Hold ⌘, Ctrl or Alt with the key.");
       if (isReserved(c)) return setHint(`${formatCombo(c)} is the browser's (copy, paste, close tab…). Pick another.`);
-      const other = REBINDABLE.find((r) => r.id !== listening)!;
-      if (formatCombo(c) === formatCombo(loadCombos()[other.id])) return setHint(`${formatCombo(c)} already does “${other.label}”. Pick another.`);
-      use(listening, normalizeCombo(c));
-      setListening(null);
+      if (use(listening, normalizeCombo(c))) setListening(null);
     };
     window.addEventListener("keydown", onKey, true);
     return () => {
@@ -418,16 +422,20 @@ function ShortcutSettings() {
     };
   }, [listening]);
 
+  const model = loadCombo("model");
+  const holder = !combos.model && comboTaken("model", model, combos);
+  const clash = holder && `${formatCombo(model)} already does “${holder.label}”, so choosing the model has no keys. Record some for it.`;
+
   return (
     <div className="space-y-3">
       {REBINDABLE.map((r) => (
         <div key={r.id} className="flex flex-wrap items-center gap-2">
           <span className="min-w-0 flex-1 basis-40 text-[13px] text-fg-2">{r.label}</span>
-          <kbd className="chip min-w-12 justify-center font-mono text-[12px]">{listening === r.id ? "Press keys…" : formatCombo(combos[r.id])}</kbd>
+          <kbd className="chip min-w-12 justify-center font-mono text-[12px]">{listening === r.id ? "Press keys…" : formatCombo(combos[r.id]) || "None"}</kbd>
           <button type="button" className="btn" aria-label={listening === r.id ? "Cancel" : `Record ${r.label}`} onClick={() => { setHint(null); setListening((l) => (l === r.id ? null : r.id)); }}>
             {listening === r.id ? "Cancel" : "Record"}
           </button>
-          {combos[r.id] !== r.default && listening !== r.id && (
+          {combos[r.id] && combos[r.id] !== r.default && listening !== r.id && (
             <button type="button" className="btn-ghost" onClick={() => use(r.id, r.default)}>
               Reset to {formatCombo(r.default)}
             </button>
@@ -435,7 +443,7 @@ function ShortcutSettings() {
         </div>
       ))}
       <span className="block text-[11.5px] text-fg-3">
-        {hint ?? "Work anywhere, even while typing. Kept in this browser."}
+        {hint || clash || "Work anywhere, even while typing. Kept in this browser."}
       </span>
       <ul className="space-y-2 border-t border-line pt-3">
         {fixedShortcuts(offers).map((f) => (
