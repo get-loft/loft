@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 
 import { Check, ChevronDown } from "lucide-react";
 import { api, harnessOf, type Agent, type Harness } from "../../lib/api";
 import { canEditShared, useOrg } from "../../lib/org";
-import { formatCombo, loadCombo } from "../../lib/shortcuts";
+import { formatCombo, loadCombos } from "../../lib/shortcuts";
 import { errorText } from "../../lib/useAction";
 import { cx } from "../../lib/format";
 import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
@@ -67,8 +67,8 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
       .then(() => {})
       .catch((e) => {
         onError(errorText(e));
-        // The error shows under the chat box, behind the panel.
-        setOpen(false);
+        // The error shows under the chat box, behind the panel. Already closed: the focus stays where it went.
+        if (panel.current) close();
       })
       .finally(() => {
         if (--s.left === 0) setPending({});
@@ -98,7 +98,7 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
 
   return (
     <div ref={box} className="relative ml-auto max-w-full shrink-0 font-sans">
-      <Tip up name={locked ? LOCKED : "Model and effort"} keys={locked ? undefined : formatCombo(loadCombo("model"))} off={open} className="max-w-full">
+      <Tip up name={locked ? LOCKED : "Model and effort"} keys={locked ? undefined : formatCombo(loadCombos().model) || undefined} off={open} className="max-w-full">
         <button
           ref={btn}
           type="button"

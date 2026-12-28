@@ -4,7 +4,7 @@ import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
   Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
 } from "lucide-react";
-import { api, harnessOf, ROLES, roleLabel, type Agent, type FileEntry, type HarnessId, type PermissionRequest } from "../../lib/api";
+import { api, harnessOf, ROLES, roleLabel, type Agent, type FileEntry, type HarnessId, type HarnessModel, type PermissionRequest } from "../../lib/api";
 import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
 import { pendingClick, redrawBusy, redrawClick, type RedrawClick } from "../../lib/redraw";
 import { cx, fmtBytes } from "../../lib/format";
@@ -108,10 +108,13 @@ function Field({ label, sub, hint, children }: { label: string; sub?: string; hi
       <span className="eyebrow">{label}</span>
       {sub && <span className="block text-[11.5px] text-fg-3">{sub}</span>}
       {children}
-      {hint && <span className="block text-[11.5px] text-fg-3">{hint}</span>}
+      {hint && <span className="block break-words text-[11.5px] text-fg-3">{hint}</span>}
     </label>
   );
 }
+
+/** The full name of a model Loft doesn't know, for under its field: a select cuts a long one off. */
+const unknownName = (m: HarnessModel) => (m.label === m.id ? m.id : undefined);
 
 /** What a project is, under the Projects label of the agent's settings and the New agent dialog. */
 export const PROJECTS_SUB = "Folders or git repositories from your projects folder";
@@ -263,7 +266,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
       </Field>
 
       {/* A field per row: half of the panel cuts a full model name off. */}
-      <Field label="Model" hint={model.description}>
+      <Field label="Model" hint={model.description || unknownName(model)}>
         <select className="input" value={model.id} onChange={(e) => pickModel(e.target.value)}>
           {modelsWith(harness, model.id).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
         </select>
@@ -280,7 +283,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
           <Field
             label="Subagent model"
             sub="Every subagent it spawns, Explore included. A cheaper model here keeps searches and side jobs cheap."
-            hint={draft.subagent_model ? modelIn(harness, draft.subagent_model).description : undefined}
+            hint={unknownName(modelIn(harness, draft.subagent_model))}
           >
             <select className="input" value={draft.subagent_model} onChange={(e) => set("subagent_model", e.target.value)}>
               <option value="">Default</option>

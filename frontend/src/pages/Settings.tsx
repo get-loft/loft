@@ -31,7 +31,7 @@ import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSC
 import { DiskSettings } from "./DiskSettings";
 import { LoftCiSettings } from "./LoftCiSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
-import { comboFromEvent, comboTaken, fixedShortcuts, formatCombo, isReserved, loadCombos, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
+import { comboFromEvent, comboTaken, fixedShortcuts, formatCombo, isReserved, loadCombos, loadCombo, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
 import { usePoll } from "../hooks/usePoll";
 import { useInfo, useMachine, useOffered } from "../hooks/useOffered";
@@ -422,20 +422,20 @@ export function ShortcutSettings() {
     };
   }, [listening]);
 
-  // One bound before another shortcut came with the same default: the first in the list wins.
-  const second = REBINDABLE.find((r, i) => REBINDABLE.indexOf(comboTaken(r.id, combos[r.id], combos) ?? r) < i);
-  const clash = second && `${formatCombo(combos[second.id])} already does “${comboTaken(second.id, combos[second.id], combos)!.label}”, so “${second.label}” has no keys. Record others for one of them.`;
+  const model = loadCombo("model");
+  const holder = !combos.model && comboTaken("model", model, combos);
+  const clash = holder && `${formatCombo(model)} already does “${holder.label}”, so choosing the model has no keys. Record some for it.`;
 
   return (
     <div className="space-y-3">
       {REBINDABLE.map((r) => (
         <div key={r.id} className="flex flex-wrap items-center gap-2">
           <span className="min-w-0 flex-1 basis-40 text-[13px] text-fg-2">{r.label}</span>
-          <kbd className="chip min-w-12 justify-center font-mono text-[12px]">{listening === r.id ? "Press keys…" : formatCombo(combos[r.id])}</kbd>
+          <kbd className="chip min-w-12 justify-center font-mono text-[12px]">{listening === r.id ? "Press keys…" : formatCombo(combos[r.id]) || "None"}</kbd>
           <button type="button" className="btn" aria-label={listening === r.id ? "Cancel" : `Record ${r.label}`} onClick={() => { setHint(null); setListening((l) => (l === r.id ? null : r.id)); }}>
             {listening === r.id ? "Cancel" : "Record"}
           </button>
-          {combos[r.id] !== r.default && listening !== r.id && (
+          {combos[r.id] && combos[r.id] !== r.default && listening !== r.id && (
             <button type="button" className="btn-ghost" onClick={() => use(r.id, r.default)}>
               Reset to {formatCombo(r.default)}
             </button>
@@ -443,7 +443,7 @@ export function ShortcutSettings() {
         </div>
       ))}
       <span className="block text-[11.5px] text-fg-3">
-        {hint ?? clash ?? "Work anywhere, even while typing. Kept in this browser."}
+        {hint || clash || "Work anywhere, even while typing. Kept in this browser."}
       </span>
       <ul className="space-y-2 border-t border-line pt-3">
         {fixedShortcuts(offers).map((f) => (

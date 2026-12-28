@@ -118,8 +118,11 @@ export function loadCombo(id: Rebindable, storage?: Store): string {
   }
 }
 
+/** Every combination; the model's is "" (no keys) when another shortcut has it: it came last, so someone may have had ⌥M on
+ * one of the others before, which keeps it. */
 export function loadCombos(storage?: Store): Combos {
-  return { switcher: loadCombo("switcher", storage), next: loadCombo("next", storage), model: loadCombo("model", storage) };
+  const combos: Combos = { switcher: loadCombo("switcher", storage), next: loadCombo("next", storage), model: loadCombo("model", storage) };
+  return comboTaken("model", combos.model, combos) ? { ...combos, model: "" } : combos;
 }
 
 /** The other shortcut that already uses `combo`, if any. */

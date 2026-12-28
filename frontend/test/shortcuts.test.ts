@@ -108,6 +108,21 @@ test("a default with no Mod is recorded, reset and shown like the others", () =>
   assert.equal(loadCombo("model", s), "Alt+M");
 });
 
+test("a shortcut that had ⌥M before the model's keeps it, and the model's has no keys until it's freed", () => {
+  for (const id of ["switcher", "next"] as const) {
+    const s = memory();
+    saveCombo(id, "Alt+M", s);
+    const combos = loadCombos(s);
+    assert.deepEqual(combos, { ...defaults, [id]: "Alt+M", model: "" });
+    assert.deepEqual(shortcutAction(key("KeyM", { altKey: true }), { combos, typing: true, afterG: false, mac: true }), { type: id });
+    saveCombo("model", "Alt+Shift+M", s);
+    assert.equal(loadCombos(s).model, "Alt+Shift+M", "its own keys work");
+    saveCombo("model", "Alt+M", s);
+    saveCombo(id, defaults[id], s);
+    assert.deepEqual(loadCombos(s), defaults);
+  }
+});
+
 test("a combination is refused when any other shortcut has it", () => {
   assert.equal(comboTaken("switcher", "Alt+M", defaults, true)?.id, "model");
   assert.equal(comboTaken("model", "Meta+K", defaults, true)?.id, "switcher");

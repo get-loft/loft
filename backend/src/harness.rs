@@ -284,7 +284,7 @@ const LOOK_EVERY: Duration = Duration::from_secs(60);
 /// How often it's asked again with the same file: which model an alias is can change without an update.
 const ASK_EVERY: Duration = Duration::from_secs(60 * 60);
 /// The same while it hasn't said: a busy machine at the start shouldn't cost an hour without versions.
-const RETRY_EVERY: Duration = Duration::from_secs(10 * 60);
+const RETRY_EVERY: Duration = Duration::from_secs(5 * 60);
 
 /// Claude Code's file, as an update changes it: where it really is (each version has its own), its size and its date.
 type Binary = (PathBuf, u64, Option<SystemTime>);
@@ -300,9 +300,9 @@ fn binary(bin: &str) -> Option<Binary> {
 struct Watch(Option<(Option<Binary>, tokio::time::Instant)>);
 
 impl Watch {
-    /// Asks Claude Code for its models when it changed since the last time or an hour went by (less while there are no
-    /// names), and tells open pages when the names changed. When it can't say, a new one goes back to the names without a version; the one that
-    /// answered before keeps its own.
+    /// Asks Claude Code for its models when it changed since the last time or an hour went by (a few minutes while there
+    /// are no names), and tells open pages when the names changed. When it can't say, a new one goes back to the names
+    /// without a version; the one that answered before keeps its own.
     async fn look(&mut self, state: &AppState) {
         let bin = state.settings.get().claude_bin;
         let now = tokio::task::spawn_blocking(move || binary(&bin)).await.unwrap_or_default();
@@ -544,7 +544,7 @@ mod tests {
     async fn an_answer_counts_though_a_child_holds_the_output_open() {
         let st = crate::tasks::tests::state();
         install(&st, &format!("sleep 300 & echo $! > \"$root/child\"\n{}", says("Opus 9.1")));
-        assert_eq!(ask(&st, Duration::from_secs(60)).await.unwrap()[0].label, "Opus 9.1");
+        assert_eq!(ask(&st, Duration::from_secs(10)).await.unwrap()[0].label, "Opus 9.1");
         assert!(child_is_gone(&st).await);
     }
 }
