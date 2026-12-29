@@ -16,5 +16,5 @@ export const remembersAllow = (req: Pick<PermissionRequest, "tool_name" | "sourc
  * Lead tries (`LoftCiTry`) are only ever allowed once: each new one is shown to the user. */
 export function canAlwaysAllow(req: Pick<PermissionRequest, "tool_name" | "rule">): boolean {
   if (req.tool_name === "Checkout" || req.tool_name === "Probe" || req.tool_name === "LoftCiTry") return false;
-  return req.rule.trim() !== "";
+  return Boolean(req.rule);
 }
