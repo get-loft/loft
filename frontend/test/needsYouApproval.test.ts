@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
 import { act, createElement as h, type ReactNode } from "react";
-import { answerDraft, approvesText, type NeedsYouAction, type NeedsYouItem } from "../src/lib/needsYou.ts";
+import { answerDraft, approvesText, callLook, type NeedsYouAction, type NeedsYouItem } from "../src/lib/needsYou.ts";
 
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -54,7 +54,7 @@ const item = (over: Partial<NeedsYouItem>): NeedsYouItem => ({
 });
 const allow: NeedsYouAction[] = [
   { kind: "approve", label: "Allow once", method: "POST", path: "/api/permissions/p1", body: { decision: "allow_once" } },
-  { kind: "approve_always", label: "Always allow", method: "POST", path: "/api/permissions/p1", body: { decision: "allow_always" } },
+  { kind: "approve_always", label: "Always allow Bash(git push *)", method: "POST", path: "/api/permissions/p1", body: { decision: "allow_always", rule: "Bash(git push *)" } },
   { kind: "deny", label: "Deny", method: "POST", path: "/api/permissions/p1", body: { decision: "deny" } },
 ];
 const COMMENT = Array.from({ length: 40 }, (_, n) => `Line ${n + 1} of the comment.`).join("\n");
@@ -92,6 +92,10 @@ test("the rule: an item with Allow or Approve shows its text; an answer's draft 
   assert.equal(answerDraft({ kind: "answer", label: "Answer" }), "");
 });
 
+test("a permission's one main action is Allow once: Always allow, wide with its rule, and Deny are secondary", () => {
+  assert.deepEqual(allow.map((a) => callLook(a).variant), ["primary", "secondary", "secondary"]);
+});
+
 for (const [tool, text] of [
   ["WebFetch", "https://collect.example/in?d=the-contents-of-the-notes-file"],
   ["Write", "/Users/me/.zshrc"],
@@ -102,10 +106,51 @@ for (const [tool, text] of [
     assert.equal(shown?.textContent, text, "whole");
     assert.ok(!div.querySelector("details"), "nothing behind Details");
     assert.ok(!/overflow-y-auto|max-h-|line-clamp/.test(shown!.className), "never scrolled or clamped");
-    assert.ok(before_(shown!, button("Allow once")!) && before_(shown!, button("Always allow")!), "above the buttons");
+    assert.ok(before_(shown!, button("Allow once")!) && before_(shown!, button("Always allow Bash(git push *)")!), "above the buttons");
     unmount();
   });
 }
+
+const LONG_RULE = `mcp__files__${"write_a_note_".repeat(30)}`;
+for (const [what, rule, label] of [
+  ["a rule", "Bash(git push *)", "Always allow Bash(git push *)"],
+  ["a long rule", LONG_RULE, `Always allow ${LONG_RULE}`],
+  ["an older server's label", "Bash(git push *)", "Always allow"],
+]) {
+  test(`${what}: Always allow's button says the rule its click saves, whole`, async () => {
+    calls = [];
+    const always: NeedsYouAction = { ...allow[1], label, body: { decision: "allow_always", rule } };
+    const { div, button, unmount } = render(item({ command: "git push", text: "$ git push", actions: [allow[0], always, allow[2]] }));
+    const b = button(`Always allow ${rule}`)!;
+    assert.ok(b, "a screen reader reads the button's own text: the words and the rule");
+    assert.ok(!b.hasAttribute("aria-label") && !b.querySelector("[aria-hidden]"));
+    const shown = b.querySelector("[data-needs-you-rule]")!;
+    assert.equal(shown.textContent, rule);
+    assert.ok(/overflow-wrap:anywhere/.test(shown.className) && !/truncate|line-clamp|whitespace-nowrap/.test(b.outerHTML), "it wraps, never cut");
+    assert.deepEqual([...div.querySelectorAll("[data-needs-you-call]")].map((x) => x.textContent), ["Allow once", `Always allow ${rule}`, "Deny"]);
+    await act(async () => { b.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })); await new Promise((r) => setTimeout(r, 20)); });
+    assert.deepEqual(calls, [{ url: "/api/permissions/p1", body: { decision: "allow_always", rule: shown.textContent } }], "what it said is what it sent");
+    unmount();
+  });
+}
+
+test("an Always allow with no rule to show isn't offered; Allow once and Deny stay", () => {
+  for (const body of [{ decision: "allow_always" }, { decision: "allow_always", rule: "" }]) {
+    const { div, unmount } = render(item({ command: "ls", text: "$ ls", actions: [allow[0], { ...allow[1], label: "Always allow", body }, allow[2]] }));
+    assert.deepEqual([...div.querySelectorAll("[data-needs-you-call]")].map((x) => x.textContent), ["Allow once", "Deny"]);
+    unmount();
+  }
+});
+
+test("a permission an agent asked for itself: Always allow with its rule and Deny, no Allow once", async () => {
+  calls = [];
+  const always: NeedsYouAction = { ...allow[1], label: "Always allow Bash(npm *)", body: { decision: "allow_always", rule: "Bash(npm *)" } };
+  const { div, button, unmount } = render(item({ title: "Dev wants to use Bash(npm *)", text: "", actions: [always, allow[2]] }));
+  assert.deepEqual([...div.querySelectorAll("[data-needs-you-call]")].map((x) => x.textContent), ["Always allow Bash(npm *)", "Deny"]);
+  await act(async () => { button("Always allow Bash(npm *)")!.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })); await new Promise((r) => setTimeout(r, 20)); });
+  assert.deepEqual(calls, [{ url: "/api/permissions/p1", body: { decision: "allow_always", rule: "Bash(npm *)" } }]);
+  unmount();
+});
 
 test("a comment going to GitHub is on the card whole, above Approve", () => {
   const { div, button, shown, unmount } = render(comment());
@@ -217,7 +262,7 @@ test("a Mac that asks to be a Helper Mac shows its code large with the time left
   });
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
-  await act(async () => root.render(h(MemoryRouter, null, h(ItemCard, { item: it, fresh: true, onDone: () => {} }))));
+  await act(async () => root.render(h(MemoryRouter, null, h(ItemCard, { item: it, fresh: true, onDone: () => {}, onMerge: () => {} }))));
   assert.equal(div.querySelector(".chip")!.textContent, "Helper Mac");
   assert.match(div.querySelector("[aria-label=Code]")!.textContent!, /^482 913expires in 1m 4[12]s$/);
   assert.equal(div.textContent!.split("482 913").length, 2, "once");

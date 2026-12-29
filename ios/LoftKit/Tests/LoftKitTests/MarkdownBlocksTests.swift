@@ -96,28 +96,31 @@ final class MarkdownBlocksTests: XCTestCase {
                        [.table(header: ["a", "b", "c"], alignments: [.leading, .center, .trailing], rows: [["1", "2", "3"]])])
     }
 
+    /// CPU time this thread has used: on a busy machine the wall clock also counts the wait for a core.
+    private static func cpuSeconds() -> Double { Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1e9 }
+
     /// A line of 40,000 `>` once overflowed the stack (Security on #486): quotes stop nesting at `maxDepth`.
     func testDeeplyNestedQuoteMarkersStopNesting() {
-        let start = Date()
+        let start = Self.cpuSeconds()
         var blocks = B.parse(String(repeating: ">", count: 40_000) + " hi")
         var depth = 0
         while case .quote(let inner) = blocks.first { blocks = inner; depth += 1 }
         XCTAssertEqual(depth, B.maxDepth)
         XCTAssertEqual(blocks, [.paragraph(String(repeating: ">", count: 40_000 - B.maxDepth) + " hi")])
-        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+        XCTAssertLessThan(Self.cpuSeconds() - start, 1)
     }
 
     /// A line of 40,000 `- ` or `1. ` made one list per marker and overflowed the stack (Security on #486).
     func testDeeplyNestedListMarkersStopNesting() {
         for marker in ["- ", "1. "] {
-            let start = Date()
+            let start = Self.cpuSeconds()
             var blocks = B.parse(String(repeating: marker, count: 40_000) + "hi")
             var depth = 0
             var last: B.ListItem?
             while case .list(_, let items) = blocks.first, let item = items.first { last = item; blocks = item.blocks; depth += 1 }
             XCTAssertEqual(depth, B.maxDepth, marker)
             XCTAssertEqual(last?.text, String(repeating: marker, count: 40_000 - B.maxDepth) + "hi")
-            XCTAssertLessThan(Date().timeIntervalSince(start), 1, marker)
+            XCTAssertLessThan(Self.cpuSeconds() - start, 1, marker)
         }
     }
 }

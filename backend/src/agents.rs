@@ -528,6 +528,9 @@ pub(crate) fn reconcile_status(state: &AppState) {
 pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, note: Option<String>, answers: Option<Value>) -> Result<PermissionRequest> {
     let mut req = state.db.get_permission(id)?.ok_or_else(|| anyhow::anyhow!("no such request"))?;
     anyhow::ensure!(req.status == "pending", "request already {}", req.status);
+    // An agent's own request is for the rule itself, so allowing it always saves it: an answer that says "once" (an app
+    // from before this) is refused, never saved unsaid.
+    anyhow::ensure!(req.source != "request" || matches!(decision, "allow_always" | "deny"), "this request can only be always allowed or denied: the agent asked for the rule itself, so allowing it saves the rule");
     // A kill's rule is the one Loft made from the processes, not one posted with the answer.
     if let Some(r) = rule.filter(|r| !r.trim().is_empty() && req.tool_name != "Kill") {
         req.rule = r.trim().to_string();
@@ -546,8 +549,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
     } else if asks {
         note = Some(note.map_or_else(|| "The user chose not to answer your questions.".into(), |n| format!("The user chose not to answer your questions: {n}")));
     }
-    // Explicit requests are always about config, so any grant persists. A kill of a process the agent didn't start
-    // saves only a rule naming a program (`Kill(<path>)`), never a bare `Kill`.
+    // A kill of a process the agent didn't start saves only a rule naming a program (`Kill(<path>)`), never a bare `Kill`.
     if req.tool_name == "Kill" && decision == "allow_always" {
         anyhow::ensure!(crate::processes::kill_spec(&req.rule).is_some(), "there is no rule for this kill: allow it once");
     }
@@ -558,7 +560,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
     // Each CI recipe a Lead tries is shown to the user: no rule allows the next one.
     anyhow::ensure!(!(req.tool_name == crate::loft_ci::TRY_TOOL && decision == "allow_always"), "a CI recipe to try can only be allowed once");
     // Answers are for these questions only: they are never saved.
-    let persist = !asks && (decision == "allow_always" || (allow && req.source == "request"));
+    let persist = !asks && decision == "allow_always";
     req.status = match (allow, persist) {
         (false, _) => "denied",
         (true, true) => "allowed_always",

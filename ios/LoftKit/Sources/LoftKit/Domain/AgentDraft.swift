@@ -46,6 +46,16 @@ public struct AgentDraft: Equatable {
     public static let efforts = [("", "Default"), ("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh"), ("max", "max")]
     public static let intervals = [(0, "Manual only"), (15, "Every 15 min"), (60, "Hourly"), (360, "Every 6 hours"), (1440, "Daily")]
     public static let permissionModes = [("auto", "Auto"), ("default", "Ask"), ("acceptEdits", "Accept edits"), ("plan", "Plan only"), ("bypassPermissions", "Bypass")]
+
+    /// The modes an agent on `harness` can pick, with `current` picked and `saved` on the agent (the web's `permissionModes`).
+    /// Codex has two: Plan only, and running without asking, which keeps the agent's own mode as its value, so it isn't lost.
+    /// Short names: the Mac's 300pt inspector cuts "Runs without asking" off, so its help says the rest.
+    public static func permissionModes(harness: String?, current: String, saved: String) -> [(String, String)] {
+        guard harness == "codex" else { return permissionModes }
+        let own = [current, saved].first { !$0.isEmpty && $0 != "plan" } ?? "auto"
+        return [(own, "Never asks"), ("plan", "Plan only")]
+    }
+
     public static let freshContexts = [("above_80k", "Above 80k"), ("above_100k", "Above 100k"), ("above_120k", "Above 120k"),
                                        ("above_150k", "Above 150k"), ("above_180k", "Above 180k"), ("above_200k", "Above 200k"),
                                        ("always", "Always"), ("off", "Off")]

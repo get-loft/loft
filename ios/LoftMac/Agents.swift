@@ -269,8 +269,9 @@ struct AgentSettingsView: View {
                     ForEach(AgentDraft.efforts, id: \.0) { Text($0.1).tag($0.0) }
                 }
                 Picker("Permission mode", selection: $draft.permissionMode) {
-                    ForEach(choices(AgentDraft.permissionModes, current: draft.permissionMode), id: \.0) { Text($0.1).tag($0.0) }
+                    ForEach(choices(AgentDraft.permissionModes(harness: agent.harness, current: draft.permissionMode, saved: original.permissionMode), current: draft.permissionMode), id: \.0) { Text($0.1).tag($0.0) }
                 }
+                .help(agent.runsWithoutAsking ? "On Codex it doesn't ask for approval. It writes only in its workspace, and has network access." : "")
                 Picker("Autonomy", selection: $draft.intervalMinutes) {
                     ForEach(intervals, id: \.0) { Text($0.1).tag($0.0) }
                 }

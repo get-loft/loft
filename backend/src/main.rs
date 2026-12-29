@@ -327,6 +327,8 @@ fn app(state: &AppState, dist: &std::path::Path) -> Router {
         .layer(compression())
         // Hosted, one Loft per member: only loft-gate and the member's own processes get in (org.rs).
         .layer(axum::middleware::from_fn(org::require_instance))
+        // Last, so it's outside every other layer: their refusals carry it too.
+        .layer(axum::middleware::from_fn(guard::never_framed))
         .with_state(state.clone())
 }
 
@@ -345,6 +347,10 @@ async fn serve() -> anyhow::Result<()> {
     let root = std::env::var("LOFT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf());
+    // Before anything is changed there: a second Loft on the same data folder would end the first one's CI commands and
+    // delete its checkouts. Held until Loft exits, so another Loft's Clean all never offers this Loft's data folder either
+    // (sweep.rs).
+    let _lock = storage::claim(&storage::to_choose(&root, &root.join(".loft"), storage::data_home)?)?;
     let data_dir = settings::data_dir(&root)?;
     let db = db::Db::open(&data_dir.join("loft.db"))?;
     // Agents' workspaces live outside any repo (ADR 0005); an older install's move out of the checkout, before any run.
@@ -364,8 +370,6 @@ async fn serve() -> anyhow::Result<()> {
         lofts: storage::data_home().ok().map(|h| h.join("loft")),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
-    // Held until Loft exits, so another Loft's Clean all never offers this Loft's data folder (sweep.rs).
-    let _lock = storage::hold_lock(&cfg.storage_dir).inspect_err(|e| tracing::warn!("data folder lock not taken: {e}"));
     agents::remove_old_agent_files(&cfg.storage_dir);
 
     let (events, _) = broadcast::channel(1024);
@@ -555,9 +559,14 @@ mod tests {
     async fn serve(st: &AppState) -> String {
         let dist = crate::testdir::for_this_test("dist-paths");
         std::fs::create_dir_all(&dist).unwrap();
+        serve_with(st, &dist).await
+    }
+
+    /// The same, with the built frontend in `dist`.
+    async fn serve_with(st: &AppState, dist: &std::path::Path) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let router = app(st, &dist);
+        let router = app(st, dist);
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         addr
     }
@@ -586,6 +595,47 @@ mod tests {
         assert_eq!(raw_get(&addr, &format!("/api/agents/a/uploads/{file}")).await, "200");
         assert_eq!(raw_get(&addr, &format!("/api/agents/../uploads/{file}")).await, "404", "an id of .. leaves the workspaces");
         assert_eq!(raw_get(&addr, &format!("/api/agents/%2E%2E/uploads/{file}")).await, "404");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_other_site_can_frame_anything_loft_answers() {
+        let st = tasks::tests::state();
+        let dist = crate::testdir::for_this_test("dist-frames");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("index.html"), "<!doctype html><title>Loft</title>").unwrap();
+        std::fs::write(dist.join("app.js"), "1").unwrap();
+        let up = st.cfg.storage_dir.join("a/uploads");
+        std::fs::create_dir_all(&up).unwrap();
+        let page = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.html";
+        std::fs::write(up.join(page), "<main>Mockup</main>").unwrap();
+        let addr = serve_with(&st, &dist).await;
+        let http = reqwest::Client::new();
+        let url = |path: &str| format!("http://{addr}{path}");
+        let upload = format!("/api/agents/a/uploads/{page}");
+        for (what, req, status) in [
+            ("the page", http.get(url("/")), 200),
+            ("a web route", http.get(url("/needs-you")), 200),
+            ("a static file", http.get(url("/app.js")), 200),
+            ("the API", http.get(url("/api/info")), 200),
+            ("an HTML preview", http.get(url(&upload)), 200),
+            ("an error", http.get(url("/api/agents/a/uploads/x.png")), 404),
+            ("a body it can't read", http.put(url("/api/settings")).header("content-type", "text/plain").body("{}"), 415),
+            ("a wrong method", http.post(url("/api/info")), 405),
+            ("another host refused", http.get(url("/api/info")).header("host", "evil.example"), 403),
+            ("another site's write refused", http.post(url("/api/restart")).header("sec-fetch-site", "cross-site"), 403),
+        ] {
+            let r = req.send().await.unwrap();
+            assert_eq!(r.status().as_u16(), status, "{what}");
+            let all = |name: &str| r.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_string()).collect::<Vec<_>>();
+            assert_eq!(all("x-frame-options"), ["DENY"], "{what}");
+            if what == "an HTML preview" {
+                // Its own policy stays beside the frame's.
+                assert_eq!(all("content-security-policy"), ["sandbox", "frame-ancestors 'none'"]);
+                assert_eq!(all("x-content-type-options"), ["nosniff"]);
+            } else {
+                assert_eq!(all("content-security-policy"), ["frame-ancestors 'none'"], "{what}");
+            }
+        }
     }
 
     /// On Unix a backslash is a plain character, so these are real folders: reaching them shows the name is used

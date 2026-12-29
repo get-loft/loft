@@ -135,7 +135,8 @@ export function Dialog({ title, onClose, size = "md", top = false, thumb = false
 export function ConfirmDialog({ title, body, confirmLabel, pendingLabel, cancelLabel = "Cancel", danger = false, pending = false, disabled = false, error, onConfirm, onClose, onCancel = onClose }: { title: string; body: ReactNode; confirmLabel: string; pendingLabel?: string; cancelLabel?: string; danger?: boolean; pending?: boolean; disabled?: boolean; error?: string | null; onConfirm: () => void; onClose: () => void; onCancel?: () => void }) {
   return (
     <Dialog title={title} onClose={onClose} size="sm" className="space-y-4 p-5">
-      <h3 className="text-[15px] font-medium">{title}</h3>
+      {/* It may name a branch or a file: a long one breaks instead of running past the edge. */}
+      <h3 className="text-[15px] font-medium [overflow-wrap:anywhere]">{title}</h3>
       <div className="text-[13px] text-fg-2">{body}</div>
       <div className="flex justify-end gap-2">
         <button className="btn-ghost" onClick={onCancel}>{cancelLabel}</button>
