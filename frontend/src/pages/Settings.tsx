@@ -27,8 +27,8 @@ import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
 import { OlderBuildNotice, UpdateFrom } from "./UpdateFrom";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, diskWritesDayGbError, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
-import { DiskSettings } from "./DiskSettings";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, MAX_AGENTS, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, diskWritesDayGbError, idleCloneDaysError, loftWarnGbError, maxAgentsError, notesWarnMbError, transcriptDaysError } from "../lib/format";
+import { DaysInput, DiskSettings } from "./DiskSettings";
 import { LoftCiSettings } from "./LoftCiSettings";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, comboTaken, fixedShortcuts, formatCombo, isReserved, loadCombos, loadCombo, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
@@ -581,6 +581,11 @@ export default function SettingsPage() {
                     end
                   />
                 </div>
+                <div className="py-3">
+                  <Field label="Agent limit" hint="With this many agents in Loft, agents can't create more. You can always create one from the dashboard.">
+                    {(id) => <DaysInput id={id} days={draft.max_agents ?? MAX_AGENTS.default} range={MAX_AGENTS} error={maxAgentsError(draft.max_agents ?? MAX_AGENTS.default)} onDays={(v) => set("max_agents", v)} />}
+                  </Field>
+                </div>
                 <LeadDeliveryOption />
               </div>
             </SettingsCard>
@@ -711,7 +716,7 @@ export default function SettingsPage() {
     setErr(null);
     setFolderErr(null);
     setTypesErr(null);
-    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default) ?? diskWritesDayGbError(draft.disk_writes_day_gb ?? null);
+    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default) ?? diskWritesDayGbError(draft.disk_writes_day_gb ?? null) ?? maxAgentsError(draft.max_agents ?? MAX_AGENTS.default);
     if (daysErr) return setErr(daysErr);
     save.run(async () => {
       // The file types and the backups folder go on their own, after the rest: a list or a folder the server refuses

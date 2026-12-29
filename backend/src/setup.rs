@@ -35,9 +35,6 @@ pub const SCHEDULE_RULE: &str = "mcp__loft__set_schedule";
 /// `loft`'s sticker on a new install: a little house. The user can change it like any other agent's.
 const LOFT_AVATAR: &str = include_str!("loft-avatar.svg");
 
-/// Agents an agent may create in total before the user has to clear some out.
-const MAX_AGENTS: usize = 60;
-
 /// Shortest schedule an agent may give another agent, so a setup can't burn through the user's usage.
 const MIN_INTERVAL: i64 = 60;
 
@@ -774,8 +771,14 @@ async fn create_agent(state: &AppState, me: &Agent, args: &Value) -> Result<Stri
         let place = if project.is_empty() { String::new() } else { format!(" in {project}") };
         return Err(format!("There is already an agent called {name}{place}. Pick another name, or leave it as it is."));
     }
-    if all.len() >= MAX_AGENTS {
-        return Err(format!("Loft already has {} agents. Ask the user to delete some before creating more.", all.len()));
+    // It stops agents from creating agents without end. The user's own, from the dashboard, never check it.
+    let limit = state.settings.get().max_agents as usize;
+    if all.len() >= limit {
+        return Err(format!(
+            "Loft has {} agent{} and its limit is {limit}. The limit only stops agents from creating agents. Changing it is up to the user, so don't change it yourself: tell them they can raise it in Settings › General › Agents, or create this agent themselves from the dashboard.",
+            all.len(),
+            if all.len() == 1 { "" } else { "s" },
+        ));
     }
     // Refused before the user is asked to approve an agent that can't be saved anyway.
     if !project.is_empty() && let Some(why) = crate::repos::project_problem(state, &project) {
@@ -1152,6 +1155,71 @@ mod tests {
         }
         let ok = create_agent(&st, &me, &json!({ "name": "Notes", "prompt": "Tidy my notes.", "interval_minutes": 0, "quiet_hours": [] })).await;
         assert!(ok.unwrap().contains("runs only when messaged"));
+    }
+
+    /// `PUT /api/settings` with the agent limit `n`.
+    async fn put_limit(st: &AppState, n: Value) -> Result<Value, String> {
+        crate::api::put_settings(axum::extract::State(st.clone()), axum::Json(json!({ "max_agents": n }))).await.map(|v| v.0).map_err(|e| e.1)
+    }
+
+    #[tokio::test]
+    async fn the_api_refuses_an_agent_limit_that_is_no_whole_number_from_1_to_1000() {
+        let st = state();
+        std::fs::create_dir_all(&st.settings.boot().projects_dir).unwrap();
+        assert_eq!(put_limit(&st, json!(80)).await.unwrap()["settings"]["max_agents"], 80);
+        for bad in [json!(0), json!(-1), json!(1.5), json!(1001), json!(""), json!("80"), Value::Null] {
+            assert_eq!(put_limit(&st, bad.clone()).await.unwrap_err(), "The agent limit must be a whole number from 1 to 1000", "{bad}");
+            assert_eq!(st.settings.get().max_agents, 80, "{bad}: the saved number stays");
+        }
+    }
+
+    #[tokio::test]
+    async fn agents_create_agents_up_to_the_limit_and_the_user_past_it() {
+        let st = state();
+        std::fs::create_dir_all(&st.settings.boot().projects_dir).unwrap();
+        let mut me = agent(&st, "loft");
+        me.allowed_tools.push(CREATE_RULE.into());
+        st.db.save_agent(&me).unwrap();
+        // Not allowed to create agents outright: it would ask the user.
+        let dev = agent(&st, "Dev");
+        let count = || st.db.list_agents().unwrap().len();
+        let new = |name: &str| json!({ "name": name, "prompt": "Tidy my notes." });
+        let before = count();
+
+        put_limit(&st, json!(before + 1)).await.unwrap();
+        create_agent(&st, &me, &new("Below")).await.unwrap();
+        assert_eq!(count(), before + 1);
+
+        let n = before + 1;
+        let refusal = |have: usize, limit: usize| {
+            format!("Loft has {have} agents and its limit is {limit}. The limit only stops agents from creating agents. Changing it is up to the user, so don't change it yourself: tell them they can raise it in Settings › General › Agents, or create this agent themselves from the dashboard.")
+        };
+        for a in [&me, &dev] {
+            assert_eq!(create_agent(&st, a, &new("At")).await.unwrap_err(), refusal(n, n));
+        }
+        assert!(st.db.list_permissions(None).unwrap().is_empty(), "refused before the user is asked");
+
+        // Below the agents there are: accepted, and none goes.
+        put_limit(&st, json!(1)).await.unwrap();
+        assert_eq!(count(), n);
+        assert_eq!(create_agent(&st, &me, &new("Above")).await.unwrap_err(), refusal(n, 1));
+        // The dashboard's own route.
+        let _ = crate::api::create_agent(axum::extract::State(st.clone()), axum::Json(json!({ "name": "Mine" }))).await.map_err(|e| e.1).unwrap();
+        assert_eq!(count(), n + 1);
+
+        // Raised: used at once.
+        put_limit(&st, json!(n + 2)).await.unwrap();
+        create_agent(&st, &me, &new("Raised")).await.unwrap();
+        assert_eq!(count(), n + 2);
+    }
+
+    #[tokio::test]
+    async fn no_tool_changes_the_agent_limit() {
+        let st = state();
+        assert!(!crate::mcp::tools(&st).to_string().contains("max_agents"));
+        let me = agent(&st, "loft");
+        crate::mcp::call_tool(&st, &me.id, "set_project_setting", json!({ "project": "site", "key": "max_agents", "value": 500 })).await;
+        assert_eq!(st.settings.get().max_agents, 60);
     }
 
     #[tokio::test(flavor = "multi_thread")]
