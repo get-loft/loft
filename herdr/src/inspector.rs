@@ -726,6 +726,19 @@ mod tests {
     }
 
     #[test]
+    fn codex_gives_back_the_last_mode_it_had_there() {
+        let on = |modes: &[(&str, &str)]| {
+            let mut i = at(PLACES[0], &agent("codex", "bypassPermissions"));
+            for (harness, mode) in modes {
+                i.see(&agent(harness, mode));
+            }
+            picks(&mut i, KeyCode::Enter, &agent("codex", "plan"))
+        };
+        assert_eq!(on(&[("codex", "default"), ("codex", "plan")]), "default", "changed on the web");
+        assert_eq!(on(&[("claude", "default"), ("claude", "plan"), ("codex", "plan")]), "auto", "left Codex");
+    }
+
+    #[test]
     fn another_field_leaves_the_mode_saved_on_codex_alone() {
         let a = agent("codex", "default");
         for tab in [Tab::Access, Tab::Config] {
