@@ -13,7 +13,7 @@ More than half of what Loft kept on disk (38 GB) was listed nowhere: the agents'
   - **Disposable**: `scratch/` entries, build output, the data of an agent's Simulator device, Loft CI's checkout. They go without a Check, whatever they hold.
   - **kept**: `notes/` and chat uploads. Loft never deletes them by itself.
 - The Sweep deletes what is Disposable when its cycle ends, an event Loft knows for sure: a `scratch/<n>` when the Delivery closes ticket `n`, a device's data and Loft CI's checkout when the Delivery ends. What has no such event goes by the days in Settings → Disk.
-- A lock in Clean protects against accidents, not against the user. Every locked item can be deleted with Delete anyway, after a confirmation that lists what would be lost. The one lock with no override is an agent in a run.
+- A lock in Clean protects against accidents, not against the user. What a Check locks can be deleted with Delete anyway, after a confirmation that lists what would be lost. The locks with no override are on what is in use: an agent in a run, what a CI run is using, a running Loft's data.
 - A worktree's Check looks only at what deleting the worktree would lose (uncommitted and ignored files in it). Branches and stashes live in its clone, and that clone's Check answers for them.
 - Clean and Settings → Disk list everything Loft made, inside and outside the workspaces.
 
