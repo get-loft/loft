@@ -212,6 +212,14 @@ _Avoid_: Port pool, port block
 The iOS Simulator device Loft creates for one agent the first time it needs one, named after the agent. The agent installs and runs apps only on its own device; the user picks which agent's device to watch. Loft shuts a booted one down after the idle timeout with no run. Its data is Disposable: when a Delivery ends (done, or its PR merged or closed) Loft shuts down and erases (`simctl erase`) the device of each agent of its team, at once, or as the run of one still running ends, but never while the agent is on the team of another Delivery under way; the daily Sweep erases one unused for Settings → Disk's clone days. An erase keeps the device and its UDID, and Loft notes when it erased it: a device isn't erased again until it has been used since. Clean lists it under its agent, with its size, and deleting its row erases it too. Each shutdown and erase is a line of the clean log.
 _Avoid_: Booted device, shared simulator
 
+**Helper Mac**:
+Another Mac of the user's, approved by them, that runs heavy jobs for this Loft. It has Loft in a helper mode: no agents, chat or web page of its own, and one Loft in charge of it.
+_Avoid_: Worker, runner, node, second Loft, remote machine
+
+**Heavy job**:
+A long command an agent gives to Loft, such as a render or a game test, which Loft runs on the Mac that has room: this one or a Helper Mac. Each Mac runs only so many at once and the others wait their turn. A CI run isn't one.
+_Avoid_: Task, remote run, job (alone)
+
 **Sticker**:
 An agent's face: a small vector drawing, stored on the agent, that Loft shows wherever the agent appears. The agent draws it itself, from its role, its instructions and its project. Projects have no sticker.
 _Avoid_: Avatar (kept only in API names), icon, picture
