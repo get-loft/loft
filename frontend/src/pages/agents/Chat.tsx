@@ -750,7 +750,7 @@ export function Chat({
               <Sticker avatar={agent.avatar} lead={agent.role === "lead"} shared={!!agent.shared_by} size={112} className="animate-rise" />
               <div className="mt-5 font-serif text-[30px] leading-tight">Say hello to {agent.name}.</div>
               <p className="mt-2 max-w-md text-[13.5px] text-fg-2">
-                It works inside its own workspace, keeps long-term memory, and asks you before it uses anything it hasn't been granted.
+                It works inside its own workspace, keeps long-term memory, and {harnessOf(agent) === "codex" ? "runs on Codex, which never asks for permission" : "asks you before it uses anything it hasn't been granted"}.
               </p>
               <div className="mt-6 flex max-w-xl flex-wrap justify-center gap-2">
                 {SUGGESTIONS.map((s) => (

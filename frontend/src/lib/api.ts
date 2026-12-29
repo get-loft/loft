@@ -947,7 +947,8 @@ export type CleanItem = {
   /** "mockups": a spec's mockups folder in Loft's storage, owned by no agent (`agent` is empty). "device": the agent's
    * Simulator device, on the Mac only: `path` is its folder, and deleting it erases its data (the device stays).
    * "transcripts": the agent's sessions but its current one, in one row: `path` is its transcripts folder, which stays.
-   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked.
+   * "other_loft": another Loft's data folder on this machine, in Clean all only, owned by no agent and never ticked;
+   * locked while its Loft runs, and, but for Delete anyway, when Loft can't tell whether it does.
    * "loft_ci": Loft CI's checkout of a project, in Clean all only, owned by no agent: unticked while a Delivery of its
    * project is under way, locked while a CI run uses it. "ci_output": the files a CI run built and kept for the
    * reviewers, in Clean all only, owned by no agent: unticked while its ticket is open, locked while the CI run runs. */
@@ -963,9 +964,11 @@ export type CleanItem = {
   opens: boolean;
   /** Sent with `defer=1`: locked ("Checking git…") until `cleanCheck` says safe; the table asks for it. */
   to_check?: boolean;
-  /** Locked because the git check couldn't tell ("Can't confirm…", "Can't check…"), not for work it found. */
+  /** Locked because the git check couldn't tell ("Can't confirm…", "Can't check…"), not for work it found; or
+   * another Loft's data that may be in use. */
   doubt: boolean;
-  /** What the git check that locks it found deleting it would lose, for Delete anyway; null when no check locks it. */
+  /** What the git check that locks it found deleting it would lose, for Delete anyway; null when no check locks it.
+   * Set too on another Loft's data that may be in use. */
   loses?: Loses | null;
   /** The category of Settings → Disk it is in, which Clean filters by (`?category=`); "" for none. */
   category?: DiskCategoryKey | "";
@@ -1346,8 +1349,9 @@ export const api = {
   agents: () => req<Agent[]>("GET", "/agents"),
   /** Only what the ⌘J shortcut reads; see docs/needs-you-api.md for the whole item. */
   needsYou: () => req<{ items: { agent: { id: string; name: string } | null }[] }>("GET", "/needs-you"),
-  /** The whole Needs you list, for its page and the top bar's counter. */
-  needsYouList: () => req<NeedsYouList>("GET", "/needs-you"),
+  /** The whole Needs you list, for its page and the top bar's counter. `shows`: the page draws a CI recipe change's
+   * diff whole, so the server offers its Approve, and an item's branches, so its reason doesn't repeat them. */
+  needsYouList: () => req<NeedsYouList>("GET", "/needs-you?shows=recipe_diff,branches"),
   /** Marks the Needs you items shown as seen, for every client: the counter stops counting them. */
   needsYouSeen: (ids: string[]) => req<{ ok: boolean; new: number; new_urgent: number }>("POST", "/needs-you/seen", { ids }),
   /** Done on these items (the ones shown) that still offer it, in one call; returns how many it cleared. */

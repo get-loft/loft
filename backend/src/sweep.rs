@@ -260,10 +260,10 @@ pub struct Item {
     /// leaves it locked.
     pub to_check: bool,
     /// Locked because the git check couldn't tell (state "unknown", like "Can't confirm 1 commit is pushed"), not
-    /// because it found work to lose.
+    /// because it found work to lose; or another Loft's data that may be in use ([`UNKNOWN_USE`]).
     pub doubt: bool,
     /// What the git check that locks it found deleting it would lose, for Clean's Delete anyway; None when no
-    /// check locks it.
+    /// check locks it. Another Loft's data that may be in use has one too, for the same Delete anyway.
     pub loses: Option<crate::git_check::Loses>,
     /// The category of Settings → Disk it is in ([`category`]), which Clean filters by; empty for none.
     pub category: &'static str,
@@ -850,6 +850,11 @@ fn sweep_mockups(st: &AppState, planned: &[crate::design::Leftover], now: impl F
 const OTHER_LOFT_NOTE: &str = "Another Loft's data. It may still be in use and hold work.";
 /// Why Clean all locks, and won't delete, another Loft's data folder whose Loft is running ([`crate::storage::in_use`]).
 const IN_USE: &str = "in use by a running Loft";
+/// Why Clean all locks another Loft's data folder with no lock file, which a Loft from before the lock may have open: only
+/// Delete anyway deletes it.
+const UNKNOWN_USE: &str = "Can't tell if it's in use: it has no lock file";
+/// What Delete anyway of such a folder lost, for Clean's log.
+const OTHER_LOFT_LOST: &str = "that Loft's settings, chats and agents' workspaces";
 
 /// The folder holding each Loft's data folder ([`crate::state::Config::lofts`]) and this Loft's own in it, both at their
 /// real paths; None when this Loft's workspaces aren't in it (an older checkout's), so nothing beside them is another
@@ -861,8 +866,8 @@ fn lofts(st: &AppState) -> Option<(PathBuf, PathBuf)> {
 }
 
 /// Why `path` isn't another Loft's data folder in `lofts`, beside this Loft's `mine`: one is a real folder right in
-/// `lofts`, spelled as on disk, that holds a storage folder ([`crate::storage::NAME`]) and whose Loft isn't running
-/// ([`IN_USE`]); never `mine`, the embedding models nor a symlink, which isn't followed.
+/// `lofts`, spelled as on disk, that holds a storage folder ([`crate::storage::NAME`]), whether or not its Loft is
+/// running; never `mine`, the embedding models nor a symlink, which isn't followed.
 fn not_other_loft(lofts: &Path, mine: &Path, path: &Path) -> Option<&'static str> {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     if path.parent() != Some(lofts) || name.starts_with('.') || name.contains(char::is_control) {
@@ -885,9 +890,6 @@ fn not_other_loft(lofts: &Path, mine: &Path, path: &Path) -> Option<&'static str
     if !m.is_dir() || !path.join(crate::storage::NAME).symlink_metadata().is_ok_and(|s| s.is_dir()) {
         return Some("not another Loft's data");
     }
-    if crate::storage::in_use(path) {
-        return Some(IN_USE);
-    }
     None
 }
 
@@ -895,32 +897,52 @@ fn not_other_loft(lofts: &Path, mine: &Path, path: &Path) -> Option<&'static str
 /// running ones too.
 fn other_lofts(lofts: &Path, mine: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(lofts).into_iter().flatten().flatten().map(|e| e.path());
-    let mut found: Vec<PathBuf> = entries.filter(|p| matches!(not_other_loft(lofts, mine, p), None | Some(IN_USE))).collect();
+    let mut found: Vec<PathBuf> = entries.filter(|p| not_other_loft(lofts, mine, p).is_none()).collect();
     found.sort();
     found
 }
 
 /// What Clean all shows for another Loft's data folder: owned by no agent, never ticked, with the warning that it may
-/// still be in use; locked when its Loft is running. Blocking.
+/// still be in use; locked when its Loft is running, and, but for Delete anyway, when Loft can't tell. Blocking.
 fn other_loft_item(path: PathBuf) -> Item {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let blocked = if crate::storage::in_use(&path) { IN_USE.into() } else { String::new() };
+    let used = crate::storage::in_use(&path);
     let mut i = item("", name, path);
-    (i.kind, i.note, i.warning, i.ticked, i.blocked) = ("other_loft", OTHER_LOFT_NOTE.into(), String::new(), false, blocked);
+    (i.kind, i.note, i.warning, i.ticked) = ("other_loft", OTHER_LOFT_NOTE.into(), String::new(), false);
+    match used {
+        Some(true) => i.blocked = IN_USE.into(),
+        Some(false) => {}
+        None => {
+            let anything = crate::git_check::RepoLoses { unchecked: Some(UNKNOWN_USE.into()), ..Default::default() };
+            (i.blocked, i.doubt, i.loses) = (UNKNOWN_USE.into(), true, Some(crate::git_check::Loses { repos: vec![anything], lends: false }));
+        }
+    }
     i
 }
 
-/// Removes into `log` another Loft's data folder the user ticked in Clean all, unless, read again now, it isn't one.
-/// The Sweep never does: a Loft can't know whether another one still uses its data. Blocking.
-fn clean_other_loft(lofts: &Path, mine: &Path, path: PathBuf, log: &mut Log) {
+/// Removes into `log` another Loft's data folder the user ticked in Clean all, unless, read again now, it isn't one, its
+/// Loft is running, or Loft can't tell and the user didn't choose Delete `anyway`. The Sweep never does: a Loft can't
+/// know whether another one still uses its data. Blocking.
+fn clean_other_loft(lofts: &Path, mine: &Path, path: PathBuf, anyway: bool, log: &mut Log) {
     let rel = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     if let Some(why) = not_other_loft(lofts, mine, &path) {
         log.skipped.push(skip("", &rel, why));
         return;
     }
+    // Measured first, as that can take a while: the lock is read right before the removal.
     let (bytes, command) = (size(&path), rm_command(&path));
+    let used = crate::storage::in_use(&path);
+    let kept = match used {
+        Some(true) => Some(IN_USE),
+        None if !anyway => Some(UNKNOWN_USE),
+        _ => None,
+    };
+    if let Some(why) = kept {
+        log.skipped.push(skip("", &rel, why));
+        return;
+    }
     let (error, bytes) = removed(remove(lofts, &path), &path, bytes);
-    log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new(), anyway: None });
+    log.push(Line { agent: String::new(), path, rel, bytes, error, command, done: String::new(), anyway: used.is_none().then(|| OTHER_LOFT_LOST.into()) });
 }
 
 /// What Clean all shows for Loft CI's checkout of a project, or a CI run's CI output: owned by no agent, Disposable (ADR
@@ -1081,7 +1103,8 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                 if b.agent.is_some() {
                     log.skipped.push(skip("", &path.file_name().unwrap_or_default().to_string_lossy(), "not in this agent's workspace"));
                 } else {
-                    clean_other_loft(lofts, mine, path, &mut log);
+                    let anyway = b.anyway.iter().any(|a| a.path == path);
+                    clean_other_loft(lofts, mine, path, anyway, &mut log);
                 }
                 show(&st, &log);
                 continue;
@@ -8305,7 +8328,8 @@ mod tests {
 
     /// A state whose Lofts' folder is a temp `loft/` with this Loft's data folder in it (`this-11111111`, its workspaces
     /// inside), the embedding models, and two other Lofts' data folders, a month old: `root-aaaaaaaa` (a test Loft, 3000
-    /// bytes in an agent's scratch/) and `wt-bbbbbbbb` (1000 bytes in its database). The Lofts' folder at its real path.
+    /// bytes in an agent's scratch/) and `wt-bbbbbbbb` (1000 bytes in its database), each with the lock file its Loft let
+    /// go of. The Lofts' folder at its real path.
     fn beside_other_lofts() -> (AppState, PathBuf) {
         let mut st = crate::tasks::tests::state();
         let base = crate::testdir::for_this_test("lofts");
@@ -8320,6 +8344,7 @@ mod tests {
             fs::create_dir_all(dir.join(file).parent().unwrap()).unwrap();
             fs::create_dir_all(dir.join(crate::storage::NAME)).unwrap();
             fs::write(dir.join(file), vec![0u8; bytes]).unwrap();
+            fs::write(dir.join("loft.lock"), "").unwrap();
             age_by(&dir, Duration::from_secs(30 * 24 * 60 * 60));
         }
         let c = &st.cfg;
@@ -8395,12 +8420,14 @@ mod tests {
         assert!(!preview_of(&st, None).await.iter().any(|i| i.path == other));
     }
 
-    /// #725: the Sweep never deletes another Loft's data folder, however old: daily, at a ticket's end or of one agent.
+    /// #725: the Sweep never deletes another Loft's data folder, however old: daily, at a ticket's end or of one agent;
+    /// with a lock file no one holds, or none (#897).
     #[tokio::test(flavor = "multi_thread")]
     async fn the_sweep_never_deletes_another_loft_s_data_whatever_its_age() {
         let (st, lofts) = beside_other_lofts();
         let a = crate::tasks::tests::agent(&st, "Kiln Dev");
         fs::create_dir_all(crate::agents::workspace(&st, &a.id)).unwrap();
+        fs::remove_file(lofts.join("wt-bbbbbbbb/loft.lock")).unwrap();
         age_by(&lofts.join("root-aaaaaaaa"), Duration::from_secs(400 * 24 * 60 * 60));
         let daily = run(&st, Some("Daily sweep"), None, None).await;
         run(&st, None, Some(&a.id), Some(&[ended("#12")])).await;
@@ -8434,11 +8461,13 @@ mod tests {
         let (st, lofts) = beside_other_lofts();
         let (live, exited) = (lofts.join("root-aaaaaaaa"), lofts.join("wt-bbbbbbbb"));
         let held = crate::storage::hold_lock(&live.join(crate::storage::NAME)).unwrap();
-        // A lock file no one holds: its Loft exited.
-        fs::write(exited.join("loft.lock"), "").unwrap();
 
-        let rows: Vec<_> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "other_loft").map(|i| (i.name, i.blocked, i.ticked)).collect();
-        assert_eq!(rows, [("root-aaaaaaaa".into(), "in use by a running Loft".into(), false), ("wt-bbbbbbbb".into(), String::new(), false)]);
+        // Neither has a Delete anyway (`loses`).
+        let rows: Vec<_> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "other_loft").map(|i| (i.name, i.blocked, i.ticked, i.loses)).collect();
+        assert_eq!(rows, [("root-aaaaaaaa".into(), "in use by a running Loft".into(), false, None), ("wt-bbbbbbbb".into(), String::new(), false, None)]);
+        // The API asked to delete it anyway refuses too (#897).
+        let log = clean_anyway(&st, None, vec![live.clone()], vec![Anyway { path: live.clone(), loses: Default::default() }]).await;
+        assert!(log.skipped == [skip("", "root-aaaaaaaa", "in use by a running Loft")] && log.lines.is_empty() && live.exists(), "{log:?}");
         let log = clean_paths(&st, None, vec![live.clone(), exited.clone()]).await;
         assert_eq!(log.skipped, [skip("", "root-aaaaaaaa", "in use by a running Loft")], "{log:?}");
         assert_eq!(log.removed, 1, "{log:?}");
@@ -8447,12 +8476,40 @@ mod tests {
         drop(held);
         // A process another test is starting may have a copy of the lock's file until it runs its program.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-        while crate::storage::in_use(&live) {
+        while crate::storage::in_use(&live) == Some(true) {
             assert!(std::time::Instant::now() < deadline, "the lock let go is still held");
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         let log = clean_paths(&st, None, vec![live.clone()]).await;
         assert!(log.skipped.is_empty() && log.removed == 1 && !live.exists(), "{log:?}");
+    }
+
+    /// #897: another Loft's data folder with no lock file (a Loft from before the lock may have it open) is listed locked,
+    /// saying Loft can't tell. A Clean without Delete anyway, as an app already installed sends it, keeps it and answers
+    /// why; Delete anyway of another folder doesn't count for it; its own deletes it, and the log says what was lost.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_loft_s_data_with_no_lock_file_is_locked_and_goes_only_with_delete_anyway() {
+        let (st, lofts) = beside_other_lofts();
+        let (old, exited) = (lofts.join("root-aaaaaaaa"), lofts.join("wt-bbbbbbbb"));
+        fs::remove_file(old.join("loft.lock")).unwrap();
+        let why = "Can't tell if it's in use: it has no lock file";
+
+        let rows: Vec<_> = preview_of(&st, None).await.into_iter().filter(|i| i.kind == "other_loft").collect();
+        let seen: Vec<_> = rows.iter().map(|i| (i.name.as_str(), i.blocked.as_str(), i.doubt, i.ticked, i.loses.is_some())).collect();
+        assert_eq!(seen, [("root-aaaaaaaa", why, true, false, true), ("wt-bbbbbbbb", "", false, false, false)]);
+        let loses = rows[0].loses.clone().unwrap();
+
+        // The body of an app that knows no Delete anyway.
+        let body: CleanBody = serde_json::from_value(serde_json::json!({ "paths": [old] })).unwrap();
+        let axum::Json(log) = clean(axum::extract::State(st.clone()), axum::Json(body)).await;
+        assert!(log.skipped == [skip("", "root-aaaaaaaa", why)] && log.lines.is_empty(), "{log:?}");
+        let log = clean_anyway(&st, None, vec![old.clone()], vec![Anyway { path: exited.clone(), loses: loses.clone() }]).await;
+        assert!(log.skipped == [skip("", "root-aaaaaaaa", why)] && log.lines.is_empty(), "{log:?}");
+        assert!(old.join("agent-local-storage/ws/scratch/12/out.bin").exists());
+
+        let log = clean_anyway(&st, None, vec![old.clone()], vec![Anyway { path: old.clone(), loses }]).await;
+        assert!(log.skipped.is_empty() && log.removed == 1 && !old.exists() && exited.exists(), "{log:?}");
+        assert_eq!(log.lines[0].anyway.as_deref(), Some("that Loft's settings, chats and agents' workspaces"));
     }
 
     /// A workspace with something in each of Settings → Disk's categories of the workspaces: a clone, a worktree, a

@@ -6,24 +6,28 @@ import { useLiveConnection, useServerEvents, type ServerEvent } from "../lib/eve
 import { cx } from "../lib/format";
 import { isTyping } from "../lib/shortcuts";
 import { ActionButton } from "../components/ActionButton";
+import { Branches } from "../components/Branches";
 import { ErrorLine } from "../components/Callout";
 import { ConfirmDialog } from "../components/Dialog";
+import { toast } from "../components/FloatingBar";
 import { LoftFlowProposal } from "../components/LoftFlowProposal";
+import { useMergeConfirm } from "../components/MergeConfirm";
 import { NeedsYouHead, UrgencyDot } from "../components/NeedsYouHead";
 import { Count, PageHeader } from "../components/PageHeader";
 import { useAgents } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
 import { errorText, useAction } from "../lib/useAction";
-import { answerBody, answerDraft, approvesText, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { answerBody, answerDraft, approvesText, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, savedRule, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { doneText } from "../lib/forYou";
 import { ThumbScroll } from "../components/ScrollThumb";
 import { DismissDialog, FixDialog } from "./FollowUpPanel";
 import { CodeBlock } from "./agents/Components";
 
 
 /** One item: why it waits, its text, where to act and what can be sent from here. One seen before this visit is less
- * prominent; its Done check takes it out of the list. `picked`: the item a link opened (`?item=<id>`), scrolled to and
- * ringed. */
-export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsYouItem; fresh: boolean; onDone: () => void; picked?: boolean }) {
+ * prominent; its Done check takes it out of the list. `onMerge`: Merge asks first (`useMergeConfirm`). `picked`:
+ * the item a link opened (`?item=<id>`), scrolled to and ringed. */
+export function ItemCard({ item, fresh, onDone, onMerge, picked = false }: { item: NeedsYouItem; fresh: boolean; onDone: () => void; onMerge: (item: NeedsYouItem) => void; picked?: boolean }) {
   const ref = useRef<HTMLLIElement>(null);
   useEffect(() => {
     if (picked) ref.current?.scrollIntoView?.({ block: "center" });
@@ -102,6 +106,7 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
       <div className="min-w-0 flex-1 space-y-2">
         <NeedsYouHead item={item} fresh={fresh} />
         <p className="whitespace-pre-line text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.reason}</p>
+        {item.branches && <Branches from={item.branches.from} into={item.branches.into} wrap className="font-mono text-[11px] text-fg-3" />}
         {/* A change to the CI recipe: what Approve makes count, whole, never cut. */}
         {item.diff && <CodeBlock code={item.diff.text} language="diff" file={item.diff.file} whole />}
         {view.command && (
@@ -129,20 +134,28 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
           {/* While the comment is being edited, the one Approve on the card is the box's: it posts what the box holds. */}
           {view.calls.filter((a) => !(answering && draft && a.kind === "approve")).map((a) => {
             const look = callLook(a);
+            const saves = savedRule(a);
             return (
               <ActionButton
                 key={keyOf(a)}
                 type="button"
                 variant={look.variant}
-                className={cx(look.icon && "hit-44", look.breathe && pending(a) && "animate-breathe")}
+                className={cx(look.icon && "hit-44", look.breathe && pending(a) && "animate-breathe", saves && "max-w-full rounded-2xl text-left")}
                 icon={look.icon === "palette" ? <Palette className="size-3.5" /> : look.icon === "skip" ? <SkipForward className="size-3.5" /> : look.icon === "play" ? <Play className="size-3.5" /> : undefined}
                 pending={pending(a)}
                 pendingLabel={look.pendingLabel}
                 disabled={busy}
                 data-needs-you-call={a.kind}
-                onClick={() => send(a, undefined, look.says ? `${a.label}: sent.` : undefined)}
+                onClick={() => (a.kind === "merge" ? onMerge(item) : send(a, undefined, look.says ? `${a.label}: sent.` : undefined))}
               >
-                {a.label}
+                {saves ? (
+                  // The rule is part of the button, so a screen reader reads both; a long one wraps, never cut.
+                  <span className="min-w-0">
+                    {saves.label} <span className="font-mono text-[12px] [overflow-wrap:anywhere]" data-needs-you-rule>{saves.rule}</span>
+                  </span>
+                ) : (
+                  a.label
+                )}
               </ActionButton>
             );
           })}
@@ -341,6 +354,11 @@ export default function NeedsYouPage() {
     if (live) load();
   }, [live, load]);
   useEffect(load, [load]);
+  const merged = () => {
+    toast(doneText("merge"));
+    load();
+  };
+  const merge = useMergeConfirm(list?.items, merged, load);
   useServerEvents(
     useCallback(
       (e: ServerEvent) => {
@@ -384,12 +402,13 @@ export default function NeedsYouPage() {
             onClose={() => setConfirming(null)}
           />
         )}
+        {merge.dialog}
         {err && <p className="text-[12.5px] text-bad">Couldn't load Needs you: {err}</p>}
         {list && list.items.length === 0 && <NothingNeedsYou />}
         {list && list.items.length > 0 && (
           <ul className="flex flex-col gap-2.5">
             {list.items.map((i) =>
-              i.type === "loftflow" && i.loftflow ? <LoftFlowProposal key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} /> : <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} picked={i.id === picked} />,
+              i.type === "loftflow" && i.loftflow ? <LoftFlowProposal key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} /> : <ItemCard key={i.id} item={i} fresh={fresh.has(i.id)} onDone={load} onMerge={merge.ask} picked={i.id === picked} />,
             )}
           </ul>
         )}

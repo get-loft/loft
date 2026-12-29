@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
-  Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
+  Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, TriangleAlert, X,
 } from "lucide-react";
 import { api, harnessOf, ROLES, roleLabel, type Agent, type FileEntry, type HarnessId, type HarnessModel, type PermissionRequest } from "../../lib/api";
 import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
@@ -15,11 +15,13 @@ import { GroupInput, ProjectsField } from "./ProjectsField";
 import { projectsOf, withTyped } from "../../lib/team";
 import { CAN_FIX_HINT, FRESH_CONTEXT, canFixOptions, isReviewer, ownFix, shownFix } from "../../lib/newAgent";
 import { agentFile, agentFileName } from "../../lib/agentFile";
+import { codexWarning, permissionModes } from "../../lib/permissionModes";
 import { AutonomyTab } from "./AutonomyTab";
 import { MemoryTab } from "./MemoryTab";
 import { CommandsPanel } from "./CommandsPanel";
+import { SwitchHarnessDialog } from "./SwitchHarnessDialog";
 import { ActionButton, DANGER } from "../../components/ActionButton";
-import { ErrorLine } from "../../components/Callout";
+import { Callout, ErrorLine } from "../../components/Callout";
 import { Tip } from "../../components/HoverTip";
 import { errorText, useAction } from "../../lib/useAction";
 
@@ -31,14 +33,6 @@ export const INTERVALS = [
   { value: 60, label: "Hourly" },
   { value: 360, label: "Every 6 hours" },
   { value: 1440, label: "Daily" },
-];
-
-const PERMISSION_MODES = [
-  { value: "auto", label: "Auto", hint: "Recommended. A safety classifier approves routine actions; risky ones are blocked or asked in chat." },
-  { value: "default", label: "Ask", hint: "Anything outside the allowed list prompts you in chat." },
-  { value: "acceptEdits", label: "Accept edits", hint: "File edits in the workspace are auto-approved." },
-  { value: "plan", label: "Plan only", hint: "Read-only: the agent can explore and plan, not change anything." },
-  { value: "bypassPermissions", label: "Bypass", hint: "Everything is allowed. Only for agents you fully trust." },
 ];
 
 const TOOL_PRESETS = [
@@ -176,6 +170,9 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
     setDraft((d) => ({ ...d, model: id, effort: m.efforts.includes(d.effort) ? d.effort : "" }));
   };
   const saving = useAction();
+  // Saving another harness asks first.
+  const switches = draft.harness !== harnessOf(agent);
+  const [asking, setAsking] = useState(false);
   const [redrawErr, setRedrawErr] = useState<string | null>(null);
   // Redraw: busy from the click until the agent's `redrawing` flag says it's done (it survives a reload and shows in other tabs).
   const [click, setClick] = useState<RedrawClick>(null);
@@ -255,7 +252,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
         <textarea className="input min-h-[120px] resize-y" value={draft.prompt} onChange={(e) => set("prompt", e.target.value)} />
       </Field>
 
-      <Field label="Harness" hint={draft.harness !== harnessOf(agent) ? "Saving starts a new session: one harness can't resume the other's. Memory carries over." : "The CLI its runs go through. Then pick one of its models."}>
+      <Field label="Harness" hint={switches ? "Saving starts a new session: one harness can't resume the other's. Memory carries over." : "The CLI its runs go through. Then pick one of its models."}>
         <select className="input" value={draft.harness} onChange={(e) => pickHarness(e.target.value as HarnessId)}>
           {harnesses.map((h) => (
             <option key={h.id} value={h.id} disabled={!h.installed && h.id !== draft.harness}>
@@ -264,6 +261,7 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
           ))}
         </select>
       </Field>
+      {switches && draft.harness === "codex" && <Callout tone="warn" icon={<TriangleAlert />}>{codexWarning(agent.name, draft.permission_mode)}</Callout>}
 
       {/* A field per row: half of the panel cuts a full model name off. */}
       <Field label="Model" hint={model.description || unknownName(model)}>
@@ -337,14 +335,15 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
 
       <Field label="Permission mode">
         <div className="grid grid-cols-2 gap-2">
-          {PERMISSION_MODES.map((m) => (
+          {permissionModes(draft.harness, draft.permission_mode, agent.permission_mode).map((m) => (
             <button
               key={m.value}
               type="button"
+              aria-pressed={draft.permission_mode === m.value}
               onClick={() => set("permission_mode", m.value)}
               className={cx(
                 "rounded-xl border px-3 py-2 text-left transition",
-                m.value === "auto" && "col-span-2",
+                (m.value === "auto" || draft.harness === "codex") && "col-span-2",
                 draft.permission_mode === m.value ? "border-accent/50 bg-accent/[0.06]" : "border-line hover:border-line-strong",
               )}
             >
@@ -369,13 +368,26 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
 
       {/* Last, so it is the panel's footer: sticky on the panel's bottom edge at any scroll position. */}
       <div className="sticky bottom-0 -mx-5 -mb-5 flex flex-wrap items-center gap-2 border-t border-line bg-ink-900/95 px-5 py-3 backdrop-blur">
-        <ActionButton icon={<Save className="size-3.5" />} pending={saving.busy} pendingLabel="Saving…" disabled={!dirty} onClick={save}>
+        <ActionButton icon={<Save className="size-3.5" />} pending={saving.busy} pendingLabel="Saving…" disabled={!dirty} onClick={() => (switches ? setAsking(true) : save())}>
           Save changes
         </ActionButton>
         {dirty && <button className="btn-ghost" onClick={discard}>Discard</button>}
         <ErrorLine error={saving.error} className="min-w-0 basis-full break-words" />
         {notice && !saving.error && <span className="text-[12px] text-fg-2">{notice}</span>}
       </div>
+      {asking && (
+        <SwitchHarnessDialog
+          name={agent.name}
+          mode={draft.permission_mode}
+          to={harness}
+          confirmLabel="Switch and save"
+          onConfirm={() => {
+            setAsking(false);
+            save();
+          }}
+          onClose={() => setAsking(false)}
+        />
+      )}
     </div>
   );
 }
@@ -535,6 +547,10 @@ export function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionReq
     }
   };
   const servers = Object.keys(agent.mcp_servers ?? {});
+  const onCodex = harnessOf(agent) === "codex";
+  // On Codex a server without a rule is refused, not asked about; an agent saved with Bypass has them all (codex.rs).
+  const allMcp = onCodex && agent.permission_mode === "bypassPermissions";
+  const mcpAllowed = (s: string) => allMcp || agent.allowed_tools.some((t) => t === `mcp__${s}` || t.startsWith(`mcp__${s}__`));
   const pending = perms.filter((p) => p.status === "pending");
   const history = perms.filter((p) => p.status !== "pending").slice(0, 20);
 
@@ -549,17 +565,17 @@ export function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionReq
 
       <ToolList
         title="Allowed tools"
-        hint="Used without asking. Anything else is asked in chat, and “Always allow” adds it here. The checkout guard’s requests (Checkout) and a Loft CI recipe are “Allow once” only, and an allowed Probe is kept in the Autonomy tab, so none of them show here."
+        hint={allMcp ? "Codex doesn't need these rules here: this agent runs every tool without asking, its MCP servers' included." : onCodex ? "On Codex, only a rule for an MCP server (mcp__name) counts here: Codex runs its own tools without asking, and refuses a server with no rule." : "Used without asking. Anything else is asked in chat, and “Always allow” adds it here. The checkout guard’s requests (Checkout) and a Loft CI recipe are “Allow once” only, and an allowed Probe is kept in the Autonomy tab, so none of them show here."}
         items={agent.allowed_tools}
         onChange={(v) => allow.run(() => save({ allowed_tools: v }))}
         saving={allow.busy}
         error={allow.error}
-        presets={TOOL_PRESETS}
+        presets={onCodex ? undefined : TOOL_PRESETS}
         tone="good"
       />
       <ToolList
         title="Denied tools"
-        hint="Always blocked, even when bypassing permissions."
+        hint={onCodex ? "Codex doesn't read this list: it applies only on Claude Code." : "Always blocked, even when bypassing permissions."}
         items={agent.disallowed_tools}
         onChange={(v) => deny.run(() => save({ disallowed_tools: v }))}
         saving={deny.busy}
@@ -577,8 +593,8 @@ export function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionReq
         <div className="flex flex-wrap gap-1.5">
           <span className="chip border-accent/25 text-accent">loft · built-in</span>
           {servers.map((s) => (
-            <span key={s} className={cx("chip", agent.allowed_tools.some((t) => t === `mcp__${s}` || t.startsWith(`mcp__${s}__`)) ? "text-good" : "text-fg-3")}>
-              {s} {agent.allowed_tools.some((t) => t === `mcp__${s}` || t.startsWith(`mcp__${s}__`)) ? "· allowed" : "· asks"}
+            <span key={s} className={cx("chip", mcpAllowed(s) ? "text-good" : "text-fg-3")}>
+              {s} {mcpAllowed(s) ? "· allowed" : onCodex ? "· refused" : "· asks"}
             </span>
           ))}
         </div>

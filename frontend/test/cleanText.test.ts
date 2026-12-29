@@ -156,6 +156,23 @@ test("another Loft's data is Loft's row of its own type, unticked, never picked 
   assert.equal(`${otherLoftWarnings([other])[0]} ${OTHER_LOFT_LOSES}`, "loft-7c1e9a04 is another Loft's data. If that Loft is still in use, it loses its settings, chats and the agents' workspaces, with any work in them.");
 });
 
+test("another Loft's data with no lock file is locked, not picked by Select all, and Delete anyway says that Loft may be open (#897)", async () => {
+  const { anywayNote, cleanStatus } = await import("../src/lib/clean.ts");
+  const why = "Can't tell if it's in use: it has no lock file";
+  const lost = loses({ unchecked: why });
+  const old = { ...item({ path: "/d/loft/loft-7c1e9a04", blocked: why, doubt: true, loses: lost }), kind: "other_loft" as const, agent: "", name: "loft-7c1e9a04", rel: "loft-7c1e9a04" };
+  assert.deepEqual(cleanStatus(old, 0), { text: `❔ ${why}`, locked: true });
+  assert.deepEqual(selectable([old], new Map()), []);
+  assert.equal(initialTicks([old]).size, 0);
+  assert.deepEqual(anywayOffer(old, 0), lost);
+  assert.equal(anywayIntro(old, lost), "This is another Loft's data, and that Loft may be open right now. This Loft can't tell: the folder has no lock file, which older versions don't make. Deleting it loses:");
+  assert.deepEqual(anywayLines(lost, old), [{ text: "Its settings and chats" }, { text: "Its agents' workspaces, with any work in them" }]);
+  assert.equal(anywayNote(old), "Close that Loft first if it's open: Loft can't check for you.");
+  assert.equal(anywayNote(item()), "Loft checks again just before. If it finds anything not on this list, nothing is deleted.");
+  // One whose Loft runs has no Delete anyway.
+  assert.equal(anywayOffer({ ...old, blocked: "in use by a running Loft", doubt: false, loses: null }, 0), null);
+});
+
 test("a row no agent owns, like a spec's mockups, is Loft's", async () => {
   const { cleanOwner } = await import("../src/lib/clean.ts");
   const agents = [{ id: "a1b2c3d4e5", name: "Dev" }];

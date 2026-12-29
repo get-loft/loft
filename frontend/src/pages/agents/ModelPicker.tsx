@@ -8,12 +8,13 @@ import { cx } from "../../lib/format";
 import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
 import { ElasticPill } from "../../components/ElasticPill";
 import { Tip } from "../../components/HoverTip";
+import { SwitchHarnessDialog } from "./SwitchHarnessDialog";
 
 const LOCKED = "Shared with your org: only whoever shared it, or an owner, changes its model";
 
 /** At the right end of the row under the chat box: a button with the agent's model and effort, opening a panel above it with the harness (Claude
  *  Code or Codex), that harness's models and the model's efforts. Each pick is saved at once and applies from the next
- *  run; a new harness starts a new session. The panel stays open for the next pick; Escape, Tab or a click outside
+ *  run; a new harness starts a new session, so it asks first. The panel stays open for the next pick; Escape, Tab or a click outside
  *  closes it. ⌥M (Shortcuts.tsx) clicks the button. */
 export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: string | null) => void }) {
   const harnesses = useHarnesses();
@@ -21,6 +22,8 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
   // What was just picked, shown until the saved agent comes back with it.
   const [pending, setPending] = useState<Partial<Agent>>({});
   const [open, setOpen] = useState(false);
+  // The harness picked, until the user confirms the switch.
+  const [asking, setAsking] = useState<Harness | null>(null);
   const [maxH, setMaxH] = useState<number>();
   const box = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
@@ -74,7 +77,18 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
         if (--s.left === 0) setPending({});
       });
   };
-  const pickHarness = (h: Harness) => h.installed && h.id !== harness.id && save({ harness: h.id }, { harness: h.id, model: h.models[0]?.id ?? "" });
+  const pickHarness = (h: Harness) => {
+    if (!h.installed || h.id === harness.id) return;
+    // Closed first: the focus goes back where it was, and there again when the user cancels.
+    close();
+    setAsking(h);
+  };
+  const switchTo = (h: Harness) => {
+    setAsking(null);
+    save({ harness: h.id }, { harness: h.id, model: h.models[0]?.id ?? "" });
+    // Open again for the next pick: one of its models.
+    setOpen(true);
+  };
 
   // ↑ ↓ go from row to row, ← → along the harness and effort rows; Enter is the button's own click.
   const onKeyDown = (e: KeyboardEvent) => {
@@ -175,6 +189,16 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
             </Group>
           )}
         </div>
+      )}
+      {asking && (
+        <SwitchHarnessDialog
+          name={agent.name}
+          mode={agent.permission_mode}
+          to={asking}
+          confirmLabel={`Switch to ${asking.label}`}
+          onConfirm={() => switchTo(asking)}
+          onClose={() => setAsking(null)}
+        />
       )}
     </div>
   );

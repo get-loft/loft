@@ -306,10 +306,12 @@ struct NotLoadedView: View {
 struct AdaptiveStack<Content: View>: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     var spacing: CGFloat = 8
+    /// One under the other whatever the text size.
+    var stacked = false
     @ViewBuilder var content: Content
 
     var body: some View {
-        let layout = typeSize.isAccessibilitySize
+        let layout = stacked || typeSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: spacing))
             : AnyLayout(HStackLayout(spacing: spacing))
         layout { content }
