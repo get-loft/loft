@@ -36,6 +36,10 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertTrue(asked.canAlwaysAllow)
         XCTAssertEqual(asked.alwaysRule, "Bash(npm *)")
         XCTAssertEqual(SavedRuleLabel(words: "Always allow", rule: asked.alwaysRule).drawn, "Bash(npm *)", "a short rule breaks only at its space")
+        XCTAssertEqual(asked.alwaysMessage, "Bash(npm *) is added to the agent's allowed tools, so it won't ask again.")
+        asked.rule = "Bash(docker compose --file docker-compose.override.yml *)"
+        XCTAssertTrue(asked.alwaysMessage.contains("docker-compose.override.yml".breakable), "the dialog breaks a long word with no hyphen")
+        XCTAssertTrue(asked.alwaysMessage.replacingOccurrences(of: "\u{200B}", with: "").hasPrefix(asked.alwaysRule))
         for tool in ["Bash", "Kill", "Checkout", "Probe", "LoftCiTry"] {
             XCTAssertTrue(request(tool, ["command": "ls"]).canAllowOnce, "\(tool): a blocked tool call keeps it")
         }

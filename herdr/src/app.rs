@@ -21,6 +21,8 @@ pub enum Msg {
 pub struct Note {
     pub text: String,
     pub error: bool,
+    /// The pending request it's about: shown only while that one waits.
+    pub request: Option<String>,
 }
 
 pub enum Overlay {
@@ -169,10 +171,20 @@ impl App {
     }
 
     fn say(&mut self, text: impl Into<String>) {
-        self.note = Some(Note { text: text.into(), error: false });
+        self.note = Some(Note { text: text.into(), error: false, request: None });
     }
     fn fail(&mut self, text: impl Into<String>) {
-        self.note = Some(Note { text: text.into(), error: true });
+        self.note = Some(Note { text: text.into(), error: true, request: None });
+    }
+
+    /// A note about the pending request `id`: it goes when the request does.
+    fn say_on(&mut self, id: String, text: &str) {
+        self.note = Some(Note { text: text.into(), error: false, request: Some(id) });
+    }
+
+    /// The note to show: one about a request only while that request is the one that waits.
+    pub fn note(&self) -> Option<&Note> {
+        self.note.as_ref().filter(|n| n.request.is_none() || n.request.as_deref() == self.pending().map(|p| str_of(p, "id")))
     }
 
     pub fn pending(&self) -> Option<&Value> {
@@ -498,8 +510,8 @@ impl App {
                 let (id, asks_rule) = (str_of(p, "id").to_string(), inspector::asks_rule(p));
                 let decision = match c {
                     // Swallowed, not typed: the next Enter would send it to the agent.
-                    'y' if asks_rule => return self.say("Not once: a allows it always and saves the rule, n denies"),
-                    'a' if asks_rule && self.rule_seen.as_ref() != Some(&id) => return self.say("The rule doesn't fit here: make the terminal bigger, or allow it on the web"),
+                    'y' if asks_rule => return self.say_on(id, "Not once: a allows it always and saves the rule, n denies"),
+                    'a' if asks_rule && self.rule_seen.as_ref() != Some(&id) => return self.say_on(id, "Too long to show here: make the terminal bigger, or allow it on the web"),
                     'y' => "allow_once",
                     'a' => "allow_always",
                     _ => "deny",
@@ -685,6 +697,7 @@ impl App {
     }
 
     fn decide(&mut self, id: String, decision: &'static str) {
+        self.note = None;
         self.work("decide", move |l| l.decide(&id, decision));
     }
 
@@ -950,11 +963,25 @@ mod command_tests {
         assert!(note(&a).0.contains("a allows it always"));
         press(&mut a, KeyCode::Char('a'));
         assert_eq!(asked(&rx).unwrap().0, "decide");
+        assert!(a.note.is_none(), "the note goes with the answer");
+
+        // Answered somewhere else, or with another one waiting, the note about it is gone too.
+        press(&mut a, KeyCode::Char('y'));
+        assert!(screen(&mut a, 30).contains("Not once"));
+        let mut other = ask("prompt", "Bash(npm *)");
+        other["request"]["id"] = json!("p2");
+        a.on_event(other);
+        let mut done = ask("request", "Bash(npm *)");
+        done["request"]["status"] = json!("denied");
+        a.on_event(done);
+        let s = screen(&mut a, 30);
+        assert!(s.contains("y allow once") && !s.contains("Not once"), "{s}");
+        a.perms.clear();
 
         // A rule the screen can't show whole isn't saved from here; it can still be denied.
         a.on_event(ask("request", &format!("Bash({}END *)", "make-it-long ".repeat(60))));
         let s = screen(&mut a, 20);
-        assert!(s.contains("The rule doesn't fit here"), "{s}");
+        assert!(s.contains("Too long to show here: allow it on the web"), "{s}");
         press(&mut a, KeyCode::Char('a'));
         assert!(asked_nothing(&rx));
         press(&mut a, KeyCode::Char('n'));

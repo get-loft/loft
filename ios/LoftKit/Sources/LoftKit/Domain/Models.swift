@@ -317,6 +317,9 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     /// The rule Always allow saves, as the card shows it.
     public var alwaysRule: String { rule ?? toolName }
 
+    /// What Always allow's confirmation says. The rule is as drawn on the button: the dialog would hyphenate a long word.
+    public var alwaysMessage: String { "\(alwaysRule.breakableInLongWords) is added to the agent's allowed tools, so it won't ask again." }
+
     /// A new heartbeat probe or watch command: allowing it is remembered for the agent, so its button says Allow, not
     /// Allow once (and it's no saved rule, so not Always allow either).
     public var remembersAllow: Bool { toolName == "Probe" && source == "prompt" }

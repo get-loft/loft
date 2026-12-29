@@ -568,7 +568,7 @@ struct ApprovalCard: View {
             .confirmationDialog("Always allow this?", isPresented: $confirmAlways, titleVisibility: .visible) {
                 Button("Always allow") { decide("allow_always") }
             } message: {
-                Text("\(request.alwaysRule) is added to the agent's allowed tools, so it won't ask again.")
+                Text(verbatim: request.alwaysMessage)
             }
     }
 

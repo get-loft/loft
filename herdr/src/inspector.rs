@@ -460,7 +460,7 @@ impl Inspector {
         }
     }
 
-    /// `rule`: the selected row is a request for a rule, which `y` doesn't allow.
+    /// `rule`: the selected row is a request for a rule, which `y` doesn't allow; and neither does `a` unless it shows whole.
     pub fn hints(&self, rule: bool) -> &'static str {
         if self.editing.is_some() {
             return "enter save · esc cancel";
@@ -468,6 +468,7 @@ impl Inspector {
         match self.tab {
             Tab::Actions => "↑↓ choose · enter run · ←→ tabs · tab back to chat",
             Tab::Config => "enter change · - previous · ←→ tabs · tab back to chat",
+            Tab::Access if rule && self.rule_seen.is_none() => "n deny · ↑↓ choose · ←→ tabs",
             Tab::Access if rule => "a always allow · n deny · ↑↓ choose · ←→ tabs",
             Tab::Access => "y allow · a always · n deny · enter change · d remove",
             Tab::Memory => "enter open · d forget · r reload · ←→ tabs",
@@ -626,8 +627,9 @@ impl Inspector {
             if end - skip <= body_h {
                 self.rule_seen = Some(id);
             } else if body_h > 0 {
-                lines.truncate(skip + body_h - 1);
-                lines.push(Line::styled(clip("     The rule doesn't fit here: allow it on the web", w), Style::new().fg(WARN)));
+                let why = wrap("Too long to show here: allow it on the web", w.saturating_sub(4));
+                lines.truncate(skip + body_h.saturating_sub(why.len()));
+                lines.extend(why.into_iter().map(|l| Line::styled(format!("     {l}"), Style::new().fg(WARN))));
             }
         }
         let body: Vec<Line> = lines.into_iter().skip(skip).collect();
@@ -737,7 +739,11 @@ mod tests {
         assert!(s.contains("END *)"), "wrapped, not cut: {s}");
         assert_eq!(i.key(key(KeyCode::Char('a')), &a, &perms), Do::Decide("p1".into(), "allow_always"));
         let s = screen(&mut i, 50, 9, &perms);
-        assert!(!s.contains("END *)") && s.contains("The rule doesn't fit here"), "{s}");
+        assert!(!s.contains("END *)") && s.contains("Too long to show here: allow it on the web"), "{s}");
+        assert!(!s.contains("a always allow · n deny") && s.contains("n deny · ↑↓ choose"), "the keys don't offer a: {s}");
+        // Narrow, the sentence wraps: where to allow it is never cut.
+        let s = screen(&mut i, 34, 9, &perms);
+        assert!(s.contains("Too long to show here") && s.contains("on the web"), "{s}");
         assert_eq!(i.key(key(KeyCode::Char('a')), &a, &perms), Do::Nothing);
         assert_eq!(i.key(key(KeyCode::Char('n')), &a, &perms), Do::Decide("p1".into(), "deny"));
 

@@ -554,10 +554,12 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             "Checkout" | crate::heartbeat::PROBE_TOOL | crate::loft_ci::TRY_TOOL => false,
             _ => !p.rule.trim().is_empty(),
         };
+        // An agent's request_permission asks for the rule itself: allowing it saves it, so there's no Allow once. It has no
+        // command or input to show, also when the rule is a bare tool name ("Bash"): its button says the rule.
+        let asks_rule = p.source == "request";
         // Allow only allows what the card shows: a command cut or with a part redacted is allowed from the chat,
         // where it shows whole.
-        let command = permission_command(&p);
-        let asked = permission_text(&p.tool_name, &p.input);
+        let (command, asked) = if asks_rule { (None, String::new()) } else { (permission_command(&p), permission_text(&p.tool_name, &p.input)) };
         let shown = text(&asked, MAX_TEXT);
         // Both are trimmed: whitespace around the command or the input isn't something to hide. The line under a
         // command counts too (a Kill's processes are what it stops), and the Mac's row draws the text.
@@ -570,8 +572,6 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         };
         let exact = command_exact && whole;
         let mut actions = Vec::new();
-        // An agent's request_permission asks for the rule itself: allowing it saves it, so there's no Allow once.
-        let asks_rule = p.source == "request";
         if exact && !asks_rule {
             // A probe or watch command allowed is remembered (heartbeat::approve), so it isn't "once".
             let label = if p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" { "Allow" } else { "Allow once" };
@@ -2792,6 +2792,14 @@ mod tests {
         save("no", &dev, "request", "Bash(npm *)");
         assert!(send("no", json!({ "decision": "deny" })).await.is_ok());
         assert_eq!((status("no"), gained(&dev)), ("denied".into(), vec![]));
+
+        // A bare tool name is a rule too, not a command that can't be shown.
+        for rule in ["Bash", "Read", "WebFetch", "AskUserQuestion", "mcp__github"] {
+            save(rule, &dev, "request", rule);
+            assert_eq!(labels(rule), [format!("Always allow {rule}").as_str(), "Deny", "Open chat"]);
+            let i = item(rule);
+            assert_eq!((i.reason.as_str(), i.text.as_str(), i.command), ("“I need npm.”", "", None), "{rule}: nothing but the rule to show");
+        }
 
         // A rule the button can't show whole: only Deny here, and the reason says where to allow it.
         for (n, rule) in [format!("Bash({} *)", "x".repeat(MAX_TEXT)), "Bash(npm\u{200b} *)".into(), "Bash(TOKEN=ghp_abcdefghijklmnopqrstuvwxyz123456 *)".into()].iter().enumerate() {

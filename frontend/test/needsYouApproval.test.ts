@@ -145,7 +145,7 @@ test("an Always allow with no rule to show isn't offered; Allow once and Deny st
 test("a permission an agent asked for itself: Always allow with its rule and Deny, no Allow once", async () => {
   calls = [];
   const always: NeedsYouAction = { ...allow[1], label: "Always allow Bash(npm *)", body: { decision: "allow_always", rule: "Bash(npm *)" } };
-  const { div, button, unmount } = render(item({ title: "Dev wants to use Bash(npm *)", text: "{}", actions: [always, allow[2]] }));
+  const { div, button, unmount } = render(item({ title: "Dev wants to use Bash(npm *)", text: "", actions: [always, allow[2]] }));
   assert.deepEqual([...div.querySelectorAll("[data-needs-you-call]")].map((x) => x.textContent), ["Always allow Bash(npm *)", "Deny"]);
   await act(async () => { button("Always allow Bash(npm *)")!.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true })); await new Promise((r) => setTimeout(r, 20)); });
   assert.deepEqual(calls, [{ url: "/api/permissions/p1", body: { decision: "allow_always", rule: "Bash(npm *)" } }]);

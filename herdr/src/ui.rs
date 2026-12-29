@@ -100,8 +100,9 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         if perm_lines.len() <= perm.height as usize {
             app.rule_seen = Some(str_of(p, "id").to_string());
         } else {
-            perm_lines.truncate((perm.height as usize).saturating_sub(1));
-            perm_lines.push(Line::styled(clip("   The rule doesn't fit here: allow it on the web · n deny", w), Style::new().fg(WARN)));
+            let why = wrap("Too long to show here: allow it on the web · n deny", w.saturating_sub(4));
+            perm_lines.truncate((perm.height as usize).saturating_sub(why.len()));
+            perm_lines.extend(why.into_iter().map(|l| Line::styled(format!("   {l}"), Style::new().fg(WARN))));
         }
     }
     f.render_widget(Paragraph::new(perm_lines), perm);
@@ -146,7 +147,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     }
 
     // Footer: a note, or what the keys do.
-    let footer = match &app.note {
+    let footer = match app.note() {
         Some(n) => Line::styled(clip(&format!(" {}", n.text), w), Style::new().fg(if n.error { BAD } else { USER })),
         None => {
             let mut hints = vec!["enter send", "alt+enter newline", "/ commands", "ctrl+s sidebar"];

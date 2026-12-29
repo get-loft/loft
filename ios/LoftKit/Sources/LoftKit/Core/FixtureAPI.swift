@@ -428,9 +428,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             msgs["be", default: []].append(m(40, "be", "system", "permission", "Probe", 1, meta: ["request_id": "pr1"]))
         }
         if args.contains("-fixture-rule-request") {
-            // An agent's request_permission: only Always allow, with its rule, and Deny (#903).
-            perms.append(PermissionRequest(id: "r1", agentId: "be", source: "request", toolName: "Bash(npm *)", input: .object([:]),
-                                           reason: "To install and test the web app without asking each time.", rule: "Bash(npm *)", status: "pending", createdAt: ago(1)))
+            // An agent's request_permission: only Always allow, with its rule, and Deny (#903); `-fixture-long-rule` for one
+            // of several lines.
+            perms.append(PermissionRequest(id: "r1", agentId: "be", source: "request", toolName: Self.askedRule, input: .object([:]),
+                                           reason: "To install and test the web app without asking each time.", rule: Self.askedRule, status: "pending", createdAt: ago(1)))
         }
         if args.contains("-fixture-said-permission") {
             // A group change: Loft's sentence, with the agent's own words quoted under it (#629).
@@ -1294,10 +1295,10 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         // `-fixture-rule-request`: its item, as the server sends it (#903).
         if ProcessInfo.processInfo.arguments.contains("-fixture-rule-request"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
             list.items.insert(NeedsYouItem(id: "permission:r1", type: "permission", urgency: 3, agent: .init(id: "be", name: "Backend Agent"), taskId: nil,
-                                           title: "Backend Agent wants to use Bash(npm *)",
+                                           title: "Backend Agent wants to use \(Self.askedRule)",
                                            reason: "“To install and test the web app without asking each time.”",
-                                           text: "{}", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
-                                            NeedsYouAction(kind: "approve_always", label: "Always allow Bash(npm *)", method: "POST", path: "/api/permissions/r1", body: ["decision": "allow_always", "rule": "Bash(npm *)"]),
+                                           text: "", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
+                                            NeedsYouAction(kind: "approve_always", label: "Always allow \(Self.askedRule)", method: "POST", path: "/api/permissions/r1", body: ["decision": "allow_always", "rule": .string(Self.askedRule)]),
                                             NeedsYouAction(kind: "deny", label: "Deny", method: "POST", path: "/api/permissions/r1", body: ["decision": "deny"]),
                                             NeedsYouAction(kind: "open", label: "Open chat", target: .init(screen: "chat", agentId: "be"))],
                                            project: p.project, pr: nil), at: 0)
@@ -1560,6 +1561,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         agentList[i].waitingSince = nil
         agentList[i].lastOutputAt = Date()
     }
+    /// The rule `-fixture-rule-request`'s agent asks for.
+    private static var askedRule: String {
+        ProcessInfo.processInfo.arguments.contains("-fixture-long-rule")
+            ? "Bash(docker compose --file infrastructure/environments/staging/docker-compose.override.yml exec warehouse_reporting_service *)" : "Bash(npm *)"
+    }
+
     public func permissions() async throws -> [PermissionRequest] { try check(); await slow(); return locked { perms } }
 
     public func decidePermission(id: String, decision: String, answers: [String: String]?) async throws {

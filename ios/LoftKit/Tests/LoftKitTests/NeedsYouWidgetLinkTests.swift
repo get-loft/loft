@@ -40,7 +40,7 @@ final class NeedsYouWidgetLinkTests: XCTestCase {
 
     /// A permission an agent asked for itself has no Allow once (#903): no Approve on the widget, its row opens the chat.
     func testAnAgentsOwnRequestHasNoApproveOnTheWidget() throws {
-        let i = try item("{}", once: false)
+        let i = try item("", once: false)
         XCTAssertNil(i.approve)
         XCTAssertEqual(i.link, .agent("dev"))
         XCTAssertEqual(i.deny?.body?["decision"], .string("deny"))
