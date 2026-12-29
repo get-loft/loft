@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -34,6 +34,12 @@ const MAX_INEXACT: usize = 300;
 /// The one wording for opening a pull request, issue or repository, the same in every app (#1159): no host named.
 const OPEN_PULL_REQUEST: &str = "Open pull request";
 const OPEN_ISSUE: &str = "Open issue";
+/// The kind of a CI recipe change's Approve, which only a client that sends `shows=recipe_diff` gets (#898): approving
+/// makes the recipe's commands run on the user's machine, so never where the change doesn't show.
+const APPROVE_RECIPE: &str = "approve_recipe";
+const SHOWS_RECIPE_DIFF: &str = "recipe_diff";
+/// What a client that draws an item's `branches` sends in `shows`: another gets them in the reason ([`Branches`]).
+const SHOWS_BRANCHES: &str = "branches";
 
 pub(crate) struct Item {
     id: String,
@@ -63,8 +69,21 @@ pub(crate) struct Item {
     tool: Option<String>,
     /// Follow-up items: its severity, medium or high.
     severity: Option<&'static str>,
-    /// A change to the CI recipe: the file, and the diff from the base branch's recipe, whole (never clipped).
+    /// A change to the CI recipe: the file, and the diff from the base branch's recipe, whole (never clipped), each line
+    /// the branch adds as it is.
     diff: Option<(String, String)>,
+    /// Items ready to merge: the branch merged and the one it goes into.
+    branches: Option<Branches>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Branches {
+    /// As text to show (`branch_text`), like `into`.
+    from: String,
+    into: String,
+    /// The item's reason with the branches in it, for a client that doesn't draw them, like the iPhone and Mac apps
+    /// from before #901. None when they're already elsewhere on its card.
+    reason: Option<String>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -202,6 +221,12 @@ fn shown_whole(raw: &str) -> (String, bool) {
     (shown, whole)
 }
 
+/// Whether a button can show the permission rule `rule` exactly as it's saved: whole, on one line of visible text (no
+/// line break, hidden character or run of spaces that would push its end out of sight), nothing in it redacted.
+fn shows_rule(rule: &str) -> bool {
+    !crate::heartbeat::hides_text(rule) && crate::agents::card_line(rule, MAX_TEXT) == rule && redact(rule) == rule
+}
+
 /// A hand-off's actions: "Run it" only for one the card shows whole, as nothing else shows a waiting hand-off.
 fn handoff_actions(h: &crate::org::Handoff, whole: bool) -> Vec<Value> {
     let base = format!("/api/hosted/handoffs/{}", h.id);
@@ -240,11 +265,58 @@ fn open_delivery(d: &crate::db::Delivery, issue: Option<&Task>) -> Value {
     }
 }
 
-/// Why a spec branch waits for Merge: "Built by A, B." only when the Delivery has builders.
-pub(crate) fn merge_reason(state: &AppState, d: &crate::db::Delivery) -> String {
+/// A branch's name as an item shows it: whole, a character that shows nothing or passes for a space written out, so a
+/// name can't read as another branch's.
+fn branch_text(name: &str) -> String {
+    let odd = |c: char| c.is_control() || (c.is_whitespace() && c != ' ') || crate::heartbeat::hides_text(c.encode_utf8(&mut [0; 4]));
+    redact(&name.chars().map(|c| if odd(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect::<String>())
+}
+
+/// An item's `branches`; None when either isn't known.
+fn branches(from: &str, into: &str) -> Option<Branches> {
+    (!from.is_empty() && !into.is_empty()).then(|| Branches { from: branch_text(from), into: branch_text(into), reason: None })
+}
+
+/// The `branches` of a plan kept in Loft, and the item's `reason` that says them.
+fn plan_branches(d: &crate::db::Delivery, reason: String) -> Option<Branches> {
+    branches(&d.branch, &crate::delivery::merge_into_names(d)).map(|b| Branches { reason: Some(reason), ..b })
+}
+
+/// The end of a plan's reason that says its branches: ": merge `spec/x` into `main`".
+fn merge_words(d: &crate::db::Delivery) -> String {
+    format!(": merge `{}` into {}", d.branch, crate::delivery::merge_into(d))
+}
+
+/// Merge for a plan kept in Loft. `into`: where the card says it goes, so one that changed since isn't merged.
+fn merge_delivery(d: &crate::db::Delivery) -> Value {
+    action("merge", "Merge", "POST", "/api/deliveries/merge".into(), json!({ "repo": d.repo, "spec": d.spec, "into": crate::delivery::merge_into_names(d) }))
+}
+
+/// The pull requests (slug in lowercase, number) with an open row whose verdicts hold it back, or whose files weren't
+/// read for its head.
+pub(crate) fn held_prs(prs: &[crate::db::PullRequest]) -> HashSet<(String, i64)> {
+    prs.iter().filter(|p| p.state == "open" && (p.kind_sha != p.head_sha || crate::prs::verdicts_hold(p))).map(pr_key).collect()
+}
+
+pub(crate) fn pr_key(p: &crate::db::PullRequest) -> (String, i64) {
+    (p.slug.to_lowercase(), p.number)
+}
+
+/// GitHub's merge states a ready PR can be in.
+pub(crate) const READY_STATES: [&str; 3] = ["clean", "unstable", "has_hooks"];
+
+/// Whether `p` is open, not a draft and has no failing or pending check.
+pub(crate) fn open_and_green(p: &crate::db::PullRequest) -> bool {
+    let n = |k: &str| p.checks[k].as_i64().unwrap_or(0);
+    p.state == "open" && !p.draft && n("failed") == 0 && n("pending") == 0
+}
+
+/// Why a spec branch waits for Merge: "Built by A, B." only when the Delivery has builders. `merge`: [`merge_words`]
+/// for a client that doesn't draw the item's `branches`, else empty.
+pub(crate) fn merge_reason(state: &AppState, d: &crate::db::Delivery, merge: &str) -> String {
     let built = crate::delivery::builders(state, d);
     let by = if built.is_empty() { String::new() } else { format!(" Built by {}.", built.join(", ")) };
-    format!("Its reviews passed: merge `{}` into {}.{by}", d.branch, crate::delivery::merge_into(d))
+    format!("Its reviews passed{merge}.{by}")
 }
 
 fn dismiss(id: &str) -> Value {
@@ -387,6 +459,7 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         tool: None,
         severity: None,
         diff: None,
+        branches: None,
     }
 }
 
@@ -430,6 +503,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -463,6 +537,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -494,6 +569,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -510,12 +586,14 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let always = match p.tool_name.as_str() {
             "Kill" => crate::processes::kill_spec(&p.rule).is_some(),
             "Checkout" | crate::heartbeat::PROBE_TOOL | crate::loft_ci::TRY_TOOL => false,
-            _ => true,
+            _ => !p.rule.trim().is_empty(),
         };
+        // An agent's request_permission asks for the rule itself: allowing it saves it, so there's no Allow once. It has no
+        // command or input to show, also when the rule is a bare tool name ("Bash"): its button says the rule.
+        let asks_rule = p.source == "request";
         // Allow only allows what the card shows: a command cut or with a part redacted is allowed from the chat,
         // where it shows whole.
-        let command = permission_command(&p);
-        let asked = permission_text(&p.tool_name, &p.input);
+        let (command, asked) = if asks_rule { (None, String::new()) } else { (permission_command(&p), permission_text(&p.tool_name, &p.input)) };
         let shown = text(&asked, MAX_TEXT);
         // Both are trimmed: whitespace around the command or the input isn't something to hide. The line under a
         // command counts too (a Kill's processes are what it stops), and the Mac's row draws the text.
@@ -528,13 +606,16 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         };
         let exact = command_exact && whole;
         let mut actions = Vec::new();
-        if exact {
+        if exact && !asks_rule {
             // A probe or watch command allowed is remembered (heartbeat::approve), so it isn't "once".
             let label = if p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" { "Allow" } else { "Allow once" };
             actions.push(action("approve", label, "POST", base.clone(), json!({ "decision": "allow_once" })));
         }
-        if exact && always {
-            actions.push(action("approve_always", "Always allow", "POST", base.clone(), json!({ "decision": "allow_always", "rule": p.rule })));
+        // Always allow saves a rule that can reach much further than the command (`Bash(git push *)`), so its button says
+        // the rule, the same one it sends; one the button can't show as it is is allowed from the chat.
+        let rule_shown = shows_rule(&p.rule);
+        if exact && always && rule_shown {
+            actions.push(action("approve_always", &format!("Always allow {}", p.rule), "POST", base.clone(), json!({ "decision": "allow_always", "rule": p.rule })));
         }
         actions.push(action("deny", "Deny", "POST", base, json!({ "decision": "deny" })));
         actions.push(open_chat(&p.agent_id));
@@ -543,6 +624,10 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let (command, shown) = if exact { (command, shown) } else { (command.map(|(c, d)| (clip(&c, MAX_INEXACT), d.map(|d| clip(&d, MAX_INEXACT)))), clip(&shown, MAX_INEXACT)) };
         if !exact {
             reason.push_str(if command_exact { "\nWhat it asks isn't shown here exactly: open the chat to allow it." } else { "\nThe command isn't shown here exactly: open the chat to allow it." });
+        } else if always && !rule_shown && asks_rule {
+            reason.push_str("\nThe rule it asks for can't be shown here exactly: open the chat to allow it.");
+        } else if always && !rule_shown {
+            reason.push_str("\nThe rule Always allow would save can't be shown here exactly: open the chat to always allow it.");
         }
         items.push(Item {
             id: format!("permission:{}", p.id),
@@ -564,6 +649,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: Some(p.tool_name.clone()),
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -607,6 +693,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 tool: None,
                 severity: None,
                 diff: None,
+                branches: None,
                 id,
             });
         }
@@ -669,6 +756,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -700,6 +788,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -743,6 +832,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -788,6 +878,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: Some(severity),
             diff: None,
+            branches: None,
         });
     }
 
@@ -817,6 +908,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -852,6 +944,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 tool: None,
                 severity: None,
                 diff: None,
+                branches: None,
             });
         }
 
@@ -906,6 +999,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     tool: None,
                     severity: None,
                     diff: None,
+                    branches: None,
                     id,
                 });
             }
@@ -952,6 +1046,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     tool: None,
                     severity: None,
                     diff: None,
+                    branches: None,
                     id,
                 });
             }
@@ -1039,6 +1134,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1100,6 +1196,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 tool: None,
                 severity: None,
                 diff: None,
+                branches: None,
                 id,
             });
         }
@@ -1151,6 +1248,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1163,35 +1261,38 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             let issue = crate::delivery::delivery_task(state, &d);
             let what = if d.standalone { format!("#{}", d.spec) } else { format!("spec #{}", d.spec) };
             let whose = if d.standalone { "The ticket's branch" } else { "The spec branch" };
+            // Approve takes what the card shows: none when part of what the branch adds would be out of sight, and the card
+            // then asks for the one decision left.
+            let unseen = crate::loft_ci::unseen(&c.base, &c.text);
+            let ask = if unseen.is_none() { "Approve" } else { "Refuse" };
             // The first recipe of a Delivery whose base branch has none (#783): the Lead's, from the repo's workflows.
-            let (title, reason) = match c.base.is_empty() {
-                true => (
-                    format!("Approve the CI recipe: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()))),
-                    format!("{whose} adds a CI recipe, so Loft CI checks this Delivery's tickets. Until you approve it, they wait for the CI on GitHub."),
-                ),
-                false => (
-                    format!("Approve the CI recipe change: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()))),
-                    format!("{whose} changes the CI recipe. Until you approve it, CI runs keep using the version on {}.", c.branch),
-                ),
+            let first = c.base.is_empty();
+            let title = format!("{ask} the CI recipe{}: {what} {}", if first { "" } else { " change" }, crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str())));
+            let reason = match (first, unseen.is_none()) {
+                (true, true) => format!("{whose} adds a CI recipe, so Loft CI checks this Delivery's tickets. Until you approve it, they wait for the CI on GitHub."),
+                (true, false) => format!("{whose} adds a CI recipe. This Delivery's tickets wait for the CI on GitHub."),
+                (false, true) => format!("{whose} changes the CI recipe. Until you approve it, CI runs keep using the version on {}.", c.branch),
+                (false, false) => format!("{whose} changes the CI recipe. CI runs keep using the version on {}.", c.branch),
             };
             let decide = |approve: bool| json!({ "repo": d.repo, "spec": d.spec, "version": c.version, "approve": approve });
-            let mut actions = vec![
-                action("approve_recipe", "Approve", "POST", "/api/deliveries/ci-recipe".into(), decide(true)),
-                action("refuse_recipe", "Refuse", "POST", "/api/deliveries/ci-recipe".into(), decide(false)),
-            ];
+            let mut shown_reason = text(&reason, MAX_REASON);
+            let mut actions = vec![];
+            match &unseen {
+                None => actions.push(action(APPROVE_RECIPE, "Approve", "POST", "/api/deliveries/ci-recipe".into(), decide(true))),
+                Some(why) => shown_reason.push_str(&format!("\nYou can't approve it: {why}. Refuse it instead.")),
+            }
+            actions.push(action("refuse_recipe", "Refuse", "POST", "/api/deliveries/ci-recipe".into(), decide(false)));
             if let Some(pr) = d.pr.filter(|_| !d.local) {
                 actions.push(json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": format!("https://github.com/{}/pull/{pr}", d.repo) } }));
             }
-            // Whole: the user approves what it shows. The branch's recipe was checked to have nothing a redaction would
-            // hide; the base branch's lines are the user's own.
-            let diff = redact(&crate::loft_ci::diff(&c.base, &c.text));
+            let diff = crate::loft_ci::shown_diff(&c.base, &c.text);
             items.push(Item {
                 kind: "ci_recipe",
                 urgency: 2,
                 agent: None,
                 task_id: issue.as_ref().map(|t| t.id.clone()),
                 title: text(&title, MAX_TITLE),
-                reason: text(&reason, MAX_REASON),
+                reason: shown_reason,
                 text: String::new(),
                 created_at: c.at.clone(),
                 links: vec![],
@@ -1204,6 +1305,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 tool: None,
                 severity: None,
                 diff: Some((crate::loft_ci::RECIPE_FILE.to_string(), diff)),
+                branches: None,
                 id,
             });
         }
@@ -1249,6 +1351,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1273,8 +1376,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 json!({ "label": "Pull request", "url": url }),
             ),
             _ => (
-                format!("Every ticket is done and its reviews passed: merge `{}` into {}.", d.branch, crate::delivery::merge_into(&d)),
-                action("merge", "Merge", "POST", "/api/deliveries/merge".into(), json!({ "repo": d.repo, "spec": d.spec })),
+                "Every ticket is done and its reviews passed.".to_string(),
+                merge_delivery(&d),
                 Value::Null,
             ),
         };
@@ -1283,8 +1386,12 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // Then the Follow-ups it left: how many of each severity at the end of the reason, kept whole past its clip, and one
         // line each in its text.
         let left = crate::follow_ups::left_by(state, &d);
-        let reason = [Some(text(&[Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" "), MAX_REASON)), crate::follow_ups::left_short(&left)];
-        let reason = reason.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let with_measures = |reason: String| {
+            let reason = [Some(text(&[Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" "), MAX_REASON)), crate::follow_ups::left_short(&left)];
+            reason.into_iter().flatten().collect::<Vec<_>>().join(" ")
+        };
+        let merges = if d.local { plan_branches(&d, with_measures(format!("Every ticket is done and its reviews passed{}.", merge_words(&d)))) } else { None };
+        let reason = with_measures(reason);
         let left = crate::follow_ups::left_list(&left, |t| t.title.clone());
         let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d), crate::delivery::infra_line(&d), left].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
@@ -1309,6 +1416,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: merges,
             id,
         });
     }
@@ -1347,6 +1455,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1361,12 +1470,12 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             agent: name(&d.dev),
             task_id: spec_task.map(|t| t.id.clone()),
             title: text(&format!("Merge \"{}\"", d.title), MAX_TITLE),
-            reason: text(&merge_reason(state, &d), MAX_REASON),
+            reason: text(&merge_reason(state, &d, ""), MAX_REASON),
             text: String::new(),
             created_at: spec_task.map_or_else(|| d.created_at.clone(), |t| t.updated_at.clone()),
             links: spec_task.map(|t| vec![json!({ "label": "Spec", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
             actions: vec![
-                action("merge", "Merge", "POST", "/api/deliveries/merge".into(), json!({ "repo": d.repo, "spec": d.spec })),
+                merge_delivery(&d),
                 dismiss(&id),
             ],
             push: ("Ready to merge".to_string(), d.title.clone()),
@@ -1377,6 +1486,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: plan_branches(&d, text(&merge_reason(state, &d, &merge_words(&d)), MAX_REASON)),
             id,
         });
     }
@@ -1387,15 +1497,13 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // (github_inbox); a tracked PR its verdicts hold isn't listed from there either. Held by PR, not by row: when any
     // agent's open row of it is held, so are the others' shares of it. A row whose files weren't read for its head
     // doesn't know what it needs yet, so it holds the PR too.
-    let pr_key = |p: &crate::db::PullRequest| (p.slug.to_lowercase(), p.number);
-    let held_prs: HashSet<(String, i64)> =
-        prs.iter().filter(|p| p.state == "open" && (p.kind_sha != p.head_sha || crate::prs::verdicts_hold(p))).map(pr_key).collect();
+    let held_prs = held_prs(&prs);
     let mut seen_prs = held_prs.clone();
     for p in &prs {
         let checks = &p.checks;
         let n = |k: &str| checks[k].as_i64().unwrap_or(0);
         let held = held_prs.contains(&pr_key(p));
-        let ready = p.state == "open" && !p.draft && p.mergeable == Some(true) && ["clean", "unstable", "has_hooks"].contains(&p.mergeable_state.as_str()) && n("failed") == 0 && n("pending") == 0 && !held;
+        let ready = open_and_green(p) && p.mergeable == Some(true) && READY_STATES.contains(&p.mergeable_state.as_str()) && !held;
         if !ready {
             continue;
         }
@@ -1418,7 +1526,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             created_at: ready_at,
             links: vec![json!({ "label": "Pull request", "url": p.url })],
             actions: vec![
-                action("merge", "Merge", "POST", format!("/api/pull-requests/{}/merge", p.id), json!({ "method": method, "sha": p.head_sha })),
+                action("merge", "Merge", "POST", format!("/api/pull-requests/{}/merge", p.id), json!({ "method": method, "sha": p.head_sha, "base": p.base_ref, "ready": true })),
                 json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": p.url } }),
                 dismiss(&id),
             ],
@@ -1430,6 +1538,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: branches(&p.head_ref, &p.base_ref),
             id,
         });
     }
@@ -1474,6 +1583,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1512,6 +1622,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1539,6 +1650,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: if g.review_requested { None } else { branches(&g.head_ref, &g.base_ref) },
             id,
         });
     }
@@ -1577,6 +1689,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1617,6 +1730,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1659,6 +1773,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1724,6 +1839,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1767,6 +1883,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1802,6 +1919,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             agent: Some((agent_id, agent_name)),
             id: item_id,
         });
@@ -1834,6 +1952,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id: LOFT_BIG.to_string(),
         });
     }
@@ -1866,6 +1985,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id: "workspaces_not_moved".to_string(),
         });
     }
@@ -1891,6 +2011,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
@@ -1924,6 +2045,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1964,6 +2086,7 @@ fn ssd_wear_item(state: &AppState) -> Option<Item> {
         tool: None,
         severity: None,
         diff: None,
+        branches: None,
         id,
     })
 }
@@ -2008,6 +2131,7 @@ fn disk_writes_item(state: &AppState) -> Option<Item> {
         tool: None,
         severity: None,
         diff: None,
+        branches: None,
         id,
     })
 }
@@ -2046,6 +2170,7 @@ pub(crate) fn to_json(i: &Item) -> Value {
         "tool": i.tool,
         "severity": i.severity,
         "diff": i.diff.as_ref().map(|(file, text)| json!({ "file": file, "text": text })),
+        "branches": i.branches.as_ref().map(|b| json!({ "from": b.from, "into": b.into })),
     })
 }
 
@@ -2099,7 +2224,7 @@ struct Last {
     sent: String,
 }
 
-/// The whole list, as `GET /api/needs-you` returns it.
+/// The whole list, as `GET /api/needs-you` returns it to a client that draws all of it.
 pub fn snapshot(state: &AppState) -> Result<Value, String> {
     look(state, &collect(state)?)
 }
@@ -2154,10 +2279,45 @@ fn same_site(headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
-/// `GET /api/needs-you`
-pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+#[derive(serde::Deserialize)]
+pub struct ListQuery {
+    /// What the client says it draws, comma-separated: see [`SHOWS_RECIPE_DIFF`] and [`SHOWS_BRANCHES`].
+    #[serde(default)]
+    shows: String,
+}
+
+/// `GET /api/needs-you`, with `?shows=recipe_diff,branches` from a client that draws a CI recipe change's whole `diff`
+/// and an item's `branches`.
+pub async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     same_site(&headers)?;
-    snapshot(&state).map(Json).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))
+    let shows = |part: &str| q.shows.split(',').any(|s| s.trim() == part);
+    let mut items = collect(&state).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if !shows(SHOWS_BRANCHES) {
+        for i in &mut items {
+            if let Some(reason) = i.branches.as_mut().and_then(|b| b.reason.take()) {
+                i.reason = reason;
+            }
+        }
+    }
+    let mut v = look(&state, &items).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if !shows(SHOWS_RECIPE_DIFF) {
+        without_recipe_approval(&mut v);
+    }
+    Ok(Json(v))
+}
+
+/// The list for a client that doesn't say it draws a recipe change's diff, like the iPhone and Mac apps from before
+/// #898, which would offer Approve with nothing above it: no Approve, and the reason says where to find it.
+fn without_recipe_approval(list: &mut Value) {
+    for i in list["items"].as_array_mut().into_iter().flatten() {
+        let Some(actions) = i["actions"].as_array_mut() else { continue };
+        let offered = actions.len();
+        actions.retain(|a| a["kind"] != APPROVE_RECIPE);
+        if actions.len() < offered {
+            let reason = i["reason"].as_str().unwrap_or_default();
+            i["reason"] = json!(format!("{reason}\nThis app doesn't show the change, so it can't approve it: open Loft on the web, or update the app."));
+        }
+    }
 }
 
 /// `POST /api/needs-you/{id}/dismiss`: hide an item until it changes (a changed item gets a new id).
@@ -2568,6 +2728,129 @@ mod tests {
         assert_eq!(item("b2").reason, "Dev wants it.");
     }
 
+    /// #900: the rule a click saves can be wider than the command asked (`Bash(git push *)`), so the button says it.
+    #[tokio::test]
+    async fn always_allow_says_the_exact_rule_it_saves() {
+        let st = state();
+        let long = format!("mcp__files__{}", "write_a_note_".repeat(30));
+        for (n, (tool, rule)) in [("Bash", "Bash(git push *)"), ("WebFetch", "WebFetch(domain:docs.rs)"), ("Kill", "Kill(/d/*/App)"), (long.as_str(), long.as_str())].into_iter().enumerate() {
+            let dev = agent(&st, &format!("Dev {n}"));
+            let id = format!("r{n}");
+            st.db.save_permission(&PermissionRequest {
+                id: id.clone(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "git push", "url": "https://docs.rs/x" }),
+                reason: String::new(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+            let items = collect(&st).unwrap();
+            let always = items.iter().find(|i| i.id == format!("permission:{id}")).unwrap().actions.iter().find(|a| a["kind"] == "approve_always").unwrap().clone();
+            let shown = always["label"].as_str().unwrap().strip_prefix("Always allow ").unwrap().to_string();
+            assert_eq!(shown, rule, "whole");
+            assert_eq!(always["body"]["rule"], shown);
+            // The click, as the clients send it.
+            let body = serde_json::from_value(always["body"].clone()).unwrap();
+            let _ = crate::api::decide_permission(State(st.clone()), Path(id), Json(body)).await.unwrap_or_else(|e| panic!("{}", e.1));
+            let saved = st.db.get_agent(&dev.id).unwrap().unwrap().allowed_tools;
+            assert_eq!(saved.iter().filter(|r| !dev.allowed_tools.contains(r)).collect::<Vec<_>>(), [&shown], "what it said is what it saved");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_cant_be_shown_exactly_is_always_allowed_from_the_chat() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let long = format!("Bash({} *)", "x".repeat(MAX_TEXT));
+        let rules = [
+            long.as_str(),
+            "Bash(GH=ghp_abcdefghijklmnopqrstuvwxyz123456 *)",
+            "Bash(git\u{200b} *)",
+            "Bash(git \u{202e}hsup *)",
+            "Bash(ls *)\nBash(*)",
+            "Bash(ls\u{2028}*)",
+            "Bash(ls\u{2800}*)",
+            "Bash(ls          *)",
+        ];
+        let save = |id: &str, rule: &str| {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Bash".into(), input: json!({ "command": "ls" }),
+                reason: "Dev wants it.".into(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        };
+        for (n, rule) in rules.iter().enumerate() {
+            save(&format!("r{n}"), rule);
+        }
+        save("none", "");
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
+        for (n, rule) in rules.iter().enumerate() {
+            let id = format!("r{n}");
+            assert_eq!(kinds(&id), ["approve", "deny", "open"], "{rule:?}");
+            assert_eq!(item(&id).reason, "Dev wants it.\nThe rule Always allow would save can't be shown here exactly: open the chat to always allow it.", "{rule:?}");
+            assert_eq!(item(&id).actions[0], action("approve", "Allow once", "POST", format!("/api/permissions/{id}"), json!({ "decision": "allow_once" })));
+        }
+        // No rule at all: nothing to save, here or in the chat.
+        assert_eq!(kinds("none"), ["approve", "deny", "open"]);
+        assert_eq!(item("none").reason, "Dev wants it.");
+    }
+
+    /// #903: `request_permission` asks for the rule itself, so allowing it always saves it: nothing says "once".
+    #[tokio::test]
+    async fn an_agent_s_own_request_is_always_allowed_or_denied_never_once() {
+        let st = state();
+        let save = |id: &str, dev: &crate::db::Agent, source: &str, rule: &str| {
+            let (tool, input) = if source == "request" { (rule, json!({})) } else { ("Bash", json!({ "command": "npm ci" })) };
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: source.into(), tool_name: tool.into(), input,
+                reason: "I need npm.".into(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        };
+        let item = |id: &str| collect(&st).unwrap().into_iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        let labels = |id: &str| item(id).actions.iter().map(|a| a["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let send = |id: &str, body: Value| crate::api::decide_permission(State(st.clone()), Path(id.to_string()), Json(serde_json::from_value(body).unwrap()));
+        let status = |id: &str| st.db.get_permission(id).unwrap().unwrap().status;
+        let gained = |dev: &crate::db::Agent| st.db.get_agent(&dev.id).unwrap().unwrap().allowed_tools.into_iter().filter(|r| !dev.allowed_tools.contains(r)).collect::<Vec<_>>();
+
+        let dev = agent(&st, "Dev");
+        save("yes", &dev, "request", "Bash(npm *)");
+        assert_eq!(labels("yes"), ["Always allow Bash(npm *)", "Deny", "Open chat"]);
+        assert_eq!(item("yes").reason, "“I need npm.”");
+        // An app from before still sends Allow once: refused, nothing saved, still waiting.
+        let e = send("yes", json!({ "decision": "allow_once" })).await.err().unwrap();
+        assert_eq!(e.0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(e.1.contains("can only be always allowed or denied"), "{}", e.1);
+        assert_eq!((status("yes"), gained(&dev)), ("pending".into(), vec![]));
+        // The click, as the clients send it.
+        let always = item("yes").actions[0].clone();
+        assert!(send("yes", always["body"].clone()).await.is_ok());
+        assert_eq!((status("yes"), gained(&dev)), ("allowed_always".into(), vec!["Bash(npm *)".to_string()]));
+
+        let dev = agent(&st, "Dev 2");
+        save("no", &dev, "request", "Bash(npm *)");
+        assert!(send("no", json!({ "decision": "deny" })).await.is_ok());
+        assert_eq!((status("no"), gained(&dev)), ("denied".into(), vec![]));
+
+        // A bare tool name is a rule too, not a command that can't be shown.
+        for rule in ["Bash", "Read", "WebFetch", "AskUserQuestion", "mcp__github"] {
+            save(rule, &dev, "request", rule);
+            assert_eq!(labels(rule), [format!("Always allow {rule}").as_str(), "Deny", "Open chat"]);
+            let i = item(rule);
+            assert_eq!((i.reason.as_str(), i.text.as_str(), i.command), ("“I need npm.”", "", None), "{rule}: nothing but the rule to show");
+        }
+
+        // A rule the button can't show whole: only Deny here, and the reason says where to allow it.
+        for (n, rule) in [format!("Bash({} *)", "x".repeat(MAX_TEXT)), "Bash(npm\u{200b} *)".into(), "Bash(TOKEN=ghp_abcdefghijklmnopqrstuvwxyz123456 *)".into()].iter().enumerate() {
+            let id = format!("hidden{n}");
+            save(&id, &dev, "request", rule);
+            assert_eq!(labels(&id), ["Deny", "Open chat"], "{rule:?}");
+            assert_eq!(item(&id).reason, "“I need npm.”\nThe rule it asks for can't be shown here exactly: open the chat to allow it.");
+        }
+
+        // A blocked tool call keeps Allow once, which saves nothing.
+        save("tool", &dev, "prompt", "Bash(npm *)");
+        assert_eq!(labels("tool"), ["Allow once", "Always allow Bash(npm *)", "Deny", "Open chat"]);
+        assert!(send("tool", json!({ "decision": "allow_once" })).await.is_ok());
+        assert_eq!((status("tool"), gained(&dev)), ("allowed_once".into(), vec![]));
+    }
+
     #[tokio::test]
     async fn a_command_shown_whole_but_trimmed_keeps_allow() {
         let st = state();
@@ -2811,7 +3094,7 @@ mod tests {
         // GitHub's inbox also sees the waiting one as ready: a tracked PR's verdicts still hold it.
         st.rt.lock().unwrap().github_inbox = vec![crate::github_inbox::GhPr {
             repo: "o/r".into(), number: 1, title: "PR 1".into(), url: "https://github.com/o/r/pull/1".into(), author: "octocat".into(),
-            head_sha: "head1".into(), created_at: now(), checks: "SUCCESS".into(), review_requested: false,
+            head_sha: "head1".into(), created_at: now(), checks: "SUCCESS".into(), head_ref: String::new(), base_ref: String::new(), review_requested: false,
         }];
         let ready = |v: &Value| v["items"].as_array().unwrap().iter().filter(|i| i["type"] == "pr_ready").map(|i| i["pr"]["number"].as_i64().unwrap()).collect::<Vec<_>>();
         let v = snapshot(&st).unwrap();
@@ -2827,6 +3110,19 @@ mod tests {
         let since = st.db.push_seen_at("pr:pr4:head1").unwrap().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(at(&snapshot(&st).unwrap(), 4), since);
+    }
+
+    /// A branch's name shows whole, and never reads as another's: what hides in it is written out (#901).
+    #[test]
+    fn a_branch_name_shows_whole_with_what_hides_in_it_written_out() {
+        let long = format!("spec/893-{}", "antes-da-release-".repeat(12));
+        for plain in ["main", "correção/menu", long.as_str(), "main in api and master in web"] {
+            assert_eq!(branch_text(plain), plain);
+        }
+        assert_eq!(branch_text("main\u{a0}"), "main\\u{a0}");
+        assert_eq!(branch_text("ma\u{200b}in"), "ma\\u{200b}in");
+        assert_eq!(branch_text("\u{202e}niam"), "\\u{202e}niam");
+        assert_eq!(branches("fix", ""), None, "not read yet");
     }
 
     /// A PR is held as a whole (Security on #1170): another agent's share of it isn't listed while the opener's row is
@@ -2883,7 +3179,7 @@ mod tests {
         // A PR ready to merge, and one with failing checks (not ready).
         let pr = |id: &str, failed: i64| PullRequest {
             id: id.into(), agent_id: dev.id.clone(), slug: "o/r".into(), number: 7 + failed, url: "https://github.com/o/r/pull/7".into(), title: "Fix it".into(),
-            state: "open".into(), mergeable: Some(true), mergeable_state: "clean".into(), merge_methods: vec!["squash".into()], head_sha: "abc".into(), kind_sha: "abc".into(),
+            state: "open".into(), mergeable: Some(true), mergeable_state: "clean".into(), merge_methods: vec!["squash".into()], head_ref: "fix-login".into(), base_ref: "main".into(), head_sha: "abc".into(), kind_sha: "abc".into(),
             checks: json!({ "total": 3, "passed": 3 - failed, "failed": failed, "pending": 0 }), created_at: now(), ..Default::default()
         };
         st.db.save_pull_request(&pr("pr1", 0)).unwrap();
@@ -2892,7 +3188,7 @@ mod tests {
         // Ready PRs found on GitHub: one already tracked above (shown once), one of yours, one review request.
         let gh = |repo: &str, n: i64, review: bool| crate::github_inbox::GhPr {
             repo: repo.into(), number: n, title: format!("PR {n}"), url: format!("https://github.com/{repo}/pull/{n}"), author: "octocat".into(),
-            head_sha: format!("sha{n}"), created_at: now(), checks: if n == 41 { String::new() } else { "SUCCESS".into() }, review_requested: review,
+            head_sha: format!("sha{n}"), head_ref: format!("fix-{n}"), base_ref: "main".into(), created_at: now(), checks: if n == 41 { String::new() } else { "SUCCESS".into() }, review_requested: review,
         };
         st.rt.lock().unwrap().github_inbox = vec![gh("o/r", 7, false), gh("acme/shop", 41, false), gh("acme/api", 1800, true)];
         let v = snapshot(&st).unwrap();
@@ -2917,6 +3213,9 @@ mod tests {
             ("acme/shop".into(), "shop".into(), 41, "none".into(), false),
             ("acme/api".into(), "api".into(), 1800, "passing".into(), true),
         ], "o/r#7 is listed once, from the tracked PR with its Merge action");
+        // Ready to merge: from which branch into which. A review to give merges nothing.
+        assert_eq!(prs.iter().map(|i| i["branches"].clone()).collect::<Vec<_>>(), [json!({ "from": "fix-login", "into": "main" }), json!({ "from": "fix-41", "into": "main" }), Value::Null]);
+        assert_eq!(prs[0]["actions"][0]["body"], json!({ "method": "squash", "sha": "abc", "base": "main", "ready": true }), "Merge sends what the card shows");
         assert_eq!((prs[0]["pr"]["draft"].clone(), prs[0]["pr"]["checks_green"].clone()), (json!(false), json!(true)));
         assert_eq!(prs[0]["actions"][0]["kind"], json!("merge"));
         assert_eq!((prs[1]["repo"].clone(), item(&v, "task_blocked")["repo"].clone()), (json!("acme/shop"), Value::Null));
@@ -3303,7 +3602,7 @@ mod tests {
         let st = state();
         let gh = |n: i64, hours_ago: i64| crate::github_inbox::GhPr {
             repo: "o/r".into(), number: n, title: format!("PR {n}"), url: format!("https://github.com/o/r/pull/{n}"), author: "octocat".into(),
-            head_sha: format!("sha{n}"), created_at: (Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339(), checks: "SUCCESS".into(), review_requested: false,
+            head_sha: format!("sha{n}"), created_at: (Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339(), checks: "SUCCESS".into(), head_ref: String::new(), base_ref: String::new(), review_requested: false,
         };
         st.rt.lock().unwrap().github_inbox = vec![gh(1, 5), gh(2, 1), gh(3, 3)];
         let numbers: Vec<i64> = snapshot(&st).unwrap()["items"].as_array().unwrap().iter().map(|i| i["pr"]["number"].as_i64().unwrap()).collect();

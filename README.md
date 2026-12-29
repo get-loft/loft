@@ -40,7 +40,7 @@ loft is built for engineers who already code with AI and want to try autonomous 
 - **Agents that work together.** Agents see each other, read each other's chats and send each other messages. A group is a team: its Lead hands out the tickets, its Devs build them, and its QA, Security, Designer and Code reviewer review them.
 - **Memory that lasts.** Each agent keeps long-term memory across conversations: your preferences, past decisions, and what it did and why.
 - **Plan and design by interview.** Type `/grill <idea>` and an agent interviews you in rounds of questions until it can publish a spec and tickets. `/grill-ui` does the same for a UI change, with mockups.
-- **You stay in control.** Approve permissions, review plans and pull requests, and follow every agent from one dashboard on your desktop or phone. **Needs you** lists everything waiting on you.
+- **You stay in control.** Approve permissions, review plans and pull requests, and follow every agent from one dashboard on your desktop or phone. **Needs you** lists everything waiting on you. Merging from it asks first, naming the branch it goes into.
 - **Lean by design.** Every agent works in its own clone of your repos, never your checkout. All of loft's data lives in one folder, `.loft/`.
 
 loft aims to support any and every coding agent: Claude Code, Codex, and whatever comes next.
@@ -61,7 +61,7 @@ loft runs on macOS, Linux and Windows 10/11 (natively in Git Bash, or in WSL2). 
 curl -fsSL https://get-loft.com/install.sh | bash
 ```
 
-The installer downloads loft to `~/loft` (set `LOFT_DIR` to change it) and runs `setup.sh`, which asks where your git repos live, builds loft and can start it at login. Already have a clone? Run `./setup.sh` from it. To run it in the foreground, use `./start.sh`.
+The installer downloads loft to `~/loft` (set `LOFT_DIR` to change it) and runs `setup.sh`, which asks where your git repos live, builds loft and can start it at login. Already have a clone? Run `./setup.sh` from it. To run it in the foreground, use `./start.sh`. Only one loft runs per checkout: a second one, on any port, says which data folder is in use and exits.
 
 On a Mac, if you started loft at login with an older version, run `./setup.sh` again and accept reinstalling the service: macOS limits the CPU and disk speed of the old one, and of every build and test it runs. An update doesn't change it.
 
@@ -80,6 +80,8 @@ The `ios/` folder has a native iPhone app for status, approvals, tasks and chat.
 ## How agents run
 
 Each agent runs headless Claude Code in its own folder under `~/.local/share/loft/`, outside any repo. Agents clone your repos instead of editing them in place, and your personal Claude Code settings, hooks and MCP servers aren't passed to them. loft gives agents a small set of tools of its own (memory, status, permissions, messaging) through a local MCP server.
+
+An agent on Codex never asks for permission: it runs without your approval inside Codex's sandbox, where it writes only in its workspace and has network access, or only reads with the Plan only mode. Its settings offer just those two, and loft says so before you switch an agent to Codex. Switching harness starts a new session, and an agent that goes back to Claude Code gets its permission mode back.
 
 Agents put a pull request's screenshots on a `pr-assets` branch of its repo, so they never land in your code. loft creates that branch from the default branch's last commit when a Delivery starts in a GitHub repo that doesn't have it. If GitHub refuses, the Delivery goes on, and the agents describe what to check by hand instead.
 

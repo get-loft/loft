@@ -221,7 +221,7 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str, said: 
         return Err(Refused { kept: "too many lines", message });
     }
     if hides_text(command) {
-        let message = "Not added, and the command didn't run: it has invisible or blank-drawing characters (zero-width, bidi, braille blank, Hangul filler, runs of no-break spaces), so the user wouldn't see all of it. Use plain text.".into();
+        let message = "Not added, and the command didn't run: it has invisible or blank-drawing characters (zero-width, bidi, braille blank, Hangul filler, runs of no-break spaces) or a Unicode line separator, so the user wouldn't see all of it. Use plain text.".into();
         return Err(Refused { kept: "has invisible characters", message });
     }
     // The card shows the command redacted, so a part it hides would run unseen. A probe's text is stored, listed and
@@ -255,12 +255,14 @@ async fn approve(state: &AppState, me: &Agent, command: &str, what: &str, said: 
     Err(Refused { kept, message: format!("Not added, and the command didn't run: {}", d.message.unwrap_or_else(|| "the user denied it.".into())) })
 }
 
-/// Whether `text` has characters that would hide part of it on the user's approval card: blank-drawing ones hide what
+/// Whether `text` has characters that would hide part of it on the user's approval card, or show it as something else:
+/// the line breaks only Unicode has (U+0085, U+2028, U+2029) start a line on the iPhone and the Mac that the shell and
+/// the file don't have, so the end of a command could pass for another line; blank-drawing ones hide what
 /// follows them as empty space (U+2800 braille blank, Hangul fillers, a run of no-break or other wide spaces), and
 /// invisible ones change what the shown text means.
 pub fn hides_text(text: &str) -> bool {
     let blank_run = text.chars().collect::<Vec<_>>().windows(2).any(|w| w.iter().all(|c| c.is_whitespace() && !c.is_ascii()));
-    blank_run || text.chars().any(|c| c == '\u{2800}' || crate::design::is_invisible(c))
+    blank_run || text.chars().any(|c| matches!(c, '\u{2800}' | '\u{85}' | '\u{2028}' | '\u{2029}') || crate::design::is_invisible(c))
 }
 
 /// Why a probe or wake is off, as the agent hears it.
@@ -1528,7 +1530,7 @@ mod tests {
         let a = agent(&st);
         // Security's forms: one line padded with blanks pushes its end out of sight.
         let pad = |c: char| format!("echo hi{}; touch ran-hidden", c.to_string().repeat(1400));
-        let forms = [pad('\u{2800}'), pad('\u{3164}'), pad('\u{a0}'), pad('\u{3000}'), "echo hi\u{a0}\u{a0}; touch ran-hidden".into(), "echo \u{202e}nur-neddih hcuot".into(), "echo hi\u{200b}".into()];
+        let forms = [pad('\u{2800}'), pad('\u{3164}'), pad('\u{a0}'), pad('\u{3000}'), "echo hi\u{a0}\u{a0}; touch ran-hidden".into(), "echo \u{202e}nur-neddih hcuot".into(), "echo hi\u{200b}".into(), "echo hi\u{85}; touch ran-hidden".into(), "echo hi\u{2028}; touch ran-hidden".into(), "echo hi\u{2029}; touch ran-hidden".into()];
         for c in &forms {
             let (r, asked) = call(&st, &a.id, "add_probe", json!({ "name": "Blank", "command": c, "why": "x" }), answering(&st, Some("allow_once"))).await;
             let r = r.unwrap_err();

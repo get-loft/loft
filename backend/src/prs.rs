@@ -71,12 +71,17 @@ pub async fn register(state: &AppState, agent_id: &str, slug: &str, number: i64,
 
 /// Pull fresh state, mergeability and checks from GitHub.
 pub async fn refresh(state: &AppState, id: &str) -> Result<PullRequest> {
-    let pr = refresh_once(state, id).await?;
+    Ok(refresh_read(state, id).await?.0)
+}
+
+/// [`refresh`], and whether GitHub answered with the PR: when it didn't, the row is what Loft knew before.
+async fn refresh_read(state: &AppState, id: &str) -> Result<(PullRequest, bool)> {
+    let (pr, read) = refresh_once(state, id).await?;
     // GitHub computes mergeability lazily; ask again shortly when it's unknown, with one retry
     // waiting per PR at most.
     let first = RETRYING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(pr.id.clone());
     if !first {
-        return Ok(pr);
+        return Ok((pr, read));
     }
     if pr.state != "open" || pr.mergeable.is_some() || pr.error.is_some() {
         RETRYING.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|s| s.remove(&pr.id));
@@ -86,18 +91,19 @@ pub async fn refresh(state: &AppState, id: &str) -> Result<PullRequest> {
             for delay in [3, 8, 20] {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 match refresh_once(&state, &id).await {
-                    Ok(p) if p.mergeable.is_none() && p.state == "open" => continue,
+                    Ok((p, _)) if p.mergeable.is_none() && p.state == "open" => continue,
                     _ => break,
                 }
             }
             RETRYING.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|s| s.remove(&id));
         }));
     }
-    Ok(pr)
+    Ok((pr, read))
 }
 
-async fn refresh_once(state: &AppState, id: &str) -> Result<PullRequest> {
+async fn refresh_once(state: &AppState, id: &str) -> Result<(PullRequest, bool)> {
     let Some(mut pr) = state.db.get_pull_request(id)? else { bail!("no such pull request") };
+    let mut read = false;
     // With the ETag, an unchanged PR answers 304, which doesn't count against the rate limit.
     match github::get_if_changed(state, &format!("/repos/{}/pulls/{}", pr.slug, pr.number), pr.etag.as_deref()).await {
         Ok(changed) => {
@@ -110,19 +116,23 @@ async fn refresh_once(state: &AppState, id: &str) -> Result<PullRequest> {
             mark_ready_if_due(state, &mut pr).await;
             pr.error = None;
             pr.gone = false;
+            read = true;
             // Checks change without the PR changing, so they're read until they settle on its head.
             let settled = pr.checks_sha == pr.head_sha && pr.checks["pending"].as_i64() == Some(0);
-            if pr.state == "open"
-                && !pr.head_sha.is_empty()
-                && !settled
-                && let Ok(c) = checks(state, &pr.slug, &pr.head_sha).await
-            {
-                pr.checks = c;
-                pr.checks_sha = pr.head_sha.clone();
+            if pr.state == "open" && !pr.head_sha.is_empty() && !settled {
+                match checks(state, &pr).await {
+                    Ok(c) => {
+                        pr.checks = c;
+                        pr.checks_sha = pr.head_sha.clone();
+                    }
+                    // Not read for now: what's known of this head stays, another head's doesn't, and the next refresh asks again.
+                    Err(_) if pr.checks_sha != pr.head_sha => pr.checks = count_checks(&[]),
+                    Err(_) => {}
+                }
             }
         }
         // Paused for the rate limit: nothing went out, so the card keeps what it had.
-        Err(e) if github::is_paused(&e) => return Ok(pr),
+        Err(e) if github::is_paused(&e) => return Ok((pr, false)),
         Err(e) if github::is_gone(&e) => {
             pr.gone = true;
             pr.error = Some("This pull request is gone from GitHub (deleted, or its repo is), so Loft stopped checking it.".into());
@@ -133,7 +143,7 @@ async fn refresh_once(state: &AppState, id: &str) -> Result<PullRequest> {
     pr.checked_at = Some(now());
     state.db.save_pull_request(&pr)?;
     emit(state, &pr);
-    Ok(pr)
+    Ok((pr, read))
 }
 
 fn apply(pr: &mut PullRequest, v: &Value) {
@@ -243,14 +253,32 @@ pub(crate) async fn commit_checks(state: &AppState, slug: &str, sha: &str) -> (R
     (runs.map(|v| list(v, "check_runs")), statuses.map(|v| list(v, "statuses")))
 }
 
-/// Summarise check runs + legacy commit statuses for a commit.
-async fn checks(state: &AppState, slug: &str, sha: &str) -> Result<Value> {
-    let (runs, statuses) = commit_checks(state, slug, sha).await;
-    let (runs, statuses) = (runs.unwrap_or_default(), statuses.unwrap_or_default());
+/// Summarise check runs + legacy commit statuses for a PR's head. An error when GitHub couldn't be read for now: checks
+/// nobody read are never "no checks". A list the token may not read is left out, as asking again won't bring it; then
+/// what was already known of this head stays, unless the other list has something failing or pending.
+async fn checks(state: &AppState, pr: &PullRequest) -> Result<Value> {
+    let (runs, statuses) = commit_checks(state, &pr.slug, &pr.head_sha).await;
+    let mut refused = false;
+    let mut list = |r: Result<Vec<Value>>| match r {
+        Err(e) if github::is_lasting(&e.to_string()) => {
+            refused = true;
+            Ok(vec![])
+        }
+        r => r,
+    };
+    let (runs, statuses) = (list(runs)?, list(statuses)?);
     let all: Vec<Check> = runs.iter().map(Check::of_run).chain(statuses.iter().map(Check::of_status)).collect();
+    if refused && pr.checks_sha == pr.head_sha && all.iter().all(|c| *c == Check::Passed) {
+        return Ok(pr.checks.clone());
+    }
+    Ok(count_checks(&all))
+}
+
+/// The counts a PR's card shows of its checks.
+fn count_checks(all: &[Check]) -> Value {
     let count = |c: Check| all.iter().filter(|x| **x == c).count();
     let (passed, failed, pending) = (count(Check::Passed), count(Check::Failed), count(Check::Pending));
-    Ok(json!({ "total": passed + failed + pending, "passed": passed, "failed": failed, "pending": pending }))
+    json!({ "total": passed + failed + pending, "passed": passed, "failed": failed, "pending": pending })
 }
 
 /// A checker's verdict on a PR: sets the label for `kind` (tests, qa, security or design) and removes its opposite in
@@ -558,21 +586,58 @@ async fn clear_stale_passes(state: &AppState, pr: &mut PullRequest) {
 /// What a Merge of a head that moved on says.
 pub const MERGE_CHANGED: &str = "The pull request changed since you saw it. Check it again before merging.";
 
-/// Merges an open PR with `method`, or with its project's merge method when None. With `sha`, the head the user saw,
-/// only that head is merged: a PR whose head moved on since is refused here, or by GitHub (409) when it moves meanwhile.
-pub async fn merge(state: &AppState, id: &str, method: Option<&str>, sha: Option<&str>) -> Result<PullRequest> {
-    let pr = refresh(state, id).await?;
-    let method = method.or(Some(pr.merge_method.as_str()).filter(|m| !m.is_empty())).unwrap_or("squash");
+/// What a Merge confirmed in Needs you says when the PR isn't ready any more.
+pub const MERGE_NOT_READY: &str = "The pull request isn't ready to merge any more, so nothing was merged. Check it again before merging.";
+
+/// What it says when GitHub couldn't be read, so Loft can't tell whether the PR is still what the user saw.
+pub const MERGE_UNREAD: &str = "Loft couldn't read the pull request on GitHub just now, so nothing was merged. Try again in a moment.";
+
+/// What the user saw of a PR as they pressed Merge: one that differs by now isn't merged.
+#[derive(Default)]
+pub struct Seen<'a> {
+    /// Its head commit.
+    pub sha: Option<&'a str>,
+    /// The branch it goes into.
+    pub base: Option<&'a str>,
+    /// It was listed as ready to merge (Needs you), so it must still be. The PR card's Merge doesn't ask for it: it says
+    /// what holds the PR and stays usable.
+    pub ready: bool,
+}
+
+/// Whether a PR just read from GitHub is still ready as Needs you lists it. While GitHub works out whether it merges
+/// cleanly (after any push to its base), that's left to GitHub, which refuses one that doesn't.
+async fn still_ready(state: &AppState, pr: &mut PullRequest) -> Result<bool> {
+    // Read again even when they had settled: a check can run again on the same head.
+    let Ok(read) = checks(state, pr).await else { bail!(MERGE_UNREAD) };
+    pr.checks = read;
+    let known = pr.mergeable.is_some() && !matches!(pr.mergeable_state.as_str(), "" | "unknown");
+    let merges = if known { pr.mergeable == Some(true) && crate::needs_you::READY_STATES.contains(&pr.mergeable_state.as_str()) } else { pr.mergeable != Some(false) };
+    let held = crate::needs_you::held_prs(&state.db.list_pull_requests(None)?);
+    Ok(merges && crate::needs_you::open_and_green(pr) && !held.contains(&crate::needs_you::pr_key(pr)))
+}
+
+/// Merges an open PR with `method`, or with its project's merge method when None. With `seen.sha`, the head the user
+/// saw, only that head is merged: a PR whose head moved on since is refused here, or by GitHub (409) when it moves
+/// meanwhile. The same for `seen.base` and `seen.ready`; with `seen.ready`, a PR GitHub didn't answer with isn't merged.
+pub async fn merge(state: &AppState, id: &str, method: Option<&str>, seen: Seen<'_>) -> Result<PullRequest> {
+    let (mut pr, read) = refresh_read(state, id).await?;
+    if seen.ready && !read {
+        bail!(pr.error.filter(|_| pr.gone).unwrap_or_else(|| MERGE_UNREAD.into()));
+    }
     if pr.state != "open" {
         bail!("pull request is already {}", pr.state);
     }
     if pr.draft {
         bail!("draft pull requests can't be merged");
     }
-    let sha = sha.filter(|s| !s.is_empty());
-    if sha.is_some_and(|s| s != pr.head_sha) {
+    let sha = seen.sha.filter(|s| !s.is_empty());
+    if sha.is_some_and(|s| s != pr.head_sha) || seen.base.is_some_and(|b| !b.is_empty() && b != pr.base_ref) {
         bail!(MERGE_CHANGED);
     }
+    if seen.ready && !still_ready(state, &mut pr).await? {
+        bail!(MERGE_NOT_READY);
+    }
+    let method = method.or(Some(pr.merge_method.as_str()).filter(|m| !m.is_empty())).unwrap_or("squash");
     let body = json!({ "merge_method": method, "sha": sha.unwrap_or(&pr.head_sha) });
     match github::request(state, reqwest::Method::PUT, &format!("/repos/{}/pulls/{}/merge", pr.slug, pr.number), Some(body)).await {
         Err(e) if e.to_string().starts_with("GitHub 409") => bail!(MERGE_CHANGED),
@@ -780,19 +845,129 @@ mod tests {
         let pr = register(&st, &a.id, slug, 4, None).await.unwrap();
         let puts = || fake.seen("/repos/octo/pr-merge-sha/pulls/4/merge");
 
-        let e = merge(&st, &pr.id, None, Some("old1111")).await.unwrap_err();
+        let e = merge(&st, &pr.id, None, Seen { sha: Some("old1111"), ..Default::default() }).await.unwrap_err();
         assert_eq!(e.to_string(), MERGE_CHANGED);
         assert!(puts().is_empty(), "GitHub isn't asked to merge a head the user didn't see");
 
         fake.route("PUT", "/repos/octo/pr-merge-sha/pulls/4/merge", 409, json!({ "message": "Head branch was modified. Review and try the merge again." }));
-        let e = merge(&st, &pr.id, None, Some("new2222")).await.unwrap_err();
+        let e = merge(&st, &pr.id, None, Seen { sha: Some("new2222"), ..Default::default() }).await.unwrap_err();
         assert_eq!(e.to_string(), MERGE_CHANGED);
         assert_eq!(puts()[0].body["sha"], "new2222", "the head seen is what GitHub merges");
 
         fake.route("PUT", "/repos/octo/pr-merge-sha/pulls/4/merge", 200, json!({ "merged": true }));
-        merge(&st, &pr.id, None, Some("new2222")).await.unwrap();
-        merge(&st, &pr.id, None, None).await.unwrap();
+        merge(&st, &pr.id, None, Seen { sha: Some("new2222"), ..Default::default() }).await.unwrap();
+        merge(&st, &pr.id, None, Seen::default()).await.unwrap();
         assert_eq!(puts().iter().map(|r| r.body["sha"].clone()).collect::<Vec<_>>(), [json!("new2222"), json!("new2222"), json!("new2222")], "no sha: the current head");
+    }
+
+    /// Needs you's Merge, confirmed (#901): what the confirm named must still hold, or GitHub isn't asked to merge.
+    #[tokio::test]
+    async fn needs_yous_merge_merges_only_a_pr_still_ready_and_going_where_the_user_saw() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let slug = "octo/pr-merge-ready";
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        let at = |tail: &str| format!("/repos/{slug}{tail}");
+        let read = |over: Value| {
+            let mut p = pull(slug, 4, "abc");
+            for (k, v) in over.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            fake.route("GET", &at("/pulls/4"), 200, p);
+        };
+        let run = |conclusion: &str| fake.route("GET", &at("/commits/abc/check-runs"), 200, json!({ "check_runs": [{ "status": "completed", "conclusion": conclusion }] }));
+        let ready = json!({ "mergeable": true, "mergeable_state": "clean", "base": { "ref": "main", "repo": {} } });
+        read(ready.clone());
+        fake.route("GET", &at("/pulls/4/files"), 200, json!([{ "filename": "backend/src/a.rs" }]));
+        fake.route("GET", &at("/commits/abc/status"), 200, json!({ "statuses": [] }));
+        run("success");
+        fake.route("PUT", &at("/pulls/4/merge"), 200, json!({ "merged": true }));
+        let pr = register(&st, &a.id, slug, 4, None).await.unwrap();
+        let v = crate::needs_you::snapshot(&st).unwrap();
+        let item = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "pr_ready").unwrap_or_else(|| panic!("{v:#}")).clone();
+        assert_eq!(item["branches"]["into"], "main");
+        // As the clients send it: the action's own body.
+        let confirm = || crate::api::merge_pull_request(axum::extract::State(st.clone()), axum::extract::Path(pr.id.clone()), axum::Json(serde_json::from_value(item["actions"][0]["body"].clone()).unwrap()));
+        let puts = || fake.seen(&at("/pulls/4/merge")).len();
+
+        // Each while the confirm was open: retargeted, back to draft, a conflict, a branch rule, a failed verdict.
+        for (over, says) in [
+            (json!({ "base": { "ref": "release", "repo": {} } }), MERGE_CHANGED),
+            (json!({ "draft": true }), "draft pull requests can't be merged"),
+            (json!({ "mergeable": false, "mergeable_state": "dirty" }), MERGE_NOT_READY),
+            (json!({ "mergeable_state": "blocked" }), MERGE_NOT_READY),
+            (json!({ "labels": [{ "name": "qa:failed" }] }), MERGE_NOT_READY),
+        ] {
+            let mut now = ready.clone();
+            now.as_object_mut().unwrap().extend(over.as_object().unwrap().clone());
+            read(now);
+            assert_eq!(confirm().await.unwrap_err().1, says, "{over}");
+        }
+        // The same commit's check ran again and failed: read again, though it had settled.
+        read(ready.clone());
+        run("failure");
+        assert_eq!(confirm().await.unwrap_err().1, MERGE_NOT_READY);
+        // GitHub can't be read: nothing says the PR is still what the user saw, whatever Loft knew before.
+        let mut stored = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        let mut know = |failed: i64, pending: i64| {
+            stored.checks = json!({ "total": 1, "passed": 1 - failed - pending, "failed": failed, "pending": pending });
+            stored.checks_sha = "abc".into();
+            st.db.save_pull_request(&stored).unwrap();
+        };
+        let runs = |status: u16| fake.route("GET", &at("/commits/abc/check-runs"), status, json!({ "message": "No" }));
+        run("success");
+        for status in [502, 403] {
+            fake.route("GET", &at("/pulls/4"), status, json!({ "message": "No" }));
+            assert_eq!(confirm().await.unwrap_err().1, MERGE_UNREAD, "the pull request, {status}");
+        }
+        read(ready.clone());
+        for (failed, pending) in [(0, 0), (1, 0), (0, 1)] {
+            know(failed, pending);
+            runs(502);
+            assert_eq!(confirm().await.unwrap_err().1, MERGE_UNREAD, "its check runs, {failed} failed and {pending} pending before");
+        }
+        // An ordinary refresh too: what was known of this head stays, and another head's counts don't pass for its own.
+        know(0, 1);
+        runs(502);
+        assert_eq!(refresh(&st, &pr.id).await.unwrap().checks["pending"], 1);
+        let mut old = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        old.checks_sha = "older".into();
+        st.db.save_pull_request(&old).unwrap();
+        assert_eq!(refresh(&st, &pr.id).await.unwrap().checks["pending"], 0);
+        // Refused for good (a token that may not read them): what Loft knew of them still holds, a second time too.
+        for (failed, pending) in [(1, 0), (0, 1)] {
+            know(failed, pending);
+            runs(403);
+            for _ in 0..2 {
+                assert_eq!(confirm().await.unwrap_err().1, MERGE_NOT_READY, "{failed} failed and {pending} pending before");
+            }
+        }
+        // And the list it may read counts.
+        know(0, 0);
+        fake.route("GET", &at("/commits/abc/status"), 200, json!({ "statuses": [{ "state": "failure" }] }));
+        assert_eq!(confirm().await.unwrap_err().1, MERGE_NOT_READY);
+        fake.route("GET", &at("/commits/abc/status"), 200, json!({ "statuses": [] }));
+        assert_eq!(puts(), 0, "GitHub isn't asked to merge any of them");
+
+        // The PR card's Merge asks for none of it: it says what holds the PR, and merges.
+        merge(&st, &pr.id, None, Seen { sha: Some("abc"), ..Default::default() }).await.unwrap();
+        assert_eq!(puts(), 1);
+
+        // Ready again, it merges; so does one GitHub hasn't worked out yet, as right after another merge into its base.
+        run("success");
+        let _ = confirm().await.unwrap();
+        let mut unknown = ready.clone();
+        unknown["mergeable"] = Value::Null;
+        unknown["mergeable_state"] = json!("unknown");
+        read(unknown);
+        let _ = confirm().await.unwrap();
+        assert_eq!(puts(), 3);
+        // A token that may never read the check runs still merges one Loft knows as green.
+        read(ready);
+        know(0, 0);
+        runs(403);
+        let _ = confirm().await.unwrap();
+        assert_eq!(puts(), 4);
     }
 
     #[tokio::test]

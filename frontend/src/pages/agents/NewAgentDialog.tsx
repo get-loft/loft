@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { FileUp, X } from "lucide-react";
+import { FileUp, TriangleAlert, X } from "lucide-react";
 import { api, roleLabel, type Agent } from "../../lib/api";
 import { applyPick, createPayload, currentPick, EMPTY_FORM, refillTemplate, rolePicks, withTeam, type AgentTemplate } from "../../lib/newAgent";
 import { RoleField } from "./RolePicker";
@@ -9,9 +9,10 @@ import { harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHar
 import type { HarnessId } from "../../lib/api";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { teamOf, withTyped } from "../../lib/team";
+import { codexWarning } from "../../lib/permissionModes";
 import { Dialog } from "../../components/Dialog";
 import { ActionButton } from "../../components/ActionButton";
-import { ErrorLine } from "../../components/Callout";
+import { Callout, ErrorLine } from "../../components/Callout";
 import { useAction } from "../../lib/useAction";
 
 export function NewAgentDialog({ groups, projects, onClose, onImport, onCreated }: { groups: string[]; projects: string[]; onClose: () => void; onImport: () => void; onCreated: (a: Agent) => void }) {
@@ -147,6 +148,8 @@ export function NewAgentDialog({ groups, projects, onClose, onImport, onCreated 
             <span className="block text-[11.5px] text-fg-3">{modelIn(harness, model).description}</span>
           </label>
         </div>
+        {/* A new agent starts on Auto, which on Codex runs without asking. */}
+        {harness.id === "codex" && <Callout tone="warn" icon={<TriangleAlert />}>{codexWarning(form.name.trim() || "this agent", "auto")}</Callout>}
         <div className="grid grid-cols-2 gap-3">
           <label className="space-y-1.5">
             <span className="eyebrow">Autonomy</span>

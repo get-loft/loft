@@ -205,10 +205,12 @@ public struct LiveLoftAPI: LoftAPI {
     /// Seconds of silence on the event stream before it counts as dead.
     static let streamIdleTimeout: TimeInterval = 30
 
-    public init(baseURL: URL) {
+    public init(baseURL: URL) { self.init(baseURL: baseURL, configuration: .default) }
+
+    /// `cfg`: the requests' configuration, before the settings below (a test answers them itself).
+    init(baseURL: URL, configuration cfg: URLSessionConfiguration) {
         Self.madeLock.withLock { Self.made += 1 }
         self.baseURL = baseURL
-        let cfg = URLSessionConfiguration.default
         // A lossy phone link can stall a request well past 15 s that would still succeed (#1310).
         cfg.timeoutIntervalForRequest = Self.requestTimeout
         cfg.waitsForConnectivity = false
@@ -290,7 +292,11 @@ public struct LiveLoftAPI: LoftAPI {
 
     public func info() async throws -> ServerInfo { try await get("/info") }
     public func taskPlan(id: String) async throws -> TaskPlan { try await get("/tasks/\(id)/plan") }
-    public func needsYou() async throws -> NeedsYouList { try await get("/needs-you") }
+    /// `shows`: the iPhone and the Mac draw a CI recipe change's diff whole (`RecipeDiffView`), so the server offers its
+    /// Approve, and an item's branches (`BranchesLine`), so its reason doesn't repeat them. An app from before gets no
+    /// Approve, and the branches in the reason.
+    static let needsYouQuery = [URLQueryItem(name: "shows", value: "recipe_diff,branches")]
+    public func needsYou() async throws -> NeedsYouList { try await get("/needs-you", query: Self.needsYouQuery) }
     public func needsYouRequest(method: String, path: String, body: JSONValue?) async throws {
         // Actions name the full path ("/api/permissions/p1"); `send` adds the /api prefix itself.
         let p = path.hasPrefix("/api/") ? String(path.dropFirst(4)) : path

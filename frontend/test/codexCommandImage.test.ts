@@ -181,3 +181,10 @@ for (const [button, path] of [["Clear context", "reset-session"], ["Compact", "c
     assert.deepEqual([r.sent, r.left.text], [[{ text: "hello", images: [] }], ""]);
   });
 }
+
+test("an empty chat doesn't say an agent on Codex asks first", async () => {
+  const codex = await chat("codex", {}, async () => {});
+  assert.match(codex.text, /runs on Codex, which never asks for permission/);
+  assert.doesNotMatch(codex.text, /asks you before/);
+  assert.match((await chat("claude", {}, async () => {})).text, /asks you before it uses anything it hasn't been granted/);
+});
