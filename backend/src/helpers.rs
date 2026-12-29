@@ -10,11 +10,15 @@
 //! calls the Loft in charge (`POST /helper/hello`), one call after the other, so a dropped connection is a call that
 //! fails and the next one that doesn't. Loft holds each call a few seconds, and answers at once when there is a heavy job
 //! for that Mac or one to stop (heavy/remote.rs). [`routes`] puts the key check on every route but the script and the one that asks.
+//!
+//! A Helper Mac of another version than this Loft's gets no job. Once it has none, Loft's answer names the version it is to
+//! `update` to, and it gets that program from here, checks it, and restarts into it (heavy/helper.rs). An older helper
+//! must always find its way: keep `/helper/hello` and `/helper/program` readable to it.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::extract::{Extension, Form, Path as UrlPath, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -54,6 +58,12 @@ const ONLINE: Duration = Duration::from_secs(30);
 const INSTALLS: Duration = Duration::from_secs(120);
 /// How often `last_seen_at` is saved while a Mac is online: it matters only if Loft stops before that Mac does.
 const SAVED: Duration = Duration::from_secs(10 * 60);
+/// How long after an update of a Helper Mac failed it is told to try again.
+const RETRY: Duration = Duration::from_secs(5 * 60);
+/// The header of the program's SHA-256.
+pub const CHECKSUM: &str = "x-loft-sha256";
+/// `loft helper --version` says the commit it was built from.
+pub const VERSION: &str = "--version";
 
 /// A Mac that asked to be a Helper Mac.
 struct Ask {
@@ -78,12 +88,18 @@ struct Seen {
     version: String,
     /// It called: one just allowed only downloads the program.
     called: bool,
+    /// Why its last update failed, and when it said so.
+    failed: Option<(String, Instant)>,
 }
 
-#[derive(Default)]
 struct Inner {
     asks: Vec<Ask>,
     online: HashMap<String, Seen>,
+    /// The version Helper Macs are to have and the program that is it: [`BUILT_FROM`] and the one that runs. Tests give
+    /// others, as an update of Loft does, and shorten [`RETRY`].
+    version: String,
+    program: PathBuf,
+    retry: Duration,
 }
 
 /// The Macs that ask, and the Helper Macs online.
@@ -91,11 +107,13 @@ pub struct Helpers {
     inner: Mutex<Inner>,
     /// [`CODE_LASTS`]; tests shorten it.
     lasts: Duration,
+    started: SystemTime,
 }
 
 impl Default for Helpers {
     fn default() -> Self {
-        Helpers { inner: Default::default(), lasts: CODE_LASTS }
+        let inner = Inner { asks: vec![], online: HashMap::new(), version: BUILT_FROM.into(), program: std::env::current_exe().unwrap_or_default(), retry: RETRY };
+        Helpers { inner: Mutex::new(inner), lasts: CODE_LASTS, started: SystemTime::now() }
     }
 }
 
@@ -106,7 +124,11 @@ impl Helpers {
 }
 
 fn hash(key: &str) -> String {
-    Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+    sha256(key.as_bytes())
+}
+
+pub fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// 244 random bits, from the system's generator.
@@ -120,11 +142,16 @@ fn random_code() -> String {
     format!("{:03} {:03}", n / 1000, n % 1000)
 }
 
-/// A Mac's name as it says it, on one line and short: it is shown beside Allow.
-fn clean_name(name: &str) -> String {
+/// What another Mac says, on one line and `most` characters long.
+fn one_line(text: &str, most: usize) -> String {
     let plain = |c: &char| !c.is_control() && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
-    let name: String = name.chars().filter(plain).take(60).collect();
-    if name.trim().is_empty() { "A Mac".into() } else { name.trim().into() }
+    text.chars().filter(plain).take(most).collect::<String>().trim().into()
+}
+
+/// A Mac's name as it says it: it is shown beside Allow.
+fn clean_name(name: &str) -> String {
+    let name = one_line(name, 60);
+    if name.is_empty() { "A Mac".into() } else { name }
 }
 
 // ---- what a Helper Mac calls ----------------------------------------------
@@ -249,11 +276,13 @@ fn changed(state: &AppState) {
     crate::needs_you::changed(state);
 }
 
-/// `GET /helper/program`: the program this Loft runs, for a Helper Mac.
-async fn program_route(req: Request) -> Result<Response, ApiError> {
-    let exe = std::env::current_exe().map_err(anyhow::Error::from)?;
-    let served = tower_http::services::ServeFile::new(exe).try_call(req).await.map_err(anyhow::Error::from)?;
-    Ok(served.into_response())
+/// `GET /helper/program`: the program this Loft runs, for a Helper Mac, with its [`CHECKSUM`]. Read whole, so the two are of
+/// the same bytes whatever happens to the file meanwhile.
+async fn program_route(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let exe = state.helpers.lock().program.clone();
+    let read = tokio::task::spawn_blocking(move || std::fs::read(exe).map(|program| (sha256(&program), program)));
+    let (sum, program) = read.await.map_err(anyhow::Error::from)?.map_err(anyhow::Error::from)?;
+    Ok(([("content-type", "application/octet-stream"), (CHECKSUM, sum.as_str())], program).into_response())
 }
 
 #[derive(Deserialize)]
@@ -266,17 +295,24 @@ struct Hello {
     /// Whether to hold the answer until there is something to say, [`EVERY`] at most.
     #[serde(default)]
     wait: bool,
+    /// Why the update it was told to make failed, once.
+    #[serde(default)]
+    failed: Option<String>,
 }
 
-/// `POST /helper/hello {version, jobs, wait}`: a Helper Mac is there. Answers with this Loft's own version, and the ids of
-/// the heavy jobs it is to `start` and to `stop`.
+/// `POST /helper/hello {version, jobs, wait, failed}`: a Helper Mac is there. Answers with the ids of the heavy jobs it is to
+/// `start` and to `stop`, and the version it is to `update` to, null when it isn't to.
 async fn hello_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, Json(hello): Json<Hello>) -> ApiResult<Value> {
     let (news, save) = {
         let mut h = state.helpers.lock();
         let before = h.online.get(&mac.id);
-        let news = before.is_none_or(|s| s.version != hello.version || !s.called);
+        let news = hello.failed.is_some() || before.is_none_or(|s| s.version != hello.version || !s.called);
         let saved = before.map(|s| s.saved).filter(|s| !news && s.elapsed() < SAVED);
-        h.online.insert(mac.id.clone(), Seen { until: Instant::now() + ONLINE, at: now(), saved: saved.unwrap_or_else(Instant::now), version: hello.version, called: true });
+        let failed = match &hello.failed {
+            Some(why) => Some((one_line(why, 300), Instant::now())),
+            None => before.and_then(|s| s.failed.clone()),
+        };
+        h.online.insert(mac.id.clone(), Seen { until: Instant::now() + ONLINE, at: now(), saved: saved.unwrap_or_else(Instant::now), version: hello.version, called: true, failed });
         (news, saved.is_none())
     };
     if save {
@@ -286,14 +322,24 @@ async fn hello_route(State(state): State<AppState>, Extension(mac): Extension<He
         crate::heavy::admit(&state);
     }
     let (start, stop) = crate::heavy::remote::orders(&state, &mac, &hello.jobs, hello.wait).await;
-    Ok(Json(json!({ "version": BUILT_FROM, "start": start, "stop": stop })))
+    let update = if hello.jobs.is_empty() && start.is_empty() && stop.is_empty() { update_to(&state, &mac.id) } else { None };
+    Ok(Json(json!({ "start": start, "stop": stop, "update": update })))
+}
+
+/// The version Helper Mac `id` is to update to now: it has another one, and its last try didn't just fail. None while this
+/// Loft is about to restart into a newer build, which its program's file may already hold.
+fn update_to(state: &AppState, id: &str) -> Option<String> {
+    let h = state.helpers.lock();
+    let s = h.online.get(id)?;
+    let due = s.version != h.version && s.failed.as_ref().is_none_or(|(_, at)| at.elapsed() >= h.retry);
+    (due && !crate::updater::newer_build_on_disk(state.helpers.started)).then(|| h.version.clone())
 }
 
 /// The Helper Macs that can take heavy jobs now: online, with this Loft's version.
 pub fn ready(state: &AppState) -> Vec<HelperMac> {
     let mut macs = state.db.helper_macs().unwrap_or_default();
     let h = state.helpers.lock();
-    macs.retain(|m| h.online.get(&m.id).is_some_and(|s| s.called && s.version == BUILT_FROM));
+    macs.retain(|m| h.online.get(&m.id).is_some_and(|s| s.called && s.version == h.version));
     macs
 }
 
@@ -327,7 +373,7 @@ pub fn waiting(state: &AppState) -> Vec<(String, String, String, String)> {
 }
 
 /// For `GET /api/heavy-jobs`: the Helper Macs (`state` is `online`, `offline` or `updating`: another version than this
-/// Loft's), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
+/// Loft's, with why its last update failed), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
 pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
     let macs = state.db.helper_macs()?;
     let running: Vec<usize> = macs.iter().map(|m| crate::heavy::running_on(state, &m.id)).collect();
@@ -337,8 +383,8 @@ pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
         .zip(running)
         .map(|(m, running)| {
             let seen = h.online.get(&m.id);
-            let is = seen.map_or("offline", |s| if s.version == BUILT_FROM { "online" } else { "updating" });
-            json!({ "id": m.id, "name": m.name, "state": is, "at_once": m.at_once, "running": running, "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
+            let is = seen.map_or("offline", |s| if s.version == h.version { "online" } else { "updating" });
+            json!({ "id": m.id, "name": m.name, "state": is, "at_once": m.at_once, "running": running, "update_error": seen.filter(|_| is == "updating").and_then(|s| s.failed.as_ref()).map(|(why, _)| why), "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
         })
         .collect();
     let asks = h
@@ -375,6 +421,7 @@ pub async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
     {
         // Locked until the key is sent, so the request can't expire or be denied halfway.
         let mut h = state.helpers.lock();
+        let version = h.version.clone();
         let a = h.asks.iter_mut().find(|a| a.id == id && a.state == "waiting").ok_or_else(over)?;
         let key = random_key();
         let mac = a.was.clone().unwrap_or_else(|| id.clone());
@@ -383,7 +430,7 @@ pub async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
         if let Some(tell) = a.tell.take() {
             let _ = tell.send(format!("key {key}\n"));
         }
-        h.online.insert(mac, Seen { until: Instant::now() + INSTALLS, at: now(), saved: Instant::now(), version: BUILT_FROM.into(), called: false });
+        h.online.insert(mac, Seen { until: Instant::now() + INSTALLS, at: now(), saved: Instant::now(), version, called: false, failed: None });
     }
     changed(&state);
     Ok(Json(json!({ "ok": true })))
@@ -403,12 +450,17 @@ pub async fn put_route(State(state): State<AppState>, UrlPath(id): UrlPath<Strin
 
 // ---- the Helper Mac's side: `loft helper <folder>` -------------------------
 
-/// Runs in helper mode: `folder` holds the Loft in charge's `url` and this Mac's `key`, as the script left them.
+/// Runs in helper mode: `folder` holds the Loft in charge's `url` and this Mac's `key`, as the script left them. With
+/// [`VERSION`] in its place, only says its version.
 pub fn cli() -> ! {
     let Some(folder) = std::env::args_os().nth(2) else {
         eprintln!("usage: loft {ARG} <folder>");
         std::process::exit(2);
     };
+    if folder == VERSION {
+        println!("{BUILT_FROM}");
+        std::process::exit(0);
+    }
     let read = |name: &str| {
         let file = Path::new(&folder).join(name);
         std::fs::read_to_string(&file).map(|t| t.trim().to_string()).unwrap_or_else(|e| {

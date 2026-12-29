@@ -92,6 +92,13 @@ pub(crate) fn later(st: &AppState, later: Duration) {
     look(st, Instant::now() + later);
 }
 
+/// As if this Loft had been updated to `version`, whose program is `program`. An update that failed is tried again after
+/// `retry`.
+pub(crate) fn becomes(st: &AppState, version: &str, program: &Path, retry: Duration) {
+    let mut h = st.helpers.lock();
+    (h.version, h.program, h.retry) = (version.into(), program.into(), retry);
+}
+
 const LONG: Duration = Duration::from_secs(120);
 
 #[tokio::test(flavor = "multi_thread")]
@@ -195,6 +202,8 @@ async fn every_route_but_the_script_and_the_one_that_asks_needs_a_key() {
     assert_eq!(l.hello(Some(&key), BUILT_FROM).await, 200);
     let sent = l.http.get(&program).bearer_auth(&key).send().await.unwrap();
     assert_eq!((sent.status().as_u16(), sent.content_length()), (200, Some(std::fs::metadata(std::env::current_exe().unwrap()).unwrap().len())), "the program this Loft runs");
+    let sum = sent.headers()[CHECKSUM].to_str().unwrap().to_string();
+    assert_eq!(sum, sha256(&sent.bytes().await.unwrap()));
     // A web page can't ask in the user's name, nor one rebound to this Mac.
     let ask = || l.http.post(format!("{}/helper/ask", l.base)).header("content-type", FORM).body("name=x");
     assert_eq!(ask().header("sec-fetch-site", "cross-site").send().await.unwrap().status(), 403);
@@ -237,6 +246,49 @@ async fn a_helper_mac_shows_whether_it_is_online_and_runs_1_job_at_once_until_ch
     }
     assert_eq!((put(id, json!(16)).await, put("nobody", json!(2)).await), (200, 404));
     assert_eq!(l.get("/heavy-jobs").await["helpers"][0]["at_once"], 16);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_mac_with_another_version_is_told_to_update_between_jobs_and_again_later_when_it_failed() {
+    let l = loft(LONG).await;
+    let key = l.add("Attic", "").await;
+    let hello = async |more: Value| {
+        let mut body = json!({ "version": "old", "jobs": [] });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let r = l.http.post(format!("{}/helper/hello", l.base)).bearer_auth(&key).json(&body).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["update"].clone()
+    };
+    let program = crate::testdir::TempDir::new("helper-program").join("loft");
+    becomes(&l.st, "new", &program, Duration::from_millis(300));
+    assert_eq!(hello(json!({})).await, "new");
+    assert_eq!(hello(json!({ "jobs": ["a"] })).await, Value::Null, "its job ends first");
+    assert_eq!(hello(json!({ "version": "new" })).await, Value::Null);
+    assert!(ready(&l.st).len() == 1);
+    assert_eq!(hello(json!({})).await, "new");
+    assert!(ready(&l.st).is_empty(), "no job until the versions match");
+
+    let error = async || l.get("/heavy-jobs").await["helpers"][0]["update_error"].clone();
+    assert_eq!(error().await, Value::Null);
+    let mut events = l.st.events.subscribe();
+    assert_eq!(hello(json!({ "failed": "no\nspace" })).await, Value::Null, "not at once");
+    assert!(matches!(events.try_recv(), Ok(Event::HeavyJobs)), "clients read it again");
+    assert_eq!((error().await, l.macs().await[0].1.as_str()), (json!("nospace"), "updating"));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(hello(json!({})).await, "new", "again later");
+    assert_eq!(hello(json!({ "version": "new" })).await, Value::Null);
+    assert_eq!((error().await, l.macs().await[0].1.as_str()), (Value::Null, "online"));
+
+    // A newer build waits on disk for this Loft to restart: its program may be that one already.
+    let mut st = l.st.clone();
+    st.helpers = Arc::new(Helpers { started: SystemTime::UNIX_EPOCH, ..Default::default() });
+    let mac = st.db.helper_macs().unwrap()[0].id.clone();
+    st.helpers.lock().online.insert(mac.clone(), Seen { until: Instant::now() + LONG, at: now(), saved: Instant::now(), version: "old".into(), called: true, failed: None });
+    assert_eq!(update_to(&st, &mac), None);
+}
+
+#[test]
+fn an_update_that_failed_is_tried_again_after_5_minutes() {
+    assert_eq!(Helpers::default().lock().retry, Duration::from_secs(300));
 }
 
 #[test]

@@ -471,3 +471,147 @@ async fn the_rules_and_the_guard_hold_there_as_here() {
     let (_, out, err) = ran(&st, &a, &["--folder", "game", "sh", "-c", "loft-heavy --folder game echo nested"]).await;
     assert_eq!((out.as_str(), err.lines().count()), ("nested\n", 1), "{err}");
 }
+
+/// A program that is Loft's helper of `version`: it says so, and calls Loft with the key and address it finds. It notes each
+/// start in `starts`.
+fn program(version: &str) -> String {
+    format!(
+        r#"#!/bin/sh
+if [ "$2" = --version ]; then echo {version}; exit; fi
+echo {version} >> "$2/starts"
+while :; do
+  curl -sf -o /dev/null -H "Authorization: Bearer $(cat "$2/key")" -H "content-type: application/json" -d '{{"version":"{version}","jobs":[],"wait":true}}' "$(cat "$2/url")/helper/hello" || sleep 1
+done
+"#
+    )
+}
+
+const LATER: Duration = Duration::from_secs(300);
+
+/// The state of the only Helper Mac, and why its update failed.
+async fn shown(st: &AppState) -> (String, Value) {
+    let v = list(st).await;
+    assert_eq!((v["helpers"].as_array().unwrap().len(), &v["asks"]), (1, &json!([])), "no new Mac, and no new code");
+    (v["helpers"][0]["state"].as_str().unwrap().into(), v["helpers"][0]["update_error"].clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_mac_updates_itself_once_its_job_ended_and_gets_no_job_until_then() {
+    let (st, a, ws) = setup().await;
+    let mac = attic(&st, "Attic").await;
+    st.db.set_helper_mac_at_once(&mac.id, 4).unwrap();
+    std::fs::write(mac.folder.join("loft"), "the old one").unwrap();
+    let key = text(mac.folder.join("key"));
+    let job = heavy(&st, &a, &["--folder", "game", "sh", "-c", "echo $$ > pid; while [ ! -f go ]; do sleep 0.05; done; echo done"]);
+    pids(mac.copy(&a).join("pid"), 1).await;
+
+    let new = st.cfg.storage_dir.join("new-loft");
+    std::fs::write(&new, program("next")).unwrap();
+    crate::helpers::tests::becomes(&st, "next", &new, LATER);
+    assert_eq!(shown(&st).await, ("updating".into(), Value::Null));
+    std::fs::create_dir_all(ws.join("film")).unwrap();
+    let (_, _, err) = ran(&st, &a, &["--folder", "film", "true"]).await;
+    assert!(err.contains(&format!("Ran on {} in ", mac_name())), "it has room, but not this version: {err}");
+
+    assert_eq!(text(mac.folder.join("loft")), "the old one", "while its job runs");
+    std::fs::write(mac.copy(&a).join("go"), "").unwrap();
+    let out = job.wait_with_output().unwrap();
+    assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(0), &b"done\n"[..]), "it ran to its end: {out:?}");
+    until("the new version to call", 40, || crate::helpers::ready(&st).len() == 1).await;
+    assert_eq!(shown(&st).await, ("online".into(), Value::Null));
+    assert_eq!((text(mac.folder.join("loft")), text(mac.folder.join("starts"))), (program("next"), "next\n".into()));
+    assert_eq!(text(mac.folder.join("key")), key);
+    assert!(!mac.folder.join("loft.update").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_helper_mac_away_during_several_updates_gets_only_the_last() {
+    let (st, ..) = setup().await;
+    let mut mac = attic(&st, "Attic").await;
+    mac.child.kill().unwrap();
+    mac.child.wait().unwrap();
+    crate::helpers::tests::later(&st, Duration::from_secs(31));
+    let new = st.cfg.storage_dir.join("new-loft");
+    for version in ["second", "third"] {
+        std::fs::write(&new, program(version)).unwrap();
+        crate::helpers::tests::becomes(&st, version, &new, LATER);
+    }
+    assert_eq!(shown(&st).await.0, "offline");
+    mac.child = start(&mac.folder);
+    until("the new version to call", 30, || crate::helpers::ready(&st).len() == 1).await;
+    assert_eq!(text(mac.folder.join("starts")), "third\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_that_fails_leaves_the_old_program_says_why_and_is_tried_again() {
+    let (st, ..) = setup().await;
+    let mut mac = attic(&st, "Attic").await;
+    std::fs::write(mac.folder.join("loft"), "the old one").unwrap();
+    let new = st.cfg.storage_dir.join("new-loft");
+    std::fs::write(&new, "#!/bin/sh\nexit 3\n").unwrap();
+    crate::helpers::tests::becomes(&st, "next", &new, Duration::ZERO);
+    let mut events = st.events.subscribe();
+    let said = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if let (state, Value::String(why)) = shown(&st).await {
+                return (state, why);
+            }
+            let _ = events.recv().await;
+        }
+    });
+    assert_eq!(said.await.expect("why it failed"), ("updating".into(), "it doesn't run on this Mac (exit status: 3)".into()));
+    assert_eq!((text(mac.folder.join("loft")).as_str(), mac.child.try_wait().unwrap()), ("the old one", None), "it runs on");
+    std::fs::write(&new, program("next")).unwrap();
+    until("the next try", 40, || crate::helpers::ready(&st).len() == 1).await;
+    assert_eq!(shown(&st).await, ("online".into(), Value::Null));
+    assert_eq!(text(mac.folder.join("starts")), "next\n");
+}
+
+/// The Loft in charge here is one that sends what it shouldn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_whole_program_with_its_checksum_and_of_the_version_said_replaces_the_old_one() {
+    use axum::response::IntoResponse;
+    /// The answer to the next download, and what the helper said failed.
+    type Shared = std::sync::Arc<std::sync::Mutex<((u16, String, String), Vec<String>)>>;
+    let shared = Shared::default();
+    let (of_hello, of_program) = (shared.clone(), shared.clone());
+    let hello = move |Json(said): Json<Value>| async move {
+        // A held call.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        of_hello.lock().unwrap().1.extend(said["failed"].as_str().map(String::from));
+        Json(json!({ "start": [], "stop": [], "update": "next" }))
+    };
+    let send = move || async move {
+        let (status, sum, body) = of_program.lock().unwrap().0.clone();
+        (axum::http::StatusCode::from_u16(status).unwrap(), [(crate::helpers::CHECKSUM, sum)], body).into_response()
+    };
+    let good = program("next");
+    let sum = |body: &str| crate::helpers::sha256(body.as_bytes());
+    shared.lock().unwrap().0 = (500, String::new(), String::new());
+    let app = axum::Router::new().route("/helper/hello", axum::routing::post(hello)).route("/helper/program", axum::routing::get(send));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let folder = crate::testdir::TempDir::new("helper");
+    for (file, holds) in [("url", format!("http://{}", listener.local_addr().unwrap())), ("key", "k".into()), ("loft", "the old one".into())] {
+        std::fs::write(folder.join(file), holds).unwrap();
+    }
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let child = start(&folder);
+    let _mac = Attic { id: String::new(), folder, child };
+    let folder = &_mac.folder;
+    let half = good[..good.len() / 2].to_string();
+    for (answer, why) in [
+        ((500, sum(&good), good.clone()), "couldn't download it"),
+        ((200, sum(&good), half), "doesn't match its checksum"),
+        ((200, String::new(), good.clone()), "doesn't match its checksum"),
+        ((200, sum(&program("other")), program("other")), "it isn't the version Loft said"),
+        ((200, sum("not a program"), "not a program".into()), "on this Mac"),
+    ] {
+        shared.lock().unwrap().0 = answer;
+        until(why, 30, || shared.lock().unwrap().1.last().is_some_and(|w| w.contains(why))).await;
+        assert_eq!(text(folder.join("loft")), "the old one", "{why}");
+        shared.lock().unwrap().1.clear();
+    }
+    assert!(!folder.join("starts").exists());
+    shared.lock().unwrap().0 = (200, sum(&good), good);
+    until("the good one", 30, || text(folder.join("starts")) == "next\n").await;
+}

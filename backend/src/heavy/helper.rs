@@ -7,14 +7,19 @@
 //! started ends with it.
 //!
 //! While it has a job, the Mac is kept awake.
+//!
+//! When Loft says so, between jobs, it updates itself ([`Helper::update`]): it goes on calling meanwhile, and its program
+//! is replaced only by one that is whole and runs here.
 
 use std::collections::HashMap;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::Context;
 use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -25,7 +30,7 @@ use super::files::{self, Entry, Kind, Unpack};
 use super::remote::{End, Order, PIECE};
 use super::{File, Root, os};
 use crate::db::now;
-use crate::helpers::EVERY;
+use crate::helpers::{ARG, CHECKSUM, EVERY, VERSION};
 use crate::updater::BUILT_FROM;
 
 /// How long after a call that failed the next one is made.
@@ -40,6 +45,9 @@ const NICE: i32 = 10;
 /// How long the output of a command that ended may still come, when something keeps it open.
 const TAIL: Duration = Duration::from_secs(5);
 
+/// How long a program just downloaded may take to say its version. macOS checks it first.
+const TRIED: Duration = Duration::from_secs(60);
+
 /// Runs in the shell that starts a command: Loft's `kill` and `loft-heavy` before what the user's profile put on the PATH.
 /// Through `env`, as zsh's `exec kill` is its own `kill`, not the one on the PATH.
 const START: &str = r#"PATH="$LOFT_SHIMS:$PATH"; unset LOFT_SHIMS; exec /usr/bin/env -- "$@""#;
@@ -51,8 +59,16 @@ struct Helper {
     folder: PathBuf,
     /// The jobs it has, each with the way to stop it.
     jobs: Mutex<HashMap<String, watch::Sender<bool>>>,
-    /// A job is gone.
-    gone: Notify,
+    /// The update under way, or why the last one failed until Loft was told.
+    update: Mutex<Update>,
+    /// A job is gone, or an update failed.
+    news: Notify,
+}
+
+#[derive(Default)]
+struct Update {
+    busy: bool,
+    failed: Option<String>,
 }
 
 /// Why a job doesn't go on.
@@ -82,12 +98,12 @@ pub fn run(url: String, key: String, folder: &Path) -> ! {
         // No limit on a whole call, which may be a big file: only on how long nothing comes.
         let http = reqwest::Client::builder().read_timeout(Duration::from_secs(60)).connect_timeout(EVERY).build()?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        anyhow::Ok((rt, Helper { http, url, key, folder, jobs: Default::default(), gone: Notify::new() }))
+        anyhow::Ok((rt, Helper { http, url, key, folder, jobs: Default::default(), update: Default::default(), news: Notify::new() }))
     })();
     match started {
         Ok((rt, helper)) => rt.block_on(Arc::new(helper).call()),
         Err(e) => {
-            eprintln!("loft {}: {e:#}", crate::helpers::ARG);
+            eprintln!("loft {ARG}: {e:#}");
             std::process::exit(1);
         }
     }
@@ -112,11 +128,12 @@ impl Helper {
         let mut wait = false;
         loop {
             let has: Vec<String> = self.jobs.lock().unwrap().keys().cloned().collect();
-            let hello = self.http.post(format!("{}/helper/hello", self.url)).bearer_auth(&self.key).timeout(EVERY * 2).json(&json!({ "version": BUILT_FROM, "jobs": has, "wait": wait }));
+            let failed = self.update.lock().unwrap().failed.clone();
+            let hello = self.http.post(format!("{}/helper/hello", self.url)).bearer_auth(&self.key).timeout(EVERY * 2).json(&json!({ "version": BUILT_FROM, "jobs": has, "wait": wait, "failed": failed }));
             let sent = tokio::select! {
                 sent = hello.send() => sent,
                 // Loft gives its place away once it hears.
-                _ = self.gone.notified() => continue,
+                _ = self.news.notified() => continue,
             };
             let (say, orders) = match sent {
                 Ok(r) if r.status().is_success() => (format!("connected to {}", self.url), r.json::<Value>().await.ok()),
@@ -134,6 +151,9 @@ impl Helper {
                 tokio::time::sleep(EVERY / 2).await;
                 continue;
             };
+            if failed.is_some() {
+                self.update.lock().unwrap().failed = None;
+            }
             let ids = |what: &str| orders[what].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(String::from)).collect::<Vec<_>>();
             for id in ids("start") {
                 self.clone().start(id);
@@ -148,7 +168,70 @@ impl Helper {
                 // Until they are gone, Loft answers at once.
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
+            if let Some(version) = orders["update"].as_str() {
+                self.clone().update(version.into());
+            }
         }
+    }
+
+    /// Replaces this program with the Loft in charge's, of `version`, and restarts into it, unless it is doing so.
+    fn update(self: Arc<Self>, version: String) {
+        if std::mem::replace(&mut self.update.lock().unwrap().busy, true) {
+            return;
+        }
+        println!("{} updating to {version}", now());
+        tokio::spawn(async move {
+            let new = self.folder.join("loft.update");
+            let done = match self.download(&new, &version).await {
+                Ok(()) => self.restart(&new),
+                e => e,
+            };
+            let _ = std::fs::remove_file(&new);
+            let mut update = self.update.lock().unwrap();
+            update.busy = false;
+            if let Err(e) = done {
+                println!("{} not updated: {e:#}", now());
+                update.failed = Some(format!("{e:#}"));
+                self.news.notify_one();
+            }
+        });
+    }
+
+    /// Gets the program of `version` into `new`: checked against Loft's checksum, and seen to run on this Mac.
+    async fn download(&self, new: &Path, version: &str) -> anyhow::Result<()> {
+        let sent = self.http.get(format!("{}/helper/program", self.url)).bearer_auth(&self.key).send().await.and_then(Response::error_for_status);
+        let sent = sent.map_err(|e| e.without_url()).context("couldn't download it")?;
+        let sum = sent.headers().get(CHECKSUM).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let program = sent.bytes().await.map_err(|e| e.without_url()).context("couldn't download it")?;
+        let at = new.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            anyhow::ensure!(crate::helpers::sha256(&program) == sum, "what was downloaded doesn't match its checksum");
+            let _ = std::fs::remove_file(&at);
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o700).open(&at).context("couldn't save it")?;
+            std::io::Write::write_all(&mut file, &program).context("couldn't save it")
+        })
+        .await??;
+        let mut c = tokio::process::Command::from(crate::sys::command(new));
+        let said = tokio::time::timeout(TRIED, c.args([ARG, VERSION]).stdin(Stdio::null()).kill_on_drop(true).output()).await;
+        let said = said.context("it doesn't answer on this Mac")?.context("it doesn't start on this Mac")?;
+        anyhow::ensure!(said.status.success(), "it doesn't run on this Mac ({})", said.status);
+        anyhow::ensure!(String::from_utf8_lossy(&said.stdout).trim() == version, "it isn't the version Loft said");
+        Ok(())
+    }
+
+    /// Puts `new` in this program's place and becomes it, with the same process. Not while there is a job: Loft says again
+    /// to update once there is none.
+    fn restart(&self, new: &Path) -> anyhow::Result<()> {
+        let jobs = self.jobs.lock().unwrap();
+        if !jobs.is_empty() {
+            return Ok(());
+        }
+        let program = self.folder.join("loft");
+        std::fs::rename(new, &program).context("couldn't replace the old one")?;
+        let e = crate::sys::command(&program).arg(ARG).arg(&self.folder).exec();
+        // The new one is in place: its service starts it.
+        eprintln!("loft {ARG}: can't restart: {e}");
+        std::process::exit(1);
     }
 
     fn start(self: Arc<Self>, id: String) {
@@ -171,7 +254,7 @@ impl Helper {
             let _ = std::fs::remove_dir_all(job.parts());
             drop(awake);
             self.jobs.lock().unwrap().remove(&id);
-            self.gone.notify_one();
+            self.news.notify_one();
         });
     }
 }

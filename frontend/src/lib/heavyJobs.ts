@@ -21,8 +21,9 @@ export type HeavyJob = {
   exit_code: number | null;
 };
 
-/** Another Mac of the user that runs heavy jobs for this Loft. `updating`: it has another version than this Loft. */
-export type HelperMac = { id: string; name: string; state: "online" | "offline" | "updating"; at_once: number; running: number; last_seen_at: string };
+/** Another Mac of the user that runs heavy jobs for this Loft. `updating`: it has another version than this Loft,
+ *  and gets this one's by itself; `update_error`: why its last try failed. */
+export type HelperMac = { id: string; name: string; state: "online" | "offline" | "updating"; at_once: number; running: number; update_error: string | null; last_seen_at: string };
 
 /** A Mac that asked to be a Helper Mac in the last minutes. While it waits it has its code, and how many seconds that
  *  can still be allowed; `left`: its Terminal stopped waiting. */
@@ -38,7 +39,7 @@ export const CODE_SECONDS = 120;
 /** A Helper Mac's state in a word, with its colours, and the line under its name. */
 export function helperState(m: HelperMac): { word: string; text: string; dot: string; sub: string } {
   if (m.state === "offline") return { word: "Offline", text: "text-warn", dot: "bg-warn", sub: `Last seen ${relTime(m.last_seen_at)}` };
-  if (m.state === "updating") return { word: "Updating", text: "text-fg-2", dot: "bg-fg-3", sub: "Gets jobs once it has this Loft's version" };
+  if (m.state === "updating") return { word: "Updating", text: "text-fg-2", dot: "bg-fg-3", sub: m.update_error ? `Couldn't update: ${m.update_error}. Tries again in a few minutes` : "Gets jobs once it has this Loft's version" };
   return { word: "Online", text: "text-good", dot: "bg-good", sub: runningLine(m.running) };
 }
 
