@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -34,6 +34,10 @@ const MAX_INEXACT: usize = 300;
 /// The one wording for opening a pull request, issue or repository, the same in every app (#1159): no host named.
 const OPEN_PULL_REQUEST: &str = "Open pull request";
 const OPEN_ISSUE: &str = "Open issue";
+/// The kind of a CI recipe change's Approve, which only a client that sends `shows=recipe_diff` gets (#898): approving
+/// makes the recipe's commands run on the user's machine, so never where the change doesn't show.
+const APPROVE_RECIPE: &str = "approve_recipe";
+const SHOWS_RECIPE_DIFF: &str = "recipe_diff";
 
 pub(crate) struct Item {
     id: String,
@@ -63,7 +67,8 @@ pub(crate) struct Item {
     tool: Option<String>,
     /// Follow-up items: its severity, medium or high.
     severity: Option<&'static str>,
-    /// A change to the CI recipe: the file, and the diff from the base branch's recipe, whole (never clipped).
+    /// A change to the CI recipe: the file, and the diff from the base branch's recipe, whole (never clipped), each line
+    /// the branch adds as it is.
     diff: Option<(String, String)>,
 }
 
@@ -1142,23 +1147,26 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 ),
             };
             let decide = |approve: bool| json!({ "repo": d.repo, "spec": d.spec, "version": c.version, "approve": approve });
-            let mut actions = vec![
-                action("approve_recipe", "Approve", "POST", "/api/deliveries/ci-recipe".into(), decide(true)),
-                action("refuse_recipe", "Refuse", "POST", "/api/deliveries/ci-recipe".into(), decide(false)),
-            ];
+            // Approve takes what the card shows: none when part of what the branch adds would be out of sight.
+            let unseen = crate::loft_ci::unseen(&c.base, &c.text);
+            let mut shown_reason = text(&reason, MAX_REASON);
+            let mut actions = vec![];
+            match &unseen {
+                None => actions.push(action(APPROVE_RECIPE, "Approve", "POST", "/api/deliveries/ci-recipe".into(), decide(true))),
+                Some(why) => shown_reason.push_str(&format!("\nYou can't approve it: {why}. Refuse it instead.")),
+            }
+            actions.push(action("refuse_recipe", "Refuse", "POST", "/api/deliveries/ci-recipe".into(), decide(false)));
             if let Some(pr) = d.pr.filter(|_| !d.local) {
                 actions.push(json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": format!("https://github.com/{}/pull/{pr}", d.repo) } }));
             }
-            // Whole: the user approves what it shows. The branch's recipe was checked to have nothing a redaction would
-            // hide; the base branch's lines are the user's own.
-            let diff = redact(&crate::loft_ci::diff(&c.base, &c.text));
+            let diff = crate::loft_ci::shown_diff(&c.base, &c.text);
             items.push(Item {
                 kind: "ci_recipe",
                 urgency: 2,
                 agent: None,
                 task_id: issue.as_ref().map(|t| t.id.clone()),
                 title: text(&title, MAX_TITLE),
-                reason: text(&reason, MAX_REASON),
+                reason: shown_reason,
                 text: String::new(),
                 created_at: c.at.clone(),
                 links: vec![],
@@ -2120,10 +2128,35 @@ fn same_site(headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
-/// `GET /api/needs-you`
-pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+#[derive(serde::Deserialize)]
+pub struct ListQuery {
+    /// What the client says it draws, comma-separated: see [`SHOWS_RECIPE_DIFF`].
+    #[serde(default)]
+    shows: String,
+}
+
+/// `GET /api/needs-you`, with `?shows=recipe_diff` from a client that draws a CI recipe change's whole `diff`.
+pub async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     same_site(&headers)?;
-    snapshot(&state).map(Json).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))
+    let mut v = snapshot(&state).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if !q.shows.split(',').any(|s| s.trim() == SHOWS_RECIPE_DIFF) {
+        without_recipe_approval(&mut v);
+    }
+    Ok(Json(v))
+}
+
+/// The list for a client that doesn't say it draws a recipe change's diff, like the iPhone and Mac apps from before
+/// #898, which would offer Approve with nothing above it: no Approve, and the reason says where to find it.
+fn without_recipe_approval(list: &mut Value) {
+    for i in list["items"].as_array_mut().into_iter().flatten() {
+        let Some(actions) = i["actions"].as_array_mut() else { continue };
+        let offered = actions.len();
+        actions.retain(|a| a["kind"] != APPROVE_RECIPE);
+        if actions.len() < offered {
+            let reason = i["reason"].as_str().unwrap_or_default();
+            i["reason"] = json!(format!("{reason}\nThis app doesn't show the change, so it can't approve it: open Loft on the web, or update the app."));
+        }
+    }
 }
 
 /// `POST /api/needs-you/{id}/dismiss`: hide an item until it changes (a changed item gets a new id).

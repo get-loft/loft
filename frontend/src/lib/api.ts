@@ -1349,8 +1349,9 @@ export const api = {
   agents: () => req<Agent[]>("GET", "/agents"),
   /** Only what the ⌘J shortcut reads; see docs/needs-you-api.md for the whole item. */
   needsYou: () => req<{ items: { agent: { id: string; name: string } | null }[] }>("GET", "/needs-you"),
-  /** The whole Needs you list, for its page and the top bar's counter. */
-  needsYouList: () => req<NeedsYouList>("GET", "/needs-you"),
+  /** The whole Needs you list, for its page and the top bar's counter. `shows`: the page draws a CI recipe change's
+   * diff whole, so the server offers its Approve. */
+  needsYouList: () => req<NeedsYouList>("GET", "/needs-you?shows=recipe_diff"),
   /** Marks the Needs you items shown as seen, for every client: the counter stops counting them. */
   needsYouSeen: (ids: string[]) => req<{ ok: boolean; new: number; new_urgent: number }>("POST", "/needs-you/seen", { ids }),
   /** Done on these items (the ones shown) that still offer it, in one call; returns how many it cleared. */

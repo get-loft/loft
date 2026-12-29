@@ -16916,6 +16916,62 @@ if [ -f store.rs ]; then exit 1; fi";
         assert!(notes.contains(&loft), "{notes}");
     }
 
+    /// #898, over HTTP: only a client that says it draws the recipe's diff is offered Approve, and only while everything
+    /// the branch adds shows on the card.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_to_the_ci_recipe_is_approved_only_where_the_client_shows_all_the_branch_adds() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-shown", "octo/lci-shown");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        let file = crate::loft_ci::RECIPE_FILE;
+        let recipe = crate::loft_ci::tests::recipe(&[], &[("base", "true", "1m")]);
+        let base = format!("# token: hunter2\n# password:\n{recipe}");
+        let repo = loft_ci_project(&st, &fake, name, &base).await;
+        let mine = format!("# token: hunter2\n# password:\n# mine\n{recipe}");
+        let sha = delivered_with(&fake, slug, &repo, &[("store.rs", "work\n"), (file, &mine)]);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        ci_run_ended(&st, slug, 41).await;
+
+        let app = axum::Router::new().nest("/api", crate::api_routes()).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/needs-you", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let item = |query: &'static str| {
+            let url = format!("{url}{query}");
+            async move {
+                let v: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+                v["items"].as_array().unwrap().iter().find(|i| i["type"] == "ci_recipe").unwrap().clone()
+            }
+        };
+        let kinds = |i: &Value| i["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        // As the main branch's iPhone and Mac apps ask: Refuse and the PR's link, and where to approve it.
+        let old = item("").await;
+        assert_eq!(kinds(&old), ["refuse_recipe", "open"]);
+        let asks = "The spec branch changes the CI recipe. Until you approve it, CI runs keep using the version on main.";
+        assert_eq!(old["reason"], format!("{asks}\nThis app doesn't show the change, so it can't approve it: open Loft on the web, or update the app."));
+        assert_eq!(kinds(&item("?shows=other").await), ["refuse_recipe", "open"]);
+
+        // This version's: Approve, with the added line as it is and the base branch's own secret hidden.
+        let new = item("?shows=recipe_diff").await;
+        assert_eq!((kinds(&new), &new["reason"]), (vec!["approve_recipe".to_string(), "refuse_recipe".into(), "open".into()], &json!(asks)));
+        let shown = new["diff"]["text"].as_str().unwrap();
+        assert!(shown.starts_with(" # token: [redacted]\n # password:\n+# mine\n"), "{shown}");
+
+        // The base branch drops the line with the secret: it's now one the branch adds, so no Approve, and why.
+        crate::delivery::update(&st, slug, 40, |d| d.recipe_changes[0].base = recipe.clone()).unwrap();
+        let held = item("?shows=recipe_diff").await;
+        assert_eq!(kinds(&held), ["refuse_recipe", "open"]);
+        let why = "a line the branch adds has something that looks like a secret or a token, which a recipe can't hold: it can read it from the machine's environment or a file";
+        assert_eq!(held["reason"], format!("{asks}\nYou can't approve it: {why}. Refuse it instead."));
+        assert!(held["diff"]["text"].as_str().unwrap().starts_with("+# token: hunter2\n"), "still as it is");
+        assert_eq!(item("").await["reason"], held["reason"], "opening the web wouldn't help");
+        let version = crate::loft_ci::recipe_version(&mine);
+        assert_eq!(decide(&st, slug, &version, true).await.unwrap_err(), format!("You can't approve this change to {file}: {why}."));
+        decide(&st, slug, &version, false).await.unwrap();
+        assert!(recipe_items(&st).is_empty(), "Refuse still works");
+    }
+
     #[tokio::test]
     async fn only_the_user_decides_a_change_to_the_ci_recipe_not_agents_or_other_sites() {
         let st = crate::tasks::tests::state();

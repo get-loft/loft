@@ -7080,6 +7080,10 @@ pub(crate) async fn decide_recipe(state: &AppState, repo: &str, spec: i64, versi
     if !IN_WORK.contains(&d.state.as_str()) {
         return Err(format!("The Delivery of {} has ended, so its CI recipe no longer counts.", subject(&d)));
     }
+    // The card offers no Approve then; the base branch may have moved since a client drew it.
+    if let Some(why) = crate::loft_ci::unseen(&c.base, &c.text).filter(|_| approve) {
+        return Err(format!("You can't approve this change to {file}: {why}."));
+    }
     let (branch, first) = (c.branch.clone(), c.base.is_empty());
     let d = update(state, repo, spec, |d| {
         if let Some(c) = d.recipe_changes.iter_mut().find(|c| c.version == version) {

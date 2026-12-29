@@ -8,6 +8,7 @@ import { createServer, type ViteDevServer } from "vite";
 import { act, createElement as h, type ReactNode } from "react";
 import { callLook, itemView, kindTag, type NeedsYouItem } from "../src/lib/needsYou.ts";
 import { highlight } from "../src/lib/syntax.ts";
+import { api } from "../src/lib/api.ts";
 
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -99,6 +100,28 @@ test("the item has the Loft CI chip in amber, its reason, the whole diff, and Ap
     assert.equal(div.querySelector("[data-needs-you-done]"), null, "no Done");
     const order = [...div.querySelectorAll("li > div > div:last-of-type button, li > div > div:last-of-type a")].map((e) => e.textContent!.trim());
     assert.deepEqual(order, ["Approve", "Refuse", "Open pull request"]);
+  } finally {
+    unmount();
+  }
+});
+
+test("the list says this page shows the diff, so the server offers Approve", async () => {
+  calls = [];
+  (answer = { version: 1, count: 0, urgent: 0, new: 0, new_urgent: 0, generated_at: "", items: [] }), (status = 200);
+  const list = api.needsYouList();
+  release();
+  await list;
+  assert.equal(calls[0].url, "/api/needs-you?shows=recipe_diff");
+});
+
+test("a change the server can't show whole has no Approve, says why, and keeps Refuse", () => {
+  const reason = "The spec branch changes the CI recipe.\nYou can't approve it: a line the branch adds has a run of 4 or more spaces or tabs. Refuse it instead.";
+  const { div, button, unmount } = render(recipe({ reason, actions: recipe().actions.slice(1) }));
+  try {
+    assert.equal(button("approve_recipe"), null);
+    assert.ok(button("refuse_recipe"));
+    assert.match(div.textContent!, /You can't approve it: a line the branch adds has a run of 4 or more spaces/);
+    assert.ok(div.querySelector(".code-block"), "the diff still shows");
   } finally {
     unmount();
   }
