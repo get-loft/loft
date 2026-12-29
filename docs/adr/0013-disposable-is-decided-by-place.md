@@ -24,4 +24,4 @@ Rejected: checking git inside `scratch/` and teaching the Check to tell a fake r
 - With Delete anyway the user can delete commits that exist nowhere else. The confirmation names them first.
 - After a Delivery, an agent's device boots from empty: about 25 s instead of 4 s, and the app and any login in it are gone.
 - A new kind of thing Loft creates on disk must say which of the three kinds it is and be listed in Clean. Loft CI's checkout is the first built that way.
-- The data folders of other Lofts on the machine are listed in Clean and never swept: a Loft can't know whether another one still uses them.
+- The data folders of other Lofts on the machine are listed in Clean and never swept: a Loft can't know whether another one still uses them. One whose Loft holds its lock (ADR 0005) is never deleted, not even with Delete anyway; one with no lock file, which a Loft from before the lock may have open, goes only with Delete anyway (#897).

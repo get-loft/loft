@@ -73,15 +73,15 @@ pub fn claim(storage: &Path) -> anyhow::Result<Option<std::fs::File>> {
     }
 }
 
-/// Whether a running Loft holds [`LOCK`] in the Loft's data folder `dir`: false only when there's no such file, or it
-/// can be locked now, so a lock that can't be tested counts as held. Never follows a symlink nor opens anything but a
-/// file.
-pub fn in_use(dir: &Path) -> bool {
+/// Whether a running Loft holds [`LOCK`] in the Loft's data folder `dir`: `Some(false)` only when it can be locked now, so
+/// a lock that can't be tested counts as held. None when there's no such file: a Loft from before the lock makes none, so
+/// there's no telling whether one is open on it. Never follows a symlink nor opens anything but a file.
+pub fn in_use(dir: &Path) -> Option<bool> {
     let lock = dir.join(LOCK);
     if !lock.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return false;
+        return None;
     }
-    std::fs::File::open(&lock).map_or(true, |f| f.try_lock_shared().is_err())
+    Some(std::fs::File::open(&lock).map_or(true, |f| f.try_lock_shared().is_err()))
 }
 
 /// The storage folder of the Loft checkout at `root`: `<data home>/loft/<root's name>-<hash of its path>/agent-local-storage`
@@ -506,27 +506,27 @@ mod tests {
         let dir = crate::testdir::TempDir::new("lock");
         let storage = dir.join(NAME);
         std::fs::create_dir_all(&storage).unwrap();
-        assert!(!in_use(&dir), "no lock file: no Loft ran here");
+        assert_eq!(in_use(&dir), None, "no lock file: can't tell");
         let hold = "$| = 1; open F, '>>', $ARGV[0] or die; flock F, LOCK_EX or die; print qq(held\n); sleep 60";
         let mut child = crate::sys::command("perl").args(["-MFcntl=:flock", "-e", hold]).arg(dir.join(LOCK)).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
         assert_eq!(line, "held\n");
-        assert!(in_use(&dir));
+        assert_eq!(in_use(&dir), Some(true));
         assert!(hold_lock(&storage).is_err(), "taken by the other process");
         child.kill().unwrap();
         child.wait().unwrap();
-        assert!(!in_use(&dir), "let go when its holder ended");
+        assert_eq!(in_use(&dir), Some(false), "let go when its holder ended");
         let held = hold_lock(&storage).unwrap();
-        assert!(in_use(&dir), "held by this one now");
+        assert_eq!(in_use(&dir), Some(true), "held by this one now");
         drop(held);
         // A process another test forks at this moment shares the lock file's descriptor, and so holds the lock, until
         // it execs (std opens files close-on-exec): let go within a moment, not at once.
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while in_use(&dir) && std::time::Instant::now() < until {
+        while in_use(&dir) == Some(true) && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert!(!in_use(&dir), "let go when this one dropped it");
+        assert_eq!(in_use(&dir), Some(false), "let go when this one dropped it");
     }
 
     /// #896: what a start does before it holds the lock writes nothing in `.loft`, and makes no folder through a
@@ -539,7 +539,7 @@ mod tests {
         std::fs::create_dir_all(root.join(".loft")).unwrap();
         let storage = to_choose(&root, &root.join(".loft"), || Ok(data.clone())).unwrap();
         let held = claim(&storage).unwrap();
-        assert!(held.is_some() && in_use(storage.parent().unwrap()));
+        assert!(held.is_some() && in_use(storage.parent().unwrap()) == Some(true));
         assert_eq!(std::fs::read_dir(storage.parent().unwrap()).unwrap().count(), 1, "the lock alone");
         assert_eq!(std::fs::read_dir(root.join(".loft")).unwrap().count(), 0);
         assert_eq!(chosen(&root, &root.join(".loft"), || Ok(data.clone())).unwrap(), storage);
@@ -569,7 +569,7 @@ mod tests {
         });
         let held = hold_lock(&storage).unwrap();
         probing.join().unwrap();
-        assert!(in_use(&dir));
+        assert_eq!(in_use(&dir), Some(true));
         drop(held);
     }
 
