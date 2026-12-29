@@ -88,6 +88,21 @@ test("the confirm names the method and where it goes, for a pull request and for
   });
 });
 
+// jsdom has no layout, so the rule is checked by what lets a name with no place to break wrap: the class on its text.
+test("the confirm breaks a long destination in its title too, instead of running past the edge", async () => {
+  const into = "release_candidate_2027_first_quarter_storefront_and_kitchen";
+  items = [pr({ branches: { from: "fix/login", into } }, { base: into })];
+  const p = await open("Needs you");
+  try {
+    await click(p.merge());
+    const named = [...dialog()!.querySelectorAll("*")].filter((e) => !e.children.length && e.textContent!.includes(into));
+    assert.deepEqual(named.map((e) => e.textContent), [`Merge into ${into}?`, into], "the title and the branches");
+    for (const e of named) assert.ok(e.classList.contains("[overflow-wrap:anywhere]"), e.outerHTML);
+  } finally {
+    p.unmount();
+  }
+});
+
 test("a Merge is offered still only for the same commit, method and branches", () => {
   assert.ok(stillOffered(pr(), [plan(), pr({ reason: "Ready to merge, 4 checks passed." })]));
   for (const now of [[], [pr({ id: "pr:pr1:def" })], [pr({}, { base: "release" })], [pr({}, { method: "merge" })], [pr({ branches: { from: "fix/login", into: "release" } })]]) assert.equal(stillOffered(pr(), now), false);

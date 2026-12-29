@@ -289,11 +289,12 @@ pub(crate) fn open_and_green(p: &crate::db::PullRequest) -> bool {
     p.state == "open" && !p.draft && n("failed") == 0 && n("pending") == 0
 }
 
-/// Why a spec branch waits for Merge: "Built by A, B." only when the Delivery has builders.
+/// Why a spec branch waits for Merge: "Built by A, B." only when the Delivery has builders. The item's `branches` say
+/// what merges into what.
 pub(crate) fn merge_reason(state: &AppState, d: &crate::db::Delivery) -> String {
     let built = crate::delivery::builders(state, d);
     let by = if built.is_empty() { String::new() } else { format!(" Built by {}.", built.join(", ")) };
-    format!("Its reviews passed: merge `{}` into {}.{by}", d.branch, crate::delivery::merge_into(d))
+    format!("Its reviews passed.{by}")
 }
 
 fn dismiss(id: &str) -> Value {

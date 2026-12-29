@@ -41,9 +41,19 @@ private struct MergeConfirm: ViewModifier {
             } message: { Text(verbatim: $0.message) }
     }
 
+    /// Any press closes the alert, one that came too early to count too: it opens again, so it never looks merged. Once
+    /// the alert is gone: one asked for while it closes doesn't show.
+    private func askAgain(_ ask: MergeAsk) {
+        Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            if asked == nil, busy == nil { asked = ask }
+        }
+    }
+
     /// Sends what was on screen when Merge was pressed; the server too refuses one that differs by now.
     private func merge(_ ask: MergeAsk) {
-        guard ask.takesPress(), busy == nil else { return }
+        guard busy == nil else { return }
+        guard ask.takesPress() else { return askAgain(ask) }
         let offered = ask.stillOffered(in: store.needsYou?.items ?? [])
         busy = ask.item.id
         Task {

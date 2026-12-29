@@ -11948,10 +11948,10 @@ mod tests {
         assert_eq!(stalled_reason(&st, &d), "Its run was lost when Loft restarted. Stopped at: closing #2.");
         // Merge: no "Built by" without builders.
         let mut r: Delivery = serde_json::from_value(serde_json::json!({ "repo": "o/r", "spec": 10, "state": "ready", "created_at": "", "branch": "spec/x", "base": "main" })).unwrap();
-        assert_eq!(crate::needs_you::merge_reason(&st, &r), "Its reviews passed: merge `spec/x` into `main`.");
+        assert_eq!(crate::needs_you::merge_reason(&st, &r), "Its reviews passed.");
         r.tickets = vec![ticket(1, "", "closed")];
         r.tickets[0].agent = a.id.clone();
-        assert_eq!(crate::needs_you::merge_reason(&st, &r), "Its reviews passed: merge `spec/x` into `main`. Built by Backend Dev.");
+        assert_eq!(crate::needs_you::merge_reason(&st, &r), "Its reviews passed. Built by Backend Dev.");
     }
 
     fn ticket(number: i64, id: &str, state: &str) -> DeliveryTicket {

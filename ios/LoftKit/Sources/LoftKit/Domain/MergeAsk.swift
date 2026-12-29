@@ -16,7 +16,8 @@ public struct MergeAsk: Equatable {
     /// "squash", "merge" or "rebase"; nil for a plan kept in Loft, which is always a merge commit in the Dev's clone.
     private var named: String? { action.body?["method"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 } }
 
-    public var title: String { item.branches.map { "Merge into \($0.into)?" } ?? "Merge?" }
+    /// The branches here and in `message` are as drawn (`drawnBranch`): an alert would hyphenate a long one.
+    public var title: String { item.branches.map { "Merge into \($0.into.drawnBranch)?" } ?? "Merge?" }
     public var confirm: String { "Confirm \(named ?? "merge")" }
 
     /// The two branches, then what Confirm does.
@@ -28,7 +29,7 @@ public struct MergeAsk: Equatable {
         case let other: other
         }
         let what = named == nil ? "\(how), in the Dev's clone. Your copy of the project isn't touched." : "\(how), on GitHub."
-        return item.branches.map { "\($0.from) → \($0.into)\n\(what)" } ?? what
+        return item.branches.map { "\($0.drawn)\n\(what)" } ?? what
     }
 
     /// Whether the list still offers the Merge that was on screen: the same commit, method and branches.

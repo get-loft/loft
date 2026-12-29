@@ -23,18 +23,21 @@ final class NeedsYouMergeTests: XCTestCase {
             """.utf8))
     }
 
+    /// What's read of a drawn text, without the marks that only place its breaks and its direction.
+    private func read(_ drawn: String) -> String { String(String.UnicodeScalarView(drawn.unicodeScalars.filter { !"\u{200B}\u{200E}\u{2066}\u{2069}".unicodeScalars.contains($0) })) }
+
     func testItNamesTheMethodAndTheBranchItGoesInto() throws {
         let ask = try XCTUnwrap(MergeAsk(try pr()))
-        XCTAssertEqual([ask.title, ask.message, ask.confirm], ["Merge into main?", "fix/login → main\nSquash and merge, on GitHub.", "Confirm squash"])
+        XCTAssertEqual([ask.title, ask.message, ask.confirm].map(read), ["Merge into main?", "fix/login → main\nSquash and merge, on GitHub.", "Confirm squash"])
         let rebase = try XCTUnwrap(MergeAsk(try pr(base: "develop", method: "rebase")))
-        XCTAssertEqual([rebase.title, rebase.confirm], ["Merge into develop?", "Confirm rebase"])
+        XCTAssertEqual([rebase.title, rebase.confirm].map(read), ["Merge into develop?", "Confirm rebase"])
     }
 
     func testAPlanKeptInLoftAsksToo() throws {
         let ask = try XCTUnwrap(MergeAsk(try plan()))
-        XCTAssertEqual(ask.title, "Merge into main in api and master in web?")
+        XCTAssertEqual(read(ask.title), "Merge into main in api and master in web?")
         XCTAssertEqual(ask.confirm, "Confirm merge")
-        XCTAssertEqual(ask.message, "spec/1-menu-sync → main in api and master in web\nCreate merge commit, in the Dev's clone. Your copy of the project isn't touched.")
+        XCTAssertEqual(read(ask.message), "spec/1-menu-sync → main in api and master in web\nCreate merge commit, in the Dev's clone. Your copy of the project isn't touched.")
     }
 
     func testAnOlderServersMergeStillAsks() throws {
@@ -65,7 +68,17 @@ final class NeedsYouMergeTests: XCTestCase {
     func testTheBranchesShowOnceAndWhole() throws {
         XCTAssertEqual(try pr().textBesideBranches, "+4 −1 in 2 files")
         XCTAssertEqual(try plan().textBesideBranches, "")
-        let long = "spec/893-" + String(repeating: "correcoes-antes-da-release-", count: 6)
+        let long = "release_candidate_2027_first_quarter_storefront_and_kitchen"
         XCTAssertEqual(long.breakable.unicodeScalars.filter { $0 != "\u{200B}" }.map(String.init).joined(), long, "only places to break are added")
+        // The confirm too: without them an alert breaks the name with a hyphen that isn't in it.
+        let ask = try XCTUnwrap(MergeAsk(try pr(base: long, from: long)))
+        XCTAssertTrue(ask.title.contains(long.breakable))
+        XCTAssertEqual(ask.message.components(separatedBy: long.breakable).count, 3)
+        XCTAssertEqual("main in api and master in web".drawnBranch, "\u{2066}main in api and master in web\u{2069}", "short words break only at the spaces")
+    }
+
+    func testARightToLeftNameDoesntSwapTheBranches() throws {
+        let ask = try XCTUnwrap(MergeAsk(try pr(from: "אבג/fix")))
+        XCTAssertTrue(ask.message.hasPrefix("\u{200E}\u{2066}אבג/fix\u{2069} → \u{2066}main\u{2069}\n"), ask.message)
     }
 }

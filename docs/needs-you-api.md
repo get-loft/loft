@@ -96,7 +96,7 @@ prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[r
 // Merge can't be undone: ask before sending it, naming the method (`body.method`; a plan kept in Loft has none, it's always a
 // merge commit) and the branch it goes into (`branches.into`). Send the body as it was on screen: a pull request with a new
 // commit (`sha`), another base (`base`) or that isn't ready any more (`ready: true`), or a plan that goes elsewhere (`into`),
-// is refused with a 400 saying so, and nothing is merged.
+// is refused with a 400 saying so, and nothing is merged. The same when GitHub can't be read just then: try again.
 { "kind": "merge", "label": "Merge", "method": "POST", "path": "/api/pull-requests/<id>/merge",
   "body": { "method": "squash", "sha": "…", "base": "main", "ready": true } }
 { "kind": "merge", "label": "Merge", "method": "POST", "path": "/api/deliveries/merge",
