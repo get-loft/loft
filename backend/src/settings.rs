@@ -79,6 +79,9 @@ pub struct Settings {
     /// When `ci_slots` last changed (RFC 3339): what Loft suggests of it counts from then ([`crate::ci_suggestion`]).
     /// [`Store::save`] keeps it, whatever a client sends.
     pub ci_slots_changed_at: Option<String>,
+    /// How many agents Loft can have before agents can't create more ([`crate::setup`]); the user always can, from the
+    /// dashboard. Within [`MAX_AGENTS`].
+    pub max_agents: u32,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -140,6 +143,7 @@ impl Default for Settings {
             disk_writes_day_gb: None,
             ci_slots: 1,
             ci_slots_changed_at: None,
+            max_agents: 60,
             handoff_auto_approve: "low".into(),
             voice: false,
             upload_types: crate::uploads::DEFAULT_FILE_TYPES.map(String::from).to_vec(),
@@ -216,6 +220,15 @@ pub fn ci_slots_refused(v: &serde_json::Value) -> Option<String> {
     (!ok).then(|| format!("CI slots must be a whole number from {} to {}: how many CI runs run at once on this machine", CI_SLOTS.start(), CI_SLOTS.end()))
 }
 
+/// The numbers Settings → General accepts for `max_agents`.
+pub const MAX_AGENTS: std::ops::RangeInclusive<u32> = 1..=1000;
+
+/// Why a value for `max_agents` is refused: anything but a whole number in [`MAX_AGENTS`].
+pub fn max_agents_refused(v: &serde_json::Value) -> Option<String> {
+    let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| MAX_AGENTS.contains(&n));
+    (!ok).then(|| format!("The agent limit must be a whole number from {} to {}", MAX_AGENTS.start(), MAX_AGENTS.end()))
+}
+
 fn days_refused(what: &str, v: &serde_json::Value) -> Option<String> {
     let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| BUILD_OUTPUT_DAYS.contains(&n));
     (!ok).then(|| format!("{what} must be a whole number from {} to {}", BUILD_OUTPUT_DAYS.start(), BUILD_OUTPUT_DAYS.end()))
@@ -243,6 +256,8 @@ impl Store {
         // A hand-edited `ci_slots` out of range: with 0 Loft CI would never start a run, and every Settings save would
         // be refused for it.
         s.ci_slots = s.ci_slots.clamp(*CI_SLOTS.start(), *CI_SLOTS.end());
+        // The same for `max_agents`, so it never blocks a save either.
+        s.max_agents = s.max_agents.clamp(*MAX_AGENTS.start(), *MAX_AGENTS.end());
         Ok(Self { path, current: RwLock::new(s.clone()), boot: s })
     }
 
@@ -282,7 +297,7 @@ impl Store {
         if s.idle_timeout_hours == 0 {
             bail!("Idle timeout must be at least 1 hour");
         }
-        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())).or_else(|| loft_warn_gb_refused(&s.loft_warn_gb.into())).or_else(|| ci_slots_refused(&s.ci_slots.into())) {
+        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())).or_else(|| loft_warn_gb_refused(&s.loft_warn_gb.into())).or_else(|| ci_slots_refused(&s.ci_slots.into())).or_else(|| max_agents_refused(&s.max_agents.into())) {
             bail!(why);
         }
         let before = self.get();
@@ -613,6 +628,30 @@ mod tests {
             other.idle_timeout_hours = 5;
             s.save(other).unwrap();
             assert_eq!((s.get().idle_timeout_hours, s.get().ci_slots), (5, kept), "{read}");
+        }
+    }
+
+    #[test]
+    fn the_agent_limit_defaults_to_60_takes_1_to_1000_and_is_kept_after_a_restart() {
+        assert_eq!(Settings::default().max_agents, 60, "a new install");
+        let s = store(r#"{ "projects_dir": "PROJECTS" }"#);
+        assert_eq!(s.get().max_agents, 60, "settings saved before it");
+        for bad in [0, 1001] {
+            assert_eq!(s.save(Settings { max_agents: bad, ..s.get() }).unwrap_err().to_string(), "The agent limit must be a whole number from 1 to 1000", "{bad}");
+        }
+        for ok in [1, 1000, 80] {
+            s.save(Settings { max_agents: ok, ..s.get() }).unwrap();
+            assert_eq!(Store::load(s.dir()).unwrap().get().max_agents, ok, "read again at the next start");
+        }
+    }
+
+    /// A settings.json edited by hand: the other settings still save.
+    #[test]
+    fn an_agent_limit_read_out_of_range_is_brought_back_from_1_to_1000() {
+        for (read, kept) in [(0, 1), (5000, 1000)] {
+            let s = store(&format!(r#"{{ "projects_dir": "PROJECTS", "max_agents": {read} }}"#));
+            assert_eq!(s.get().max_agents, kept, "{read}");
+            s.save(Settings { idle_timeout_hours: 5, ..s.get() }).unwrap();
         }
     }
 

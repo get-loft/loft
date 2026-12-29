@@ -868,6 +868,8 @@ export type Settings = {
   ci_slots?: number;
   /** When the CI slots last changed, null if never. The server's own: what a client sends is ignored. Missing from older servers. */
   ci_slots_changed_at?: string | null;
+  /** How many agents Loft can have before agents can't create more; the user always can: a whole number from 1 to 1000, 60 by default. Missing from older servers. */
+  max_agents?: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
   handoff_auto_approve?: "none" | "low" | "medium" | "high";
   /** Windows and Linux: build with voice (CMake and LLVM needed). Off until the user turns it on. */
