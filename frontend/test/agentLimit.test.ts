@@ -1,5 +1,5 @@
-// Settings › General › Agents' limit on agents creating agents (#1338), in jsdom with `api` stubbed: its value, saving
-// it with the page's Save, and a refused number.
+// Settings › General › Agents' limit on agents creating agents (#1338), in jsdom with `api` stubbed: its value, saved
+// by itself (#1355), and a refused number.
 import { after, afterEach, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -26,11 +26,6 @@ before(async () => {
   for (const k of Object.keys(api)) if (typeof api[k] === "function" && k !== "info") api[k] = () => new Promise(() => {});
   api.org = async () => ({ on: false });
   api.settings = async () => settings();
-  api.saveSettings = async (s: any) => {
-    sent.push(s);
-    limit = s.max_agents;
-    return settings();
-  };
 });
 after(() => vite.close());
 const mounted: (() => unknown)[] = [];
@@ -42,6 +37,11 @@ const flush = () => act(async () => new Promise((r) => setTimeout(r, 15)));
 async function render(saved: number | undefined) {
   limit = saved;
   sent = [];
+  api.saveSettings = async (s: any) => {
+    sent.push(s);
+    limit = s.max_agents;
+    return settings();
+  };
   const { MemoryRouter, Routes, Route } = await vite.ssrLoadModule("/test/withRouter.ts");
   const { default: SettingsPage } = await vite.ssrLoadModule("/src/pages/Settings.tsx");
   const div = document.body.appendChild(document.createElement("div"));
@@ -50,18 +50,23 @@ async function render(saved: number | undefined) {
   await act(async () => root.render(h(MemoryRouter, { initialEntries: ["/settings/general"] }, h(Routes, null, h(Route, { path: "/settings/:page", element: h(SettingsPage) })))));
   await flush();
   const card = div.querySelector<HTMLElement>("#agents")!;
-  const label = [...card.querySelectorAll("label")].find((l) => l.textContent === "Agent limit")!;
-  const input = document.getElementById(label.htmlFor) as HTMLInputElement;
+  const input = card.querySelector<HTMLInputElement>("input[aria-label='Agent limit']")!;
   const type = (v: string) =>
     act(async () => {
       Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(input, v);
       input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
     });
-  const save = async () => {
-    await act(async () => [...div.querySelectorAll("button")].find((b) => b.textContent === "Save")!.click());
+  const enter = async () => {
+    await act(async () => void input.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
     await flush();
   };
-  return { div, card, input, type, save };
+  const leave = async () => {
+    await act(async () => void input.dispatchEvent(new dom.window.FocusEvent("focusout", { bubbles: true })));
+    await flush();
+  };
+  const said = () => card.querySelector("[role=status]")!.textContent;
+  const why = () => card.querySelector("[role=alert]")?.textContent;
+  return { div, card, input, type, enter, leave, said, why };
 }
 
 test("the field shows the saved limit, and says what it limits", async () => {
@@ -71,30 +76,40 @@ test("the field shows the saved limit, and says what it limits", async () => {
   assert.equal((await render(undefined)).input.value, "60", "the default");
 });
 
-test("a new limit is saved with the page's Save", async () => {
+test("a new limit is saved on Enter or on leaving the field, says so, and never needs the page's Save", async () => {
   const c = await render(60);
   await c.type("62");
-  assert.deepEqual(sent, [], "nothing sent while typing");
-  assert.match(c.div.textContent!, /Unsaved changes/);
-  await c.save();
-  assert.equal(sent.length, 1);
-  assert.equal(sent[0].max_agents, 62);
-  assert.equal(c.input.value, "62");
+  assert.deepEqual([sent, c.said()], [[], ""], "nothing sent while typing");
+  await c.enter();
+  assert.deepEqual([sent, c.input.value, c.said()], [[{ max_agents: 62 }], "62", "Saved"]);
+  await c.leave();
+  assert.deepEqual([sent.length, c.said()], [1, "Saved"], "leaving it after Enter sends nothing again");
+  await c.type("100");
+  assert.equal(c.said(), "", "not saved yet");
+  await c.leave();
+  assert.deepEqual([sent.at(-1), c.input.value, c.said()], [{ max_agents: 100 }, "100", "Saved"]);
   assert.doesNotMatch(c.div.textContent!, /Unsaved changes/);
 });
 
 test("a number out of range, a fraction or an empty field says the range and is never sent", async () => {
-  const c = await render(60);
+  const c = await render(80);
   for (const bad of ["0", "-5", "1.5", "1001", ""]) {
     await c.type(bad);
-    assert.match(c.card.textContent!, /The agent limit must be a whole number from 1 to 1000/, bad);
+    await c.leave();
+    assert.equal(c.why(), "The agent limit must be a whole number from 1 to 1000", bad);
     assert.equal(c.input.getAttribute("aria-invalid"), "true", bad);
-    await c.save();
-    assert.deepEqual(sent, [], bad);
+    assert.deepEqual([sent, c.input.value, c.said()], [[], "80", ""], bad);
   }
-  assert.equal(limit, 60, "the saved number stays");
   await c.type("1000");
-  assert.doesNotMatch(c.card.textContent!, /must be a whole number/);
-  await c.save();
-  assert.equal(sent[0].max_agents, 1000);
+  assert.equal(c.why(), undefined);
+  await c.leave();
+  assert.deepEqual(sent, [{ max_agents: 1000 }]);
+});
+
+test("a save that fails says why, and the saved limit comes back", async () => {
+  const c = await render(60);
+  api.saveSettings = async () => Promise.reject(new Error("Loft is restarting"));
+  await c.type("90");
+  await c.enter();
+  assert.deepEqual([c.why(), c.input.value, c.said()], ["Loft is restarting", "60", ""]);
 });

@@ -126,11 +126,6 @@ export function diskWritesDayGbError(gb: number | null): string | null {
 /** How many agents Settings → General lets Loft have before agents can't create more. */
 export const MAX_AGENTS = { min: 1, max: 1000, default: 60 };
 
-/** Why a value typed for the agent limit can't be saved, or null when it can: a whole number in range. */
-export function maxAgentsError(n: number): string | null {
-  return daysError("The agent limit", n, MAX_AGENTS);
-}
-
 function daysError(what: string, days: number, { min, max }: { min: number; max: number }): string | null {
   return Number.isInteger(days) && days >= min && days <= max ? null : `${what} must be a whole number from ${min} to ${max}`;
 }
