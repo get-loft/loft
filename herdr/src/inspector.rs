@@ -95,6 +95,8 @@ enum Kind {
     Choice(Choices),
     /// A choice stored as a number.
     Number(Choices),
+    /// The permission mode, whose choices depend on the harness.
+    Mode,
 }
 
 const FIELDS: &[(&str, &str, Kind)] = &[
@@ -104,7 +106,7 @@ const FIELDS: &[(&str, &str, Kind)] = &[
     ("role", "Role", Kind::Choice(ROLES)),
     ("model", "Model", Kind::Choice(MODELS)),
     ("effort", "Effort", Kind::Choice(EFFORTS)),
-    ("permission_mode", "Permissions", Kind::Choice(MODES)),
+    ("permission_mode", "Permissions", Kind::Mode),
     ("interval_minutes", "Schedule", Kind::Number(INTERVALS)),
     ("subagent_model", "Subagent model", Kind::Choice(SUB_MODELS)),
     ("prompt", "Instructions", Kind::Long),
@@ -122,6 +124,17 @@ fn field_value(agent: &Value, key: &str) -> String {
 
 fn label_of(choices: Choices, value: &str) -> String {
     choices.iter().find(|(v, _)| *v == value).map(|(_, l)| l.to_string()).unwrap_or_else(|| if value.is_empty() { "Default".into() } else { value.to_string() })
+}
+
+/// Codex runs with no approvals inside its sandbox (backend/src/codex.rs), so an agent on it has two modes: Plan only,
+/// and running without asking, which is every other mode it can have saved.
+fn on_codex(agent: &Value) -> bool {
+    field_value(agent, "harness") == "codex"
+}
+
+fn mode_label(agent: &Value) -> String {
+    let mode = field_value(agent, "permission_mode");
+    if on_codex(agent) && mode != "plan" { "Runs without asking".into() } else { label_of(MODES, &mode) }
 }
 
 /// A schedule the list doesn't name, such as one set by an agent: "Every 7 days".
@@ -180,6 +193,8 @@ pub struct Inspector {
     pub memories: Option<Vec<Value>>,
     pub files: Option<Vec<Value>>,
     open_memory: Option<i64>,
+    /// On Codex, the last mode the agent had other than Plan only: "Runs without asking" gives it back.
+    own_mode: Option<String>,
 }
 
 fn strings(agent: &Value, key: &str) -> Vec<String> {
@@ -194,7 +209,28 @@ pub fn pending(perms: &HashMap<String, Value>) -> Vec<&Value> {
 
 impl Inspector {
     pub fn new() -> Self {
-        Self { tab: Tab::Actions, sel: 0, editing: None, memories: None, files: None, open_memory: None }
+        Self { tab: Tab::Actions, sel: 0, editing: None, memories: None, files: None, open_memory: None, own_mode: None }
+    }
+
+    /// Takes in the agent as Loft last sent it. Off Codex there's no mode to give back: the user sees and picks all five.
+    pub fn see(&mut self, agent: &Value) {
+        let mode = field_value(agent, "permission_mode");
+        if !on_codex(agent) {
+            self.own_mode = None;
+        } else if !mode.is_empty() && mode != "plan" {
+            self.own_mode = Some(mode);
+        }
+    }
+
+    /// The next (or previous) permission mode: one of five, or on Codex the other of its two.
+    fn cycle_mode(&self, agent: &Value, back: bool) -> Do {
+        let mode = field_value(agent, "permission_mode");
+        let next = match on_codex(agent) {
+            false => cycle(MODES, &mode, back),
+            true if mode == "plan" => self.own_mode.as_deref().unwrap_or("auto"),
+            true => "plan",
+        };
+        Do::Patch(json!({ "permission_mode": next }))
     }
 
     fn rows(&self, agent: &Value, perms: &HashMap<String, Value>) -> Vec<Row> {
@@ -354,6 +390,7 @@ impl Inspector {
                 match kind {
                     Kind::Choice(c) if activate || back => Do::Patch(json!({ key: cycle(c, &value, back) })),
                     Kind::Number(c) if activate || back => Do::Patch(json!({ key: cycle(c, &value, back).parse::<i64>().unwrap_or(0) })),
+                    Kind::Mode if activate || back => self.cycle_mode(agent, back),
                     Kind::Text if activate => {
                         self.editing = Some((Editing::Field(key), Composer::with(&value)));
                         Do::Nothing
@@ -368,7 +405,7 @@ impl Inspector {
                 KeyCode::Char('n') => Do::Decide(id, "deny"),
                 _ => Do::Nothing,
             },
-            Row::Mode if activate || back => Do::Patch(json!({ "permission_mode": cycle(MODES, &field_value(agent, "permission_mode"), back) })),
+            Row::Mode if activate || back => self.cycle_mode(agent, back),
             Row::Tool(key, i) if delete => {
                 let mut list = strings(agent, key);
                 if i < list.len() {
@@ -459,6 +496,7 @@ impl Inspector {
                             Some((_, l)) => l.to_string(),
                             None => every(value.parse().unwrap_or(0)),
                         },
+                        Kind::Mode => mode_label(agent),
                         Kind::Text | Kind::Long => {
                             let first = value.lines().next().unwrap_or("").to_string();
                             if first.is_empty() { "—".into() } else { first }
@@ -498,7 +536,7 @@ impl Inspector {
                 }
                 Row::Mode => {
                     lines.push(Line::styled(format!(" {mark}Permission mode"), Style::new().fg(DIM)));
-                    lines.push(Line::styled(format!("     {}", label_of(MODES, &field_value(agent, "permission_mode"))), hi(Style::new())));
+                    lines.push(Line::styled(format!("     {}", mode_label(agent)), hi(Style::new())));
                 }
                 Row::Tool(key, ti) => {
                     let t = strings(agent, key).get(*ti).cloned().unwrap_or_default();
@@ -615,5 +653,103 @@ mod tests {
         assert_eq!(i.set_tab(Tab::Memory), Do::LoadMemories);
         i.memories = Some(vec![]);
         assert_eq!(i.set_tab(Tab::Memory), Do::Nothing);
+    }
+
+    /// The two places that show and change the permission mode: Access's line and Config's Permissions field.
+    const PLACES: [(Tab, usize); 2] = [(Tab::Access, 0), (Tab::Config, 6)];
+
+    fn agent(harness: &str, mode: &str) -> Value {
+        json!({"harness":harness,"permission_mode":mode,"model":"opus","allowed_tools":[],"disallowed_tools":[]})
+    }
+
+    /// An inspector on that place's row, with the agent already seen.
+    fn at((tab, row): (Tab, usize), agent: &Value) -> Inspector {
+        let mut i = Inspector::new();
+        i.see(agent);
+        i.set_tab(tab);
+        for _ in 0..row {
+            i.key(key(KeyCode::Down), agent, &HashMap::new());
+        }
+        i
+    }
+
+    /// The mode a key asks Loft to save.
+    fn picks(i: &mut Inspector, code: KeyCode, agent: &Value) -> String {
+        match i.key(key(code), agent, &HashMap::new()) {
+            Do::Patch(p) if p.as_object().is_some_and(|o| o.len() == 1) => field_value(&p, "permission_mode"),
+            d => panic!("{d:?}"),
+        }
+    }
+
+    /// The mode on screen: the line under the place's label, in the narrowest sidebar.
+    fn shown(i: &mut Inspector, agent: &Value) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(36, 40)).unwrap();
+        t.draw(|f| i.draw(f, f.area(), agent, &HashMap::new(), true)).unwrap();
+        let cells = t.backend().buffer().content();
+        let lines: Vec<String> = cells.chunks(36).map(|l| l.iter().map(|c| c.symbol()).collect::<String>().trim_matches(['│', '▸', ' ']).to_string()).collect();
+        let label = if i.tab == Tab::Access { "Permission mode" } else { "Permissions" };
+        lines[lines.iter().position(|l| l == label).unwrap() + 1].clone()
+    }
+
+    #[test]
+    fn codex_shows_and_offers_only_its_two_modes() {
+        for place in PLACES {
+            for mode in ["auto", "default", "acceptEdits", "bypassPermissions"] {
+                let (runs, plan) = (agent("codex", mode), agent("codex", "plan"));
+                let mut i = at(place, &runs);
+                assert_eq!(shown(&mut i, &runs), "Runs without asking", "{mode}");
+                // Both ways it goes to Plan only, and from there back to the agent's own mode.
+                for code in [KeyCode::Enter, KeyCode::Char('-')] {
+                    assert_eq!(picks(&mut i, code, &runs), "plan", "{mode}");
+                    i.see(&plan);
+                    assert_eq!(shown(&mut i, &plan), "Plan only");
+                    assert_eq!(picks(&mut i, code, &plan), mode);
+                    i.see(&runs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_runs_as_auto_when_only_plan_is_known() {
+        let plan = agent("codex", "plan");
+        for place in PLACES {
+            for code in [KeyCode::Enter, KeyCode::Char('-')] {
+                assert_eq!(picks(&mut at(place, &plan), code, &plan), "auto");
+            }
+        }
+        // A mode the agent left while on Claude Code isn't one to give back.
+        let mut i = at(PLACES[0], &agent("claude", "bypassPermissions"));
+        i.see(&agent("claude", "plan"));
+        i.see(&plan);
+        assert_eq!(picks(&mut i, KeyCode::Enter, &plan), "auto");
+    }
+
+    #[test]
+    fn another_field_leaves_the_mode_saved_on_codex_alone() {
+        let a = agent("codex", "default");
+        for tab in [Tab::Access, Tab::Config] {
+            assert_eq!(at(PLACES[0], &a).set_tab(tab), Do::Nothing);
+        }
+        // Effort, the field above Permissions.
+        let mut i = at((Tab::Config, 5), &a);
+        assert_eq!(i.key(key(KeyCode::Enter), &a, &HashMap::new()), Do::Patch(json!({"effort":"low"})));
+    }
+
+    #[test]
+    fn claude_code_and_an_unnamed_harness_keep_the_five_modes() {
+        let unnamed = json!({"allowed_tools":[],"disallowed_tools":[]});
+        for place in PLACES {
+            for base in [agent("claude", ""), unnamed.clone()] {
+                for (n, (mode, label)) in MODES.iter().enumerate() {
+                    let mut a = base.clone();
+                    a["permission_mode"] = json!(mode);
+                    let mut i = at(place, &a);
+                    assert_eq!(shown(&mut i, &a), *label);
+                    assert_eq!(picks(&mut i, KeyCode::Enter, &a), MODES[(n + 1) % 5].0);
+                    assert_eq!(picks(&mut i, KeyCode::Char('-'), &a), MODES[(n + 4) % 5].0);
+                }
+            }
+        }
     }
 }

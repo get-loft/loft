@@ -153,6 +153,7 @@ impl App {
         let was_running = self.running();
         let harness = str_of(&self.agent, "harness") != str_of(&a, "harness");
         let first = self.agent.is_null();
+        self.inspector.see(&a);
         self.agent = a;
         if !first && (harness || (was_running && !self.running())) {
             self.load_commands();
@@ -928,5 +929,45 @@ mod command_tests {
         assert!(asked_nothing(&rx), "the same harness");
         a.on_event(json!({ "type": "agent_updated", "agent": { "id": "a1", "harness": "claude" } }));
         assert_eq!(asked(&rx).unwrap().0, "commands");
+    }
+
+    #[test]
+    fn the_inspector_follows_a_new_harness_and_keeps_the_mode() {
+        use crate::inspector::Tab;
+        for (tab, row) in [(Tab::Access, 0), (Tab::Config, 6)] {
+            let (mut a, _rx) = claude();
+            let turns = |a: &mut App, harness: &str, mode: &str| {
+                a.on_event(json!({ "type": "agent_updated", "agent": { "id": "a1", "harness": harness, "permission_mode": mode } }));
+            };
+            let screen = |a: &mut App| {
+                let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+                t.draw(|f| crate::ui::draw(f, a)).unwrap();
+                t.backend().to_string()
+            };
+            let enter = |a: &mut App| {
+                let (agent, perms) = (a.agent.clone(), a.perms.clone());
+                a.inspector.key(KeyEvent::from(KeyCode::Enter), &agent, &perms)
+            };
+            turns(&mut a, "claude", "default");
+            a.toggle_sidebar();
+            a.inspector.set_tab(tab);
+            for _ in 0..row {
+                a.key(KeyEvent::from(KeyCode::Down));
+            }
+            assert!(screen(&mut a).contains(" Ask "));
+
+            turns(&mut a, "codex", "default");
+            let s = screen(&mut a);
+            assert!(s.contains("Runs without asking") && !s.contains(" Ask "), "{s}");
+            assert_eq!(enter(&mut a), Do::Patch(json!({ "permission_mode": "plan" })));
+            turns(&mut a, "codex", "plan");
+            assert!(screen(&mut a).contains("Plan only"));
+            assert_eq!(enter(&mut a), Do::Patch(json!({ "permission_mode": "default" })));
+
+            turns(&mut a, "claude", "default");
+            let s = screen(&mut a);
+            assert!(s.contains(" Ask ") && !s.contains("Runs without asking"), "{s}");
+            assert_eq!(enter(&mut a), Do::Patch(json!({ "permission_mode": "acceptEdits" })));
+        }
     }
 }
