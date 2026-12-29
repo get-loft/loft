@@ -1006,3 +1006,96 @@ fn a_dev_that_cant_be_added_is_told_and_leaves_no_process() {
     assert!(agents(up.port).iter().any(|a| a["name"] == "Dev"));
     up.down();
 }
+
+/// #1344: the line Settings › Heavy jobs gives, pasted in a Terminal whose home is another folder: the script asks, shows the
+/// code Loft shows, and once allowed installs the program and starts it in helper mode, a second real Loft program.
+/// `launchctl` is a fake that starts what the service's file says, so nothing is installed on this Mac.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_helper_mac_is_approved_by_its_code_then_runs_loft_in_helper_mode_and_reconnects() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+
+    /// The helper, stopped when the test ends, even when it fails.
+    struct Helper(PathBuf);
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            if let Ok(pid) = std::fs::read_to_string(&self.0) {
+                let _ = Command::new("kill").arg(pid.trim()).status();
+            }
+        }
+    }
+
+    let machine = testdir::TempDir::new("kit-helper");
+    std::fs::create_dir_all(machine.join(".local/share/loft")).unwrap();
+    let scratch = testdir::TempDir::new("kit-helper-lofts");
+    let up = Up::new(&machine, scratch.join("main"));
+    let port = up.port;
+
+    let home = scratch.join("attic");
+    let bin = scratch.join("bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    let service = "#!/bin/sh\n[ \"$1\" = print ] && exit 1\n[ \"$1\" = bootstrap ] || exit 0\nat() { plutil -extract \"$1\" raw \"$plist\"; }\nplist=$3\n\"$(at ProgramArguments.0)\" \"$(at ProgramArguments.1)\" \"$(at ProgramArguments.2)\" >> \"$(at StandardOutPath)\" 2>&1 < /dev/null &\necho $! > \"$HOME/pid\"\n";
+    std::fs::write(bin.join("launchctl"), service).unwrap();
+    std::fs::set_permissions(bin.join("launchctl"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _helper = Helper(home.join("pid"));
+
+    let line = json(port, "GET", "/api/helper-macs/line", None)["line"].as_str().unwrap().to_string();
+    assert_eq!(line, format!("curl -fsSL http://127.0.0.1:{port}/helper/install | sh"));
+    let mut terminal = Command::new("sh")
+        .args(["-c", &format!("{line} 2>&1")])
+        .env("HOME", &home)
+        .env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display()))
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(terminal.stdout.take().unwrap()).lines().map(Result::unwrap);
+    let is_code = |l: &String| l.trim().len() == 7 && l.trim().replace(' ', "").bytes().all(|b| b.is_ascii_digit());
+    let code = said.by_ref().find(is_code).expect("the Terminal shows a code");
+
+    let view = || json(port, "GET", "/api/heavy-jobs", None);
+    let ask = view()["asks"][0].clone();
+    assert_eq!((ask["code"].as_str(), ask["state"].as_str()), (Some(code.trim()), Some("waiting")));
+    let folder = home.join(".local/share/loft-helper");
+    assert!(!folder.exists(), "nothing is installed before Allow");
+    json(port, "POST", &format!("/api/helper-macs/asks/{}", ask["id"].as_str().unwrap()), Some(serde_json::json!({ "allow": true })));
+    let rest: Vec<String> = said.collect();
+    assert!(terminal.wait().unwrap().success(), "{rest:?}");
+    assert!(rest.last().unwrap().starts_with("This Mac is now a Helper Mac."), "{rest:?}");
+
+    // The same program, and a key only its user reads, which Loft doesn't keep.
+    assert_eq!(listing(&folder), ["key", "loft", "url"].map(PathBuf::from));
+    assert_eq!(std::fs::metadata(folder.join("loft")).unwrap().len(), std::fs::metadata(LOFT).unwrap().len());
+    assert_eq!(std::fs::metadata(folder.join("key")).unwrap().permissions().mode() & 0o777, 0o600);
+    let key = std::fs::read_to_string(folder.join("key")).unwrap().trim().to_string();
+    assert_eq!(key.len(), 64);
+    for f in listing(&up.folder.join("root")).iter().map(|f| up.folder.join("root").join(f)).filter(|f| f.is_file()) {
+        let bytes = std::fs::read(&f).unwrap_or_default();
+        assert!(!bytes.windows(key.len()).any(|w| w == key.as_bytes()), "the key is in {}", f.display());
+    }
+
+    // It calls the Loft in charge, and listens on nothing.
+    let log = || std::fs::read_to_string(home.join("Library/Logs/loft-helper.log")).unwrap_or_default();
+    wait_for("the helper to connect", || log().contains("connected to"));
+    let mac = view()["helpers"][0].clone();
+    assert_eq!((mac["state"].as_str(), mac["at_once"].as_i64()), (Some("online"), Some(1)), "{mac}");
+    let pid = std::fs::read_to_string(home.join("pid")).unwrap();
+    let ports = Command::new("/usr/sbin/lsof").args(["-nP", "-a", "-p", pid.trim(), "-iTCP", "-sTCP:LISTEN"]).output().unwrap();
+    assert!(ports.stdout.is_empty(), "{}", String::from_utf8_lossy(&ports.stdout));
+    let files = listing(&home);
+    assert!(!files.iter().any(|f| f.to_string_lossy().contains(".db") || f.ends_with("agent-local-storage")), "no data of a Loft of its own: {files:?}");
+    // Its service starts at login, and again if it ends.
+    let plist = home.join("Library/LaunchAgents/dev.loft.helper.plist");
+    for key in ["RunAtLoad", "KeepAlive"] {
+        let out = Command::new("/usr/bin/plutil").args(["-extract", key, "raw"]).arg(&plist).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "true", "{key}");
+    }
+
+    // The Loft in charge stops and comes back: the helper reconnects by itself.
+    up.down();
+    wait_for("the helper to notice", || log().contains("can't reach"));
+    let up = Up::on(&machine, up.folder.clone(), || port);
+    wait_for("the helper to reconnect", || json(port, "GET", "/api/heavy-jobs", None)["helpers"][0]["state"] == "online");
+    up.down();
+}

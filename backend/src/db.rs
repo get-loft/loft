@@ -10,6 +10,19 @@ use serde_json::Value;
 
 use crate::avatar::Avatar;
 
+/// Another Mac of the user that runs heavy jobs for this Loft (helpers.rs). Its key's hash stays in the db.
+#[derive(Clone, Debug)]
+pub struct HelperMac {
+    pub id: String,
+    pub name: String,
+    pub at_once: u32,
+    pub last_seen_at: String,
+}
+
+fn helper_mac(r: &rusqlite::Row) -> rusqlite::Result<HelperMac> {
+    Ok(HelperMac { id: r.get(0)?, name: r.get(1)?, at_once: r.get(2)?, last_seen_at: r.get(3)? })
+}
+
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
@@ -1764,6 +1777,15 @@ CREATE TABLE IF NOT EXISTS heavy_jobs (
     state TEXT NOT NULL,
     data TEXT NOT NULL
 );
+-- The user's Helper Macs (helpers.rs). `key_hash`: the SHA-256 of the key only that Mac has.
+CREATE TABLE IF NOT EXISTS helper_macs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    at_once INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
 -- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
 -- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
 -- refused is tried again from `next_at`. `settled` once the run's end was posted. Loft never reads the status back.
@@ -3265,6 +3287,41 @@ impl Db {
         let mut st = c.prepare("SELECT data FROM heavy_jobs ORDER BY rowid DESC")?;
         let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
         Ok(rows)
+    }
+
+    /// Saves a Helper Mac the user allowed. One allowed before gets the new name and key, and keeps its number.
+    pub fn save_helper_mac(&self, id: &str, name: &str, key_hash: &str, at: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO helper_macs (id, name, key_hash, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?4)
+             ON CONFLICT (id) DO UPDATE SET name = ?2, key_hash = ?3, last_seen_at = ?4",
+            params![id, name, key_hash, at],
+        )?;
+        Ok(())
+    }
+
+    /// The Helper Macs, in the order they were added.
+    pub fn helper_macs(&self) -> Result<Vec<HelperMac>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT id, name, at_once, last_seen_at FROM helper_macs ORDER BY created_at, rowid")?;
+        let rows = st.query_map([], helper_mac)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The Helper Mac whose key has this hash.
+    pub fn helper_mac_with(&self, key_hash: &str) -> Result<Option<HelperMac>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT id, name, at_once, last_seen_at FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
+    }
+
+    pub fn helper_mac_seen(&self, id: &str, at: &str) -> Result<()> {
+        self.0.lock().unwrap().execute("UPDATE helper_macs SET last_seen_at = ?2 WHERE id = ?1", params![id, at])?;
+        Ok(())
+    }
+
+    /// False when there's no such Helper Mac.
+    pub fn set_helper_mac_at_once(&self, id: &str, n: u32) -> Result<bool> {
+        Ok(self.0.lock().unwrap().execute("UPDATE helper_macs SET at_once = ?2 WHERE id = ?1", params![id, n])? > 0)
     }
 
     /// CI run `id`, as JSON.

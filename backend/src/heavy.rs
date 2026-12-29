@@ -415,15 +415,17 @@ pub async fn report_route(State(state): State<AppState>, UrlPath((agent_id, id))
 }
 
 /// `GET /api/heavy-jobs`: this Mac's name (`mac`), how many run at once on it (`at_once`), the jobs `running`, those
-/// `waiting` in the order they start, and the last ones that ended (`finished`, latest first), each a [`Job`].
+/// `waiting` in the order they start, and the last ones that ended (`finished`, latest first), each a [`Job`]; and the
+/// Helper Macs (`helpers`) and the Macs that ask to be one (`asks`), as [`crate::helpers::lists`] gives them.
 pub async fn list_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let ended: Vec<Value> = state.db.heavy_jobs()?.iter().filter_map(|d| serde_json::from_str::<Job>(d).ok()).filter(|j| j.ended_at.is_some()).map(|j| j.json()).collect();
     let mac = tokio::task::spawn_blocking(mac_name).await.unwrap_or_default();
+    let (helpers, asks) = crate::helpers::lists(&state)?;
     let mut q = state.heavy.queue();
     let running: Vec<Value> = q.live.iter().filter(|l| l.job.state == "running").map(|l| l.job.json()).collect();
     let waiting: Vec<Value> = q.waiting().iter().filter_map(|id| Some(q.at(id)?.job.json())).collect();
-    Ok(Json(json!({ "mac": mac, "at_once": state.settings.get().heavy_jobs, "running": running, "waiting": waiting, "finished": ended })))
+    Ok(Json(json!({ "mac": mac, "at_once": state.settings.get().heavy_jobs, "running": running, "waiting": waiting, "finished": ended, "helpers": helpers, "asks": asks })))
 }
 
 /// `POST /api/heavy-jobs/{id}/cancel`: the user cancels a job that waits or runs, and hears back once it

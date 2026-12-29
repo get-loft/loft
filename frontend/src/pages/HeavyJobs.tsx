@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { AT_ONCE_REFUSED, FINISHED_SHOWN, jobResult, MAX_AT_ONCE, type HeavyJob, type HeavyJobsView } from "../lib/heavyJobs";
+import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, jobResult, MAX_AT_ONCE, runningLine, type HeavyJob, type HeavyJobsView } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -14,18 +14,28 @@ import { LiveDot } from "../components/LoftCiRun";
 import { SettingsCard } from "../components/SettingsCard";
 import { SlotsField } from "../components/SlotsField";
 import { Sticker } from "../components/Sticker";
+import { AddHelperMac } from "./AddHelperMac";
 
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
-/** Settings › Heavy jobs: this Mac with how many heavy jobs it runs at once, and the jobs that run, wait and ended, live. */
+/** Settings › Heavy jobs: this Mac with the Helper Macs, each with how many heavy jobs it runs at once, and the jobs that
+ *  run, wait and ended, live. */
 export function HeavyJobs() {
   const { jobs, failed, reload, retry } = useHeavyJobs();
+  const [adding, setAdding] = useState(false);
   return (
     <>
-      <SettingsCard id="heavy-macs" title="Macs" description="How many heavy jobs each Mac runs at once. The others wait their turn, and teams take turns.">
-        {jobs ? <ThisMac jobs={jobs} onSaved={reload} /> : failed ? <p className="text-[12.5px] text-fg-3">Your Mac shows here once Loft can read its heavy jobs.</p> : <Loading what="the Macs" />}
+      <SettingsCard
+        id="heavy-macs"
+        title="Macs"
+        description="How many heavy jobs each Mac runs at once. The others wait their turn, and teams take turns."
+        stackAction
+        action={<button type="button" className={cx("btn shrink-0 max-sm:h-11 max-sm:w-full max-sm:justify-center", FOCUS)} disabled={!jobs} onClick={() => setAdding(true)}>+ Add a Helper Mac</button>}
+      >
+        {jobs ? <Macs jobs={jobs} onSaved={reload} /> : failed ? <p className="text-[12.5px] text-fg-3">Your Mac shows here once Loft can read its heavy jobs.</p> : <Loading what="the Macs" />}
       </SettingsCard>
       <Jobs jobs={jobs} failed={failed} onCancelled={reload} onRetry={retry} />
+      {adding && jobs && <AddHelperMac jobs={jobs} onChanged={reload} onClose={() => setAdding(false)} />}
     </>
   );
 }
@@ -36,33 +46,33 @@ const Loading = ({ what }: { what: string }) => (
   </div>
 );
 
-/** This Mac's row. The number is saved on its own, not with the page's Save. */
-function ThisMac({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
+/** A Mac's row. Its number is saved on its own, not with the page's Save. */
+function MacRow({ jobs, name, chip, sub, atOnce, save: send, onSaved }: { jobs: HeavyJobsView; name: string; chip: ReactNode; sub: string; atOnce: number; save: (n: number) => Promise<unknown>; onSaved: () => void }) {
   // The number just saved, until the queue is read again.
   const [saved, setSaved] = useState<{ n: number; read: HeavyJobsView } | null>(null);
   const save = useAction();
   const choose = (n: number) =>
     save.run(async () => {
-      await api.saveHeavyJobs(n);
+      await send(n);
       setSaved({ n, read: jobs });
       onSaved();
       return true;
     });
   return (
-    <div className="space-y-2">
+    <li className="space-y-2 border-t border-line py-2.5 first:border-0 first:pt-0 last:pb-0">
       <div className="flex items-center gap-2.5 max-sm:flex-wrap">
         <div className="min-w-0 flex-1 max-sm:basis-full">
           <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-medium">
-            <span className="min-w-0 [overflow-wrap:anywhere]">{jobs.mac}</span>
-            <span className="chip font-normal">This Mac</span>
+            <span className="min-w-0 [overflow-wrap:anywhere]">{name}</span>
+            {chip}
           </div>
-          <div className="text-[12px] text-fg-3">{jobs.running.length ? `${jobs.running.length} running` : "Nothing running"}</div>
+          <div className="text-[12px] text-fg-3">{sub}</div>
         </div>
         <SlotsField
-          value={saved?.read === jobs ? saved.n : jobs.at_once}
+          value={saved?.read === jobs ? saved.n : atOnce}
           max={MAX_AT_ONCE}
           label="at once"
-          name={`Heavy jobs at once on ${jobs.mac}`}
+          name={`Heavy jobs at once on ${name}`}
           refused={AT_ONCE_REFUSED}
           busy={save.busy}
           invalid={!!save.error}
@@ -72,7 +82,21 @@ function ThisMac({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }
         />
       </div>
       <ErrorLine error={save.error} />
-    </div>
+    </li>
+  );
+}
+
+function Macs({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
+  // "Last seen 3h ago" goes on.
+  useNow(30_000, jobs.helpers.some((m) => m.state === "offline"));
+  return (
+    <ul>
+      <MacRow jobs={jobs} name={jobs.mac} chip={<Chip className="font-normal">This Mac</Chip>} sub={runningLine(jobs.running.length)} atOnce={jobs.at_once} save={api.saveHeavyJobs} onSaved={onSaved} />
+      {jobs.helpers.map((m) => {
+        const is = helperState(m);
+        return <MacRow key={m.id} jobs={jobs} name={m.name} chip={<StateChip {...is} />} sub={is.sub} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} />;
+      })}
+    </ul>
   );
 }
 
@@ -170,9 +194,13 @@ function JobRow({ job: j, place, now, onError, onCancelled }: { job: HeavyJob; p
 const Chip = ({ className, children }: { className?: string; children: ReactNode }) => <span className={cx("chip shrink-0", className)}>{children}</span>;
 
 function Result({ job }: { job: HeavyJob }) {
-  const r = jobResult(job);
-  return <Chip className={r.text}><span className={cx("size-1.5 rounded-full", r.dot)} aria-hidden />{r.word}</Chip>;
+  return <StateChip {...jobResult(job)} />;
 }
+
+/** A state in a chip: a dot and its word. */
+const StateChip = ({ word, text, dot }: { word: string; text: string; dot: string }) => (
+  <Chip className={cx("font-normal", text)}><span className={cx("size-1.5 rounded-full", dot)} aria-hidden />{word}</Chip>
+);
 
 /** The agent's sticker, which opens it; a plain disc once the agent was deleted. */
 function AgentFace({ id, name }: { id: string; name: string }) {

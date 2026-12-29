@@ -1484,10 +1484,16 @@ export const api = {
   loftCiQueue: () => req<import("./loftCi").CiQueueView>("GET", "/loft-ci/queue"),
   /** The CI slots alone, saved at once. */
   saveCiSlots: (ci_slots: number) => req<SettingsView>("PUT", "/settings", { ci_slots }),
-  /** This Mac's heavy jobs: how many run at once, and those that run, wait and ended. */
+  /** This Mac's heavy jobs: how many run at once, and those that run, wait and ended; and the Helper Macs. */
   heavyJobs: () => req<import("./heavyJobs").HeavyJobsView>("GET", "/heavy-jobs"),
   /** How many heavy jobs run at once on this Mac, saved at once. */
   saveHeavyJobs: (heavy_jobs: number) => req<SettingsView>("PUT", "/settings", { heavy_jobs }),
+  /** The line that makes another Mac a Helper Mac, null when Loft has no Tailscale https address. */
+  helperLine: () => req<{ line: string | null }>("GET", "/helper-macs/line"),
+  /** Allows or denies a Mac that asks to be a Helper Mac. */
+  answerHelper: (id: string, allow: boolean) => req<{ ok: boolean }>("POST", `/helper-macs/asks/${encodeURIComponent(id)}`, { allow }),
+  /** How many heavy jobs a Helper Mac runs at once. */
+  saveHelper: (id: string, at_once: number) => req<{ ok: boolean }>("PUT", `/helper-macs/${encodeURIComponent(id)}`, { at_once }),
   /** Cancels a heavy job that waits or runs; the answer comes once it ended. */
   cancelHeavyJob: (id: string) => req<{ ok: boolean }>("POST", `/heavy-jobs/${encodeURIComponent(id)}/cancel`, {}),
   /** Whether a project has Loft CI, and the CI recipe on its base branch. */

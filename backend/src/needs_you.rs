@@ -433,6 +433,39 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
 
+    // Another Mac asks to be a Helper Mac: the code is the item's text, shown whole on every client beside Allow.
+    for (id, mac, code, at) in crate::helpers::waiting(state) {
+        let title = format!("{mac} asks to be a Helper Mac");
+        let base = format!("/api/helper-macs/asks/{id}");
+        let page = "/settings/heavy";
+        let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| page.to_string(), |web| format!("{web}{page}"));
+        items.push(Item {
+            id: format!("{}:{id}", crate::helpers::ITEM),
+            kind: crate::helpers::ITEM,
+            urgency: 2,
+            title: text(&title, MAX_TITLE),
+            reason: "Allow only if the Terminal on that Mac shows this code. Heavy jobs run there as you, with your full access on that Mac.".into(),
+            text: code,
+            agent: None,
+            task_id: None,
+            created_at: at,
+            links: vec![],
+            actions: vec![
+                action("approve", "Allow", "POST", base.clone(), json!({ "allow": true })),
+                action("deny", "Deny", "POST", base, json!({ "allow": false })),
+                json!({ "kind": "open", "label": "Open Heavy jobs", "target": { "url": url } }),
+            ],
+            push: (title, "Compare its code in Needs you".into()),
+            project: None,
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            severity: None,
+            diff: None,
+        });
+    }
+
     // A Lead's proposed LoftFlow: it changes nothing until you approve it (ADR 0009).
     for p in state.db.loftflow_proposals().map_err(e)? {
         let who = who_name(&p.agent_id);
@@ -2040,6 +2073,7 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
             "mac_access" => "stuck",
             // A Follow-up waits for the user to decide what happens to it.
             "follow_up" => "task_approval",
+            crate::helpers::ITEM => "task_approval",
             "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" | "ci_recipe" => "delivery_stalled",
             k => k,
         },
@@ -2128,9 +2162,9 @@ pub async fn list(State(state): State<AppState>, headers: HeaderMap) -> Result<J
 
 /// `POST /api/needs-you/{id}/dismiss`: hide an item until it changes (a changed item gets a new id).
 /// Permission prompts and open grill rounds can't be dismissed: they block an agent until answered. Nor can a LoftFlow
-/// proposal: Reject is how it goes.
+/// proposal, nor a Mac that asks to be a Helper Mac: Reject and Deny are how they go.
 pub async fn dismiss_item(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    if id.starts_with("permission:") || id.starts_with("grill:") || id.starts_with("loftflow:") {
+    if id.starts_with("permission:") || id.starts_with("grill:") || id.starts_with("loftflow:") || id.starts_with("helper_mac:") {
         return Err(ApiError(StatusCode::BAD_REQUEST, "This one needs an answer; it can't be dismissed.".into()));
     }
     if id == "workspaces_not_moved" {

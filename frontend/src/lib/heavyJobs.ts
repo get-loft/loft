@@ -1,3 +1,5 @@
+import { relTime } from "./time.ts";
+
 /** A heavy job, as `GET /api/heavy-jobs` lists it. */
 export type HeavyJob = {
   id: string;
@@ -15,9 +17,29 @@ export type HeavyJob = {
   exit_code: number | null;
 };
 
+/** Another Mac of the user that runs heavy jobs for this Loft. `updating`: it has another version than this Loft. */
+export type HelperMac = { id: string; name: string; state: "online" | "offline" | "updating"; at_once: number; running: number; last_seen_at: string };
+
+/** A Mac that asked to be a Helper Mac in the last minutes. While it waits it has its code, and how many seconds that
+ *  can still be allowed; `left`: its Terminal stopped waiting. */
+export type HelperAsk = { id: string; name: string; state: "waiting" | "allowed" | "denied" | "expired" | "left"; code: string | null; expires_in: number | null };
+
 /** This Mac's name, how many heavy jobs it runs at once, and the jobs: those waiting in the order they start, those that
- *  ended the latest first. */
-export type HeavyJobsView = { mac: string; at_once: number; running: HeavyJob[]; waiting: HeavyJob[]; finished: HeavyJob[] };
+ *  ended the latest first. Then the Helper Macs, and the Macs that ask to be one, oldest first. */
+export type HeavyJobsView = { mac: string; at_once: number; running: HeavyJob[]; waiting: HeavyJob[]; finished: HeavyJob[]; helpers: HelperMac[]; asks: HelperAsk[] };
+
+/** How long a Helper Mac's code can be allowed (`CODE_LASTS` in helpers.rs). */
+export const CODE_SECONDS = 120;
+
+/** A Helper Mac's state in a word, with its colours, and the line under its name. */
+export function helperState(m: HelperMac): { word: string; text: string; dot: string; sub: string } {
+  if (m.state === "offline") return { word: "Offline", text: "text-warn", dot: "bg-warn", sub: `Last seen ${relTime(m.last_seen_at)}` };
+  if (m.state === "updating") return { word: "Updating", text: "text-fg-2", dot: "bg-fg-3", sub: "Gets jobs once it has this Loft's version" };
+  return { word: "Online", text: "text-good", dot: "bg-good", sub: runningLine(m.running) };
+}
+
+/** "2 running", or "Nothing running". */
+export const runningLine = (n: number) => (n ? `${n} running` : "Nothing running");
 
 /** The most heavy jobs a Mac runs at once. */
 export const MAX_AT_ONCE = 16;

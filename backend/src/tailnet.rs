@@ -63,11 +63,16 @@ fn serve_url(status: &serde_json::Value, port: u16) -> Option<String> {
     })
 }
 
+/// Loft's https address on the tailnet, as last checked.
+pub fn https_url() -> Option<String> {
+    HTTPS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Where another device opens Loft: its https address when Tailscale serves it, else `http://<tailnet name>:<port>`.
 /// The https address is as last checked, at startup and each time Settings opens: if `tailscale serve` is turned off
 /// in between, links keep the https address until the next check.
 pub fn web_url(port: u16) -> Option<String> {
-    HTTPS.lock().unwrap_or_else(|e| e.into_inner()).clone().or_else(|| host().map(|h| format!("http://{h}:{port}")))
+    https_url().or_else(|| host().map(|h| format!("http://{h}:{port}")))
 }
 
 /// `GET /api/system/https`: checks Tailscale now. `{ url }` is Loft's https address, or null with the `command` that

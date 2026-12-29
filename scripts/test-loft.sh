@@ -244,7 +244,7 @@ EOF
     HOME="$dir/home" XDG_DATA_HOME="$dir/data" XDG_CONFIG_HOME="$dir/home/.config" XDG_CACHE_HOME="$dir/home/.cache"
     CLAUDE_CONFIG_DIR="$dir/home/.claude" TMPDIR="$dir/tmp" PATH="$dir/bin:$PATH"
     LOFT_ROOT="$dir/root" LOFT_PORT="$port" LOFT_WEB_PORT="${web:-$port}" LOFT_GITHUB_API_URL="$github"
-    LOFT_GITHUB_GIT_URL="$github_git"
+    LOFT_GITHUB_GIT_URL="$github_git" LOFT_HELPER_URL="http://127.0.0.1:$port"
     LOFT_RELAY_URL=http://127.0.0.1:9 LOFT_APNS_URL=http://127.0.0.1:9 LOFT_APNS_DIR="$dir/data/apns"
     "${embeddings[@]}"
   )

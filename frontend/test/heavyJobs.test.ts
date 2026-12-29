@@ -50,7 +50,7 @@ const ENDED = [
   ended("cut", 9, { state: "interrupted" }),
   ended("never", 1, { state: "cancelled", started_at: null }),
 ];
-const queue = (more: object = {}) => ({ mac: "Studio", at_once: 2, running: [], waiting: [], finished: [], ...more });
+const queue = (more: object = {}) => ({ mac: "Studio", at_once: 2, running: [], waiting: [], finished: [], helpers: [], asks: [], ...more });
 
 const flush = () => act(async () => new Promise((r) => setTimeout(r, 15)));
 async function render(at = "/settings/heavy") {
@@ -253,6 +253,113 @@ test("with no job it says what a heavy job is; loading, both cards have skeleton
   serve(queue());
   await press([...c.jobs().querySelectorAll("button")].find((b) => b.textContent === "Try again")!);
   assert.match(c.jobs().textContent!, /No heavy job yet/);
+});
+
+const helper = (id: string, name: string, more: object = {}) => ({ id, name, state: "online", at_once: 1, running: 0, last_seen_at: ago(0), ...more });
+const asks = (more: object = {}) => ({ id: "a1", name: "Attic MacBook", state: "waiting", code: "482 913", expires_in: 102, ...more });
+const LINE = "curl -fsSL https://studio.tail1234.ts.net/helper/install | sh";
+const add = (c: { macs: () => HTMLElement }) => press([...c.macs().querySelectorAll("button")].find((b) => b.textContent === "+ Add a Helper Mac")!);
+
+test("each Helper Mac shows its name, its state in a word, and its own number at once, saved by itself", async () => {
+  serve(queue({ helpers: [helper("m1", "Attic MacBook", { running: 1 }), helper("m2", "Old Mini", { state: "offline", last_seen_at: ago(180), at_once: 3 }), helper("m3", "Travel Air", { state: "updating" })] }));
+  const c = await render();
+  const rows = () => [...c.macs().querySelectorAll("li")];
+  assert.deepEqual(rows().map((r) => [r.querySelector(".font-medium > span")!.textContent, r.querySelector(".chip")!.textContent, r.querySelector(".text-fg-3")!.textContent, r.querySelector("input")!.value]), [
+    ["Studio", "This Mac", "Nothing running", "2"],
+    ["Attic MacBook", "Online", "1 running", "1"],
+    ["Old Mini", "Offline", "Last seen 3h ago", "3"],
+    ["Travel Air", "Updating", "Gets jobs once it has this Loft's version", "1"],
+  ]);
+  assert.deepEqual(rows().slice(1).map((r) => r.querySelector(".chip")!.className.match(/text-(good|warn|fg-2)/)![1]), ["good", "warn", "fg-2"]);
+  const sent: any[] = [];
+  api.saveHelper = async (id: string, n: number) => (sent.push([id, n]), { ok: true });
+  const field = rows()[2].querySelector("input")!;
+  assert.equal(field.getAttribute("aria-label"), "Heavy jobs at once on Old Mini");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(field, "5");
+    field.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  });
+  await act(async () => void field.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+  await flush();
+  assert.deepEqual(sent, [["m2", 5]]);
+});
+
+test("Add a Helper Mac shows the line, then the code of the Mac that asks, and Allow adds it with a toast", async () => {
+  serve(queue());
+  api.helperLine = async () => ({ line: LINE });
+  const c = await render();
+  const { Toaster } = await vite.ssrLoadModule("/src/components/FloatingBar.tsx");
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  mounted.push(() => act(() => root.unmount()));
+  await act(async () => root.render(h(Toaster)));
+  await add(c);
+  assert.match(dialog()!.textContent!, /^Add a Helper MacAnother Mac of yours that runs heavy jobs for this Loft\. It needs Tailscale, signed in to your account\./);
+  assert.equal(dialog()!.querySelector("pre")!.textContent, LINE);
+  assert.ok(dialog()!.querySelector("[aria-label='Copy code']"));
+  assert.match(dialog()!.textContent!, /Waiting for that Mac…/);
+
+  line = { ...line, asks: [asks()] };
+  await moved();
+  assert.match(dialog()!.textContent!, /^Attic MacBook asks to be a Helper MacCheck that the Terminal on that Mac shows this code\. Allow only if it is the same\.482 913expires in 1m 4[12]sHeavy jobs run there as you, with your full access on that Mac\.DenyAllow$/);
+  // Another Mac that asks meanwhile doesn't take its place.
+  line = { ...line, asks: [asks({ id: "a0", name: "Stranger", code: "111 111" }), asks()] };
+  await moved();
+  assert.match(dialog()!.textContent!, /^Attic MacBook asks/);
+
+  const sent: any[] = [];
+  api.answerHelper = async () => Promise.reject(new Error("Loft is restarting"));
+  await press(inDialog("Allow"));
+  assert.equal(dialog()!.querySelector("[role=alert]")!.textContent, "Loft is restarting", "a failed one says why and stays");
+  api.answerHelper = async (id: string, allow: boolean) => {
+    sent.push([id, allow]);
+    line = { ...line, helpers: [helper("a1", "Attic MacBook")], asks: [asks({ state: "allowed", code: null, expires_in: null })] };
+    return { ok: true };
+  };
+  await press(inDialog("Allow"));
+  assert.deepEqual(sent, [["a1", true]]);
+  assert.equal(dialog(), null);
+  assert.match(document.body.textContent!, /Attic MacBook is now a Helper Mac\./);
+  assert.match(c.macs().textContent!, /Attic MacBookOnlineNothing running/);
+});
+
+test("Deny, or an answer in Needs you, closes the dialog; a code that expired goes back to the line and says so", async () => {
+  serve(queue({ asks: [asks()] }));
+  api.helperLine = async () => ({ line: LINE });
+  const c = await render();
+  const ends = (state: string) => (line = { ...line, asks: [asks({ state, code: null, expires_in: null })] });
+  await add(c);
+  api.answerHelper = async () => (ends("denied"), { ok: true });
+  await press(inDialog("Deny"));
+  assert.equal(dialog(), null);
+  // Reopened, a request that ended before isn't told about.
+  ends("expired");
+  await moved();
+  await add(c);
+  assert.doesNotMatch(dialog()!.textContent!, /expired/);
+  line = queue({ asks: [asks({ id: "a2" })] });
+  await moved();
+  assert.match(dialog()!.textContent!, /482 913/);
+  line = queue({ asks: [asks({ id: "a2", state: "expired", code: null, expires_in: null })] });
+  await moved();
+  assert.equal(dialog()!.querySelector("[role=alert]")!.textContent, "Attic MacBook's code expired before you answered. Run the line there again for a new one.");
+  assert.match(dialog()!.textContent!, /^Add a Helper Mac.*Waiting for that Mac…/);
+  // It asks again, and is allowed in Needs you.
+  line = queue({ asks: [asks({ id: "a3" })] });
+  await moved();
+  line = queue({ helpers: [helper("a3", "Attic MacBook")], asks: [asks({ id: "a3", state: "allowed", code: null, expires_in: null })] });
+  await moved();
+  assert.equal(dialog(), null);
+});
+
+test("with no Tailscale https address the dialog has no line and leads to Other devices", async () => {
+  serve(queue());
+  api.helperLine = async () => ({ line: null });
+  const c = await render();
+  await add(c);
+  assert.equal(dialog()!.textContent, "Add a Helper MacA Helper Mac reaches this Loft through its Tailscale https address, and this Loft has none yet.Turn it on in Settings › Other devices, then come back here.CloseOpen Other devices");
+  assert.equal(dialog()!.querySelector("a")!.getAttribute("href"), "/settings/devices#https");
+  await press(inDialog("Close"));
+  assert.equal(dialog(), null);
 });
 
 test("Heavy jobs is right after This Mac, and off a Mac it isn't listed and its address opens General", async () => {

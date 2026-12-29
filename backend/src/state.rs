@@ -35,7 +35,8 @@ pub enum Event {
     Delivery { repo: String, spec: i64 },
     /// Loft CI's queue moved, or its estimates did: `GET /api/loft-ci/queue` has it as it is now (loft_ci.rs).
     LoftCi,
-    /// A heavy job was asked for, started or ended, or how many run at once changed: `GET /api/heavy-jobs` (heavy.rs).
+    /// A heavy job was asked for, started or ended, how many run at once changed, or a Helper Mac did (helpers.rs):
+    /// `GET /api/heavy-jobs` (heavy.rs).
     HeavyJobs,
     /// The "needs you" list changed: its size, how many are urgent, how many of each the user hasn't seen
     /// (`new`, `new_urgent`: the counter), and the item ids.
@@ -292,6 +293,8 @@ pub struct AppState {
     pub ci: Arc<crate::loft_ci::Ci>,
     /// The heavy jobs that wait or run (heavy.rs).
     pub heavy: Arc<crate::heavy::Heavy>,
+    /// The Macs that ask to be Helper Macs, and the Helper Macs online (helpers.rs).
+    pub helpers: Arc<crate::helpers::Helpers>,
     /// What Claude Code last said its models are (harness.rs).
     pub claude_models: Arc<crate::harness::ClaudeModels>,
 }
