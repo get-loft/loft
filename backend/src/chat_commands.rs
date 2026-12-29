@@ -88,7 +88,7 @@ pub async fn run(State(state): State<AppState>, Path(id): Path<String>, Json(b):
             let text = setting(&state, &id, (&what, &models, false), &b.arg, a.model, |a, v| a.model = v)?;
             // An effort the new model doesn't take goes back to its default.
             if let Some(x) = state.db.get_agent(&id)?
-                && crate::harness::check(x.harness(), &x.model, &x.effort).is_err()
+                && crate::harness::check(&state, x.harness(), &x.model, &x.effort).is_err()
                 && let Some(x) = state.db.update_agent(&id, |x| x.effort = String::new())?
             {
                 emit_agent(&state, &x);
@@ -96,7 +96,7 @@ pub async fn run(State(state): State<AppState>, Path(id): Path<String>, Json(b):
             text
         }
         "effort" => {
-            let efforts = crate::harness::efforts(a.harness(), &a.model);
+            let efforts = crate::harness::efforts(&state, a.harness(), &a.model);
             setting(&state, &id, ("Effort", &efforts, true), &b.arg, a.effort, |a, v| a.effort = v)?
         }
         "login" if a.harness() == crate::harness::CODEX => crate::login::codex_text(&state.settings.get().codex_bin).await,

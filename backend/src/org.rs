@@ -229,7 +229,7 @@ impl Definition {
     }
 
     /// Puts the shared parts on a member's copy. True when anything changed.
-    fn apply(&self, a: &mut Agent) -> bool {
+    fn apply(&self, state: &AppState, a: &mut Agent) -> bool {
         let before = serde_json::to_value(&*a).ok();
         a.name = self.name.clone();
         a.personality = self.personality.clone();
@@ -242,10 +242,10 @@ impl Definition {
         };
         let model = self.model.trim().to_string();
         let mut effort = self.effort.trim().to_lowercase();
-        if crate::harness::check(&harness, &model, &effort).is_err() {
+        if crate::harness::check(state, &harness, &model, &effort).is_err() {
             effort.clear();
         }
-        if crate::harness::check(&harness, &model, &effort).is_ok() {
+        if crate::harness::check(state, &harness, &model, &effort).is_ok() {
             if harness != a.harness() {
                 // One harness can't resume the other's session.
                 crate::agents::reset_session_fields(a);
@@ -389,9 +389,9 @@ pub fn sync(state: &AppState) {
         match local.iter().find(|a| a.id == d.id) {
             Some(a) => {
                 let mut copy = a.clone();
-                if d.apply(&mut copy) {
+                if d.apply(state, &mut copy) {
                     if let Ok(Some(a)) = state.db.update_agent(&d.id, |x| {
-                        d.apply(x);
+                        d.apply(state, x);
                     }) {
                         state.emit(Event::AgentUpdated { agent: crate::agents::client_json(&a) });
                     }
@@ -401,7 +401,7 @@ pub fn sync(state: &AppState) {
                 match crate::api::new_agent(state, d.id.clone(), &d.new_copy(), None) {
                     Ok(_) => {
                         if let Ok(Some(a)) = state.db.update_agent(&d.id, |x| {
-                            d.apply(x);
+                            d.apply(state, x);
                         }) {
                             link_files(state, &a);
                             state.emit(Event::AgentUpdated { agent: crate::agents::client_json(&a) });
@@ -944,20 +944,20 @@ mod tests {
 
         // An unknown harness, or a Claude model on Codex, leaves the copy's own.
         let mut copy = a.clone();
-        def("gemini", "gemini-pro", "high").apply(&mut copy);
+        def("gemini", "gemini-pro", "high").apply(&st, &mut copy);
         assert_eq!(fields(&copy), ("claude".into(), "haiku".into(), "".into()));
         assert_eq!(copy.harness, a.harness, "an unknown harness isn't stored");
-        def("codex", "opus", "").apply(&mut copy);
+        def("codex", "opus", "").apply(&st, &mut copy);
         assert_eq!(fields(&copy), ("claude".into(), "haiku".into(), "".into()));
         assert!(copy.session_id.is_some(), "nothing switched: the session stays");
         // An effort the model doesn't take goes back to its default; a good one is taken.
-        def("claude", "opus", "ultra").apply(&mut copy);
+        def("claude", "opus", "ultra").apply(&st, &mut copy);
         assert_eq!(fields(&copy), ("claude".into(), "opus".into(), "".into()));
-        def(" Claude ", "opus", "max").apply(&mut copy);
+        def(" Claude ", "opus", "max").apply(&st, &mut copy);
         assert_eq!(fields(&copy), ("claude".into(), "opus".into(), "max".into()));
         // A Codex model Codex lists here: the copy switches, and starts a new session.
         let codex = crate::harness::default_model("codex");
-        def("codex", &codex, "").apply(&mut copy);
+        def("codex", &codex, "").apply(&st, &mut copy);
         assert_eq!(fields(&copy), ("codex".into(), codex, "".into()));
         assert!(copy.session_id.is_none(), "Codex can't resume Claude's session");
     }
@@ -969,7 +969,7 @@ mod tests {
         let d = Definition { harness: "codex".into(), model: "gpt-unlisted".into(), ..Definition::of(&a, "pedro") };
         let id = uuid::Uuid::new_v4().to_string();
         let (mut copy, _) = crate::api::new_agent(&st, id, &d.new_copy(), None).unwrap();
-        d.apply(&mut copy);
+        d.apply(&st, &mut copy);
         assert_eq!(copy.harness(), "claude");
         assert!(crate::harness::models("claude").iter().any(|m| m.id == copy.model), "{} isn't a Claude Code model", copy.model);
     }

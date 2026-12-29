@@ -31,14 +31,27 @@ BUILT_IN = [
     {"when": "", "reply": "Fake reply to: {prompt}"},
 ]
 
-# Made up, but shaped like Claude Code's: the aliases with their version, then an older model by its full name.
+EFFORTS = ["low", "medium", "high", "xhigh", "max"]
+
+
+def model(value, name, description, resolved=None, efforts=EFFORTS):
+    m = {"value": value, "resolvedModel": resolved or value, "displayName": name, "description": description}
+    # Claude Code says nothing of the efforts of a model that takes none.
+    return dict(m, supportsEffort=True, supportedEffortLevels=efforts) if efforts else m
+
+
+# Made up, but shaped like Claude Code's: the aliases with their version, then older versions by their full names, some
+# with fewer efforts or none.
 MODELS = [
-    {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Opus 5.6 · For complex work and everyday tasks"},
-    {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus 5.6", "description": "For complex work and everyday tasks"},
-    {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable 5.2", "description": "For your toughest challenges"},
-    {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet 5.6", "description": "Most efficient for simpler tasks"},
-    {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5", "description": "Fastest for quick answers"},
-    {"value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "For complex work and everyday tasks", "overflow": True},
+    model("default", "Default (recommended)", "Opus 5.6 · For complex work and everyday tasks", "claude-opus-5-6"),
+    model("opus", "Opus 5.6", "For complex work and everyday tasks", "claude-opus-5-6"),
+    model("fable", "Fable 5.2", "For your toughest challenges", "claude-fable-5-2"),
+    model("sonnet", "Sonnet 5.6", "Most efficient for simpler tasks", "claude-sonnet-5-6"),
+    model("haiku", "Haiku 5.5", "Fastest for quick answers", "claude-haiku-5-5"),
+    model("claude-opus-5-5", "Opus 5.5", "For complex work and everyday tasks"),
+    model("claude-haiku-4-5", "Haiku 4.5", "Fastest for quick answers", efforts=None),
+    model("claude-sonnet-5", "Sonnet 5", "Most efficient for simpler tasks"),
+    model("claude-opus-4-6", "Opus 4.6", "For complex work and everyday tasks", efforts=["low", "medium", "high", "max"]),
 ]
 
 

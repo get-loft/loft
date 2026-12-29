@@ -287,13 +287,13 @@ fn is_loft(name: &str) -> bool {
 }
 
 /// What a Loft command does on Codex, where that differs from Claude Code.
-fn loft_description(a: &Agent, name: &str, usual: &str) -> String {
+fn loft_description(state: &AppState, a: &Agent, name: &str, usual: &str) -> String {
     match name {
         "model" => {
             let names: Vec<String> = crate::harness::models(a.harness()).into_iter().map(|m| if m.id.is_empty() { m.label } else { m.id }).collect();
             format!("Show or switch the model. Choices: {}.", names.join(", "))
         }
-        "effort" => format!("Show or set how hard the model thinks: /effort high. Choices: {}, default.", crate::harness::efforts(a.harness(), &a.model).join(", ")),
+        "effort" => format!("Show or set how hard the model thinks: /effort high. Choices: {}, default.", crate::harness::efforts(state, a.harness(), &a.model).join(", ")),
         "cost" => "Show the week's spend across agents. Codex doesn't report its own.".into(),
         "status" => "Show usage like /cost. Codex's plan limits aren't in it.".into(),
         "login" => "Show whether Codex is logged in and how to log in.".into(),
@@ -308,7 +308,7 @@ pub fn list(state: &AppState, a: &Agent) -> Vec<Command> {
     let mut out: Vec<Command> = LOFT
         .iter()
         .filter(|(n, _)| !NOT_ON_CODEX.contains(n))
-        .map(|(n, d)| Command { name: format!("/{n}"), description: loft_description(a, n, d), tag: "loft", reason: None, args: None })
+        .map(|(n, d)| Command { name: format!("/{n}"), description: loft_description(state, a, n, d), tag: "loft", reason: None, args: None })
         .collect();
     for p in prompts(&codex_home) {
         let description = if p.description.is_empty() { "A Codex custom prompt.".into() } else { p.description };
@@ -549,7 +549,7 @@ mod tests {
         for m in crate::harness::models("codex") {
             assert!(text("/model").contains(if m.id.is_empty() { &m.label } else { &m.id }), "{}", text("/model"));
         }
-        for e in crate::harness::efforts("codex", &a.model) {
+        for e in crate::harness::efforts(&st, "codex", &a.model) {
             assert!(text("/effort").contains(&e), "{}", text("/effort"));
         }
         for n in ["/model", "/effort", "/cost", "/status", "/login"] {
