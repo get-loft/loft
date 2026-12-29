@@ -22,9 +22,10 @@ test("a CI recipe a Lead tries never offers it", () => {
   assert.equal(canAlwaysAllow({ tool_name: "LoftCiTry", rule: "LoftCiTry(*)" }), false);
 });
 
-test("other tools always offer it", () => {
+test("other tools offer it only when there is a rule to save", () => {
   assert.equal(canAlwaysAllow({ tool_name: "Bash", rule: "Bash(git *)" }), true);
-  assert.equal(canAlwaysAllow({ tool_name: "Bash", rule: "" }), true);
+  assert.equal(canAlwaysAllow({ tool_name: "WebFetch", rule: "WebFetch" }), true);
+  assert.equal(canAlwaysAllow({ tool_name: "Bash", rule: "" }), false);
 });
 
 test("a probe or watch says when it waits for the user or wasn't approved", () => {

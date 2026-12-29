@@ -2581,7 +2581,7 @@ mod tests {
     async fn a_kill_with_no_rule_a_change_to_a_checkout_or_a_probe_offers_no_always_allow() {
         let st = state();
         let dev = agent(&st, "Dev");
-        for (id, tool, rule) in [("k1", "Kill", "Kill(/d/*/App)"), ("k2", "Kill", ""), ("c1", "Checkout", ""), ("c2", "Checkout", "Checkout(/d/loft)"), ("p1", crate::heartbeat::PROBE_TOOL, "")] {
+        for (id, tool, rule) in [("k1", "Kill", "Kill(/d/*/App)"), ("k2", "Kill", ""), ("c1", "Checkout", ""), ("c2", "Checkout", "Checkout(/d/loft)"), ("p1", crate::heartbeat::PROBE_TOOL, ""), ("b1", "Bash", "Bash(pkill *)"), ("b2", "Bash", "")] {
             st.db.save_permission(&PermissionRequest {
                 id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "pkill sleep" }),
                 reason: String::new(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
@@ -2594,6 +2594,14 @@ mod tests {
         assert_eq!(kinds("c1"), vec!["approve", "deny", "open"]);
         assert_eq!(kinds("c2"), vec!["approve", "deny", "open"]);
         assert_eq!(kinds("p1"), vec!["approve", "deny", "open"]);
+        assert!(kinds("b1").contains(&"approve_always"));
+        assert_eq!(kinds("b2"), vec!["approve", "deny", "open"]);
+        // Loft refuses one all the same, also with a rule posted, and the request still waits.
+        for rule in [None, Some("Bash".to_string())] {
+            assert!(crate::agents::decide(&st, "b2", "allow_always", rule, None, None).is_err());
+        }
+        assert!(!st.db.get_agent(&dev.id).unwrap().unwrap().allowed_tools.contains(&"Bash".to_string()));
+        crate::agents::decide(&st, "b2", "allow_once", None, None, None).unwrap();
         let p1 = items.iter().find(|i| i.id == "permission:p1").unwrap();
         assert!(p1.text.starts_with("$ pkill sleep"), "the exact command shows: {}", p1.text);
     }

@@ -158,6 +158,27 @@ async fn a_job_that_names_its_folder_runs_on_a_free_helper_mac_and_the_others_ru
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_agent_on_codex_runs_its_jobs_on_this_mac_only() {
+    let (st, a, ws) = setup().await;
+    let a = st.db.update_agent(&a.id, |a| a.harness = crate::harness::CODEX.into()).unwrap().unwrap();
+    // Free, and one of them has this Mac's name.
+    add(&st, "Attic");
+    add(&st, &mac_name());
+    for name in ["Attic".to_string(), mac_name()] {
+        post(&st, &name, "/helper/hello", hello(json!([]))).await;
+    }
+    for args in [vec!["--folder", "game", "pwd"], vec!["--mac", "Attic", "pwd"], vec!["--mac", "Cellar", "pwd"], vec!["--folder", "game", "--mac", &mac_name(), "pwd"], vec!["--bring", "game/out", "pwd"]] {
+        let (code, out, err) = ran(&st, &a, &args).await;
+        assert_eq!((code, out.as_str()), (126, ""), "{args:?}: {err}");
+        assert!(err.contains(&format!("an agent on Codex runs its heavy jobs only on this Mac, {}, so leave out --folder", mac_name())), "{args:?}: {err}");
+    }
+    for args in [vec!["pwd", "-P"], vec!["--mac", &mac_name().to_uppercase(), "pwd", "-P"]] {
+        let (code, out, err) = ran(&st, &a, &args).await;
+        assert_eq!((code, out.trim()), (0, std::fs::canonicalize(&ws).unwrap().to_str().unwrap()), "{args:?}: {err}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn each_agent_has_its_own_copy_and_the_next_job_sends_only_what_changed() {
     let (st, a, ws) = setup().await;
     let mac = attic(&st, "Attic").await;

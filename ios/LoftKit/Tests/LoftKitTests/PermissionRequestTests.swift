@@ -13,6 +13,12 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertTrue(request("Bash", ["command": "gh pr checks 619"], rule: "Bash(gh *)").canAlwaysAllow)
     }
 
+    /// A heavy job whose command Loft can't read comes with no rule.
+    func testACommandWithNoRuleOffersNoAlwaysAllow() {
+        XCTAssertFalse(request("Bash", ["command": "loft-heavy --folder game"], rule: "").canAlwaysAllow)
+        XCTAssertTrue(request("Bash", ["command": "loft-heavy blender -b x"], rule: "Bash(blender *)").canAlwaysAllow)
+    }
+
     /// The backend refuses Always allow for a CI recipe a Lead tries (#712): each new recipe is shown to the user.
     func testATriedCiRecipeIsOnlyEverAllowedOnce() {
         XCTAssertFalse(request("LoftCiTry", ["command": "[[check]]\nname = \"t\"\nrun = \"true\"\ntimeout = \"1m\""]).canAlwaysAllow)
