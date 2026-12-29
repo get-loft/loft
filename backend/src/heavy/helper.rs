@@ -443,11 +443,7 @@ impl Running {
                         open = false;
                         continue;
                     };
-                    let mut said = vec![first];
-                    while let (Ok(more), true) = (rx.try_recv(), said.len() < 16) {
-                        said.push(more);
-                    }
-                    let said: Vec<(u8, String)> = said.into_iter().map(|(to, b)| (to, base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b))).collect();
+                    let said: Vec<(u8, String)> = batch(first, &mut rx).into_iter().map(|(to, b)| (to, base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b))).collect();
                     self.send("say", |r| r.json(&said)).await?;
                 }
                 _ = tokio::time::sleep(TAIL), if ended.is_some() => open = false,
@@ -488,6 +484,17 @@ impl Running {
         }
         Ok(packed.await.map_err(anyhow::Error::from)??)
     }
+}
+
+/// `first` and what `rx` has after it, at most 16 for one call: the others stay in `rx`.
+pub(super) fn batch<T>(first: T, rx: &mut mpsc::Receiver<T>) -> Vec<T> {
+    let mut all = vec![first];
+    while all.len() < 16
+        && let Ok(more) = rx.try_recv()
+    {
+        all.push(more);
+    }
+    all
 }
 
 /// Reads `from` into `tx`, as `to`, until it ends.

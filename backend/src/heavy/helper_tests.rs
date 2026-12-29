@@ -211,6 +211,17 @@ async fn the_output_comes_as_it_is_written_with_the_exit_code_and_the_mac_last()
     assert!(code == 127 && err.contains("no-such-program"), "{err}");
 }
 
+#[test]
+fn output_that_waits_for_the_next_call_isn_t_lost() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(40);
+    (0..40).for_each(|i| tx.try_send(i).unwrap());
+    let mut got = vec![];
+    while let Ok(first) = rx.try_recv() {
+        got.extend(super::super::helper::batch(first, &mut rx));
+    }
+    assert_eq!(got, (0..40).collect::<Vec<_>>());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn results_come_back_once_all_arrived_also_from_a_job_that_failed() {
     let (st, a, ws) = setup().await;
