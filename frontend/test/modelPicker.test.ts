@@ -472,6 +472,8 @@ test("the settings and New agent list the older versions in a group, and say whi
   assert.deepEqual([model().newest, model().older, model().hint], [["Sonnet 9.2", "Opus 9.2"], OLDER, "For complex work · Follows the newest version"]);
   const sub = field(div, "Subagent model");
   assert.deepEqual([sub.newest, sub.older, sub.select.value, sub.hint], [["Default", "Sonnet 9.2", "Opus 9.2"], OLDER, "claude-sonnet-8", "Stays on this version"]);
+  pick(sub.select, "");
+  assert.equal(field(div, "Subagent model").hint, undefined, "nothing on the default");
   pick(model().select, "claude-opus-9-1");
   assert.deepEqual([model().hint, field(div, "Effort").select.value], ["For complex work · Stays on this version", ""], "an effort it doesn't take goes back to Default");
   assert.deepEqual([...field(div, "Effort").select.options].map((o) => o.text), ["Default", "Low", "Medium", "Max"]);
