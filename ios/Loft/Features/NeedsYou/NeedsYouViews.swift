@@ -317,6 +317,12 @@ struct NeedsYouRow: View {
                     Button("\(a.label)…") { pickFix() }.buttonStyle(.bordered).controlSize(.small)
                         .disabled(busy || !store.canWrite)
                         .accessibilityIdentifier("needsYouFollowUpFix")
+                case _ where a.savedRule != nil:
+                    // Square enough that a rule on several lines keeps clear of the corners.
+                    Button { run(a) } label: { SavedRuleLabel(a) }
+                        .buttonStyle(.bordered).buttonBorderShape(.roundedRectangle(radius: 16)).controlSize(.small)
+                        .disabled(busy || !store.canWrite)
+                        .accessibilityIdentifier("needsYouAlwaysAllow")
                 default:
                     Button(a.label) { run(a) }
                         .buttonStyle(["approve", "approve_recipe", "merge", "reopen"].contains(a.kind) ? AnyButtonStyle(.accent) : AnyButtonStyle(.bordered))

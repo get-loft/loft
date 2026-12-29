@@ -26,7 +26,7 @@ public enum FixtureNeedsYou {
       "rule": "Bash(git push *)"
      },
      "kind": "approve_always",
-     "label": "Always allow",
+     "label": "Always allow Bash(git push *)",
      "method": "POST",
      "path": "/api/permissions/p1"
     },

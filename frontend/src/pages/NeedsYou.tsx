@@ -14,7 +14,7 @@ import { Count, PageHeader } from "../components/PageHeader";
 import { useAgents } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
 import { errorText, useAction } from "../lib/useAction";
-import { answerBody, answerDraft, approvesText, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
+import { answerBody, answerDraft, approvesText, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, savedRule, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 import { ThumbScroll } from "../components/ScrollThumb";
 import { DismissDialog, FixDialog } from "./FollowUpPanel";
 import { CodeBlock } from "./agents/Components";
@@ -129,12 +129,13 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
           {/* While the comment is being edited, the one Approve on the card is the box's: it posts what the box holds. */}
           {view.calls.filter((a) => !(answering && draft && a.kind === "approve")).map((a) => {
             const look = callLook(a);
+            const saves = savedRule(a);
             return (
               <ActionButton
                 key={keyOf(a)}
                 type="button"
                 variant={look.variant}
-                className={cx(look.icon && "hit-44", look.breathe && pending(a) && "animate-breathe")}
+                className={cx(look.icon && "hit-44", look.breathe && pending(a) && "animate-breathe", saves && "max-w-full rounded-2xl text-left")}
                 icon={look.icon === "palette" ? <Palette className="size-3.5" /> : look.icon === "skip" ? <SkipForward className="size-3.5" /> : look.icon === "play" ? <Play className="size-3.5" /> : undefined}
                 pending={pending(a)}
                 pendingLabel={look.pendingLabel}
@@ -142,7 +143,14 @@ export function ItemCard({ item, fresh, onDone, picked = false }: { item: NeedsY
                 data-needs-you-call={a.kind}
                 onClick={() => send(a, undefined, look.says ? `${a.label}: sent.` : undefined)}
               >
-                {a.label}
+                {saves ? (
+                  // The rule is part of the button, so a screen reader reads both; a long one wraps, never cut.
+                  <span className="min-w-0">
+                    {saves.label} <span className="font-mono text-[12px] [overflow-wrap:anywhere]" data-needs-you-rule>{saves.rule}</span>
+                  </span>
+                ) : (
+                  a.label
+                )}
               </ActionButton>
             );
           })}

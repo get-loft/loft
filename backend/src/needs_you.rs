@@ -207,6 +207,12 @@ fn shown_whole(raw: &str) -> (String, bool) {
     (shown, whole)
 }
 
+/// Whether a button can show the permission rule `rule` exactly as it's saved: whole, on one line of visible text (no
+/// line break, hidden character or run of spaces that would push its end out of sight), nothing in it redacted.
+fn shows_rule(rule: &str) -> bool {
+    !crate::heartbeat::hides_text(rule) && crate::agents::card_line(rule, MAX_TEXT) == rule && redact(rule) == rule
+}
+
 /// A hand-off's actions: "Run it" only for one the card shows whole, as nothing else shows a waiting hand-off.
 fn handoff_actions(h: &crate::org::Handoff, whole: bool) -> Vec<Value> {
     let base = format!("/api/hosted/handoffs/{}", h.id);
@@ -482,7 +488,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let always = match p.tool_name.as_str() {
             "Kill" => crate::processes::kill_spec(&p.rule).is_some(),
             "Checkout" | crate::heartbeat::PROBE_TOOL | crate::loft_ci::TRY_TOOL => false,
-            _ => true,
+            _ => !p.rule.trim().is_empty(),
         };
         // Allow only allows what the card shows: a command cut or with a part redacted is allowed from the chat,
         // where it shows whole.
@@ -505,8 +511,11 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             let label = if p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" { "Allow" } else { "Allow once" };
             actions.push(action("approve", label, "POST", base.clone(), json!({ "decision": "allow_once" })));
         }
-        if exact && always {
-            actions.push(action("approve_always", "Always allow", "POST", base.clone(), json!({ "decision": "allow_always", "rule": p.rule })));
+        // Always allow saves a rule that can reach much further than the command (`Bash(git push *)`), so its button says
+        // the rule, the same one it sends; one the button can't show as it is is allowed from the chat.
+        let rule_shown = shows_rule(&p.rule);
+        if exact && always && rule_shown {
+            actions.push(action("approve_always", &format!("Always allow {}", p.rule), "POST", base.clone(), json!({ "decision": "allow_always", "rule": p.rule })));
         }
         actions.push(action("deny", "Deny", "POST", base, json!({ "decision": "deny" })));
         actions.push(open_chat(&p.agent_id));
@@ -515,6 +524,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let (command, shown) = if exact { (command, shown) } else { (command.map(|(c, d)| (clip(&c, MAX_INEXACT), d.map(|d| clip(&d, MAX_INEXACT)))), clip(&shown, MAX_INEXACT)) };
         if !exact {
             reason.push_str(if command_exact { "\nWhat it asks isn't shown here exactly: open the chat to allow it." } else { "\nThe command isn't shown here exactly: open the chat to allow it." });
+        } else if always && !rule_shown {
+            reason.push_str("\nThe rule Always allow would save can't be shown here exactly: open the chat to always allow it.");
         }
         items.push(Item {
             id: format!("permission:{}", p.id),
@@ -2565,6 +2576,70 @@ mod tests {
         assert_eq!(kinds("k1"), ["approve", "approve_always", "deny", "open"]);
         assert_eq!(kinds("b2"), ["approve", "approve_always", "deny", "open"]);
         assert_eq!(item("b2").reason, "Dev wants it.");
+    }
+
+    /// #900: the rule a click saves can be wider than the command asked (`Bash(git push *)`), so the button says it.
+    #[tokio::test]
+    async fn always_allow_says_the_exact_rule_it_saves() {
+        let st = state();
+        let long = format!("mcp__files__{}", "write_a_note_".repeat(30));
+        for (n, (tool, rule)) in [("Bash", "Bash(git push *)"), ("WebFetch", "WebFetch(domain:docs.rs)"), ("Kill", "Kill(/d/*/App)"), (long.as_str(), long.as_str())].into_iter().enumerate() {
+            let dev = agent(&st, &format!("Dev {n}"));
+            let id = format!("r{n}");
+            st.db.save_permission(&PermissionRequest {
+                id: id.clone(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "git push", "url": "https://docs.rs/x" }),
+                reason: String::new(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+            let items = collect(&st).unwrap();
+            let always = items.iter().find(|i| i.id == format!("permission:{id}")).unwrap().actions.iter().find(|a| a["kind"] == "approve_always").unwrap().clone();
+            let shown = always["label"].as_str().unwrap().strip_prefix("Always allow ").unwrap().to_string();
+            assert_eq!(shown, rule, "whole");
+            assert_eq!(always["body"]["rule"], shown);
+            // The click, as the clients send it.
+            let body = serde_json::from_value(always["body"].clone()).unwrap();
+            let _ = crate::api::decide_permission(State(st.clone()), Path(id), Json(body)).await.unwrap_or_else(|e| panic!("{}", e.1));
+            let saved = st.db.get_agent(&dev.id).unwrap().unwrap().allowed_tools;
+            assert_eq!(saved.iter().filter(|r| !dev.allowed_tools.contains(r)).collect::<Vec<_>>(), [&shown], "what it said is what it saved");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rule_that_cant_be_shown_exactly_is_always_allowed_from_the_chat() {
+        let st = state();
+        let dev = agent(&st, "Dev");
+        let long = format!("Bash({} *)", "x".repeat(MAX_TEXT));
+        let rules = [
+            long.as_str(),
+            "Bash(GH=ghp_abcdefghijklmnopqrstuvwxyz123456 *)",
+            "Bash(git\u{200b} *)",
+            "Bash(git \u{202e}hsup *)",
+            "Bash(ls *)\nBash(*)",
+            "Bash(ls\u{2028}*)",
+            "Bash(ls\u{2800}*)",
+            "Bash(ls          *)",
+        ];
+        let save = |id: &str, rule: &str| {
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: "Bash".into(), input: json!({ "command": "ls" }),
+                reason: "Dev wants it.".into(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        };
+        for (n, rule) in rules.iter().enumerate() {
+            save(&format!("r{n}"), rule);
+        }
+        save("none", "");
+        let items = collect(&st).unwrap();
+        let item = |id: &str| items.iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        let kinds = |id: &str| item(id).actions.iter().map(|a| a["kind"].as_str().unwrap()).collect::<Vec<_>>();
+        for (n, rule) in rules.iter().enumerate() {
+            let id = format!("r{n}");
+            assert_eq!(kinds(&id), ["approve", "deny", "open"], "{rule:?}");
+            assert_eq!(item(&id).reason, "Dev wants it.\nThe rule Always allow would save can't be shown here exactly: open the chat to always allow it.", "{rule:?}");
+            assert_eq!(item(&id).actions[0], action("approve", "Allow once", "POST", format!("/api/permissions/{id}"), json!({ "decision": "allow_once" })));
+        }
+        // No rule at all: nothing to save, here or in the chat.
+        assert_eq!(kinds("none"), ["approve", "deny", "open"]);
+        assert_eq!(item("none").reason, "Dev wants it.");
     }
 
     #[tokio::test]

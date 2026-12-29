@@ -165,9 +165,11 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// it had to cut or hide a part of (needs_you.rs `shown_whole`), so such a row stays short.
     public var approvesText: Bool { actions.contains { $0.kind == "approve" || $0.kind == "approve_always" } }
 
-    /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen, and no Approve for a
-    /// change to the CI recipe whose diff can't be shown, so no recipe counts unseen.
+    /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen, no Always allow with no
+    /// rule to show, so none is saved unseen, and no Approve for a change to the CI recipe whose diff can't be shown, so
+    /// no recipe counts unseen.
     public func shownActions(_ permissions: [PermissionRequest]) -> [NeedsYouAction] {
+        let actions = actions.filter { $0.kind != "approve_always" || $0.savedRule != nil }
         if type == "ci_recipe", shownDiff == nil { return actions.filter { $0.kind != "approve_recipe" } }
         guard runsCommand(permissions), shownCommand(permissions) == nil else { return actions }
         return actions.filter { $0.kind != "approve" && $0.kind != "approve_always" }
@@ -223,6 +225,21 @@ public struct NeedsYouAction: Codable, Hashable {
 
     /// The text an answer starts from: what the server put in its body ("Edit and approve" on a comment), or nothing.
     public var draft: String { body?["text"]?.stringValue ?? "" }
+
+    /// What Always allow saves: the permission rule its request sends, shown on the button as it is, so what's read is
+    /// what's saved (the web's `savedRule`). Nil for any other action, and for an Always allow with no rule to show, which
+    /// isn't offered.
+    public var savedRule: String? {
+        guard kind == "approve_always", let r = body?["rule"]?.stringValue,
+              !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return r
+    }
+
+    /// The button's words without the rule the server ends them with, which is drawn apart, in mono.
+    public var labelBeforeRule: String {
+        guard let r = savedRule, label.hasSuffix(r) else { return label }
+        return label.dropLast(r.count).trimmingCharacters(in: .whitespaces)
+    }
 
     /// An HTTP action (anything but `open`).
     public var isRequest: Bool { method != nil && path != nil }

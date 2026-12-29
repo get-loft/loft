@@ -106,7 +106,7 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
   return {
     command: i.type === "permission" ? (i.command ?? null) : null,
     open,
-    calls: i.actions.filter((a) => http(a) && !["answer", "dismiss", "dismiss_follow_up", "fix_follow_up"].includes(a.kind)),
+    calls: i.actions.filter((a) => http(a) && !["answer", "dismiss", "dismiss_follow_up", "fix_follow_up"].includes(a.kind) && (a.kind !== "approve_always" || !!savedRule(a))),
     answer: i.actions.find((a) => http(a) && a.kind === "answer") ?? null,
     dismiss: i.actions.find((a) => http(a) && a.kind === "dismiss") ?? null,
     dismissFollowUp: i.actions.find((a) => http(a) && a.kind === "dismiss_follow_up") ?? null,
@@ -145,6 +145,15 @@ export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" 
  * item's requests. */
 export function opensPrimary(type: string): boolean {
   return type === "loft_big" || type === "disk_writes" || type === "ssd_wear";
+}
+
+/** What Always allow saves: the permission rule its request sends, shown on the button as it is, so what's read is what's
+ *  saved (LoftKit's `savedRule`). `label` is the button's words without it. Null for any other request, and for an Always
+ *  allow with no rule to show, which isn't offered. */
+export function savedRule(a: Pick<NeedsYouAction, "kind" | "label" | "body">): { label: string; rule: string } | null {
+  const rule = a.kind === "approve_always" ? a.body?.rule : null;
+  if (typeof rule !== "string" || !rule.trim()) return null;
+  return { label: a.label.endsWith(rule) ? a.label.slice(0, -rule.length).trim() : a.label, rule };
 }
 
 /** The body an answer sends: the action's own, with the user's words as its `text`. */

@@ -152,7 +152,9 @@ struct NeedsYouRow: View {
             }
             HStack(spacing: 6) {
                 // As on the iPhone: no Allow for a command, nor Approve for a recipe change, that can't be shown.
-                ForEach(Array(item.shownActions(store.permissions).filter { $0.kind != "dismiss" }.enumerated()), id: \.offset) { _, a in action(a) }
+                FlowLayout(spacing: 6) {
+                    ForEach(Array(item.shownActions(store.permissions).filter { $0.kind != "dismiss" }.enumerated()), id: \.offset) { _, a in action(a) }
+                }
                 Spacer(minLength: 0)
                 if let d = item.actions.first(where: { $0.kind == "dismiss" }) {
                     Button(d.label) { run(d) }.buttonStyle(.borderless).foregroundStyle(.secondary).disabled(busy)
@@ -214,6 +216,10 @@ struct NeedsYouRow: View {
                 .accessibilityIdentifier("needsYouAnswer")
         case "deny":
             Button(a.label, role: .destructive) { run(a) }.disabled(busy)
+        case _ where a.savedRule != nil:
+            Button { run(a) } label: { SavedRuleLabel(a) }
+                .disabled(busy || !store.canWrite)
+                .accessibilityIdentifier("needsYouAlwaysAllow")
         case _ where a.followUpAsk == .dismiss:
             Button("\(a.label)…", role: .destructive) { asksDismiss = true }
                 .disabled(busy || !store.canWrite)

@@ -572,6 +572,10 @@ func renderWindow(store: LoftStore, nav: MacNav, focus: FocusController, to fold
         if args.contains("-fixture-ci-recipe"), let item = store.needsYou?.items.first(where: { $0.type == "ci_recipe" }) {
             png(NeedsYouRow(item: item).frame(width: 560), "needs-you-ci-recipe")
         }
+        // Always allow with the rule it saves (#900; `-fixture-long-rule` for one of several lines).
+        if let item = store.needsYou?.items.first(where: { $0.type == "permission" }) {
+            png(NeedsYouRow(item: item).frame(width: 560), "needs-you-permission")
+        }
         // Saved (spec #675): an item's page, its edit form and the Save form for a chat message.
         nav.section = .saved
         nav.savedPath = [1]

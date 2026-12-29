@@ -1218,6 +1218,15 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         if ProcessInfo.processInfo.arguments.contains("-fixture-follow-ups"), !done.contains("follow_up:f1") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.followUp.utf8)), at: 0)
         }
+        // `-fixture-long-rule`: the permission's Always allow saves a rule too long for one line.
+        if ProcessInfo.processInfo.arguments.contains("-fixture-long-rule"), let i = list.items.firstIndex(where: { $0.id == "permission:p1" }) {
+            let rule = "mcp__acme_workspace_files__write_the_release_notes_and_the_changelog_of_every_package_in_this_folder"
+            list.items[i].actions = list.items[i].actions.map { a in
+                var a = a
+                if a.kind == "approve_always" { (a.label, a.body) = ("Always allow \(rule)", ["decision": "allow_always", "rule": .string(rule)]) }
+                return a
+            }
+        }
         if ProcessInfo.processInfo.arguments.contains("-fixture-ci-recipe"), !done.contains("ci_recipe:octo/loft:412:4f1c2a9e") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.ciRecipe.utf8)), at: 0)
         }

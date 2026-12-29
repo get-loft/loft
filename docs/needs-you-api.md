@@ -57,7 +57,7 @@ prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[r
 
 | `type` | urgency | When | Actions |
 |---|---|---|---|
-| `permission` | 3 | A permission prompt is pending | approve, approve_always, deny, open |
+| `permission` | 3 | A permission prompt is pending. No approve for a command or input the item can't show exactly, and no approve_always when the rule it would save can't be shown exactly (too long, hidden characters, something redacted): `reason` then says to open the chat | approve, approve_always, deny, open |
 | `task_approval` | 3 | Issue in `waiting_approval` | answer, open, dismiss |
 | `task_blocked` | 2 | Issue `blocked` (reason = its error). A Follow-up whose Lead asks the user something after Start delivery reads "<Lead> asks: <question>" instead, and its answer goes back to the Lead. So does a question from an agent on a Delivery's step (the Dev, a reviewer): one item per question (`id` starts with `asks:`), with the asker in `agent`, the question in `text` and "<agent> asks you something" in the push. Its answer wakes that agent on the step | resume (when a Delivery ticket or final review blocked it after too many Change rounds), answer, open, dismiss |
 | `question` | 2 | An idle agent's last reply ends with a question and you haven't written since (last 7 days). Like an Unread reply, only a reply in a run you started (your message, a schedule or Run now) counts, not one in a run another agent started; and only your own message answers it, not another agent's | answer, open, dismiss |
@@ -86,6 +86,11 @@ prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[r
 ```jsonc
 // An HTTP action: send `body` as JSON to `path` with `method`.
 { "kind": "approve", "label": "Allow once", "method": "POST", "path": "/api/permissions/p1", "body": { "decision": "allow_once" } }
+
+// Always allow saves `body.rule`, which can reach further than the command asked. `label` ends with that same rule, whole:
+// show it with the button (never cut or changed), and don't offer an approve_always whose body has no rule.
+{ "kind": "approve_always", "label": "Always allow Bash(git push *)", "method": "POST", "path": "/api/permissions/p1",
+  "body": { "decision": "allow_always", "rule": "Bash(git push *)" } }
 
 // "answer" / "retry" carry a body with an empty "text": put the user's words there before sending.
 { "kind": "answer", "label": "Reply", "method": "POST", "path": "/api/agents/<id>/messages", "body": { "text": "" } }
