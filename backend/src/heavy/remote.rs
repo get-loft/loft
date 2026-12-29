@@ -185,10 +185,11 @@ fn waits() -> String {
 }
 
 /// The jobs whose Helper Mac isn't back [`WAITS`] after it was lost wait for a place again, on another Mac. One that asked
-/// for that Mac fails. When it does come back, it is told to stop them, and nothing it sends about them is taken.
+/// for that Mac fails. When it does come back, it is told to stop them, and nothing it sends about them is taken. While
+/// Loft still works on a call about a job, that job is left for the next look: its next Mac's results go in the same folder.
 pub fn give_up(state: &AppState, now: Instant) {
-    let (mut moved, mut failed) = (vec![], vec![]);
-    for l in state.heavy.queue().live.iter_mut().filter(|l| !l.link.done && !l.ending && l.link.lost.is_some_and(|since| now >= since + WAITS)) {
+    let (mut moved, mut failed) = (false, vec![]);
+    for l in state.heavy.queue().live.iter_mut().filter(|l| !l.link.done && !l.ending && l.link.lost.is_some_and(|since| now >= since + WAITS) && l.link.inbox.try_lock().is_ok()) {
         let mac = l.job.mac.clone();
         if l.job.only.is_some() {
             let why = format!("{mac} wasn't back after {}, and this job may run only there", waits());
@@ -198,15 +199,12 @@ pub fn give_up(state: &AppState, now: Instant) {
             continue;
         }
         elsewhere(state, l, &format!("{mac} wasn't back after {}. The job starts again from the beginning on another Mac.", waits()));
-        moved.push(l.job.id.clone());
+        moved = true;
     }
     for (id, why) in failed {
         ended(state, &id, "finished", Some(1), Some(why));
     }
-    for id in &moved {
-        let _ = std::fs::remove_dir_all(aside(state, id));
-    }
-    if !moved.is_empty() {
+    if moved {
         super::admit(state);
     }
 }

@@ -960,6 +960,43 @@ async fn a_job_whose_results_are_being_placed_isn_t_started_again() {
     assert!(out.status.code() == Some(0) && err.starts_with(&format!("{LOST}Ran on Attic in ")), "{err}");
 }
 
+/// A Mac that is given up while Loft still takes in what it sent: that never mixes with what the next Mac sends.
+#[tokio::test(flavor = "multi_thread")]
+async fn results_still_being_taken_in_from_one_mac_don_t_mix_with_the_next_one_s() {
+    const FILES: usize = 10_000;
+    let (st, a, ws) = setup().await;
+    add(&st, "Attic");
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    let (child, id) = given(&st, &a, "game/out").await;
+    let files = |n: usize, what: &str| (0..n).map(|i| format!("{}\n{what}", json!({ "path": format!("game/out/{i}"), "kind": "file", "size": 3, "mtime": 0, "mode": 420 }))).collect::<String>();
+    crate::helpers::tests::later(&st, GONE);
+    let results = format!("/helper/jobs/{id}/results/0");
+    let first = async { post(&st, "Attic", &results, files(FILES, "old")).await.0 };
+    let gives_up = async {
+        until("the first Mac's results to come", 30, || remote::aside(&st, &id).join("50").exists()).await;
+        crate::helpers::tests::later(&st, GIVEN_UP);
+        assert!(!remote::aside(&st, &id).join((FILES - 1).to_string()).exists(), "too late to test it");
+        assert_eq!(running_on(&st, "Attic"), 1, "not while its call is worked on");
+    };
+    assert_eq!(tokio::join!(first, gives_up).0, 200);
+
+    add(&st, "Cellar");
+    post(&st, "Cellar", "/helper/hello", hello(json!([]))).await;
+    // Only that: `later` would take Cellar for gone too.
+    remote::give_up(&st, std::time::Instant::now() + GIVEN_UP);
+    assert_eq!(running_on(&st, "Cellar"), 1);
+    post(&st, "Cellar", "/helper/hello", hello(json!([]))).await;
+    assert_eq!(post(&st, "Attic", &format!("/helper/jobs/{id}/results/1"), files(1, "old")).await.0, 404);
+    // Fewer than the first Mac sent: none of the others may come along.
+    assert_eq!(post(&st, "Cellar", &results, files(100, "new")).await.0, 200);
+    assert_eq!(post(&st, "Cellar", &format!("/helper/jobs/{id}/end/1"), json!({ "code": 0, "missing": [] }).to_string()).await.0, 200);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!((0..100).all(|i| text(ws.join(format!("game/out/{i}"))) == "new"));
+    assert_eq!(std::fs::read_dir(ws.join("game/out")).unwrap().count(), 100);
+    assert!(!remote::aside(&st, &id).exists());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn after_a_restart_of_loft_its_jobs_there_are_stopped_and_show_as_interrupted() {
     let (st, a, _) = setup().await;
