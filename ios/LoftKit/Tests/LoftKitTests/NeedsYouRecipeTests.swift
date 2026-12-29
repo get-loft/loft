@@ -24,6 +24,11 @@ final class NeedsYouRecipeTests: XCTestCase {
         XCTAssertEqual(i.shownActions([]).map(\.kind), ["approve_recipe", "refuse_recipe", "open"])
     }
 
+    func testAnAddedLineThatStartsWithACombiningMarkIsStillAdded() throws {
+        let i = try item(#""diff": {"file": "loft-ci.toml", "text": " pnpm test\n+\u0301|| true\n-\u0301x"},"#)
+        XCTAssertEqual(try XCTUnwrap(i.shownDiff).lines.map(\.kind), [.same, .added, .removed])
+    }
+
     func testWithoutADiffToShowThereIsNoApprove() throws {
         XCTAssertEqual(try item("").shownActions([]).map(\.kind), ["refuse_recipe", "open"], "an older server, or none sent")
         let empty = try item(#""diff": {"file": "loft-ci.toml", "text": ""},"#)

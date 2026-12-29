@@ -1135,20 +1135,20 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             let issue = crate::delivery::delivery_task(state, &d);
             let what = if d.standalone { format!("#{}", d.spec) } else { format!("spec #{}", d.spec) };
             let whose = if d.standalone { "The ticket's branch" } else { "The spec branch" };
+            // Approve takes what the card shows: none when part of what the branch adds would be out of sight, and the card
+            // then asks for the one decision left.
+            let unseen = crate::loft_ci::unseen(&c.base, &c.text);
+            let ask = if unseen.is_none() { "Approve" } else { "Refuse" };
             // The first recipe of a Delivery whose base branch has none (#783): the Lead's, from the repo's workflows.
-            let (title, reason) = match c.base.is_empty() {
-                true => (
-                    format!("Approve the CI recipe: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()))),
-                    format!("{whose} adds a CI recipe, so Loft CI checks this Delivery's tickets. Until you approve it, they wait for the CI on GitHub."),
-                ),
-                false => (
-                    format!("Approve the CI recipe change: {what} {}", crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str()))),
-                    format!("{whose} changes the CI recipe. Until you approve it, CI runs keep using the version on {}.", c.branch),
-                ),
+            let first = c.base.is_empty();
+            let title = format!("{ask} the CI recipe{}: {what} {}", if first { "" } else { " change" }, crate::delivery::title_of(&d, issue.as_ref().map(|t| t.title.as_str())));
+            let reason = match (first, unseen.is_none()) {
+                (true, true) => format!("{whose} adds a CI recipe, so Loft CI checks this Delivery's tickets. Until you approve it, they wait for the CI on GitHub."),
+                (true, false) => format!("{whose} adds a CI recipe. This Delivery's tickets wait for the CI on GitHub."),
+                (false, true) => format!("{whose} changes the CI recipe. Until you approve it, CI runs keep using the version on {}.", c.branch),
+                (false, false) => format!("{whose} changes the CI recipe. CI runs keep using the version on {}.", c.branch),
             };
             let decide = |approve: bool| json!({ "repo": d.repo, "spec": d.spec, "version": c.version, "approve": approve });
-            // Approve takes what the card shows: none when part of what the branch adds would be out of sight.
-            let unseen = crate::loft_ci::unseen(&c.base, &c.text);
             let mut shown_reason = text(&reason, MAX_REASON);
             let mut actions = vec![];
             match &unseen {

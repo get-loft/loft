@@ -115,7 +115,7 @@ test("the list says this page shows the diff, so the server offers Approve", asy
 });
 
 test("a change the server can't show whole has no Approve, says why, and keeps Refuse", () => {
-  const reason = "The spec branch changes the CI recipe.\nYou can't approve it: a line the branch adds has a run of 4 or more spaces or tabs. Refuse it instead.";
+  const reason = "The spec branch changes the CI recipe. CI runs keep using the version on main.\nYou can't approve it: a line the branch adds has a run of 4 or more spaces or tabs. Refuse it instead.";
   const { div, button, unmount } = render(recipe({ reason, actions: recipe().actions.slice(1) }));
   try {
     assert.equal(button("approve_recipe"), null);

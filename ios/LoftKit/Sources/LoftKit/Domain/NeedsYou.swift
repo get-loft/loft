@@ -72,10 +72,12 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
             public var text: String
         }
 
-        /// Its lines, each with whether the branch removed it, added it, or both recipes have it.
+        /// Its lines, each with whether the branch removed it, added it, or both recipes have it. Told by the line's first
+        /// scalar: a combining mark after the `+` makes one character of the two, which `hasPrefix("+")` doesn't match.
         public var lines: [Line] {
             text.split(separator: "\n", omittingEmptySubsequences: false).map { l in
-                Line(kind: l.hasPrefix("-") ? .removed : l.hasPrefix("+") ? .added : .same, text: String(l))
+                let sign = l.unicodeScalars.first
+                return Line(kind: sign == "-" ? .removed : sign == "+" ? .added : .same, text: String(l))
             }
         }
     }
