@@ -36,7 +36,7 @@ afterEach(async () => {
 });
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000 - 5000).toISOString();
-const job = (id: string, agent_name: string, command: string, more: object) => ({ id, agent_id: agent_name.split(" ")[0].toLowerCase(), agent_name, group: "films", command, mac: "Studio", asked_at: ago(200), started_at: null, ended_at: null, exit_code: null, why: null, ...more });
+const job = (id: string, agent_name: string, command: string, more: object) => ({ id, agent_id: agent_name.split(" ")[0].toLowerCase(), agent_name, group: "films", command, mac: "Studio", only: null, helper: null, asked_at: ago(200), started_at: null, ended_at: null, exit_code: null, why: null, ...more });
 const RUNS = job("r1", "Kiln Dev", "blender -b shot_04.blend -a", { state: "running", started_at: ago(41) });
 const WAITS = [
   job("w1", "Fern", "blender -b shot_05.blend -a", { state: "waiting", asked_at: ago(3) }),
@@ -253,6 +253,14 @@ test("with no job it says what a heavy job is; loading, both cards have skeleton
   serve(queue());
   await press([...c.jobs().querySelectorAll("button")].find((b) => b.textContent === "Try again")!);
   assert.match(c.jobs().textContent!, /No heavy job yet/);
+});
+
+test("each job shows the Mac it runs on or asked for, and each Mac counts its own", async () => {
+  const there = { ...RUNS, id: "r2", agent_name: "Fern", mac: "Attic MacBook", helper: "m1" };
+  serve(queue({ running: [RUNS, there], waiting: [{ ...WAITS[0], only: "Attic MacBook" }, WAITS[1]], finished: [{ ...ENDED[0], mac: "Attic MacBook", helper: "m1" }], helpers: [helper("m1", "Attic MacBook", { running: 1 })] }));
+  const c = await render();
+  assert.deepEqual(c.rows().map((r) => r[3]), ["Studio", "Attic MacBook", "Only Attic MacBook", "Any Mac", "Attic MacBook, Done"]);
+  assert.match(c.macs().textContent!, /StudioThis Mac1 running.*Attic MacBookOnline1 running/);
 });
 
 const helper = (id: string, name: string, more: object = {}) => ({ id, name, state: "online", at_once: 1, running: 0, last_seen_at: ago(0), ...more });

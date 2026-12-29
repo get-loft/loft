@@ -65,6 +65,8 @@ use os::{Owners, Proc, SIGTERM, TOOLS, signal, table};
 pub const ARG: &str = "kill-as";
 /// Where `loft kill-as` asks Loft: `http://127.0.0.1:<port>/kill/<agent id>`, in claude's environment.
 pub const URL_VAR: &str = "LOFT_KILL_URL";
+/// In place of that URL, in a heavy job on a Helper Mac: there is no Loft there to ask.
+pub const IN_JOB: &str = "job";
 
 /// How long a kill of someone else's process waits for the user.
 #[cfg(not(test))]
@@ -463,6 +465,12 @@ pub fn cli() -> ! {
         std::process::exit(2);
     };
     let Ok(url) = std::env::var(URL_VAR) else { os::real_command(&tool, real, &args) };
+    if url == IN_JOB {
+        let out = kill_in_job(tool, args);
+        print!("{}", out.stdout);
+        eprint!("{}", out.stderr);
+        std::process::exit(out.code);
+    }
     // Where the command runs: a relative path in an option (`pkill -F server.pid`) is read from there.
     let cwd = std::env::current_dir().ok();
     let body = json!({ "tool": tool, "args": args, "caller": std::process::id(), "cwd": cwd });
@@ -477,6 +485,29 @@ pub fn cli() -> ! {
             std::process::exit(1);
         }
     }
+}
+
+/// A kill in a heavy job on a Helper Mac: only the job's own processes are stopped. No one is there to ask about others.
+fn kill_in_job(tool: String, args: Vec<String>) -> Output {
+    let req = KillRequest { tool, args, caller: std::process::id() as i32, cwd: std::env::current_dir().ok() };
+    let procs = table();
+    let (signal, pids, mut out) = match plan(&req, &procs) {
+        Plan::Done(out) => return out,
+        Plan::Signal { signal, pids, out } => (signal, pids, out),
+    };
+    let by_pid: HashMap<i32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mine = crate::heavy::own_pids();
+    if pids.is_empty() {
+        out.code = out.code.max(1);
+    }
+    let (own, foreign): (Vec<i32>, Vec<i32>) = pids.into_iter().partition(|pid| signal == 0 || os::gone(*pid, &by_pid) || mine.contains(pid));
+    send(&own, signal, &req.tool, &mut out);
+    if !foreign.is_empty() {
+        let pids = foreign.iter().map(i32::to_string).collect::<Vec<_>>().join(" ");
+        out.stderr += &format!("{}: Loft didn't stop {pids}: on a Helper Mac a heavy job can stop only what it started.\n", req.tool);
+        out.code = 1;
+    }
+    out
 }
 
 /// A plain HTTP/1.1 POST to Loft on localhost, with no runtime to start: this runs inside an agent's command (and

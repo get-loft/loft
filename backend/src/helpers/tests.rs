@@ -87,6 +87,11 @@ async fn line(open: &mut reqwest::Response) -> String {
     String::from_utf8_lossy(&chunk).trim_end().to_string()
 }
 
+/// As if `later` had passed since the Helper Macs last called.
+pub(crate) fn later(st: &AppState, later: Duration) {
+    look(st, Instant::now() + later);
+}
+
 const LONG: Duration = Duration::from_secs(120);
 
 #[tokio::test(flavor = "multi_thread")]

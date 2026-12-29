@@ -29,6 +29,7 @@ fn kills_by_name_run_through_loft_without_asking() {
         "timeout 5 kill 12",
         "loft-heavy kill 12",
         "loft-heavy timeout 5 pkill x",
+        "loft-heavy --folder game --mac Attic kill 12",
         "nice -n 5 kill 12",
         "exec kill 12",
         "find . -name x -exec kill {} \\;",
@@ -60,6 +61,8 @@ fn kills_that_skip_loft_are_refused() {
         "nohup /bin/kill 12 &",
         "loft-heavy /bin/kill 12",
         "loft-heavy sudo kill 12",
+        "loft-heavy --folder game --bring game/out sudo kill 12",
+        "loft-heavy --folder=game --mac Attic -- /bin/kill 12",
         "loft-heavy sh -c 'kill 12'",
         "loft-heavy timeout 5 bash -c 'kill 12'",
         "PATH=/bin loft-heavy kill 12",
@@ -3296,7 +3299,9 @@ fn a_heavy_job_changes_what_its_command_changes() {
         ("git status", USER),
         ("git commit -m x", CLONE),
     ] {
-        assert_eq!(at(&format!("loft-heavy {command}"), cwd), at(command, cwd), "{command} in {cwd}");
+        for heavy in ["loft-heavy", "loft-heavy --folder game --bring game/out --mac=Attic"] {
+            assert_eq!(at(&format!("{heavy} {command}"), cwd), at(command, cwd), "{heavy} {command} in {cwd}");
+        }
     }
     assert!(!at("loft-heavy git reset --hard", USER).is_empty());
     assert!(!at("cd /nowhere/dev/loft && loft-heavy git reset --hard", CLONE).is_empty());

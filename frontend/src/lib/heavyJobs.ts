@@ -8,6 +8,10 @@ export type HeavyJob = {
   command: string;
   /** The Mac it runs on, or ran on. */
   mac: string;
+  /** The Mac it asked for, if it did. */
+  only: string | null;
+  /** The Helper Mac it runs on, or ran on: null for this Mac. */
+  helper: string | null;
   /** `finished`: its command ended, with `exit_code`. */
   state: "waiting" | "running" | "finished" | "cancelled" | "interrupted";
   asked_at: string;

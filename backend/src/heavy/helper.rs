@@ -1,0 +1,421 @@
+//! A Helper Mac's side of the heavy jobs: `loft helper <folder>` (helpers.rs says how it got there, remote.rs is Loft's
+//! side).
+//!
+//! It calls the Loft in charge with the jobs it has, and starts and stops the ones it is told to. A job gets a copy of its
+//! folder in its agent's workspace, `<folder>/workspaces/<agent id>`, laid out as on the main Mac, so the same relative
+//! paths work. Its command runs there as the user, from their login shell's environment, at a low priority. What it
+//! started ends with it.
+//!
+//! While it has a job, the Mac is kept awake.
+
+use std::collections::HashMap;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use reqwest::{RequestBuilder, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::sync::{Notify, mpsc, watch};
+
+use super::files::{self, Entry, Kind, Unpack};
+use super::remote::{End, Order, PIECE};
+use super::{File, Root, os};
+use crate::db::now;
+use crate::helpers::EVERY;
+use crate::updater::BUILT_FROM;
+
+/// How long after a call that failed the next one is made.
+const AGAIN: Duration = Duration::from_secs(1);
+
+/// How many files are asked for in one call.
+const FILES: usize = 1000;
+
+/// How much lower than the user's own programs a job's priority is (`nice`).
+const NICE: i32 = 10;
+
+/// How long the output of a command that ended may still come, when something keeps it open.
+const TAIL: Duration = Duration::from_secs(5);
+
+/// Runs in the shell that starts a command: Loft's `kill` and `loft-heavy` before what the user's profile put on the PATH.
+/// Through `env`, as zsh's `exec kill` is its own `kill`, not the one on the PATH.
+const START: &str = r#"PATH="$LOFT_SHIMS:$PATH"; unset LOFT_SHIMS; exec /usr/bin/env -- "$@""#;
+
+struct Helper {
+    http: reqwest::Client,
+    url: String,
+    key: String,
+    folder: PathBuf,
+    /// The jobs it has, each with the way to stop it.
+    jobs: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// A job is gone.
+    gone: Notify,
+}
+
+/// Why a job doesn't go on.
+enum Halt {
+    /// Loft stopped it, or gave it up.
+    Stopped,
+    Failed(String),
+}
+
+impl From<anyhow::Error> for Halt {
+    fn from(e: anyhow::Error) -> Halt {
+        Halt::Failed(format!("{e:#}"))
+    }
+}
+
+/// A job's process, saved while it runs, so the next helper ends what this one left.
+#[derive(Serialize, Deserialize)]
+struct Left {
+    root: Option<Root>,
+    file: Option<File>,
+}
+
+pub fn run(url: String, key: String, folder: &Path) -> ! {
+    let started = (|| {
+        let folder = folder.canonicalize()?;
+        end_left(&folder);
+        // No limit on a whole call, which may be a big file: only on how long nothing comes.
+        let http = reqwest::Client::builder().read_timeout(Duration::from_secs(60)).connect_timeout(EVERY).build()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        anyhow::Ok((rt, Helper { http, url, key, folder, jobs: Default::default(), gone: Notify::new() }))
+    })();
+    match started {
+        Ok((rt, helper)) => rt.block_on(Arc::new(helper).call()),
+        Err(e) => {
+            eprintln!("loft {}: {e:#}", crate::helpers::ARG);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Ends the jobs the helper before this one left running.
+pub(super) fn end_left(folder: &Path) {
+    for f in std::fs::read_dir(folder.join("jobs")).into_iter().flatten().flatten() {
+        let left = std::fs::read(f.path()).ok().and_then(|t| serde_json::from_slice::<Left>(&t).ok());
+        if let (Some(left), Some(id)) = (left, f.file_name().to_str()) {
+            os::end_tree(left.root.filter(os::is_there), left.file, id);
+        }
+        let _ = std::fs::remove_file(f.path());
+    }
+}
+
+impl Helper {
+    /// Calls the Loft in charge for as long as it runs. What it says goes to its log, once until it changes.
+    async fn call(self: Arc<Self>) -> ! {
+        let mut said = String::new();
+        // Held by Loft until there is something to do, but not while it isn't known to be there.
+        let mut wait = false;
+        loop {
+            let has: Vec<String> = self.jobs.lock().unwrap().keys().cloned().collect();
+            let hello = self.http.post(format!("{}/helper/hello", self.url)).bearer_auth(&self.key).timeout(EVERY * 2).json(&json!({ "version": BUILT_FROM, "jobs": has, "wait": wait }));
+            let sent = tokio::select! {
+                sent = hello.send() => sent,
+                // Loft gives its place away once it hears.
+                _ = self.gone.notified() => continue,
+            };
+            let (say, orders) = match sent {
+                Ok(r) if r.status().is_success() => (format!("connected to {}", self.url), r.json::<Value>().await.ok()),
+                Ok(r) if r.status() == StatusCode::UNAUTHORIZED => (format!("{} doesn't know this Mac's key", self.url), None),
+                Ok(r) => (format!("{} answered {}", self.url, r.status()), None),
+                Err(e) if e.is_timeout() => (format!("{} doesn't answer", self.url), None),
+                Err(_) => (format!("can't reach {}", self.url), None),
+            };
+            if say != said {
+                println!("{} {say}", now());
+                said = say;
+            }
+            wait = orders.is_some();
+            let Some(orders) = orders else {
+                tokio::time::sleep(EVERY / 2).await;
+                continue;
+            };
+            let ids = |what: &str| orders[what].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(String::from)).collect::<Vec<_>>();
+            for id in ids("start") {
+                self.clone().start(id);
+            }
+            let stop = ids("stop");
+            for id in &stop {
+                if let Some(tell) = self.jobs.lock().unwrap().get(id) {
+                    let _ = tell.send(true);
+                }
+            }
+            if !stop.is_empty() {
+                // Until they are gone, Loft answers at once.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    fn start(self: Arc<Self>, id: String) {
+        // Its name is a file's here.
+        if uuid::Uuid::parse_str(&id).is_err() {
+            return;
+        }
+        let (tell, stop) = watch::channel(false);
+        if self.jobs.lock().unwrap().contains_key(&id) {
+            return;
+        }
+        self.jobs.lock().unwrap().insert(id.clone(), tell);
+        tokio::spawn(async move {
+            let awake = Awake::new();
+            let mut job = Running { helper: self.clone(), id: id.clone(), stop, said: 0 };
+            if let Err(Halt::Failed(why)) = job.run().await {
+                println!("{} job {id}: {why}", now());
+                let _ = job.send("end", |r| r.json(&End { error: Some(why.clone()), ..Default::default() })).await;
+            }
+            let _ = std::fs::remove_dir_all(job.parts());
+            drop(awake);
+            self.jobs.lock().unwrap().remove(&id);
+            self.gone.notify_one();
+        });
+    }
+}
+
+/// Keeps the Mac awake, also on battery, until dropped or until this helper ends. Its screen may sleep.
+struct Awake(Option<std::process::Child>);
+
+impl Awake {
+    fn new() -> Awake {
+        let pid = std::process::id().to_string();
+        Awake(crate::sys::command("/usr/bin/caffeinate").args(["-i", "-s", "-w", &pid]).stdin(Stdio::null()).spawn().ok())
+    }
+}
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// A job this Mac has.
+struct Running {
+    helper: Arc<Helper>,
+    id: String,
+    /// True once Loft stopped it.
+    stop: watch::Receiver<bool>,
+    /// How many calls about what it did were taken in.
+    said: u64,
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> Result<T, Halt> {
+    Ok(tokio::task::spawn_blocking(f).await.map_err(anyhow::Error::from)??)
+}
+
+/// Resolves once the job is stopped.
+async fn stopped(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+impl Running {
+    /// Where files wait until they are whole.
+    fn parts(&self) -> PathBuf {
+        self.helper.folder.join("parts").join(&self.id)
+    }
+
+    /// Makes a call to Loft about this job until it is answered, or the job is stopped or not this Mac's any more.
+    async fn ask(&mut self, method: reqwest::Method, what: &str, with: impl Fn(RequestBuilder) -> RequestBuilder) -> Result<Response, Halt> {
+        let h = self.helper.clone();
+        loop {
+            let call = with(h.http.request(method.clone(), format!("{}/helper/jobs/{}{what}", h.url, self.id)).bearer_auth(&h.key));
+            let answer = tokio::select! {
+                r = call.send() => r,
+                _ = stopped(&mut self.stop) => return Err(Halt::Stopped),
+            };
+            match answer {
+                Ok(r) if r.status().is_success() => return Ok(r),
+                Ok(r) if r.status().is_client_error() => return Err(Halt::Stopped),
+                _ => {}
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(AGAIN) => {}
+                _ = stopped(&mut self.stop) => return Err(Halt::Stopped),
+            }
+        }
+    }
+
+    /// Sends the next of what this job did.
+    async fn send(&mut self, what: &str, with: impl Fn(RequestBuilder) -> RequestBuilder) -> Result<(), Halt> {
+        self.ask(reqwest::Method::POST, &format!("/{what}/{}", self.said), with).await?;
+        self.said += 1;
+        Ok(())
+    }
+
+    async fn run(&mut self) -> Result<(), Halt> {
+        let order: Order = self.ask(reqwest::Method::GET, "", |r| r).await?.json().await.map_err(anyhow::Error::from)?;
+        if let Some(why) = order.error {
+            return Err(Halt::Failed(why));
+        }
+        if uuid::Uuid::parse_str(&order.agent).is_err() {
+            return Err(Halt::Failed("its agent's id isn't one".into()));
+        }
+        let ws = self.helper.folder.join("workspaces").join(&order.agent);
+        let entries = Arc::new(order.entries);
+        if let Some(folder) = order.folder.clone() {
+            self.copy(&ws, folder, entries.clone()).await?;
+        }
+        let (at, cwd) = (ws.clone(), order.cwd.clone());
+        blocking(move || files::folders(&at, &cwd, true)).await?;
+        let code = self.command(&order.command, &ws.join(&order.cwd)).await?;
+        let missing = self.bring(&ws, order.bring, entries).await?;
+        self.send("end", |r| r.json(&End { code: Some(code), missing: missing.clone(), error: None })).await
+    }
+
+    /// Makes this Mac's copy of `folder` what it is on the main Mac, with only the files that changed sent.
+    async fn copy(&mut self, ws: &Path, folder: String, entries: Arc<Vec<Entry>>) -> Result<(), Halt> {
+        let at = ws.to_path_buf();
+        let need = blocking(move || files::mirror(&at, &folder, &entries)).await?;
+        for some in need.chunks(FILES) {
+            loop {
+                let mut answer = self.ask(reqwest::Method::POST, "/files", |r| r.json(some)).await?;
+                let dir = self.parts();
+                let mut parts = blocking(move || Unpack::new(dir)).await?;
+                let whole = loop {
+                    let bytes = tokio::select! {
+                        b = answer.chunk() => b,
+                        _ = stopped(&mut self.stop) => return Err(Halt::Stopped),
+                    };
+                    match bytes {
+                        Ok(Some(bytes)) => parts = blocking(move || parts.feed(&bytes).map(|_| parts)).await?,
+                        Ok(None) => break true,
+                        // The connection broke: these are asked for again.
+                        Err(_) => break false,
+                    }
+                };
+                if whole {
+                    let at = ws.to_path_buf();
+                    blocking(move || files::place(&at, &parts.finish()?)).await?;
+                    break;
+                }
+                tokio::time::sleep(AGAIN).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `command` in `cwd`, sending its output as it comes, and ends all it started: its exit code.
+    async fn command(&mut self, command: &[String], cwd: &Path) -> Result<i32, Halt> {
+        let helper = self.helper.clone();
+        let shims = crate::processes::write_shims(&helper.folder, &std::env::current_exe().map_err(anyhow::Error::from)?)?;
+        // The user's own shell, for what their Terminal finds on its PATH. Another kind doesn't read `START`.
+        let shell = std::env::var("SHELL").ok().filter(|s| matches!(s.rsplit('/').next(), Some("zsh" | "bash" | "sh"))).unwrap_or_else(|| "/bin/zsh".into());
+        let mut c = crate::sys::command(shell);
+        c.args(["-l", "-c", START, "loft-heavy"]).args(command).current_dir(cwd);
+        c.env("LOFT_SHIMS", shims).env(crate::processes::URL_VAR, crate::processes::IN_JOB).env("GIT_CEILING_DIRECTORIES", helper.folder.join("workspaces"));
+        c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mark = self.helper.folder.join(format!("{}.mark", self.id));
+        os::make_mark(&mark);
+        let file = os::mark(&mut c, &self.id, &mark);
+        // SAFETY: a system call only.
+        unsafe {
+            c.pre_exec(|| {
+                libc::nice(NICE);
+                Ok(())
+            })
+        };
+        let mut child = tokio::process::Command::from(c).spawn().map_err(|e| Halt::Failed(format!("can't start it: {e}")))?;
+        let root = child.id().and_then(|pid| os::root(pid as i32));
+        let saved = helper.folder.join("jobs").join(&self.id);
+        let _ = std::fs::create_dir_all(helper.folder.join("jobs")).and_then(|_| std::fs::write(&saved, json!(Left { root, file }).to_string()));
+        let status = self.output(&mut child, root, file).await;
+        self.end_all(root, file).await;
+        let _ = child.wait().await;
+        let _ = std::fs::remove_file(saved);
+        let status = status?;
+        Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    }
+
+    async fn end_all(&self, root: Option<Root>, file: Option<File>) {
+        let id = self.id.clone();
+        let _ = tokio::task::spawn_blocking(move || os::end_tree(root, file, &id)).await;
+    }
+
+    /// Sends the command's output until it ended and its output did.
+    async fn output(&mut self, child: &mut tokio::process::Child, root: Option<Root>, file: Option<File>) -> Result<std::process::ExitStatus, Halt> {
+        let (tx, mut rx) = mpsc::channel::<(u8, Vec<u8>)>(16);
+        read(1, child.stdout.take(), tx.clone());
+        read(2, child.stderr.take(), tx);
+        let mut ended = None;
+        let mut open = true;
+        let mut stop = self.stop.clone();
+        loop {
+            if let (Some(status), false) = (ended, open) {
+                return Ok(status);
+            }
+            tokio::select! {
+                status = child.wait(), if ended.is_none() => {
+                    ended = Some(status.map_err(anyhow::Error::from)?);
+                    // What it left running would hold its output open, and run on with no one to stop it.
+                    self.end_all(root, file).await;
+                }
+                first = rx.recv(), if open => {
+                    let Some(first) = first else {
+                        open = false;
+                        continue;
+                    };
+                    let mut said = vec![first];
+                    while let (Ok(more), true) = (rx.try_recv(), said.len() < 16) {
+                        said.push(more);
+                    }
+                    let said: Vec<(u8, String)> = said.into_iter().map(|(to, b)| (to, base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b))).collect();
+                    self.send("say", |r| r.json(&said)).await?;
+                }
+                _ = tokio::time::sleep(TAIL), if ended.is_some() => open = false,
+                _ = stopped(&mut stop) => return Err(Halt::Stopped),
+            }
+        }
+    }
+
+    /// Sends back what is at `bring`, but for the files that are as they came: what of it isn't there.
+    async fn bring(&mut self, ws: &Path, bring: Vec<String>, came: Arc<Vec<Entry>>) -> Result<Vec<String>, Halt> {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(8);
+        let at = ws.to_path_buf();
+        let packed = tokio::task::spawn_blocking(move || {
+            let (mut entries, mut missing) = (vec![], vec![]);
+            for b in bring {
+                let there = files::walk(&at, &b)?;
+                if there.is_empty() {
+                    missing.push(b);
+                }
+                entries.extend(there);
+            }
+            let came: HashMap<&str, &Kind> = came.iter().map(|e| (e.path.as_str(), &e.kind)).collect();
+            entries.retain(|e| came.get(e.path.as_str()) != Some(&&e.kind));
+            files::pack(&at, &entries, |bytes| tx.blocking_send(bytes).is_ok());
+            anyhow::Ok(missing)
+        });
+        let mut piece: Vec<u8> = vec![];
+        while let Some(more) = rx.recv().await {
+            piece.extend(more);
+            if piece.len() >= PIECE {
+                let full = axum::body::Bytes::from(std::mem::take(&mut piece));
+                self.send("results", |r| r.body(full.clone())).await?;
+            }
+        }
+        if !piece.is_empty() {
+            let last = axum::body::Bytes::from(piece);
+            self.send("results", |r| r.body(last.clone())).await?;
+        }
+        Ok(packed.await.map_err(anyhow::Error::from)??)
+    }
+}
+
+/// Reads `from` into `tx`, as `to`, until it ends.
+fn read(to: u8, from: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>, tx: mpsc::Sender<(u8, Vec<u8>)>) {
+    let Some(mut from) = from else { return };
+    tokio::spawn(async move {
+        let mut buf = vec![0; 32 * 1024];
+        while let Ok(n @ 1..) = from.read(&mut buf).await {
+            if tx.send((to, buf[..n].to_vec())).await.is_err() {
+                return;
+            }
+        }
+    });
+}

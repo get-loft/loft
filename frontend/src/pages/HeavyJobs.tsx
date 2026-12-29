@@ -91,7 +91,7 @@ function Macs({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
   useNow(30_000, jobs.helpers.some((m) => m.state === "offline"));
   return (
     <ul>
-      <MacRow jobs={jobs} name={jobs.mac} chip={<Chip className="font-normal">This Mac</Chip>} sub={runningLine(jobs.running.length)} atOnce={jobs.at_once} save={api.saveHeavyJobs} onSaved={onSaved} />
+      <MacRow jobs={jobs} name={jobs.mac} chip={<Chip className="font-normal">This Mac</Chip>} sub={runningLine(jobs.running.filter((j) => !j.helper).length)} atOnce={jobs.at_once} save={api.saveHeavyJobs} onSaved={onSaved} />
       {jobs.helpers.map((m) => {
         const is = helperState(m);
         return <MacRow key={m.id} jobs={jobs} name={m.name} chip={<StateChip {...is} />} sub={is.sub} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} />;
@@ -140,7 +140,7 @@ function JobRow({ job: j, place, now, onError, onCancelled }: { job: HeavyJob; p
   const cancel = useAction();
   const live = j.state === "running" || j.state === "waiting";
   // One that never ran has no Mac and no time.
-  const mac = j.state === "waiting" ? "Any Mac" : j.started_at && j.mac;
+  const mac = j.state === "waiting" ? (j.only ? `Only ${j.only}` : "Any Mac") : j.started_at && j.mac;
   const ran = j.started_at ? fmtSpan(((j.ended_at ? Date.parse(j.ended_at) : now) - Date.parse(j.started_at)) / 1000) : "";
   const time = j.state === "waiting" ? `waited ${fmtSpan((now - Date.parse(j.asked_at)) / 1000)}` : ran;
   const stop = () =>

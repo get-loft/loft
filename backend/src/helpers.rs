@@ -6,9 +6,10 @@
 //! code. Allow sends that Mac its own random key on that open answer, of which Loft keeps only the hash, and only then
 //! does the script install anything: this same program, got with the key, as a background service of its user.
 //!
-//! There it runs in helper mode, `loft helper <folder>` ([`cli`]): no agents, no page, no port. It only calls the Loft
-//! in charge (`POST /helper/hello`) every few seconds, so a dropped connection is a call that fails and the next one
-//! that doesn't. [`routes`] puts the key check on every route but the script and the one that asks.
+//! There it runs in helper mode, `loft helper <folder>` ([`cli`], heavy/helper.rs): no agents, no page, no port. It only
+//! calls the Loft in charge (`POST /helper/hello`), one call after the other, so a dropped connection is a call that
+//! fails and the next one that doesn't. Loft holds each call a few seconds, and answers at once when there is a heavy job
+//! for that Mac or one to stop (heavy/remote.rs). [`routes`] puts the key check on every route but the script and the one that asks.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -46,8 +47,8 @@ const ASKS: usize = 10;
 /// Also how long a request that ended stays listed, so an open dialog learns how.
 const WINDOW: Duration = Duration::from_secs(10 * 60);
 
-/// How often a Helper Mac calls, and how long after a call it counts as online.
-const EVERY: Duration = Duration::from_secs(10);
+/// How long Loft holds a Helper Mac's call when it has nothing to say, and how long after a call it counts as online.
+pub const EVERY: Duration = Duration::from_secs(10);
 const ONLINE: Duration = Duration::from_secs(30);
 /// How long a Mac just allowed counts as online before its first call: it downloads the program first.
 const INSTALLS: Duration = Duration::from_secs(120);
@@ -75,6 +76,8 @@ struct Seen {
     at: String,
     saved: Instant,
     version: String,
+    /// It called: one just allowed only downloads the program.
+    called: bool,
 }
 
 #[derive(Default)]
@@ -128,7 +131,7 @@ fn clean_name(name: &str) -> String {
 
 /// Everything under `/helper`: the script, the route that asks, and the ones that need a key.
 pub fn routes(state: &AppState) -> Router<AppState> {
-    let keyed = Router::new().route("/program", get(program_route)).route("/hello", post(hello_route)).route_layer(from_fn_with_state(state.clone(), need_key));
+    let keyed = Router::new().route("/program", get(program_route)).route("/hello", post(hello_route)).merge(crate::heavy::remote::routes()).route_layer(from_fn_with_state(state.clone(), need_key));
     Router::new()
         .route("/install", get(install_route))
         .route("/ask", post(ask_route))
@@ -257,25 +260,41 @@ async fn program_route(req: Request) -> Result<Response, ApiError> {
 struct Hello {
     /// The commit its program was built from.
     version: String,
+    /// The heavy jobs it has.
+    #[serde(default)]
+    jobs: Vec<String>,
+    /// Whether to hold the answer until there is something to say, [`EVERY`] at most.
+    #[serde(default)]
+    wait: bool,
 }
 
-/// `POST /helper/hello {version}`: a Helper Mac is there. Answers with this Loft's own version.
+/// `POST /helper/hello {version, jobs, wait}`: a Helper Mac is there. Answers with this Loft's own version, and the ids of
+/// the heavy jobs it is to `start` and to `stop`.
 async fn hello_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, Json(hello): Json<Hello>) -> ApiResult<Value> {
     let (news, save) = {
         let mut h = state.helpers.lock();
         let before = h.online.get(&mac.id);
-        let news = before.is_none_or(|s| s.version != hello.version);
+        let news = before.is_none_or(|s| s.version != hello.version || !s.called);
         let saved = before.map(|s| s.saved).filter(|s| !news && s.elapsed() < SAVED);
-        h.online.insert(mac.id.clone(), Seen { until: Instant::now() + ONLINE, at: now(), saved: saved.unwrap_or_else(Instant::now), version: hello.version });
+        h.online.insert(mac.id.clone(), Seen { until: Instant::now() + ONLINE, at: now(), saved: saved.unwrap_or_else(Instant::now), version: hello.version, called: true });
         (news, saved.is_none())
     };
     if save {
         state.db.helper_mac_seen(&mac.id, &now())?;
     }
     if news {
-        state.emit(Event::HeavyJobs);
+        crate::heavy::admit(&state);
     }
-    Ok(Json(json!({ "version": BUILT_FROM })))
+    let (start, stop) = crate::heavy::remote::orders(&state, &mac, &hello.jobs, hello.wait).await;
+    Ok(Json(json!({ "version": BUILT_FROM, "start": start, "stop": stop })))
+}
+
+/// The Helper Macs that can take heavy jobs now: online, with this Loft's version.
+pub fn ready(state: &AppState) -> Vec<HelperMac> {
+    let mut macs = state.db.helper_macs().unwrap_or_default();
+    let h = state.helpers.lock();
+    macs.retain(|m| h.online.get(&m.id).is_some_and(|s| s.called && s.version == BUILT_FROM));
+    macs
 }
 
 /// Takes the Helper Macs that stopped calling off the online ones.
@@ -295,7 +314,8 @@ fn look(state: &AppState, now: Instant) {
         }
     }
     if !gone.is_empty() {
-        state.emit(Event::HeavyJobs);
+        crate::heavy::remote::lost(state, &gone.into_iter().map(|(id, _)| id).collect::<Vec<_>>());
+        crate::heavy::admit(state);
     }
 }
 
@@ -310,14 +330,15 @@ pub fn waiting(state: &AppState) -> Vec<(String, String, String, String)> {
 /// Loft's), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
 pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
     let macs = state.db.helper_macs()?;
+    let running: Vec<usize> = macs.iter().map(|m| crate::heavy::running_on(state, &m.id)).collect();
     let h = state.helpers.lock();
     let macs = macs
         .iter()
-        .map(|m| {
+        .zip(running)
+        .map(|(m, running)| {
             let seen = h.online.get(&m.id);
             let is = seen.map_or("offline", |s| if s.version == BUILT_FROM { "online" } else { "updating" });
-            // No heavy job goes to a Helper Mac yet (#1345).
-            json!({ "id": m.id, "name": m.name, "state": is, "at_once": m.at_once, "running": 0, "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
+            json!({ "id": m.id, "name": m.name, "state": is, "at_once": m.at_once, "running": running, "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
         })
         .collect();
     let asks = h
@@ -362,7 +383,7 @@ pub async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
         if let Some(tell) = a.tell.take() {
             let _ = tell.send(format!("key {key}\n"));
         }
-        h.online.insert(mac, Seen { until: Instant::now() + INSTALLS, at: now(), saved: Instant::now(), version: BUILT_FROM.into() });
+        h.online.insert(mac, Seen { until: Instant::now() + INSTALLS, at: now(), saved: Instant::now(), version: BUILT_FROM.into(), called: false });
     }
     changed(&state);
     Ok(Json(json!({ "ok": true })))
@@ -376,7 +397,7 @@ pub async fn put_route(State(state): State<AppState>, UrlPath(id): UrlPath<Strin
     if !state.db.set_helper_mac_at_once(&id, body["at_once"].as_u64().unwrap_or(1) as u32)? {
         return Err(not_found());
     }
-    state.emit(Event::HeavyJobs);
+    crate::heavy::admit(&state);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -396,35 +417,15 @@ pub fn cli() -> ! {
         })
     };
     let (url, key) = (read("url"), read("key"));
-    match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-        Ok(rt) => rt.block_on(call(&url, &key)),
-        Err(e) => {
-            eprintln!("loft {ARG}: {e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// Calls the Loft in charge for as long as it runs. What it says goes to its log, once until it changes.
-async fn call(url: &str, key: &str) -> ! {
-    let http = reqwest::Client::new();
-    let mut said = String::new();
-    loop {
-        let sent = http.post(format!("{url}/helper/hello")).bearer_auth(key).timeout(EVERY).json(&json!({ "version": BUILT_FROM })).send().await;
-        let say = match sent {
-            Ok(r) if r.status().is_success() => format!("connected to {url}"),
-            Ok(r) if r.status() == StatusCode::UNAUTHORIZED => format!("{url} doesn't know this Mac's key"),
-            Ok(r) => format!("{url} answered {}", r.status()),
-            Err(e) if e.is_timeout() => format!("{url} doesn't answer"),
-            Err(_) => format!("can't reach {url}"),
-        };
-        if say != said {
-            println!("{} {say}", now());
-            said = say;
-        }
-        tokio::time::sleep(EVERY).await;
+    #[cfg(unix)]
+    crate::heavy::helper::run(url, key, Path::new(&folder));
+    #[cfg(not(unix))]
+    {
+        let _ = (url, key);
+        eprintln!("loft {ARG}: a Helper Mac must be a Mac.");
+        std::process::exit(1)
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

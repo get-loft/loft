@@ -1,0 +1,302 @@
+//! Loft's side of the heavy jobs that run on a Helper Mac (its own side is helper.rs).
+//!
+//! The Helper Mac calls, always (ADR 0014). `POST /helper/hello` says which jobs it has, and its answer which to start and
+//! to stop ([`orders`]). For each job it then asks what to run ([`job_route`]) and the files it lacks ([`files_route`]),
+//! and sends the output ([`say_route`]), the results ([`results_route`]) and how it ended ([`end_route`]). What it sends is
+//! numbered, so a call it had to make twice counts once.
+//!
+//! Its key opens only the jobs it was given: the folder each one named, to read, and what it asked to bring back, to write.
+//! Results wait in a folder of Loft's until they are all there, and are checked before the first one moves.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::files::{self, Entry, Kind, Unpack};
+use super::{Live, Want, ended};
+use crate::api::{ApiError, ApiResult};
+use crate::db::HelperMac;
+use crate::state::AppState;
+
+/// How much output may wait for `loft-heavy` to read it: past it the job's own output waits, as in a full pipe.
+const UNREAD: usize = 1024 * 1024;
+
+/// The most a Helper Mac sends in one call.
+pub(super) const PIECE: usize = 4 * 1024 * 1024;
+
+/// What passed between Loft and the Helper Mac about one job.
+#[derive(Default)]
+pub(super) struct Link {
+    /// That Mac was told to start it, and said it has it.
+    pub(super) sent: bool,
+    taken: bool,
+    /// The output `loft-heavy` hasn't read yet, as [`weight`] counts it.
+    pub(super) unread: Arc<AtomicUsize>,
+    inbox: Arc<tokio::sync::Mutex<Inbox>>,
+}
+
+/// What came from the Helper Mac: the number of the next call, and the results so far.
+#[derive(Default)]
+struct Inbox {
+    next: u64,
+    files: Option<Unpack>,
+}
+
+/// What job a Helper Mac is given to run. Paths are from the agent's workspace.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct Order {
+    pub(super) agent: String,
+    pub(super) command: Vec<String>,
+    pub(super) cwd: String,
+    pub(super) folder: Option<String>,
+    pub(super) bring: Vec<String>,
+    /// All that is in the folder.
+    pub(super) entries: Vec<Entry>,
+    /// Why the folder can't be sent.
+    pub(super) error: Option<String>,
+}
+
+/// How a job ended on the Helper Mac: the command's exit code and what it was to bring back but didn't make, or why it
+/// couldn't be run.
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct End {
+    pub(super) code: Option<i32>,
+    pub(super) missing: Vec<String>,
+    pub(super) error: Option<String>,
+}
+
+/// Where job `id`'s results wait until they are all there: beside the agents' workspaces, on the same disk.
+pub(super) fn aside(state: &AppState, id: &str) -> PathBuf {
+    state.cfg.storage_dir.join(crate::agents::AGENT_FILES).join(format!("heavy-{id}"))
+}
+
+/// How much of `line`, one for `loft-heavy`, is output.
+pub(super) fn weight(line: &Value) -> usize {
+    line["out"].as_str().or(line["err"].as_str()).map_or(0, str::len)
+}
+
+/// The routes under `/helper` that heavy jobs need, each with the caller's key checked (helpers.rs).
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/jobs/{id}", get(job_route))
+        .route("/jobs/{id}/files", post(files_route))
+        .route("/jobs/{id}/say/{n}", post(say_route))
+        .route("/jobs/{id}/results/{n}", post(results_route))
+        .route("/jobs/{id}/end/{n}", post(end_route))
+        .layer(DefaultBodyLimit::max(2 * PIECE))
+}
+
+// ---- which jobs -----------------------------------------------------------
+
+/// The jobs Helper Mac `mac`, which has `jobs`, is to start and to stop. With `wait`, once there are any, or after
+/// [`crate::helpers::EVERY`].
+pub async fn orders(state: &AppState, mac: &HelperMac, jobs: &[String], wait: bool) -> (Vec<String>, Vec<String>) {
+    has(state, mac, jobs);
+    let until = tokio::time::Instant::now() + crate::helpers::EVERY;
+    loop {
+        // Listened to before the queue is read, so nothing is missed in between.
+        let news = state.heavy.news.notified();
+        tokio::pin!(news);
+        news.as_mut().enable();
+        let (mut start, mut stop) = (vec![], jobs.to_vec());
+        {
+            let mut q = state.heavy.queue();
+            stop.retain(|id| !q.live.iter().any(|l| l.job.id == *id && on(l, mac) && !l.ending));
+            // None starts before those are gone: one Loft gave up on may still be writing in the same folder.
+            for l in q.live.iter_mut().filter(|l| stop.is_empty() && on(l, mac) && !l.ending && !jobs.contains(&l.job.id)) {
+                l.link.sent = true;
+                start.push(l.job.id.clone());
+            }
+        }
+        if !start.is_empty() || !stop.is_empty() || !wait || tokio::time::timeout_at(until, news).await.is_err() {
+            return (start, stop);
+        }
+    }
+}
+
+fn on(l: &Live, mac: &HelperMac) -> bool {
+    l.job.state == "running" && l.job.helper.as_deref() == Some(&mac.id)
+}
+
+/// `mac` says it has `jobs`: a cancelled one it no longer has is over, and one it had but lost can't go on.
+fn has(state: &AppState, mac: &HelperMac, jobs: &[String]) {
+    let mut over = vec![];
+    for l in state.heavy.queue().live.iter_mut().filter(|l| on(l, mac)) {
+        if jobs.contains(&l.job.id) {
+            l.link.taken = true;
+        } else if l.ending || l.link.taken {
+            over.push((l.job.id.clone(), l.ending));
+        }
+    }
+    for (id, cancelled) in over {
+        if cancelled { ended(state, &id, "cancelled", None, None) } else { interrupt(state, &id, &format!("Loft's helper on {} restarted before it ended", mac.name)) }
+    }
+}
+
+/// The Helper Macs `macs` stopped calling: Loft can't follow their jobs any more. They are stopped when that Mac calls
+/// again.
+pub fn lost(state: &AppState, macs: &[String]) {
+    let gone: Vec<(String, String, bool)> = state.heavy.queue().live.iter().filter(|l| l.job.state == "running" && l.job.helper.as_ref().is_some_and(|h| macs.contains(h))).map(|l| (l.job.id.clone(), l.job.mac.clone(), l.ending)).collect();
+    for (id, mac, cancelled) in gone {
+        if cancelled { ended(state, &id, "cancelled", None, None) } else { interrupt(state, &id, &format!("{mac} lost its connection to Loft before it ended")) }
+    }
+}
+
+fn interrupt(state: &AppState, id: &str, why: &str) {
+    if let Some(l) = state.heavy.queue().at(id) {
+        let _ = l.tell.send(json!({ "cancelled": format!("{why}, run it again") }));
+    }
+    ended(state, id, "interrupted", None, Some(why.into()));
+}
+
+// ---- one job --------------------------------------------------------------
+
+/// What `f` reads of job `id`, which must run on `mac` and not be stopping: a Helper Mac told otherwise drops the job.
+fn live<T>(state: &AppState, mac: &HelperMac, id: &str, f: impl FnOnce(&mut Live) -> T) -> Result<T, ApiError> {
+    let mut q = state.heavy.queue();
+    q.at(id).filter(|l| on(l, mac) && !l.ending).map(f).ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "This heavy job isn't this Mac's to run any more.".into()))
+}
+
+/// The agent's workspace as it really is, with no link on the way, and its id and what the job wants.
+fn wants(state: &AppState, mac: &HelperMac, id: &str) -> Result<(PathBuf, String, Want), ApiError> {
+    let (agent, want) = live(state, mac, id, |l| (l.job.agent_id.clone(), l.want.clone()))?;
+    let ws = crate::sys::canonical(crate::agents::workspace(state, &agent)).map_err(anyhow::Error::from)?;
+    Ok((ws, agent, want))
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> anyhow::Result<T> {
+    Ok(tokio::task::spawn_blocking(f).await?)
+}
+
+/// `GET /helper/jobs/{id}`: the [`Order`].
+async fn job_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath(id): UrlPath<String>) -> ApiResult<Order> {
+    let (ws, agent, want) = wants(&state, &mac, &id)?;
+    let folder = want.folder.clone();
+    let listed = blocking(move || folder.map_or(Ok(vec![]), |f| files::walk(&ws, &f))).await?;
+    let (entries, error) = match listed {
+        Ok(entries) => (entries, None),
+        Err(e) => (vec![], Some(format!("{e:#}"))),
+    };
+    Ok(Json(Order { agent, command: want.command, cwd: want.cwd, folder: want.folder, bring: want.bring, entries, error }))
+}
+
+/// `POST /helper/jobs/{id}/files [path, ...]`: those files of the job's folder, as [`files::pack`] sends them.
+async fn files_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath(id): UrlPath<String>, Json(paths): Json<Vec<String>>) -> Result<Body, ApiError> {
+    let (ws, _, want) = wants(&state, &mac, &id)?;
+    let folder = want.folder.unwrap_or_default();
+    if let Some(p) = paths.iter().find(|p| !files::under(p, &folder) || files::blocked(&ws, p).is_some()) {
+        return Err(ApiError(StatusCode::FORBIDDEN, format!("{p} isn't in the folder this job sends.")));
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::convert::Infallible>>(8);
+    tokio::task::spawn_blocking(move || {
+        // What each one is now is read as it is sent.
+        let entries: Vec<Entry> = paths.into_iter().map(|path| Entry { path, kind: Kind::File { size: 0, mtime: 0, mode: 0 } }).collect();
+        files::pack(&ws, &entries, |bytes| tx.blocking_send(Ok(bytes)).is_ok());
+    });
+    Ok(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+}
+
+/// Job `id`'s inbox, for call `n` about it. None when that call was already taken in.
+async fn turn(state: &AppState, mac: &HelperMac, id: &str, n: u64) -> Result<Option<tokio::sync::OwnedMutexGuard<Inbox>>, ApiError> {
+    let inbox = live(state, mac, id, |l| l.link.inbox.clone())?.lock_owned().await;
+    match n.cmp(&inbox.next) {
+        std::cmp::Ordering::Less => Ok(None),
+        std::cmp::Ordering::Equal => Ok(Some(inbox)),
+        std::cmp::Ordering::Greater => Err(ApiError(StatusCode::CONFLICT, format!("call {} is missing", inbox.next))),
+    }
+}
+
+/// `POST /helper/jobs/{id}/say/{n} [[1 or 2, base64], ...]`: what the command wrote to its output (1) and its errors (2),
+/// in order. `loft-heavy` gets each as `{out}` or `{err}`. 503 while it has too much left to read: to be sent again.
+async fn say_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath((id, n)): UrlPath<(String, u64)>, Json(said): Json<Vec<(u8, String)>>) -> ApiResult<Value> {
+    let Some(mut inbox) = turn(&state, &mac, &id, n).await? else { return Ok(Json(json!({}))) };
+    let since = std::time::Instant::now();
+    while live(&state, &mac, &id, |l| l.link.unread.load(Ordering::Relaxed))? > UNREAD {
+        if since.elapsed() > crate::helpers::EVERY {
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "The output so far isn't read yet.".into()));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    live(&state, &mac, &id, |l| {
+        for (to, bytes) in said {
+            let line = if to == 2 { json!({ "err": bytes }) } else { json!({ "out": bytes }) };
+            l.link.unread.fetch_add(weight(&line), Ordering::Relaxed);
+            let _ = l.tell.send(line);
+        }
+    })?;
+    inbox.next += 1;
+    Ok(Json(json!({})))
+}
+
+/// `POST /helper/jobs/{id}/results/{n}`: the next bytes of what [`files::pack`] sent there.
+async fn results_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath((id, n)): UrlPath<(String, u64)>, bytes: Bytes) -> ApiResult<Value> {
+    let Some(mut inbox) = turn(&state, &mac, &id, n).await? else { return Ok(Json(json!({}))) };
+    let dir = aside(&state, &id);
+    let files = inbox.files.take();
+    let fed = blocking(move || {
+        let mut files = files.map_or_else(|| Unpack::new(dir), Ok)?;
+        files.feed(&bytes)?;
+        anyhow::Ok(files)
+    });
+    match fed.await? {
+        Ok(files) => inbox.files = Some(files),
+        Err(e) => {
+            fail(&state, &id, &format!("its results didn't come back: {e:#}"));
+            return Ok(Json(json!({})));
+        }
+    }
+    inbox.next += 1;
+    Ok(Json(json!({})))
+}
+
+/// `POST /helper/jobs/{id}/end/{n}` [`End`]: the results move to their place, and `loft-heavy` gets `{code, note}` or
+/// `{failed}`.
+async fn end_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath((id, n)): UrlPath<(String, u64)>, Json(end): Json<End>) -> ApiResult<Value> {
+    let Some(mut inbox) = turn(&state, &mac, &id, n).await? else { return Ok(Json(json!({}))) };
+    let (ws, _, want) = wants(&state, &mac, &id)?;
+    let Some(mut code) = end.code.filter(|_| end.error.is_none()) else {
+        fail(&state, &id, end.error.as_deref().unwrap_or("it didn't say how it ended"));
+        return Ok(Json(json!({})));
+    };
+    let files = inbox.files.take();
+    let placed = blocking(move || files.map_or(Ok(()), |f| place(&ws, &want.bring, f))).await?;
+    let mut note = (!end.missing.is_empty()).then(|| format!("Not brought back, as it isn't there: {}", end.missing.join(", ")));
+    if let Err(e) = placed {
+        // The command may have done well, but what the agent asked for isn't here.
+        code = if code == 0 { 1 } else { code };
+        note = Some(format!("Nothing was brought back: {e:#}."));
+    }
+    let _ = live(&state, &mac, &id, |l| l.tell.send(json!({ "code": code, "note": note })));
+    ended(&state, &id, "finished", Some(code), note);
+    Ok(Json(json!({})))
+}
+
+/// Moves the results to their place in the agent's workspace `ws`: only what it asked to `bring` back, and no link that
+/// leads out of the workspace.
+fn place(ws: &std::path::Path, bring: &[String], files: Unpack) -> anyhow::Result<()> {
+    let got = files.finish()?;
+    for (e, _) in &got {
+        anyhow::ensure!(bring.iter().any(|b| files::under(&e.path, b)), "{} isn't among what it was to bring back", e.path);
+        if let Kind::Link { to } = &e.kind {
+            anyhow::ensure!(files::link_stays(ws, &e.path, to), "{} is a link that leads outside your workspace ({to})", e.path);
+        }
+    }
+    files::place(ws, &got)
+}
+
+/// Job `id` couldn't be run, or its results couldn't be taken in.
+fn fail(state: &AppState, id: &str, why: &str) {
+    if let Some(l) = state.heavy.queue().at(id) {
+        let _ = l.tell.send(json!({ "failed": why }));
+    }
+    ended(state, id, "finished", Some(1), Some(why.into()));
+}

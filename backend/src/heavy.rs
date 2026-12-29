@@ -1,5 +1,10 @@
 //! Heavy jobs (spec #1340): an agent puts `loft-heavy` in front of a long command of its own, and Loft runs only so many
-//! at once on this Mac (the `heavy_jobs` setting). The others wait, and groups take turns ([`order`]).
+//! at once on each Mac: this one (the `heavy_jobs` setting) and the user's Helper Macs (helpers.rs). The others wait, and
+//! groups take turns ([`order`]).
+//!
+//! A job that names the folder it needs (`--folder`) goes to a Helper Mac with room first, else it runs here ([`place`]).
+//! There the Helper Mac runs it (helper.rs), and remote.rs is Loft's side of that: files, output, exit code and results.
+//! The rest of this page is a job on this Mac.
 //!
 //! `loft-heavy <command>` is `loft heavy-job <command>` ([`cli`]), in the agent's own shell: it asks Loft for a place
 //! (`POST /heavy/<agent id>`), waits to be told to start, and then runs the command itself. So the folder, the
@@ -16,6 +21,7 @@
 //! `loft-heavy` and given it.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use axum::Json;
@@ -26,8 +32,13 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 use crate::api::{ApiError, ApiResult, not_found};
-use crate::db::now;
+use crate::db::{HelperMac, now};
 use crate::state::AppState;
+
+mod files;
+#[cfg(unix)]
+pub mod helper;
+pub mod remote;
 
 /// The argument that makes this binary run as an agent's `loft-heavy`.
 pub const ARG: &str = "heavy-job";
@@ -35,6 +46,9 @@ pub const ARG: &str = "heavy-job";
 pub const COMMAND: &str = "loft-heavy";
 /// Where `loft-heavy` asks Loft: `http://127.0.0.1:<port>/heavy/<agent id>`, in the agent's environment.
 pub const URL_VAR: &str = "LOFT_HEAVY_URL";
+/// `loft-heavy`'s own options, which come before the command and each take a value: the folder the job needs, a file or
+/// folder to bring back, and the one Mac it may run on.
+pub const OPTIONS: [&str; 3] = ["--folder", "--bring", "--mac"];
 /// Marks what a heavy job runs: the job's id, in its environment.
 const MARK: &str = "LOFT_HEAVY_JOB";
 
@@ -55,8 +69,14 @@ pub struct Job {
     /// The agent's group, empty for one with none.
     pub group: String,
     pub command: String,
-    /// The Mac it runs on.
+    /// The Mac it runs on, this one until it goes to another.
     pub mac: String,
+    /// The Mac it asked for, if it did.
+    #[serde(default)]
+    pub only: Option<String>,
+    /// The id of the Helper Mac it runs on; none for this Mac.
+    #[serde(default)]
+    pub helper: Option<String>,
     /// `waiting`, `running`, then `finished` (the command ended, with `exit_code`), `cancelled` or `interrupted` (Loft
     /// stopped before it ended), both with `why`.
     pub state: String,
@@ -99,14 +119,27 @@ impl Job {
     }
 }
 
+/// What a job runs and needs, with paths from its agent's workspace.
+#[derive(Clone, Default)]
+struct Want {
+    command: Vec<String>,
+    /// The folder its command runs in.
+    cwd: String,
+    folder: Option<String>,
+    bring: Vec<String>,
+}
+
 /// A job that waits or runs, and the way to tell its command what happens.
 struct Live {
     job: Job,
+    want: Want,
     tell: UnboundedSender<Value>,
-    /// The place in the queue its command was last told.
-    told: usize,
+    /// The place in the queue its command was last told, and whether the Mac it asked for was away.
+    told: (usize, bool),
     /// It is being cancelled: it keeps its place until its processes ended.
     ending: bool,
+    /// On a Helper Mac, what passed between the two.
+    link: remote::Link,
 }
 
 #[derive(Default)]
@@ -123,8 +156,9 @@ impl Queue {
         self.live.iter_mut().find(|l| l.job.id == id)
     }
 
-    fn running(&self) -> usize {
-        self.live.iter().filter(|l| l.job.state == "running").count()
+    /// The jobs running on Helper Mac `helper`, or on this Mac.
+    fn running<'a>(&'a self, helper: Option<&'a str>) -> impl Iterator<Item = &'a Live> {
+        self.live.iter().filter(move |l| l.job.state == "running" && l.job.helper.as_deref() == helper)
     }
 
     /// The ids of the jobs that wait, in the order they start.
@@ -136,11 +170,15 @@ impl Queue {
 
 /// The heavy jobs of this Loft that wait or run.
 #[derive(Default)]
-pub struct Heavy(Mutex<Queue>);
+pub struct Heavy {
+    queue: Mutex<Queue>,
+    /// A job started or is to stop: Helper Macs that wait to hear of theirs look again.
+    news: tokio::sync::Notify,
+}
 
 impl Heavy {
     fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -157,33 +195,62 @@ fn order(mut waiting: Vec<(String, String)>, mut served: HashMap<String, u64>, m
     out
 }
 
-/// Starts the jobs that have room, with the setting as it is now, and tells the others their place when it changed.
-/// Called when a job is asked for or ends, and when the setting changes: clients are told to read the queue again.
+/// The Mac with room for the job that waits: a Helper Mac of `macs` first, for one that names its folder or asked for that
+/// Mac, then this one (`None`), which runs `here` at once. Nothing when it has to wait.
+fn place(q: &Queue, macs: &[HelperMac], here: usize, l: &Live) -> Option<Option<HelperMac>> {
+    let may = |mac: &str| l.job.only.as_deref().is_none_or(|only| only == mac);
+    // Two jobs of an agent in one copy of a folder would undo each other's files.
+    let shares = |o: &Live| o.job.agent_id == l.job.agent_id && o.want.folder.as_deref().zip(l.want.folder.as_deref()).is_some_and(|(a, b)| files::under(a, b) || files::under(b, a));
+    let helper = macs.iter().filter(|m| may(&m.name) && (l.want.folder.is_some() || l.job.only.is_some())).find(|m| q.running(Some(&m.id)).count() < m.at_once as usize && !q.running(Some(&m.id)).any(shares));
+    match helper {
+        Some(m) => Some(Some(m.clone())),
+        None => (may(&l.job.mac) && q.running(None).count() < here).then_some(None),
+    }
+}
+
+/// Starts the jobs that have room, with the settings as they are now, and tells the others their place when it changed.
+/// Called when a job is asked for or ends, and when a setting or a Helper Mac changes: clients are told to read the
+/// queue again.
 pub fn admit(state: &AppState) {
     let mut q = state.heavy.queue();
-    // Read with the queue locked, so the last change of the setting counts.
-    let room = (state.settings.get().heavy_jobs as usize).saturating_sub(q.running());
-    let mut waiting = q.waiting();
-    for id in waiting.drain(..room.min(waiting.len())) {
+    // Read with the queue locked, so the last change counts.
+    let here = state.settings.get().heavy_jobs as usize;
+    let macs = crate::helpers::ready(state);
+    loop {
+        let next = q.waiting().into_iter().find_map(|id| Some((place(&q, &macs, here, q.live.iter().find(|l| l.job.id == id)?)?, id)));
+        let Some((mac, id)) = next else { break };
         q.given += 1;
         let given = q.given;
-        let Some(l) = q.at(&id) else { continue };
+        let Some(l) = q.at(&id) else { break };
         l.job.state = "running".into();
         l.job.started_at = Some(now());
+        if let Some(m) = mac {
+            (l.job.mac, l.job.helper) = (m.name, Some(m.id));
+        }
         save(state, &l.job);
-        let _ = l.tell.send(json!({ "start": id, "mac": l.job.mac, "file": mark_path(&id) }));
+        let _ = l.tell.send(json!({ "start": id, "mac": l.job.mac, "file": mark_path(&id), "there": l.job.helper.is_some() }));
         let team = l.job.team();
         q.served.insert(team, given);
     }
+    let waiting = q.waiting();
     let of = waiting.len();
     for (i, id) in waiting.iter().enumerate() {
-        if let Some(l) = q.at(id).filter(|l| l.told != i + 1) {
-            l.told = i + 1;
-            let _ = l.tell.send(json!({ "place": i + 1, "of": of, "mac": l.job.mac }));
+        let Some(l) = q.at(id) else { continue };
+        let away = l.job.only.as_ref().is_some_and(|only| *only != l.job.mac && !macs.iter().any(|m| m.name == *only));
+        // The Mac it waits for: none for one that takes any.
+        let mac = l.job.only.clone().or_else(|| (l.want.folder.is_none() || macs.is_empty()).then(|| l.job.mac.clone()));
+        if std::mem::replace(&mut l.told, (i + 1, away)) != (i + 1, away) {
+            let _ = l.tell.send(json!({ "place": i + 1, "of": of, "mac": mac, "away": away }));
         }
     }
     drop(q);
+    state.heavy.news.notify_waiters();
     state.emit(crate::state::Event::HeavyJobs);
+}
+
+/// How many heavy jobs run on Helper Mac `id`.
+pub fn running_on(state: &AppState, id: &str) -> usize {
+    state.heavy.queue().running(Some(id)).count()
 }
 
 /// How many heavy jobs wait or run: an update of Loft waits for them.
@@ -210,11 +277,14 @@ fn ended(state: &AppState, id: &str, how: &str, exit_code: Option<i32>, why: Opt
         let mut q = state.heavy.queue();
         let Some(i) = q.live.iter().position(|l| l.job.id == id) else { return };
         let mut job = q.live.remove(i).job;
-        (job.state, job.exit_code, job.why, job.ended_at) = (how.into(), exit_code, why, Some(now()));
+        (job.state, job.exit_code, job.ended_at) = (how.into(), exit_code, Some(now()));
+        // A cancelled one has it already.
+        job.why = why.or(job.why);
         save(state, &job);
     }
-    // Still there when its command never ran.
+    // Still there when its command never ran, or didn't end.
     let _ = std::fs::remove_file(mark_path(id));
+    let _ = std::fs::remove_dir_all(remote::aside(state, id));
     admit(state);
 }
 
@@ -227,7 +297,15 @@ fn cancel(state: &AppState, id: &str, why: &str) -> bool {
         if std::mem::replace(&mut l.ending, true) {
             return true;
         }
+        l.job.why = Some(why.into());
         let _ = l.tell.send(json!({ "cancelled": why }));
+        if l.job.helper.is_some() {
+            // The Helper Mac ends its processes and says when they are gone (remote.rs), unless it never heard of it.
+            let heard = l.link.sent;
+            drop(q);
+            if heard { state.heavy.news.notify_waiters() } else { ended(state, id, "cancelled", None, None) }
+            return true;
+        }
         (l.job.state == "running", l.job.file, l.tell.clone())
     };
     let (state, id, why) = (state.clone(), id.to_string(), why.to_string());
@@ -260,7 +338,7 @@ pub fn stop_agent(state: &AppState, agent_id: &str) {
 }
 
 /// The jobs the Loft before this one left waiting or running: what still runs of them is ended, and they show as
-/// interrupted. Loft calls this as it starts.
+/// interrupted. Loft calls this as it starts. A Helper Mac stops its own once it calls (remote.rs).
 pub fn interrupted(state: &AppState) {
     let mut left = vec![];
     for data in state.db.heavy_jobs().unwrap_or_default() {
@@ -272,6 +350,7 @@ pub fn interrupted(state: &AppState) {
             left.push((job.root.filter(os::is_there), job.file, job.id.clone()));
         }
         let _ = std::fs::remove_file(mark_path(&job.id));
+        let _ = std::fs::remove_dir_all(remote::aside(state, &job.id));
         job.state = "interrupted".into();
         job.why = Some("Loft stopped before it ended".into());
         job.ended_at = Some(now());
@@ -285,8 +364,44 @@ pub fn interrupted(state: &AppState) {
 // ---- what agents may run ------------------------------------------------
 
 /// The command `loft-heavy` runs in `command`, a Bash call's text, or `command` itself: what the permission rules read.
+/// Also `command` itself when the options have more in them than plain words, which could hide another command.
 pub fn unwrapped(command: &str) -> &str {
-    command.trim().strip_prefix(COMMAND).filter(|r| r.starts_with(char::is_whitespace)).map_or(command.trim(), str::trim_start)
+    let command = command.trim();
+    let Some(mut rest) = command.strip_prefix(COMMAND).filter(|r| r.starts_with(char::is_whitespace)).map(str::trim_start) else { return command };
+    while rest.starts_with("--") {
+        let Some((option, after)) = word(rest) else { return command };
+        rest = after;
+        if option == "--" {
+            break;
+        }
+        if !OPTIONS.contains(&option.split('=').next().unwrap_or_default()) {
+            return command;
+        }
+        if !option.contains('=') {
+            let Some((_, after)) = word(rest) else { return command };
+            rest = after;
+        }
+    }
+    rest
+}
+
+/// The first word of `text` as written, and the rest. None when it isn't a plain one, bare or in quotes.
+fn word(text: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let mut end = text.len();
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (_, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '$' | '`' | '\\' | '\n' | '\r' | '#' | '*' | '?' | '[' | '{') => return None,
+            (Some(q), c) if c == q => quote = None,
+            (None, '"' | '\'') => quote = Some(c),
+            (None, c) if c.is_whitespace() => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    (quote.is_none() && end > 0).then(|| (&text[..end], text[end..].trim_start()))
 }
 
 /// An agent's allow rules, with each one for a Bash command (`Bash(blender *)`) also for the same command as a heavy job.
@@ -322,6 +437,48 @@ fn covers(spec: &str, text: &str) -> bool {
 #[derive(Deserialize)]
 pub struct Ask {
     command: Vec<String>,
+    /// Where `loft-heavy` runs, which the paths below are from.
+    #[serde(default)]
+    cwd: Option<PathBuf>,
+    #[serde(default)]
+    folder: Option<String>,
+    #[serde(default)]
+    bring: Vec<String>,
+    #[serde(default)]
+    mac: Option<String>,
+}
+
+/// What `ask` wants, with its paths from the agent's workspace `ws`, or why it can't have it: only what is in the
+/// workspace is sent, and only there are results written.
+fn wanted(ws: &Path, ask: &Ask) -> Result<Want, String> {
+    let ws = crate::sys::canonical(ws).map_err(|e| format!("your workspace can't be read: {e}"))?;
+    let inside = |p: &Path| p.strip_prefix(&ws).ok().and_then(Path::to_str).map(String::from);
+    let at = ask.cwd.as_deref().and_then(|c| crate::sys::canonical(c).ok());
+    let cwd = at.as_deref().and_then(inside);
+    let Some(folder) = &ask.folder else {
+        if !ask.bring.is_empty() {
+            return Err("--bring needs --folder: results come from the folder you send".into());
+        }
+        return Ok(Want { command: ask.command.clone(), cwd: cwd.unwrap_or_default(), ..Default::default() });
+    };
+    let (Some(at), Some(cwd)) = (at, cwd) else { return Err(format!("with --folder, run it from inside your workspace ({})", ws.display())) };
+    let sent = crate::sys::canonical(at.join(folder)).ok().filter(|p| p.is_dir()).ok_or_else(|| format!("there is no folder {folder}"))?;
+    let sent = inside(&sent).ok_or_else(|| format!("only a folder inside your workspace can be sent, and {folder} isn't"))?;
+    let mut bring = vec![];
+    for b in &ask.bring {
+        // It may not be there yet: the folders on the way that are, are read as they really are.
+        let given = at.join(b);
+        let there = given.ancestors().find_map(|p| Some(crate::sys::canonical(p).ok()?.join(given.strip_prefix(p).ok()?)));
+        let rel = there.as_deref().and_then(inside).filter(|r| files::under(r, &sent) && files::blocked(&ws, r).is_none());
+        bring.push(rel.ok_or_else(|| format!("--bring names what is inside the folder you send, and {b} isn't"))?);
+    }
+    Ok(Want { command: ask.command.clone(), cwd, folder: Some(sent), bring })
+}
+
+/// The Mac called `name`, as it is written, or why there is none: this one (`here`) or a Helper Mac.
+fn named(state: &AppState, here: &str, name: &str) -> Result<String, String> {
+    let macs: Vec<String> = std::iter::once(here.to_string()).chain(state.db.helper_macs().unwrap_or_default().into_iter().map(|m| m.name)).collect();
+    macs.iter().find(|m| m.to_lowercase() == name.trim().to_lowercase()).cloned().ok_or_else(|| format!("there is no Mac called {name}. There is: {}", macs.join(", ")))
 }
 
 /// A job's place, from when it is asked for until its command is gone: dropped with the answer to `loft-heavy`, whose
@@ -338,24 +495,40 @@ impl Drop for Seat {
 }
 
 /// `POST /heavy/{agent id} {command}`: `loft-heavy` asks for a place. The answer stays open until the job ends, one JSON
-/// line at a time: `{place, of, mac}` each time its place in the queue changed, `{start: <job id>, mac, file}` when it
-/// may run, its processes marked with that file ([`os::mark`]), and `{cancelled: <why>}`; or only `{refused: <why>}`.
+/// line at a time: `{place, of, mac, away}` each time its place in the queue changed (`mac`: the one it waits for, none
+/// for any; `away`: that Mac isn't connected), `{start: <job id>, mac, file, there}` when it may run, its processes marked
+/// with that file ([`os::mark`]), and `{cancelled: <why>}`; or only `{refused: <why>}`. With `there` it runs on a Helper
+/// Mac, and the lines after are remote.rs's.
 pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath<String>, Json(ask): Json<Ask>) -> Result<axum::body::Body, ApiError> {
     use futures::StreamExt;
     let a = state.db.get_agent(&agent_id)?.ok_or_else(not_found)?;
     if let Some(rule) = denied(&a.disallowed_tools, &ask.command) {
         return Ok(line(&json!({ "refused": format!("Loft didn't run this: your permission rules deny it ({rule}).") })).into());
     }
+    let ws = crate::agents::workspace(&state, &a.id);
+    let (st, asked) = (state.clone(), ask.mac.clone());
+    let read = move || {
+        let mac = mac_name();
+        let only = asked.map(|name| named(&st, &mac, &name)).transpose()?;
+        // The workspace is there once the agent ran.
+        let _ = std::fs::create_dir_all(&ws);
+        Ok::<_, String>((wanted(&ws, &ask)?, only, mac))
+    };
+    let (want, only, mac) = match tokio::task::spawn_blocking(read).await.map_err(anyhow::Error::from)? {
+        Ok(w) => w,
+        Err(why) => return Ok(line(&json!({ "refused": format!("Not run: {why}.") })).into()),
+    };
     let id = uuid::Uuid::new_v4().to_string();
-    let path = mark_path(&id);
-    let (mac, file) = tokio::task::spawn_blocking(move || (mac_name(), os::make_mark(&path))).await.unwrap_or_default();
+    let file = os::make_mark(&mark_path(&id));
     let job = Job {
         id,
         agent_id: a.id,
         agent_name: a.name,
         group: a.group,
-        command: crate::processes::shell_line(&ask.command).chars().take(SHOWN).collect(),
+        command: crate::processes::shell_line(&want.command).chars().take(SHOWN).collect(),
         mac,
+        only,
+        helper: None,
         state: "waiting".into(),
         asked_at: now(),
         started_at: None,
@@ -368,10 +541,13 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
     save(&state, &job);
     let (tell, told) = unbounded_channel();
     let seat = Seat { state: state.clone(), id: job.id.clone() };
-    state.heavy.queue().live.push(Live { job, tell, told: 0, ending: false });
+    let link = remote::Link::default();
+    let unread = link.unread.clone();
+    state.heavy.queue().live.push(Live { job, want, tell, told: (0, false), ending: false, link });
     admit(&state);
     let lines = tokio_stream::wrappers::UnboundedReceiverStream::new(told).map(move |v| {
         let _ = &seat;
+        unread.fetch_sub(remote::weight(&v), std::sync::atomic::Ordering::Relaxed);
         Ok::<_, std::convert::Infallible>(line(&v))
     });
     Ok(axum::body::Body::from_stream(lines))
@@ -391,7 +567,7 @@ pub enum Report {
 
 /// `POST /heavy/{agent id}/{job} {pid} | {code}`.
 pub async fn report_route(State(state): State<AppState>, UrlPath((agent_id, id)): UrlPath<(String, String)>, Json(report): Json<Report>) -> ApiResult<Value> {
-    if !state.heavy.queue().at(&id).is_some_and(|l| l.job.agent_id == agent_id && l.job.state == "running") {
+    if !state.heavy.queue().at(&id).is_some_and(|l| l.job.agent_id == agent_id && l.job.state == "running" && l.job.helper.is_none()) {
         return Err(not_found());
     }
     match report {
@@ -452,7 +628,7 @@ fn mac_name() -> String {
 
 // ---- the agent's side: `loft-heavy <command>` ------------------------------
 
-pub use os::cli;
+pub use os::{cli, own_pids};
 
 #[cfg(unix)]
 mod os {
@@ -479,11 +655,41 @@ mod os {
     /// The exit code of a job that was stopped before its command ran: SIGTERM's.
     const STOPPED: i32 = 128 + libc::SIGTERM;
 
+    const USAGE: &str = "usage: loft-heavy [--folder <folder> [--bring <path>]...] [--mac <name>] <command> [arguments]
+Runs a long, heavy command when a Mac has room for it.
+  --folder  the folder it needs: with it, the command may run on a Helper Mac, on a copy of the folder
+  --bring   a file or folder it makes in there, to bring back; may be given again
+  --mac     the one Mac it may run on, by name";
+
+    /// Takes `loft-heavy`'s own options off the front of `args`: what it asks Loft, or None when they are wrong.
+    fn options(args: &mut Vec<String>) -> Option<Value> {
+        let (mut folder, mut bring, mut mac) = (None, vec![], None);
+        while args.first().is_some_and(|a| a.starts_with("--")) {
+            let option = args.remove(0);
+            if option == "--" {
+                break;
+            }
+            let (name, value) = match option.split_once('=') {
+                Some((name, value)) => (name, value.to_string()),
+                None if args.is_empty() => return None,
+                None => (option.as_str(), args.remove(0)),
+            };
+            match name {
+                "--folder" => folder = Some(value),
+                "--bring" => bring.push(value),
+                "--mac" => mac = Some(value),
+                _ => return None,
+            }
+        }
+        Some(json!({ "folder": folder, "bring": bring, "mac": mac, "cwd": std::env::current_dir().ok() }))
+    }
+
     /// Runs as `loft-heavy`. Outside an agent, or in a heavy job already (which has its place), it only runs the command.
     pub fn cli() -> ! {
-        let args: Vec<String> = std::env::args().skip(2).collect();
-        let Some(program) = args.first().filter(|a| !a.starts_with('-')) else {
-            eprintln!("usage: {COMMAND} <command> [arguments]\nRuns a long, heavy command when this Mac has room for it.");
+        let mut args: Vec<String> = std::env::args().skip(2).collect();
+        let options = options(&mut args);
+        let Some((options, program)) = options.zip(args.first().filter(|a| !a.starts_with('-'))) else {
+            eprintln!("{USAGE}");
             exit(2);
         };
         let mut command = crate::sys::command(program);
@@ -492,7 +698,9 @@ mod os {
             Ok(url) if std::env::var_os(MARK).is_none() => url,
             _ => cant_run(program, &command.exec()),
         };
-        let mut lines = match ask(&url, &json!({ "command": args }).to_string()) {
+        let mut wants = options;
+        wants["command"] = json!(args);
+        let mut lines = match ask(&url, &wants.to_string()) {
             Ok(lines) => lines,
             Err(e) => {
                 eprintln!("{COMMAND}: not run: Loft, which gives heavy jobs their turn, didn't answer ({e}).");
@@ -505,11 +713,20 @@ mod os {
                 exit(STOPPED);
             };
             let mac = v["mac"].as_str().unwrap_or_default().to_string();
+            if v["there"] == true {
+                follow(&mut lines, &mac);
+            }
             if let Some(id) = v["start"].as_str() {
                 break (id.to_string(), mac, v["file"].as_str().unwrap_or_default().to_string());
             }
             if let Some(place) = v["place"].as_u64() {
-                eprintln!("Waiting for room on {mac}: place {place} of {} in the queue of heavy jobs.", v["of"]);
+                let of = &v["of"];
+                if v["away"] == true {
+                    eprintln!("{mac} isn't connected to Loft now. This heavy job waits for it: place {place} of {of} in the queue.");
+                } else {
+                    let mac = if mac.is_empty() { "any Mac" } else { &mac };
+                    eprintln!("Waiting for room on {mac}: place {place} of {of} in the queue of heavy jobs.");
+                }
             } else if let Some(why) = v["refused"].as_str() {
                 eprintln!("{why}");
                 exit(126);
@@ -562,6 +779,43 @@ mod os {
             None => eprintln!("Ran on {mac} in {took}"),
         }
         exit(code)
+    }
+
+    /// Shows what a job on Helper Mac `mac` says, as if it ran here, and ends as it does.
+    fn follow(lines: &mut Lines, mac: &str) -> ! {
+        let started = Instant::now();
+        let took = || took(started.elapsed());
+        loop {
+            let Some(v) = next(lines) else {
+                eprintln!("Stopped on {mac} after {}: Loft stopped or restarted, run it again.", took());
+                exit(STOPPED);
+            };
+            let bytes = |name: &str| v[name].as_str().and_then(|b| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b).ok());
+            let shown = match (bytes("out"), bytes("err")) {
+                (Some(b), _) => std::io::stdout().write_all(&b).and_then(|_| std::io::stdout().flush()),
+                (_, Some(b)) => std::io::stderr().write_all(&b),
+                _ => Ok(()),
+            };
+            if shown.is_err() {
+                // Nobody reads it any more, which ends a command here too. Loft stops the job as this goes.
+                exit(128 + libc::SIGPIPE);
+            }
+            if let Some(why) = v["cancelled"].as_str() {
+                eprintln!("Stopped on {mac} after {}: {why}.", took());
+                exit(STOPPED);
+            }
+            if let Some(why) = v["failed"].as_str() {
+                eprintln!("Failed on {mac} after {}: {why}.", took());
+                exit(1);
+            }
+            if let Some(code) = v["code"].as_i64() {
+                if let Some(note) = v["note"].as_str() {
+                    eprintln!("{note}");
+                }
+                eprintln!("Ran on {mac} in {}", took());
+                exit(code as i32);
+            }
+        }
     }
 
     /// The exit code a shell gives for a program it can't run.
@@ -651,6 +905,12 @@ mod os {
         table.into_iter().filter(|p| pids.contains(&p.pid) && p.pid != std::process::id() as i32).collect()
     }
 
+    /// The processes of the heavy job this process is part of, but itself.
+    pub fn own_pids() -> HashSet<i32> {
+        let Ok(id) = std::env::var(MARK) else { return HashSet::new() };
+        tree(None, open_as(std::process::id() as i32, MARK_FD), &id).into_iter().map(|p| p.pid).collect()
+    }
+
     /// Ends every process of job `id` ([`tree`]): SIGTERM, then SIGKILL for those left after [`GRACE`]. Returns once none
     /// is left.
     pub(super) fn end_tree(root: Option<Root>, file: Option<File>, id: &str) {
@@ -682,6 +942,10 @@ mod os {
     pub fn cli() -> ! {
         eprintln!("{}: heavy jobs need a Mac.", super::COMMAND);
         std::process::exit(1)
+    }
+
+    pub fn own_pids() -> std::collections::HashSet<i32> {
+        Default::default()
     }
 
     pub(super) fn make_mark(_: &std::path::Path) -> Option<File> {
