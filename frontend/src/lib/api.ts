@@ -1286,8 +1286,8 @@ export const api = {
   settings: () => req<SettingsView>("GET", "/settings"),
   /** The Component registry, for Settings → Components. */
   components: () => req<RegistryComponent[]>("GET", "/components"),
-  /** github_token: undefined keeps the saved token, "" removes it. */
-  saveSettings: (s: Omit<Settings, "github_token" | "backup_dir"> & { github_token?: string; backup_dir?: string }) => req<SettingsView>("PUT", "/settings", s),
+  /** Only the settings in `s`: the server keeps the ones left out. An empty github_token removes the saved one. */
+  saveSettings: (s: Partial<Settings>) => req<SettingsView>("PUT", "/settings", s),
   /** The project's option "the Lead can start and resume Deliveries", its limits and the log of changes. */
   leadDelivery: (project: string) => req<LeadDeliveryView>("GET", `/projects/lead-delivery?project=${encodeURIComponent(project)}`),
   saveLeadDelivery: (project: string, change: Partial<LeadDeliveryOptions>) => req<LeadDeliveryView>("PUT", "/projects/lead-delivery", { project, ...change }),
