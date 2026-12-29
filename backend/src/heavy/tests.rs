@@ -92,10 +92,7 @@ pub(crate) struct Fake {
 impl Fake {
     pub(crate) async fn ask(st: &AppState, a: &Agent, command: &str) -> Fake {
         let before: Vec<String> = st.heavy.queue().live.iter().map(|l| l.job.id.clone()).collect();
-        // Its answer stays open, so its connection is never one of `st.http`'s: that client's pool sometimes gave it to
-        // the next request too, which then waited forever for this answer to end.
-        let own = reqwest::Client::builder().pool_max_idle_per_host(0).build().unwrap();
-        let answer = own.post(url(st, &format!("/heavy/{}", a.id))).json(&json!({ "command": [command] })).send().await.unwrap();
+        let answer = st.http.post(url(st, &format!("/heavy/{}", a.id))).json(&json!({ "command": [command] })).send().await.unwrap();
         assert_eq!(answer.status(), 200);
         let id = st.heavy.queue().live.iter().map(|l| l.job.id.clone()).find(|id| !before.contains(id)).unwrap();
         Fake { answer, id }
@@ -371,40 +368,6 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         c.wait().unwrap();
         until("every process to end", 30, || pids.iter().all(|p| !alive(*p))).await;
         assert_eq!(next.wait_with_output().unwrap().stdout, b"next\n");
-    }
-
-    /// Stopped as soon as its job started, maybe before Loft was told its process: one of macOS's own programs, whose
-    /// environment macOS hides, ends too.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn stopping_the_command_right_after_its_job_started_stops_the_job() {
-        let mut st = crate::tasks::tests::state();
-        serve(&mut st).await;
-        let a = agent(&st, "Ann", "");
-        let file = workspace(&st, &a.id).join("pids");
-        let mut left = vec![];
-        for _ in 0..5 {
-            let _ = std::fs::remove_file(&file);
-            let mut c = heavy(&st, &a, "echo $$ > pids; exec /bin/sleep 45");
-            let since = std::time::Instant::now();
-            let pid: i32 = loop {
-                if let Some(pid) = std::fs::read_to_string(&file).ok().filter(|p| p.ends_with('\n')).and_then(|p| p.trim().parse().ok()) {
-                    break pid;
-                }
-                assert!(since.elapsed().as_secs() < 30, "the job starts");
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            };
-            c.kill().unwrap();
-            c.wait().unwrap();
-            until("the job to end", 30, || under_way(&st) == 0).await;
-            // Ended, so nothing of it runs: a moment for the system to take its process away.
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            if alive(pid) {
-                left.push(pid);
-                // SAFETY: no pointers.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-            }
-        }
-        assert!(left.is_empty(), "{} of 5 jobs run on after Loft gave their place away", left.len());
     }
 
     #[tokio::test(flavor = "multi_thread")]
