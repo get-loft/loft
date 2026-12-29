@@ -10620,13 +10620,31 @@ pub(crate) mod tests {
         assert_eq!(done[0]["title"], json!("Delivery done: Offline mode"));
         // A plan kept in Loft measures its time and Change rounds, with no Actions.
         let reason = done[0]["reason"].as_str().unwrap();
-        assert!(reason.starts_with("Every ticket is done and its reviews passed: merge `spec/1-offline-mode` into `main`. Took ") && reason.ends_with(", 2 Change rounds."), "{reason}");
+        assert!(reason.starts_with("Every ticket is done and its reviews passed. Took ") && reason.ends_with(", 2 Change rounds."), "{reason}");
         assert!(done[0]["text"].as_str().unwrap().contains(", from Start to its spec branch ready to merge. 2 Change rounds: "), "{done:#?}");
         // Both say from which branch into which, and Merge sends where it goes (#901).
         for i in [item, &done[0]] {
             assert_eq!(i["branches"], json!({ "from": "spec/1-offline-mode", "into": "main" }));
             let merge = i["actions"].as_array().unwrap().iter().find(|a| a["kind"] == "merge").unwrap();
             assert_eq!(merge["body"]["into"], "main");
+        }
+        // Over HTTP: a client that doesn't say it draws `branches`, as the main branch's iPhone and Mac apps, reads them
+        // in the reason; one that does reads them once.
+        let app = axum::Router::new().nest("/api", crate::api_routes()).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/needs-you", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let built = item["reason"].as_str().unwrap().strip_prefix("Its reviews passed.").unwrap();
+        let measures = reason.strip_prefix("Every ticket is done and its reviews passed.").unwrap();
+        for (query, merge) in [("", ": merge `spec/1-offline-mode` into `main`"), ("?shows=recipe_diff", ": merge `spec/1-offline-mode` into `main`"), ("?shows=recipe_diff,branches", "")] {
+            let v: Value = reqwest::get(format!("{url}{query}")).await.unwrap().json().await.unwrap();
+            let of = |kind: &str| v["items"].as_array().unwrap().iter().find(|i| i["type"] == kind).unwrap().clone();
+            let (ready, done) = (of("delivery_merge"), of("delivery_done"));
+            assert_eq!(ready["reason"], format!("Its reviews passed{merge}.{built}"), "{query}");
+            assert_eq!(done["reason"], format!("Every ticket is done and its reviews passed{merge}.{measures}"), "{query}");
+            for i in [ready, done] {
+                assert_eq!(i["branches"], json!({ "from": "spec/1-offline-mode", "into": "main" }), "{query}");
+            }
         }
         let acts = done[0]["actions"].as_array().unwrap();
         assert_eq!((&acts[0]["target"], &acts[1]["kind"], &acts[1]["path"]), (&json!({ "screen": "task", "task_id": spec.id }), &json!("merge"), &json!("/api/deliveries/merge")));
@@ -16964,14 +16982,14 @@ if [ -f store.rs ]; then exit 1; fi";
         assert_eq!(kinds(&item("?shows=other").await), ["refuse_recipe", "open"]);
 
         // This version's: Approve, with the added line as it is and the base branch's own secret hidden.
-        let new = item("?shows=recipe_diff").await;
+        let new = item("?shows=recipe_diff,branches").await;
         assert_eq!((kinds(&new), &new["reason"]), (vec!["approve_recipe".to_string(), "refuse_recipe".into(), "open".into()], &json!(asks)));
         let shown = new["diff"]["text"].as_str().unwrap();
         assert!(shown.starts_with(" # token: [redacted]\n # password:\n+# mine\n"), "{shown}");
 
         // The base branch drops the line with the secret: it's now one the branch adds, so no Approve, and why.
         crate::delivery::update(&st, slug, 40, |d| d.recipe_changes[0].base = recipe.clone()).unwrap();
-        let held = item("?shows=recipe_diff").await;
+        let held = item("?shows=recipe_diff,branches").await;
         assert_eq!(kinds(&held), ["refuse_recipe", "open"]);
         let why = "a line the branch adds has something that looks like a secret or a token";
         assert_eq!((&held["id"], &held["title"]), (&new["id"], &json!("Refuse the CI recipe change: spec #40 Rounds")), "the same item, asking for what's left");
@@ -16980,7 +16998,7 @@ if [ -f store.rs ]; then exit 1; fi";
         assert_eq!(item("").await["reason"], held["reason"], "opening the web wouldn't help");
         // The same for a Delivery's first recipe, whose base branch has none.
         crate::delivery::update(&st, slug, 40, |d| d.recipe_changes[0].base.clear()).unwrap();
-        let first = item("?shows=recipe_diff").await;
+        let first = item("?shows=recipe_diff,branches").await;
         assert_eq!((kinds(&first), &first["title"]), (vec!["refuse_recipe".to_string(), "open".into()], &json!("Refuse the CI recipe: spec #40 Rounds")));
         assert_eq!(first["reason"], format!("The spec branch adds a CI recipe. This Delivery's tickets wait for the CI on GitHub.\nYou can't approve it: {why}. Refuse it instead."));
         crate::delivery::update(&st, slug, 40, |d| d.recipe_changes[0].base = recipe.clone()).unwrap();

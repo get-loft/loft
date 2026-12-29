@@ -36,13 +36,14 @@ final class NeedsYouRecipeTests: XCTestCase {
         XCTAssertEqual(empty.shownActions([]).map(\.kind), ["refuse_recipe", "open"])
     }
 
-    /// Asks for the list the way this app does, over HTTP: the server only offers Approve to a client that says it shows the diff.
+    /// Asks for the list the way this app does, over HTTP: the server only offers Approve to a client that says it shows the diff,
+    /// and leaves the branches out of a reason only for one that says it shows them.
     func testTheListIsAskedForSayingTheDiffShows() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [ListProtocol.self]
         let api = LiveLoftAPI(baseURL: URL(string: "http://h:1")!, configuration: config)
         _ = try await api.needsYou()
-        XCTAssertEqual(ListProtocol.asked, "http://h:1/api/needs-you?shows=recipe_diff")
+        XCTAssertEqual(ListProtocol.asked, "http://h:1/api/needs-you?shows=recipe_diff,branches")
     }
 
     func testOtherItemsShowNoDiff() throws {

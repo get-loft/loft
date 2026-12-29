@@ -8,9 +8,14 @@ Feature flag: `needs_you` in `GET /api/info` → `features`.
 
 ## `GET /api/needs-you`
 
-`?shows=recipe_diff`: the client draws a `ci_recipe` item's `diff` whole. Only then does that item offer its Approve,
-which makes the recipe's commands run on the user's machine. Without it (an app from before the parameter), the item comes
-with no `approve_recipe` action and its `reason` says to open Loft on the web or update the app; Refuse and the PR's link stay.
+`?shows=recipe_diff,branches`: the parts of an item the client draws, comma-separated. An app from before the parameter
+sends none.
+
+- `recipe_diff`: a `ci_recipe` item's `diff`, whole. Only then does that item offer its Approve, which makes the recipe's
+  commands run on the user's machine. Without it, the item comes with no `approve_recipe` action and its `reason` says to
+  open Loft on the web or update the app; Refuse and the PR's link stay.
+- `branches`: an item's `branches`. Without it, the `reason` of a plan kept in Loft (`delivery_merge`, `delivery_done`)
+  says them: "Its reviews passed: merge `spec/x` into `main`." instead of "Its reviews passed."
 
 ```jsonc
 {

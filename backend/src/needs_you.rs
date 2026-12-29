@@ -38,6 +38,8 @@ const OPEN_ISSUE: &str = "Open issue";
 /// makes the recipe's commands run on the user's machine, so never where the change doesn't show.
 const APPROVE_RECIPE: &str = "approve_recipe";
 const SHOWS_RECIPE_DIFF: &str = "recipe_diff";
+/// What a client that draws an item's `branches` sends in `shows`: another gets them in the reason ([`Branches`]).
+const SHOWS_BRANCHES: &str = "branches";
 
 pub(crate) struct Item {
     id: String,
@@ -70,8 +72,18 @@ pub(crate) struct Item {
     /// A change to the CI recipe: the file, and the diff from the base branch's recipe, whole (never clipped), each line
     /// the branch adds as it is.
     diff: Option<(String, String)>,
-    /// Items ready to merge: the branch merged and the one it goes into, as text to show (`branch_text`).
-    branches: Option<(String, String)>,
+    /// Items ready to merge: the branch merged and the one it goes into.
+    branches: Option<Branches>,
+}
+
+#[derive(Debug, PartialEq)]
+struct Branches {
+    /// As text to show (`branch_text`), like `into`.
+    from: String,
+    into: String,
+    /// The item's reason with the branches in it, for a client that doesn't draw them, like the iPhone and Mac apps
+    /// from before #901. None when they're already elsewhere on its card.
+    reason: Option<String>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -261,8 +273,18 @@ fn branch_text(name: &str) -> String {
 }
 
 /// An item's `branches`; None when either isn't known.
-fn branches(from: &str, into: &str) -> Option<(String, String)> {
-    (!from.is_empty() && !into.is_empty()).then(|| (branch_text(from), branch_text(into)))
+fn branches(from: &str, into: &str) -> Option<Branches> {
+    (!from.is_empty() && !into.is_empty()).then(|| Branches { from: branch_text(from), into: branch_text(into), reason: None })
+}
+
+/// The `branches` of a plan kept in Loft, and the item's `reason` that says them.
+fn plan_branches(d: &crate::db::Delivery, reason: String) -> Option<Branches> {
+    branches(&d.branch, &crate::delivery::merge_into_names(d)).map(|b| Branches { reason: Some(reason), ..b })
+}
+
+/// The end of a plan's reason that says its branches: ": merge `spec/x` into `main`".
+fn merge_words(d: &crate::db::Delivery) -> String {
+    format!(": merge `{}` into {}", d.branch, crate::delivery::merge_into(d))
 }
 
 /// Merge for a plan kept in Loft. `into`: where the card says it goes, so one that changed since isn't merged.
@@ -289,12 +311,12 @@ pub(crate) fn open_and_green(p: &crate::db::PullRequest) -> bool {
     p.state == "open" && !p.draft && n("failed") == 0 && n("pending") == 0
 }
 
-/// Why a spec branch waits for Merge: "Built by A, B." only when the Delivery has builders. The item's `branches` say
-/// what merges into what.
-pub(crate) fn merge_reason(state: &AppState, d: &crate::db::Delivery) -> String {
+/// Why a spec branch waits for Merge: "Built by A, B." only when the Delivery has builders. `merge`: [`merge_words`]
+/// for a client that doesn't draw the item's `branches`, else empty.
+pub(crate) fn merge_reason(state: &AppState, d: &crate::db::Delivery, merge: &str) -> String {
     let built = crate::delivery::builders(state, d);
     let by = if built.is_empty() { String::new() } else { format!(" Built by {}.", built.join(", ")) };
-    format!("Its reviews passed.{by}")
+    format!("Its reviews passed{merge}.{by}")
 }
 
 fn dismiss(id: &str) -> Value {
@@ -1316,7 +1338,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 json!({ "label": "Pull request", "url": url }),
             ),
             _ => (
-                format!("Every ticket is done and its reviews passed: merge `{}` into {}.", d.branch, crate::delivery::merge_into(&d)),
+                "Every ticket is done and its reviews passed.".to_string(),
                 merge_delivery(&d),
                 Value::Null,
             ),
@@ -1326,8 +1348,12 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         // Then the Follow-ups it left: how many of each severity at the end of the reason, kept whole past its clip, and one
         // line each in its text.
         let left = crate::follow_ups::left_by(state, &d);
-        let reason = [Some(text(&[Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" "), MAX_REASON)), crate::follow_ups::left_short(&left)];
-        let reason = reason.into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let with_measures = |reason: String| {
+            let reason = [Some(text(&[Some(reason), crate::delivery::measures_short(&d)].into_iter().flatten().collect::<Vec<_>>().join(" "), MAX_REASON)), crate::follow_ups::left_short(&left)];
+            reason.into_iter().flatten().collect::<Vec<_>>().join(" ")
+        };
+        let merges = if d.local { plan_branches(&d, with_measures(format!("Every ticket is done and its reviews passed{}.", merge_words(&d)))) } else { None };
+        let reason = with_measures(reason);
         let left = crate::follow_ups::left_list(&left, |t| t.title.clone());
         let measured = [crate::delivery::measures_line(&d), crate::delivery::minutes_line(&d), crate::delivery::flaky_line(&d), crate::delivery::infra_line(&d), left].into_iter().flatten().collect::<Vec<_>>().join("\n");
         let mut links: Vec<Value> = issue.as_ref().map(|t| vec![json!({ "label": "Issue", "path": format!("/issues/{}", t.id) })]).unwrap_or_default();
@@ -1352,7 +1378,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
-            branches: if d.local { branches(&d.branch, &crate::delivery::merge_into_names(&d)) } else { None },
+            branches: merges,
             id,
         });
     }
@@ -1406,7 +1432,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             agent: name(&d.dev),
             task_id: spec_task.map(|t| t.id.clone()),
             title: text(&format!("Merge \"{}\"", d.title), MAX_TITLE),
-            reason: text(&merge_reason(state, &d), MAX_REASON),
+            reason: text(&merge_reason(state, &d, ""), MAX_REASON),
             text: String::new(),
             created_at: spec_task.map_or_else(|| d.created_at.clone(), |t| t.updated_at.clone()),
             links: spec_task.map(|t| vec![json!({ "label": "Spec", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
@@ -1422,7 +1448,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
-            branches: branches(&d.branch, &crate::delivery::merge_into_names(&d)),
+            branches: plan_branches(&d, text(&merge_reason(state, &d, &merge_words(&d)), MAX_REASON)),
             id,
         });
     }
@@ -2106,7 +2132,7 @@ pub(crate) fn to_json(i: &Item) -> Value {
         "tool": i.tool,
         "severity": i.severity,
         "diff": i.diff.as_ref().map(|(file, text)| json!({ "file": file, "text": text })),
-        "branches": i.branches.as_ref().map(|(from, into)| json!({ "from": from, "into": into })),
+        "branches": i.branches.as_ref().map(|b| json!({ "from": b.from, "into": b.into })),
     })
 }
 
@@ -2159,7 +2185,7 @@ struct Last {
     sent: String,
 }
 
-/// The whole list, as `GET /api/needs-you` returns it.
+/// The whole list, as `GET /api/needs-you` returns it to a client that draws all of it.
 pub fn snapshot(state: &AppState) -> Result<Value, String> {
     look(state, &collect(state)?)
 }
@@ -2216,16 +2242,26 @@ fn same_site(headers: &HeaderMap) -> Result<(), ApiError> {
 
 #[derive(serde::Deserialize)]
 pub struct ListQuery {
-    /// What the client says it draws, comma-separated: see [`SHOWS_RECIPE_DIFF`].
+    /// What the client says it draws, comma-separated: see [`SHOWS_RECIPE_DIFF`] and [`SHOWS_BRANCHES`].
     #[serde(default)]
     shows: String,
 }
 
-/// `GET /api/needs-you`, with `?shows=recipe_diff` from a client that draws a CI recipe change's whole `diff`.
+/// `GET /api/needs-you`, with `?shows=recipe_diff,branches` from a client that draws a CI recipe change's whole `diff`
+/// and an item's `branches`.
 pub async fn list(State(state): State<AppState>, Query(q): Query<ListQuery>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     same_site(&headers)?;
-    let mut v = snapshot(&state).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    if !q.shows.split(',').any(|s| s.trim() == SHOWS_RECIPE_DIFF) {
+    let shows = |part: &str| q.shows.split(',').any(|s| s.trim() == part);
+    let mut items = collect(&state).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if !shows(SHOWS_BRANCHES) {
+        for i in &mut items {
+            if let Some(reason) = i.branches.as_mut().and_then(|b| b.reason.take()) {
+                i.reason = reason;
+            }
+        }
+    }
+    let mut v = look(&state, &items).map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if !shows(SHOWS_RECIPE_DIFF) {
         without_recipe_approval(&mut v);
     }
     Ok(Json(v))

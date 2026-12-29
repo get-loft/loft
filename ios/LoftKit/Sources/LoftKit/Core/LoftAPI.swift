@@ -293,8 +293,9 @@ public struct LiveLoftAPI: LoftAPI {
     public func info() async throws -> ServerInfo { try await get("/info") }
     public func taskPlan(id: String) async throws -> TaskPlan { try await get("/tasks/\(id)/plan") }
     /// `shows`: the iPhone and the Mac draw a CI recipe change's diff whole (`RecipeDiffView`), so the server offers its
-    /// Approve; an app from before gets none.
-    static let needsYouQuery = [URLQueryItem(name: "shows", value: "recipe_diff")]
+    /// Approve, and an item's branches (`BranchesLine`), so its reason doesn't repeat them. An app from before gets no
+    /// Approve, and the branches in the reason.
+    static let needsYouQuery = [URLQueryItem(name: "shows", value: "recipe_diff,branches")]
     public func needsYou() async throws -> NeedsYouList { try await get("/needs-you", query: Self.needsYouQuery) }
     public func needsYouRequest(method: String, path: String, body: JSONValue?) async throws {
         // Actions name the full path ("/api/permissions/p1"); `send` adds the /api prefix itself.

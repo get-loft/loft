@@ -105,13 +105,13 @@ test("the item has the Loft CI chip in amber, its reason, the whole diff, and Ap
   }
 });
 
-test("the list says this page shows the diff, so the server offers Approve", async () => {
+test("the list says this page shows the diff, so the server offers Approve, and the branches", async () => {
   calls = [];
   (answer = { version: 1, count: 0, urgent: 0, new: 0, new_urgent: 0, generated_at: "", items: [] }), (status = 200);
   const list = api.needsYouList();
   release();
   await list;
-  assert.equal(calls[0].url, "/api/needs-you?shows=recipe_diff");
+  assert.equal(calls[0].url, "/api/needs-you?shows=recipe_diff,branches");
 });
 
 test("a change the server can't show whole has no Approve, says why, and keeps Refuse", () => {
