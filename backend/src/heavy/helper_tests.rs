@@ -1042,10 +1042,13 @@ fn lacking(program: &str, has: &str) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_whose_programs_are_missing_goes_to_a_mac_that_has_them_and_says_which_and_our_version() {
     let (st, a, _) = setup().await;
+    st.db.update_agent(&a.id, |a| a.allowed_tools = vec!["Bash(sh *)".into(), "Bash(mute *)".into()]).unwrap();
     let mac = attic(&st, "Attic").await;
     let tools = crate::testdir::TempDir::new("tools");
     let dir = tools.to_str().unwrap();
     tool(&tools.join("renderer"), "echo Renderer; echo '  build 4.2.1  '");
+    // As a script in the agent's own folder could be: no rule allows it, and only `--needs` names it.
+    tool(&tools.join("sneaky"), "touch \"$0.ran\"; echo 1.0");
     tool(&tools.join("mute"), "echo no such option >&2; exit 1");
     let here = |lacks: String| format!("{lacks}This job goes to another Mac.\nRan on {} in ", mac_name());
     let version = lacking("renderer", "This Mac has: build 4.2.1.");
@@ -1054,12 +1057,16 @@ async fn a_job_whose_programs_are_missing_goes_to_a_mac_that_has_them_and_says_w
         (&["renderer"][..], version.clone()),
         (&["env", "SEED=4", "renderer"], version.clone()),
         // Those it names.
-        (&["--needs", "renderer", "--needs=mute", "sh", "-c", "renderer"], format!("{version}{}", lacking("mute", "This Mac has it, but its version couldn't be read."))),
+        (
+            &["--needs", "sneaky", "--needs=mute", "sh", "-c", "renderer"],
+            lacking("sneaky", "This Mac has it, but none of your permission rules allows `sneaky --version`, so its version wasn't read.") + &lacking("mute", "This Mac has it, but its version couldn't be read."),
+        ),
     ] {
         let (code, out, err) = ran_in(&st, &a, &[&["--folder", "game"], args].concat(), dir).await;
         assert_eq!((code, out.as_str()), (0, "Renderer\n  build 4.2.1  \n"), "{err}");
         assert!(err.starts_with(&here(lacks)), "{err}");
     }
+    assert!(!tools.join("sneaky.ran").exists(), "it ran with no one's approval");
     assert!(!mac.copy(&a).exists(), "nothing was sent for them");
     let (code, _, err) = ran(&st, &a, &["--folder", "game", "renderer"]).await;
     assert!(code == 127 && err.starts_with(&lacking("renderer", "This Mac doesn't have it either.")), "no Mac has it: {code} {err}");
@@ -1083,6 +1090,7 @@ async fn a_job_whose_programs_are_missing_goes_to_a_mac_that_has_them_and_says_w
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_that_asked_for_the_mac_that_lacks_its_program_fails_and_says_so() {
     let (st, a, _) = setup().await;
+    st.db.update_agent(&a.id, |a| a.allowed_tools = vec!["Bash(renderer *)".into()]).unwrap();
     let _mac = attic(&st, "Attic").await;
     let tools = crate::testdir::TempDir::new("tools");
     tool(&tools.join("renderer"), "echo 4.2; touch ran");
@@ -1094,19 +1102,21 @@ async fn a_job_that_asked_for_the_mac_that_lacks_its_program_fails_and_says_so()
     assert_eq!(under_way(&st), 0);
 }
 
-/// The user's Terminal reads `~/.zshrc`, which a shell that isn't interactive doesn't.
+/// The user's Terminal reads `~/.zshrc`, which a shell that isn't interactive doesn't. What that starts ends too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_job_installs_a_program_where_the_terminal_there_finds_it_and_the_next_one_runs_it() {
     let (st, a, _) = setup().await;
     let mac = attic(&st, "Attic").await;
     let pid = mac.child.id();
-    let install = r#"mkdir -p ~/tools; printf '#!/bin/sh\necho made on Attic\n' > ~/tools/renderer; chmod 755 ~/tools/renderer; printf 'echo Welcome\nsleep 45 &\nexport PATH="$HOME/tools:$PATH"\n' > ~/.zshrc"#;
+    let install = r#"mkdir -p ~/tools; printf '#!/bin/sh\necho made on Attic\n' > ~/tools/renderer; chmod 755 ~/tools/renderer; printf 'echo Welcome\nsleep 45 &\necho $! >> ~/left\nexport PATH="$HOME/tools:$PATH"\n' > ~/.zshrc"#;
     let (code, _, err) = ran(&st, &a, &["--mac", "Attic", "sh", "-c", install]).await;
     assert_eq!(code, 0, "{err}");
     let (code, out, err) = ran(&st, &a, &["--folder", "game", "renderer"]).await;
     assert_eq!((code, out.as_str()), (0, "made on Attic\n"), "{err}");
     assert!(err.starts_with("Ran on Attic in ") && err.lines().count() == 1, "{err}");
     assert_eq!(mac.child.id(), pid);
+    let left = pids(mac.folder.join("home/left"), 1).await;
+    assert!(!alive(left[0]), "what the user's profile started runs on");
 }
 
 /// A Helper Mac names programs the job didn't ask about: `loft-heavy` would run them here for their version.

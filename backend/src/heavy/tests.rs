@@ -91,6 +91,22 @@ async fn a_program_a_deny_rule_covers_isn_t_run_for_its_version_and_a_path_from_
 
 #[cfg(unix)]
 #[test]
+fn a_program_only_needs_names_is_run_for_its_version_only_with_an_allow_rule() {
+    let st = crate::tasks::tests::state();
+    let mut a = agent(&st, "Ann", "");
+    let may = |a: &Agent, program: &str| may_run(a, &["env", "X=1", "blender", "-b"].map(String::from), &program.to_string());
+    a.allowed_tools = ["Read", "Bash(env *)", "Bash(ls *)", "Bash(/opt/x/node *)"].map(String::from).to_vec();
+    for (program, runs) in [("env", true), ("blender", true), ("ls", true), ("/opt/x/node", true), ("ffmpeg", false), ("/tmp/ls", false), ("ls x", false), ("ls;x", false)] {
+        assert_eq!(may(&a, program), runs, "{program}");
+    }
+    a.allowed_tools = vec!["Bash".into()];
+    assert!(may(&a, "ffmpeg"));
+    (a.allowed_tools, a.permission_mode) = (vec![], "bypassPermissions".into());
+    assert!(may(&a, "ffmpeg"));
+}
+
+#[cfg(unix)]
+#[test]
 fn a_command_s_own_programs_and_the_line_that_says_a_version() {
     let own = |c: &str| os::own_programs(&c.split(' ').map(String::from).collect::<Vec<_>>());
     for (command, programs) in [
@@ -591,7 +607,7 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         let mut left = command("sh");
         let path = workspace(&st, &a.id).join("mark");
         let file = super::super::os::make_mark(&path);
-        assert!(file.is_some() && super::super::os::mark(left.args(["-c", FAMILY]).current_dir(workspace(&st, &a.id)), "j1", &path) == file);
+        assert!(file.is_some() && super::super::os::mark(left.args(["-c", FAMILY]).current_dir(workspace(&st, &a.id)).process_group(0), "j1", &path) == file);
         let mut left = left.spawn().unwrap();
         let pids = pids(&st, &a, "pids", 4).await;
         // One whose PID is another process's by now: that one is left alone.

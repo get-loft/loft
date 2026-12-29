@@ -4,7 +4,7 @@
 //! It calls the Loft in charge with the jobs it has, and starts and stops the ones it is told to. A job gets a copy of its
 //! folder in its agent's workspace, `<folder>/workspaces/<agent id>`, laid out as on the main Mac, so the same relative
 //! paths work. Its command runs there as the user, from their login shell's environment and with the PATH of their
-//! Terminal ([`terminal_path`]), at a low priority. What it started ends with it. A job that needs a program this Mac lacks
+//! Terminal ([`Running::terminal_path`]), at a low priority. What it started ends with it. A job that needs a program this Mac lacks
 //! isn't run, and nothing is copied for it.
 //!
 //! While it has a job, the Mac is kept awake. Without a connection the job runs on, and what it did is sent once there is
@@ -361,10 +361,7 @@ impl Running {
             return Err(Halt::Failed("its agent's id isn't one".into()));
         }
         // Read for each job, so it finds what the one before installed.
-        let path = tokio::select! {
-            path = terminal_path() => path,
-            _ = stopped(&mut self.stop) => return Err(Halt::Stopped),
-        };
+        let path = self.terminal_path().await?;
         let shims = crate::processes::write_shims(&self.helper.folder, &std::env::current_exe().map_err(anyhow::Error::from)?)?;
         if let Some(path) = &path {
             let all = std::env::join_paths(std::iter::once(shims.clone()).chain(std::env::split_paths(path))).map_err(anyhow::Error::from)?;
@@ -430,26 +427,72 @@ impl Running {
             c.env("LOFT_PATH", path);
         }
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mark = self.helper.folder.join(format!("{}.mark", self.id));
-        os::make_mark(&mark);
-        let file = os::mark(&mut c, &self.id, &mark);
         // SAFETY: a system call only.
         unsafe {
-            c.pre_exec(|| {
+            c.process_group(0).pre_exec(|| {
                 libc::nice(NICE);
                 Ok(())
             })
         };
-        let mut child = tokio::process::Command::from(c).spawn().map_err(|e| Halt::Failed(format!("can't start it: {e}")))?;
-        let root = child.id().and_then(|pid| os::root(pid as i32));
-        let saved = helper.folder.join("jobs").join(&self.id);
-        let _ = std::fs::create_dir_all(helper.folder.join("jobs")).and_then(|_| std::fs::write(&saved, json!(Left { root, file }).to_string()));
+        let (mut child, root, file) = self.start(c).map_err(|e| Halt::Failed(format!("can't start it: {e}")))?;
         let status = self.output(&mut child, root, file).await;
-        self.end_all(root, file).await;
-        let _ = child.wait().await;
-        let _ = std::fs::remove_file(saved);
+        self.end(child, root, file).await;
         let status = status?;
         Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    }
+
+    /// Starts `c`, which leads a process group, as this job's: what it starts is known as the job's too, also to the next
+    /// helper if this one stops ([`end_left`]).
+    fn start(&self, mut c: std::process::Command) -> std::io::Result<(tokio::process::Child, Option<Root>, Option<File>)> {
+        let mark = self.helper.folder.join(format!("{}.mark", self.id));
+        os::make_mark(&mark);
+        let file = os::mark(&mut c, &self.id, &mark);
+        let child = tokio::process::Command::from(c).spawn()?;
+        let root = child.id().and_then(|pid| os::root(pid as i32));
+        let _ = std::fs::create_dir_all(self.helper.folder.join("jobs")).and_then(|_| std::fs::write(self.saved(), json!(Left { root, file }).to_string()));
+        Ok((child, root, file))
+    }
+
+    /// Ends what [`Self::start`] started, with all it left running.
+    async fn end(&self, mut child: tokio::process::Child, root: Option<Root>, file: Option<File>) {
+        let _ = tokio::join!(self.end_all(root, file), child.wait());
+        let _ = std::fs::remove_file(self.saved());
+    }
+
+    fn saved(&self) -> PathBuf {
+        self.helper.folder.join("jobs").join(&self.id)
+    }
+
+    /// The PATH of a Terminal this Mac's user would open now: of their shell, whichever it is, started as Terminal does,
+    /// since many set it only for that (`~/.zshrc`). None when it doesn't say. What their profile leaves running is ended.
+    async fn terminal_path(&mut self) -> Result<Option<OsString>, Halt> {
+        let mut c = crate::sys::command(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into()));
+        c.args(["-l", "-i", "-c", SAY_PATH]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        // SAFETY: a system call only. In a session of its own, it has no terminal to take over.
+        unsafe {
+            c.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            })
+        };
+        let Ok((mut child, root, file)) = self.start(c) else { return Ok(None) };
+        let out = child.stdout.take();
+        let read = async {
+            let (mut out, mut said) = (out?, vec![]);
+            // Not to its end: what the profile leaves running may hold it open.
+            while out.read_buf(&mut said).await.ok()? > 0 {
+                if let [_, path, _, ..] = said.split(|b| *b == 0).collect::<Vec<_>>()[..] {
+                    return Some(OsString::from_vec(path.to_vec())).filter(|p| !p.is_empty());
+                }
+            }
+            None
+        };
+        let path = tokio::select! {
+            path = tokio::time::timeout(PROFILE, read) => Ok(path.ok().flatten()),
+            _ = stopped(&mut self.stop) => Err(Halt::Stopped),
+        };
+        self.end(child, root, file).await;
+        path
     }
 
     async fn end_all(&self, root: Option<Root>, file: Option<File>) {
@@ -522,33 +565,6 @@ impl Running {
         }
         Ok(packed.await.map_err(anyhow::Error::from)??)
     }
-}
-
-/// The PATH of a Terminal this Mac's user would open now: of their shell, whichever it is, started as Terminal does, since
-/// many set it only for that (`~/.zshrc`). None when it doesn't say.
-async fn terminal_path() -> Option<OsString> {
-    let mut c = crate::sys::command(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into()));
-    c.args(["-l", "-i", "-c", SAY_PATH]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    // SAFETY: a system call only. In a session of its own, it has no terminal to take over.
-    unsafe {
-        c.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        })
-    };
-    let mut child = tokio::process::Command::from(c).kill_on_drop(true).spawn().ok()?;
-    let mut out = child.stdout.take()?;
-    let read = async {
-        let mut said = vec![];
-        // Not to its end: what the profile leaves running may hold it open.
-        while out.read_buf(&mut said).await.ok()? > 0 {
-            if let [_, path, _, ..] = said.split(|b| *b == 0).collect::<Vec<_>>()[..] {
-                return Some(OsString::from_vec(path.to_vec())).filter(|p| !p.is_empty());
-            }
-        }
-        None
-    };
-    tokio::time::timeout(PROFILE, read).await.ok().flatten()
 }
 
 /// What a command wrote to its output (1) or its errors (2), and its share of [`KEPT`].

@@ -133,6 +133,8 @@ struct Want {
     /// The programs it needs, by name or whole path, and whether this Mac lacks one.
     needs: Vec<String>,
     lacks_here: bool,
+    /// Those of them `loft-heavy` may run here to read their version ([`may_run`]).
+    asks: Vec<String>,
 }
 
 /// A job that waits or runs, and the way to tell its command what happens.
@@ -427,6 +429,13 @@ pub fn allowing(rules: Vec<String>) -> Vec<String> {
     [rules, heavy].concat()
 }
 
+/// Whether `loft-heavy` may run `program`, which a job of `a`'s with this `command` needs, to read its version. Nobody
+/// approved one that only `--needs` names, so an allow rule must cover it. The command's own were approved with it.
+fn may_run(a: &crate::db::Agent, command: &[String], program: &String) -> bool {
+    let asks = json!({ "command": crate::processes::shell_line(&[program.clone(), VERSION.into()]) });
+    a.permission_mode == "bypassPermissions" || os::own_programs(command).contains(program) || a.allowed_tools.iter().any(|r| crate::agents::rule_matches(r, "Bash", &asks))
+}
+
 /// The agent's deny rule that covers heavy command `words`. Claude Code, which doesn't know `loft-heavy`, lets it by.
 fn denied<'a>(rules: &'a [String], words: &[String]) -> Option<&'a String> {
     // Also past the wrappers Claude Code reads past: `timeout 60 rm x` is `rm x`.
@@ -498,7 +507,7 @@ fn wanted(ws: &Path, ask: &Ask) -> Result<Want, String> {
         let rel = there.as_deref().and_then(inside).filter(|r| files::under(r, &sent) && files::blocked(&ws, r).is_none());
         bring.push(rel.ok_or_else(|| format!("--bring names what is inside the folder you send, and {b} isn't"))?);
     }
-    Ok(Want { command: ask.command.clone(), cwd, folder: Some(sent), bring, needs, lacks_here })
+    Ok(Want { command: ask.command.clone(), cwd, folder: Some(sent), bring, needs, lacks_here, ..Default::default() })
 }
 
 /// The Mac called `name`, as it is written, or why there is none: this one (`here`) or a Helper Mac.
@@ -533,6 +542,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
     if let Some(rule) = std::iter::once(ask.command.clone()).chain(versions).find_map(|words| denied(&a.disallowed_tools, &words)) {
         return Ok(line(&json!({ "refused": format!("Loft didn't run this: your permission rules deny it ({rule}).") })).into());
     }
+    let asks = ask.needs.iter().filter(|p| may_run(&a, &ask.command, p)).cloned().collect();
     let ws = crate::agents::workspace(&state, &a.id);
     let (st, asked) = (state.clone(), ask.mac.clone());
     let read = move || {
@@ -540,7 +550,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
         let only = asked.map(|name| named(&st, &mac, &name)).transpose()?;
         // The workspace is there once the agent ran.
         let _ = std::fs::create_dir_all(&ws);
-        Ok::<_, String>((wanted(&ws, &ask)?, only, mac))
+        Ok::<_, String>((Want { asks, ..wanted(&ws, &ask)? }, only, mac))
     };
     let (want, only, mac) = match tokio::task::spawn_blocking(read).await.map_err(anyhow::Error::from)? {
         Ok(w) => w,
@@ -742,10 +752,11 @@ Runs a long, heavy command when a Mac has room for it.
         find(program, &std::env::var_os("PATH").unwrap_or_default())
     }
 
-    /// What to tell the agent about `program`, which Helper Mac `mac` lacks.
-    fn lacking(program: &str, mac: &str) -> String {
+    /// What to tell the agent about `program`, which Helper Mac `mac` lacks. Only one that `runs` is run, for its version.
+    fn lacking(program: &str, mac: &str, runs: bool) -> String {
         let (has, same) = match here(program) {
             None => ("This Mac doesn't have it either.".into(), ""),
+            Some(_) if !runs => (format!("This Mac has it, but none of your permission rules allows `{program} {VERSION}`, so its version wasn't read."), ", in the same version as here"),
             Some(at) => match version(&at) {
                 Some(v) => (format!("This Mac has: {v}."), ", in the same version as here"),
                 None => ("This Mac has it, but its version couldn't be read.".into(), ", in the same version as here"),
@@ -839,7 +850,7 @@ Runs a long, heavy command when a Mac has room for it.
         let started = Instant::now();
         // The run and its end, told to Loft. It may be gone, which the lines below tell.
         let tell = |report: Value| drop(crate::processes::post(&format!("{url}/{id}"), &report.to_string()));
-        let file = mark(&mut command, &id, Path::new(&path));
+        let file = mark(command.process_group(0), &id, Path::new(&path));
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -902,7 +913,7 @@ Runs a long, heavy command when a Mac has room for it.
                 exit(128 + libc::SIGPIPE);
             }
             for program in v["lacks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                eprintln!("{}", lacking(program, mac));
+                eprintln!("{}", lacking(program, mac, v["asks"].as_array().is_some_and(|a| a.iter().any(|p| p == program))));
             }
             if let Some(note) = v["note"].as_str() {
                 eprintln!("{note}");
@@ -970,12 +981,12 @@ Runs a long, heavy command when a Mac has room for it.
 
     // ---- a job's processes ------------------------------------------------
 
-    /// Has `command` start job `id`: in a process group of its own, and marked, so what leaves that group and its parent
+    /// Has `command`, which starts in a process group of its own, start job `id`: marked, so what leaves that group and its parent
     /// (a daemon) is still known as the job's. The mark is the job's id in the environment, and the file Loft
     /// made for it at `path` ([`make_mark`]) open as [`MARK_FD`], which it returns: macOS hides the environment of its own
     /// programs, and some programs close every file they inherit.
     pub(super) fn mark(command: &mut std::process::Command, id: &str, path: &Path) -> Option<File> {
-        command.env(MARK, id).process_group(0);
+        command.env(MARK, id);
         let f = std::fs::File::open(path).ok()?;
         // Its name isn't needed: it is there for as long as one of them has it open.
         let _ = std::fs::remove_file(path);
@@ -1068,6 +1079,10 @@ mod os {
     }
 
     pub(super) fn end_tree(_: Option<Root>, _: Option<File>, _: &str) {}
+
+    pub(super) fn own_programs(_: &[String]) -> Vec<String> {
+        vec![]
+    }
 }
 
 #[cfg(test)]

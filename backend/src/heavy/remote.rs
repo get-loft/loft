@@ -338,7 +338,8 @@ async fn results(state: AppState, mac: HelperMac, id: String, n: u64, bytes: Byt
 }
 
 /// `POST /helper/jobs/{id}/end/{n}` [`End`]: the results move to their place, and `loft-heavy` gets `{code, note}` or
-/// `{failed}`; or `{lacks: [<program>, ...]}` first, when the job couldn't run there without them.
+/// `{failed}`; or `{lacks: [<program>, ...], asks}` first, when the job couldn't run there without them (`asks`: those
+/// it may run for their version).
 async fn end_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath((id, n)): UrlPath<(String, u64)>, Json(end): Json<End>) -> ApiResult<Value> {
     whole(finish(state, mac, id, n, end)).await
 }
@@ -379,7 +380,7 @@ async fn finish(state: AppState, mac: HelperMac, id: String, n: u64, end: End) -
 /// Helper Mac `mac` lacks `programs` that job `id` needs: it goes to another Mac, and fails when it asked for that one.
 fn missing(state: &AppState, mac: &HelperMac, id: &str, programs: &[String]) -> Result<(), ApiError> {
     let moved = live(state, mac, id, |l| {
-        let _ = l.tell.send(json!({ "lacks": programs }));
+        let _ = l.tell.send(json!({ "lacks": programs, "asks": l.want.asks }));
         let moves = l.job.only.is_none();
         if moves {
             elsewhere(state, l, "This job goes to another Mac.");
