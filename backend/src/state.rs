@@ -288,6 +288,8 @@ pub struct AppState {
     pub needs_you: Arc<crate::needs_you::Watch>,
     /// Loft CI's turn and checkout locks (loft_ci.rs).
     pub ci: Arc<crate::loft_ci::Ci>,
+    /// The heavy jobs that wait or run (heavy.rs).
+    pub heavy: Arc<crate::heavy::Heavy>,
     /// What Claude Code last said its models are (harness.rs).
     pub claude_models: Arc<crate::harness::ClaudeModels>,
 }

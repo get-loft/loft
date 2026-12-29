@@ -405,14 +405,14 @@ impl Waits {
 }
 
 #[cfg(unix)]
-mod os {
+pub(crate) mod os {
     use std::collections::{HashMap, HashSet};
     use std::os::unix::fs::MetadataExt;
     use std::time::Duration;
 
     use super::{MARK, MARK_FD, Owned, Reading, lock};
 
-    pub use sys::{cpu, free_memory, total_memory};
+    pub use sys::{cpu, environ, free_memory, open_as, table, total_memory};
 
     /// A process, as the system lists it.
     #[derive(Clone, Debug)]
@@ -511,7 +511,7 @@ mod os {
     }
 
     /// Adds to `pids` what those processes started, and what is in a process group one of them is in, but Loft's own.
-    fn related(pids: &mut HashSet<i32>, table: &[Proc], loft: i32) {
+    pub fn related(pids: &mut HashSet<i32>, table: &[Proc], loft: i32) {
         loop {
             let groups: HashSet<i32> = table.iter().filter(|p| pids.contains(&p.pid) && p.pgid != loft).map(|p| p.pgid).collect();
             let more: Vec<i32> = table.iter().filter(|p| !pids.contains(&p.pid) && (pids.contains(&p.ppid) || groups.contains(&p.pgid))).map(|p| p.pid).collect();

@@ -1758,6 +1758,12 @@ CREATE INDEX IF NOT EXISTS ci_runs_content ON ci_runs (project, content, state);
 -- By date, for a project's usual times and history and for the queue's last days: records are never deleted.
 CREATE INDEX IF NOT EXISTS ci_runs_project_created ON ci_runs (project, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs (created_at);
+-- The heavy jobs (heavy.rs), as JSON: those that wait or run, and the last that ended. `state` is the job's.
+CREATE TABLE IF NOT EXISTS heavy_jobs (
+    id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    data TEXT NOT NULL
+);
 -- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
 -- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
 -- refused is tried again from `next_at`. `settled` once the run's end was posted. Loft never reads the status back.
@@ -3238,6 +3244,27 @@ impl Db {
         let c = self.0.lock().unwrap();
         c.execute("INSERT OR REPLACE INTO ci_runs (id, project, content, state, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, project, content, state, created_at, data])?;
         Ok(())
+    }
+
+    /// Saves heavy job `id`, and forgets those that ended before the last `kept`.
+    pub fn save_heavy_job(&self, id: &str, state: &str, data: &str, kept: usize) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        // Replaced, so its rowid says when it was last saved.
+        c.execute("INSERT OR REPLACE INTO heavy_jobs (id, state, data) VALUES (?1, ?2, ?3)", params![id, state, data])?;
+        c.execute(
+            "DELETE FROM heavy_jobs WHERE state NOT IN ('waiting', 'running') AND rowid NOT IN
+               (SELECT rowid FROM heavy_jobs WHERE state NOT IN ('waiting', 'running') ORDER BY rowid DESC LIMIT ?1)",
+            [kept as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Every heavy job Loft keeps, as JSON, last saved first.
+    pub fn heavy_jobs(&self) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM heavy_jobs ORDER BY rowid DESC")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
     }
 
     /// CI run `id`, as JSON.

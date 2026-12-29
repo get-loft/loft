@@ -256,6 +256,12 @@ pub fn rule_matches(rule: &str, tool: &str, input: &Value) -> bool {
     if rule.starts_with("mcp__") && tool.starts_with(&format!("{rule}__")) {
         return true;
     }
+    // A heavy job is what its command is (heavy.rs).
+    if tool == "Bash"
+        && let Some(cmd) = input["command"].as_str().map(crate::heavy::unwrapped).filter(|c| Some(*c) != input["command"].as_str().map(str::trim))
+    {
+        return rule_matches(rule, tool, &json!({ "command": cmd }));
+    }
     if let Some((name, spec)) = rule.split_once('(') {
         let spec = spec.trim_end_matches(')');
         if name != tool {
@@ -325,7 +331,7 @@ fn with_answers(input: &Value, answers: Option<Value>) -> Result<Result<Value, S
 pub fn suggest_rule(tool: &str, input: &Value) -> String {
     match tool {
         "Bash" => {
-            let cmd = input["command"].as_str().unwrap_or("").trim();
+            let cmd = crate::heavy::unwrapped(input["command"].as_str().unwrap_or(""));
             let first = cmd.split_whitespace().next().unwrap_or("");
             if first.is_empty() { "Bash".into() } else { format!("Bash({first} *)") }
         }
@@ -625,9 +631,17 @@ fn simulator_line(state: &AppState, a: &Agent) -> String {
     )
 }
 
+/// When and how to run a heavy job (heavy.rs), which only a Mac has.
+fn heavy_lines() -> String {
+    format!(
+        "\n\nPut `{c}` in front of a heavy command, one that keeps this Mac's processor busy for more than a minute or so, like a render or a game test: `{c} blender -b scene.blend -a`. Loft runs only a few heavy jobs at once on this Mac, whichever agents they come from, and the others wait their turn. It is still your command: the same folder, output, exit code and permission rules, with a line for its place in the queue while it waits and a last one like `Ran on Mac mini in 4 min`. It takes one command: for several, or a pipe, put them in a script or in `sh -c '…'`. Waiting counts in the Bash call's `timeout`, so run a job that may take longer than a call allows with `run_in_background`. Don't use it for quick commands or for servers, which would hold a place for as long as they run.",
+        c = crate::heavy::COMMAND
+    )
+}
+
 /// The agent's system prompt for Loft on `os` (as `std::env::consts::OS` names it): on Windows it says so and shows
 /// paths with forward slashes; off the Mac it leaves out the Simulator and calls the host "this computer".
-fn system_prompt_on(state: &AppState, a: &Agent, os: &str) -> String {
+pub(crate) fn system_prompt_on(state: &AppState, a: &Agent, os: &str) -> String {
     let (windows, mac) = (os == "windows", os == "macos");
     let ws = workspace(state, &a.id);
     let mem_block = a.memory_index.clone().unwrap_or_else(|| memory_block(state, &a.id));
@@ -693,7 +707,7 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 - `@path` in a user message (`@docs/plan.md`, `@../imole/`) points at a file or folder relative to `{at}`, not to your working directory. Read it when it matters to the request.
 
 # Runs
-Each message starts a run that ends with your reply. Claude Code background work (`run_in_background` commands, `Monitor`, `ScheduleWakeup`, background subagents) keeps the run open after the reply, and until it ends you look busy. A new message then reaches you in that same run as your next turn: the work keeps going and its result still arrives. It is stopped instead when the new message is a slash command, when the user asked for a Fresh context, in a quiet run the user doesn't read (a grill step), and on Stop or Restart. So when your reply depends on the work, finish it or wait for it inside the run (a foreground command with a long enough `timeout`, or a polling loop) before you reply. Anything that must keep running after the reply, like a dev server, goes detached from a normal Bash call: `nohup <command> > <log> 2>&1 &`. Start servers with `nohup … &`, never with a daemon option (`--daemonize`, `--detach`, `pg_ctl start`). Stop your own processes any way (`kill $pid`, `pkill -f vite`, `killall node`): Loft lets kills reach only what your runs started or what runs in your workspace, and asks the user before stopping anything else (give that Bash call a `timeout` of {tool_wait}: it waits for them). To check on it later, say so in the reply; your next message or wake-up is the next turn.
+Each message starts a run that ends with your reply. Claude Code background work (`run_in_background` commands, `Monitor`, `ScheduleWakeup`, background subagents) keeps the run open after the reply, and until it ends you look busy. A new message then reaches you in that same run as your next turn: the work keeps going and its result still arrives. It is stopped instead when the new message is a slash command, when the user asked for a Fresh context, in a quiet run the user doesn't read (a grill step), and on Stop or Restart. So when your reply depends on the work, finish it or wait for it inside the run (a foreground command with a long enough `timeout`, or a polling loop) before you reply. Anything that must keep running after the reply, like a dev server, goes detached from a normal Bash call: `nohup <command> > <log> 2>&1 &`. Start servers with `nohup … &`, never with a daemon option (`--daemonize`, `--detach`, `pg_ctl start`). Stop your own processes any way (`kill $pid`, `pkill -f vite`, `killall node`): Loft lets kills reach only what your runs started or what runs in your workspace, and asks the user before stopping anything else (give that Bash call a `timeout` of {tool_wait}: it waits for them). To check on it later, say so in the reply; your next message or wake-up is the next turn.{heavy}
 
 # Showing your work
 The user usually reads this chat from another device, where `localhost` doesn't reach this machine.
@@ -738,6 +752,7 @@ Be concise in chat. Lead with the answer or the result. When you finish a task, 
         ws = shown(&ws),
         at = shown(&at_base(state, a)),
         projects = shown(&state.settings.boot().projects_dir),
+        heavy = if mac { heavy_lines() } else { String::new() },
         simulator = if mac { simulator_line(state, a) } else { String::new() },
         host = crate::tailnet::host().unwrap_or_else(|| if mac { "<this Mac's Tailscale or LAN host name>" } else { "<this computer's Tailscale or LAN host name>" }.into()),
         ports = crate::ports::range(state, &a.id).map(|r| format!("{}–{}", r.start(), r.end())).unwrap_or_else(|_| "your port range".into()),
@@ -1921,7 +1936,9 @@ pub(crate) fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::st
     Some(info)
 }
 
+/// Stops the agent's run, and its heavy jobs, also one a run before it left waiting or running.
 pub fn stop(state: &AppState, agent_id: &str) -> bool {
+    crate::heavy::stop_agent(state, agent_id);
     let rt = state.rt.lock().unwrap();
     match rt.running.get(agent_id) {
         Some(n) => {
@@ -2057,7 +2074,7 @@ pub fn remove_agent_files(state: &AppState, agent_id: &str) {
 
 /// This binary, which claude runs as the Bash hook and as the agent's `kill`, `pkill` and `killall`. Tests run as
 /// their own binary, so they use the loft binary cargo builds next to it.
-fn loft_exe() -> Result<PathBuf> {
+pub(crate) fn loft_exe() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
     if cfg!(test) {
         let next_to_tests = exe.parent().and_then(Path::parent).map(|d| d.join("loft"));
@@ -2121,6 +2138,9 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
     // `Kill(<path>)` rules are Loft's own (see processes.rs), not claude tools.
     let mut allowed: Vec<String> = a.allowed_tools.iter().filter(|r| !r.starts_with("Kill(")).cloned().collect();
     allowed.push("mcp__loft".into());
+    if crate::api::ON_MAC {
+        allowed = crate::heavy::allowing(allowed);
+    }
     let mut disallowed = a.disallowed_tools.clone();
     // Agents use only the Bash tool, whose commands the kill guard sees: not Claude Code's PowerShell tool (Windows).
     disallowed.push("PowerShell".into());
@@ -2170,6 +2190,7 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
         .env("CLAUDE_CODE_USE_POWERSHELL_TOOL", "0")
         .env(crate::processes::URL_VAR, format!("http://127.0.0.1:{}/kill/{}", state.cfg.port, a.id))
         .env(crate::kill_guard::URL_VAR, format!("http://127.0.0.1:{}/guard/{}", state.cfg.port, a.id))
+        .env(crate::heavy::URL_VAR, format!("http://127.0.0.1:{}/heavy/{}", state.cfg.port, a.id))
         .env("CLAUDE_CODE_ENTRYPOINT", "loft")
         // The agent's port range, for its dev servers: `PORT` (which many servers read) is its first port.
         .env("PORT", ports.start().to_string())
@@ -4136,7 +4157,9 @@ esac
         assert!(argv.contains(&format!("../.agent-files/{}.settings.json", a.id)), "{argv}");
         // The fake read the settings file from that relative path.
         let settings: Value = serde_json::from_str(&std::fs::read_to_string(workspace(&st, &a.id).join("settings.log")).unwrap()).unwrap();
-        assert_eq!(settings["permissions"], json!({ "allow": ["Bash(npm *)", "mcp__loft"], "deny": ["WebFetch", "PowerShell", "Agent"] }));
+        // On a Mac, `npm` as a heavy job too (heavy.rs).
+        let allow = if crate::api::ON_MAC { json!(["Bash(npm *)", "mcp__loft", "Bash(loft-heavy npm *)"]) } else { json!(["Bash(npm *)", "mcp__loft"]) };
+        assert_eq!(settings["permissions"], json!({ "allow": allow, "deny": ["WebFetch", "PowerShell", "Agent"] }));
         let hook = &settings["hooks"]["PreToolUse"][0];
         assert_eq!(hook["matcher"], "Bash");
         assert!(hook["hooks"][0]["command"].as_str().unwrap().ends_with("' kill-guard"), "{settings}");
