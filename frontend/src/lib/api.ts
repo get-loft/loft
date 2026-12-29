@@ -822,10 +822,12 @@ export type UpdateStatus = {
   why: string | null;
   /** A voice rebuild: when its build, then its restart, began. */
   since?: string | null;
-  /** The sweep, clean, agent runs or CI runs the restart waits for, with its build on disk, and since when. */
-  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs" | "ci_runs"; since: string } | null;
+  /** The sweep, clean, agent runs, heavy jobs or CI runs the restart waits for, with its build on disk, and since when. */
+  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs" | "ci_runs" | "heavy_jobs"; since: string } | null;
   /** The CI runs under way the restart waits for, once no agent runs (older servers omit it). */
   ci_runs?: number;
+  /** The heavy jobs the restart waits for, once no agent runs (older servers omit it). */
+  heavy_jobs?: number;
   /** For "updating": the step it is on ("Pulling develop", "Building backend") and since when (older servers omit them). */
   step?: string | null;
   step_since?: string | null;
@@ -868,6 +870,8 @@ export type Settings = {
   ci_slots?: number;
   /** When the CI slots last changed, null if never. The server's own: what a client sends is ignored. Missing from older servers. */
   ci_slots_changed_at?: string | null;
+  /** How many heavy jobs run at once on this Mac: a whole number from 1 to 16, 2 by default. Missing from older servers. */
+  heavy_jobs?: number;
   /** How many agents Loft can have before agents can't create more; the user always can: a whole number from 1 to 1000, 60 by default. Missing from older servers. */
   max_agents?: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
@@ -1480,6 +1484,22 @@ export const api = {
   loftCiQueue: () => req<import("./loftCi").CiQueueView>("GET", "/loft-ci/queue"),
   /** The CI slots alone, saved at once. */
   saveCiSlots: (ci_slots: number) => req<SettingsView>("PUT", "/settings", { ci_slots }),
+  /** This Mac's heavy jobs: how many run at once, and those that run, wait and ended; and the Helper Macs. */
+  heavyJobs: () => req<import("./heavyJobs").HeavyJobsView>("GET", "/heavy-jobs"),
+  /** How many heavy jobs run at once on this Mac, saved at once. */
+  saveHeavyJobs: (heavy_jobs: number) => req<SettingsView>("PUT", "/settings", { heavy_jobs }),
+  /** The line that makes another Mac a Helper Mac, null when Loft has no Tailscale https address. */
+  helperLine: () => req<{ line: string | null }>("GET", "/helper-macs/line"),
+  /** Allows or denies a Mac that asks to be a Helper Mac. */
+  answerHelper: (id: string, allow: boolean) => req<{ ok: boolean }>("POST", `/helper-macs/asks/${encodeURIComponent(id)}`, { allow }),
+  /** How many heavy jobs a Helper Mac runs at once. */
+  saveHelper: (id: string, at_once: number) => req<{ ok: boolean }>("PUT", `/helper-macs/${encodeURIComponent(id)}`, { at_once }),
+  /** Whether a Helper Mac gets no more jobs until resumed. */
+  pauseHelper: (id: string, paused: boolean) => req<{ ok: boolean }>("PUT", `/helper-macs/${encodeURIComponent(id)}`, { paused }),
+  /** Removes a Helper Mac, which then deletes what Loft put there. */
+  removeHelper: (id: string) => req<{ ok: boolean }>("DELETE", `/helper-macs/${encodeURIComponent(id)}`),
+  /** Cancels a heavy job that waits or runs; the answer comes once it ended. */
+  cancelHeavyJob: (id: string) => req<{ ok: boolean }>("POST", `/heavy-jobs/${encodeURIComponent(id)}/cancel`, {}),
   /** Whether a project has Loft CI, and the CI recipe on its base branch. */
   loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
   /** A project's CI runs of the last 30 days: the time lost, its flaky checks and each command's usual time. */

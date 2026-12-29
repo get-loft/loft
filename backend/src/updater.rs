@@ -3,7 +3,8 @@
 //!
 //! The restart waits for the CI runs under way too: once only they are left, no queued one starts
 //! ([`crate::loft_ci::hold_queue`]). While an agent still runs the queue moves as usual, since that agent may wait for
-//! its own CI run. The user's Restart waits for none of them and ends their commands.
+//! its own CI run. It waits for the heavy jobs that wait or run too, for one an agent's run left behind (heavy.rs).
+//! The user's Restart waits for none of them and ends their commands.
 //!
 //! On Windows, Loft restarts by exiting with `RESTART_CODE` (it can't replace a running process with `exec`): whatever
 //! runs it starts it again, the logon task's scripts/run-service.sh or start.sh's scripts/run-backend.sh, both running
@@ -84,12 +85,14 @@ pub struct UpdateStatus {
     pub held_runs: usize,
     /// The CI runs under way the restart waits for, once no agent runs (`before_restart`'s `ci_runs`).
     pub ci_runs: usize,
+    /// The heavy jobs the restart waits for, once no agent runs (`before_restart`'s `heavy_jobs`).
+    pub heavy_jobs: usize,
     /// For "updating": the step the update is on ("Pulling develop", "Building backend"), and since when (RFC 3339).
     pub step: Option<String>,
     pub step_since: Option<String>,
 }
 
-/// A restart held by a sweep, a clean, runs or CI runs: which, and since when (RFC 3339).
+/// A restart held by a sweep, a clean, runs, heavy jobs or CI runs: which, and since when (RFC 3339).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Held {
     pub what: HeldBy,
@@ -109,6 +112,8 @@ pub enum HeldBy {
     Runs,
     /// Only CI runs under way; `ci_runs` says how many.
     CiRuns,
+    /// Heavy jobs that wait or run, with no agent running; `heavy_jobs` says how many.
+    HeavyJobs,
 }
 
 /// How long a full sweep (daily or before an update) spares the next update its own.
@@ -753,7 +758,7 @@ async fn before_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> bo
 
 fn waits_for_nothing(s: &mut UpdateStatus) {
     s.before_restart = None;
-    s.ci_runs = 0;
+    (s.ci_runs, s.heavy_jobs) = (0, 0);
 }
 
 async fn ready_to_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> bool + Sync)) -> Option<Ready> {
@@ -762,7 +767,7 @@ async fn ready_to_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> 
     let held = |what| {
         set(state, |s| {
             s.before_restart = Some(Held { what, since: since.clone() });
-            s.ci_runs = 0;
+            (s.ci_runs, s.heavy_jobs) = (0, 0);
         })
     };
     if !retry && !swept_recently(&state.rt.lock().unwrap().sweep, chrono::Local::now()) {
@@ -789,7 +794,7 @@ async fn ready_to_restart(state: &AppState, retry: bool, give_up: &(dyn Fn() -> 
         };
         set(state, waits_for_nothing);
         // No CI run started meanwhile: the queue is held.
-        if running_agents(state) == 0 {
+        if running_agents(state) == 0 && crate::heavy::under_way(state) == 0 {
             return Some(Ready { _sweep: sweep, _clean: clean, _queue: queue });
         }
         drop((sweep, clean, queue));
@@ -814,33 +819,41 @@ pub fn set_held_runs(state: &AppState, n: usize) {
     set(state, |s| s.held_runs = n);
 }
 
-/// Waits until no agent runs and no CI run is under way, and the status says which it waits for, and how many,
-/// meanwhile. While an agent runs, the CI queue moves as usual: the agent may wait for its CI run. Once only CI runs are
+/// Waits until no agent runs, no heavy job waits or runs and no CI run is under way, and the status says which it waits for, and how many,
+/// meanwhile. While an agent or a heavy job runs, the CI queue moves as usual: the agent may wait for its CI run. Once only CI runs are
 /// left the queue is held, so no other starts, and stays so with the hold this returns. None once `give_up` says so.
 async fn until_idle(state: &AppState, give_up: &(dyn Fn() -> bool + Sync)) -> Option<crate::loft_ci::QueueHold> {
     let mut queue = None;
     let mut waits: Option<Held> = None;
     loop {
         let n = running_agents(state);
-        if n > 0 {
+        let heavy = crate::heavy::under_way(state);
+        if n > 0 || heavy > 0 {
             queue = None;
         } else if queue.is_none() {
             queue = Some(crate::loft_ci::hold_queue(state));
         }
         // Read once the queue is held, so none starts after it.
         let ci = crate::loft_ci::under_way(state);
-        if n == 0 && ci == 0 {
+        if n == 0 && heavy == 0 && ci == 0 {
             return queue;
         }
         if give_up() {
             return None;
         }
-        let what = if n > 0 { HeldBy::Runs } else { HeldBy::CiRuns };
+        let what = if n > 0 {
+            HeldBy::Runs
+        } else if heavy > 0 {
+            HeldBy::HeavyJobs
+        } else {
+            HeldBy::CiRuns
+        };
         let held = waits.take().filter(|h| h.what == what).unwrap_or_else(|| Held { what, since: now_rfc3339() });
         waits = Some(held.clone());
         set(state, |s| {
             s.running_agents = n;
-            s.ci_runs = if n > 0 { 0 } else { ci };
+            s.ci_runs = if what == HeldBy::CiRuns { ci } else { 0 };
+            s.heavy_jobs = if what == HeldBy::HeavyJobs { heavy } else { 0 };
             s.before_restart = Some(held);
         });
         tokio::time::sleep(IDLE_POLL).await;
@@ -2172,6 +2185,26 @@ mod tests {
         running(&st, &d).await;
         open_gate(&st, "demo");
         crate::loft_ci::tests::until(&st, &d, "passed", |r| r.state == "passed").await;
+    }
+
+    /// A heavy job an ended run left waiting or running holds the restart too, and the status says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_update_restart_waits_for_the_heavy_jobs() {
+        use crate::heavy::tests::Fake;
+        let _one = RESTARTS.lock().await;
+        let mut st = crate::tasks::tests::state();
+        crate::heavy::tests::serve(&mut st).await;
+        let a = crate::tasks::tests::agent(&st, "Ann");
+        let job = Fake::ask(&st, &a, "render").await;
+        let restart = attempt(&st, |_| {});
+        assert!(holds(&st, super::HeldBy::HeavyJobs).await, "the status says it waits for heavy jobs");
+        let status = serde_json::to_value(st.update.lock().unwrap().clone()).unwrap();
+        assert_eq!((status["before_restart"]["what"].as_str(), status["heavy_jobs"].as_u64()), (Some("heavy_jobs"), Some(1)), "{status}");
+        assert!(!restart.is_finished());
+        job.ends(&st, &a, 0).await;
+        tokio::time::timeout(Duration::from_secs(60), restart).await.expect("it restarts once the job ended").unwrap();
+        let s = st.update.lock().unwrap().clone();
+        assert_eq!((s.before_restart, s.heavy_jobs), (None, 0));
     }
 
     /// While an agent runs, before the CI runs' turn or started during it, the queue moves: that agent may wait for its

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router";
-import { Blocks, CircleUser, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Blocks, CircleUser, Cpu, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
 import { api, type ActionsAccount, type ActionsAccounts, type AgentsSummary, type BackupStatus, type GithubBudget, type Settings, type SettingsView } from "../lib/api";
 import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
@@ -30,6 +30,7 @@ import { OlderBuildNotice, UpdateFrom } from "./UpdateFrom";
 import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, MAX_AGENTS, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, diskWritesDayGbError, idleCloneDaysError, loftWarnGbError, maxAgentsError, notesWarnMbError, transcriptDaysError } from "../lib/format";
 import { DaysInput, DiskSettings } from "./DiskSettings";
 import { LoftCiSettings } from "./LoftCiSettings";
+import { HeavyJobs } from "./HeavyJobs";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, comboTaken, fixedShortcuts, formatCombo, isReserved, loadCombos, loadCombo, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
@@ -42,9 +43,9 @@ import { ComponentsGallery } from "./ComponentsGallery";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
-/** The settings the page's Save sends: the CI slots (and when they changed, which the server says) are saved by their own
- *  card, so a draft from before never puts an older number back, nor counts as changed. */
-const inDraft = (s: Settings): Settings => ({ ...s, ci_slots: undefined, ci_slots_changed_at: undefined });
+/** The settings the page's Save sends: the CI slots (and when they changed, which the server says) and the heavy jobs at
+ *  once are saved by their own cards, so a draft from before never puts an older number back, nor counts as changed. */
+const inDraft = (s: Settings): Settings => ({ ...s, ci_slots: undefined, ci_slots_changed_at: undefined, heavy_jobs: undefined });
 
 /** Window event fired after a save, with the saved Settings as detail, so the navbar can follow. */
 export const SETTINGS_SAVED = "loft:settings-saved";
@@ -477,7 +478,7 @@ function Readings({ inBar, onChange }: { inBar: boolean; onChange: (inBar: boole
   );
 }
 
-const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, devices: Smartphone, shortcuts: Keyboard, components: Blocks };
+const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, heavy: Cpu, devices: Smartphone, shortcuts: Keyboard, components: Blocks };
 
 /** Under the list: where the settings Loft keeps per project and per agent live. */
 function Elsewhere() {
@@ -502,12 +503,13 @@ export function OldSettings() {
   return <Navigate to={{ pathname: settingsHref(settingsPageOf(hash.slice(1))), search, hash }} replace />;
 }
 
-/** `/settings/:page`: one of Settings' seven pages. The draft and its Save bar span the pages, so a change on one is
- *  kept while another is open. A page it doesn't know opens General. */
+/** `/settings/:page`: one of Settings' pages. The draft and its Save bar span the pages, so a change on one is
+ *  kept while another is open. A page it doesn't know, or Heavy jobs off a Mac, opens General. */
 export default function SettingsPage() {
   const offers = useOffered();
   const mac = useMachine();
-  const olderBuild = useInfo()?.older_build;
+  const info = useInfo();
+  const olderBuild = info?.older_build;
   const { page: id } = useParams();
   const page = SETTINGS_PAGES.find((p) => p.id === id);
   const [view, setView] = useState<SettingsView | null>(null);
@@ -542,12 +544,15 @@ export default function SettingsPage() {
     }, [load]),
   );
 
-  if (!page) return <Navigate to={settingsHref()} replace />;
+  // Until the server says what it offers, Heavy jobs waits instead of leaving for General.
+  if (!page || (page.id === "heavy" && info && !offers.heavy_jobs)) return <Navigate to={settingsHref()} replace />;
   const named = (s: string) => s.replace("Mac", mac);
 
   const body = () => {
     // A gallery to read: it doesn't wait for the settings.
     if (page.id === "components") return <ComponentsGallery />;
+    // It reads its own.
+    if (page.id === "heavy") return offers.heavy_jobs && <HeavyJobs />;
     if (!view || !draft) return err ? <ErrorLine error={err} /> : <div className="skeleton h-96 rounded-2xl" />;
     const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
     switch (page.id) {
@@ -773,7 +778,7 @@ export default function SettingsPage() {
       <div className="mx-auto max-w-5xl px-5 pb-28 max-md:px-4">
         <PageHeader title="Settings" subtitle="How Loft runs on this Mac. Each project and each agent keeps its own settings." />
         <div className="grid grid-cols-1 items-start gap-8 max-md:gap-4 md:grid-cols-[210px_minmax(0,1fr)]">
-          <SettingsNav label="Settings" items={SETTINGS_PAGES.map((p) => ({ to: settingsHref(p.id), label: named(p.label), icon: ICONS[p.id] }))} footer={<Elsewhere />} />
+          <SettingsNav label="Settings" items={SETTINGS_PAGES.filter((p) => p.id !== "heavy" || offers.heavy_jobs).map((p) => ({ to: settingsHref(p.id), label: named(p.label), icon: ICONS[p.id] }))} footer={<Elsewhere />} />
           <section className="min-w-0" aria-labelledby="settings-page">
             <h2 id="settings-page" className="text-[16px] font-medium tracking-[-0.01em]">{named(page.label)}</h2>
             <p className="mt-0.5 text-[13px] text-fg-2">{named(page.about)}</p>

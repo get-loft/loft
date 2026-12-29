@@ -21,21 +21,23 @@ public struct LoftUpdate: Decodable, Hashable {
     public var error: String?
     /// For "restart": why it hasn't happened. For "blocked": why the checkout can't update.
     public var why: String?
-    /// The sweep, clean, runs or CI runs the restart waits for.
+    /// The sweep, clean, runs, heavy jobs or CI runs the restart waits for.
     public var beforeRestart: BeforeRestart?
     /// The CI runs under way the restart waits for, once no agent runs.
     public var ciRuns: Int?
+    /// The heavy jobs the restart waits for, once no agent runs.
+    public var heavyJobs: Int?
 
     public struct BeforeRestart: Decodable, Hashable {
-        /// "sweeping", "sweep", "clean", "runs" or "ci_runs".
+        /// "sweeping", "sweep", "clean", "runs", "ci_runs" or "heavy_jobs".
         public var what: String
     }
 
     public init(phase: String, current: String, branch: String? = nil, latest: String? = nil, latestSha: String? = nil,
                 subject: String? = nil, asks: Bool? = nil, defaultBranch: String? = nil, runningAgents: Int = 0,
-                error: String? = nil, why: String? = nil, beforeRestart: BeforeRestart? = nil, ciRuns: Int? = nil) {
+                error: String? = nil, why: String? = nil, beforeRestart: BeforeRestart? = nil, ciRuns: Int? = nil, heavyJobs: Int? = nil) {
         (self.phase, self.current, self.branch, self.latest, self.latestSha, self.subject) = (phase, current, branch, latest, latestSha, subject)
-        (self.asks, self.defaultBranch, self.runningAgents, self.error, self.why, self.beforeRestart, self.ciRuns) = (asks, defaultBranch, runningAgents, error, why, beforeRestart, ciRuns)
+        (self.asks, self.defaultBranch, self.runningAgents, self.error, self.why, self.beforeRestart, self.ciRuns, self.heavyJobs) = (asks, defaultBranch, runningAgents, error, why, beforeRestart, ciRuns, heavyJobs)
     }
 
     public enum Tone: Hashable { case good, waiting, offer, bad }
@@ -68,6 +70,7 @@ public struct LoftUpdate: Decodable, Hashable {
         switch beforeRestart?.what {
         case "runs": "Waiting for \(runningAgents) run\(runningAgents == 1 ? "" : "s") to finish before restarting"
         case "ci_runs": "Waiting for \(ciRuns ?? 0) CI run\(ciRuns == 1 ? "" : "s") to finish before restarting"
+        case "heavy_jobs": "Waiting for \(heavyJobs ?? 0) heavy job\(heavyJobs == 1 ? "" : "s") to finish before restarting"
         case "sweeping": "Sweeping workspaces before the restart"
         case "sweep": "Waiting for a sweep before the restart"
         case "clean": "Waiting for a clean before the restart"
@@ -75,8 +78,8 @@ public struct LoftUpdate: Decodable, Hashable {
         }
     }
 
-    /// Restart shows for a build that waits, and while only CI runs hold the restart: it waits for none of them.
-    public var offersRestart: Bool { phase == "restart" || beforeRestart?.what == "ci_runs" }
+    /// Restart shows for a build that waits, and while only CI runs or heavy jobs hold the restart: it waits for none of them.
+    public var offersRestart: Bool { phase == "restart" || ["ci_runs", "heavy_jobs"].contains(beforeRestart?.what) }
 
     /// Restart is off while agents run, and while one is under way (`busy`: its request is out, or it was sent and no
     /// poll has said how it went yet).

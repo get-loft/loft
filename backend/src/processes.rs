@@ -65,6 +65,8 @@ use os::{Owners, Proc, SIGTERM, TOOLS, signal, table};
 pub const ARG: &str = "kill-as";
 /// Where `loft kill-as` asks Loft: `http://127.0.0.1:<port>/kill/<agent id>`, in claude's environment.
 pub const URL_VAR: &str = "LOFT_KILL_URL";
+/// In place of that URL, in a heavy job on a Helper Mac: there is no Loft there to ask.
+pub const IN_JOB: &str = "job";
 
 /// How long a kill of someone else's process waits for the user.
 #[cfg(not(test))]
@@ -107,6 +109,12 @@ pub fn live_processes(storage: &Path, agents: &[String]) -> HashMap<String, Vec<
         }
     }
     live
+}
+
+/// Whether process `pid` is one of the agent's.
+pub fn owns(storage: &Path, agent_id: &str, pid: i32) -> bool {
+    let owners = Owners::load(storage, &[agent_id.to_string()]);
+    table().iter().find(|p| p.pid == pid).and_then(|p| owners.of(p)).is_some_and(|id| id == agent_id)
 }
 
 /// The ids of every agent.
@@ -195,13 +203,17 @@ fn shims_dir(storage: &Path) -> PathBuf {
 }
 
 /// Writes the commands that stand in for `kill`, `pkill` and `killall` (and on Windows `taskkill`) where the shell
-/// functions don't reach (`xargs kill`, `find -exec kill`), and returns their folder.
+/// functions don't reach (`xargs kill`, `find -exec kill`), and on a Mac `loft-heavy` (heavy.rs), and returns their folder.
 pub fn write_shims(storage: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
     let dir = shims_dir(storage);
     std::fs::create_dir_all(&dir)?;
-    for (tool, _) in TOOLS {
+    let mut shims: Vec<(&str, String)> = TOOLS.iter().map(|(tool, _)| (*tool, shim(tool, exe, os::GIT_BASH))).collect();
+    if crate::api::ON_MAC {
+        let loft = quote(&crate::sys::bash_path(exe));
+        shims.push((crate::heavy::COMMAND, format!("#!/bin/sh\nexec {loft} {} \"$@\"\n", crate::heavy::ARG)));
+    }
+    for (tool, text) in shims {
         let path = dir.join(tool);
-        let text = shim(tool, exe, os::GIT_BASH);
         if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
             std::fs::write(&path, text)?;
         }
@@ -219,6 +231,11 @@ fn shim(tool: &str, exe: &Path, windows: bool) -> String {
     }
     let pids = if tool == "kill" { windows_pids("") } else { String::new() };
     format!("#!/bin/sh\n{pids}MSYS_NO_PATHCONV=1\nexport MSYS_NO_PATHCONV\n{}exec \"$l\" {ARG} {tool} \"$@\"\n", pick_loft(exe))
+}
+
+/// `words` as a shell reads them back.
+pub fn shell_line(words: &[String]) -> String {
+    words.iter().map(|w| shell_word(w)).collect::<Vec<_>>().join(" ")
 }
 
 /// `s` as one shell word: quoted when it holds anything but plain characters.
@@ -448,6 +465,12 @@ pub fn cli() -> ! {
         std::process::exit(2);
     };
     let Ok(url) = std::env::var(URL_VAR) else { os::real_command(&tool, real, &args) };
+    if url == IN_JOB {
+        let out = kill_in_job(tool, args);
+        print!("{}", out.stdout);
+        eprint!("{}", out.stderr);
+        std::process::exit(out.code);
+    }
     // Where the command runs: a relative path in an option (`pkill -F server.pid`) is read from there.
     let cwd = std::env::current_dir().ok();
     let body = json!({ "tool": tool, "args": args, "caller": std::process::id(), "cwd": cwd });
@@ -464,27 +487,56 @@ pub fn cli() -> ! {
     }
 }
 
+/// A kill in a heavy job on a Helper Mac: only the job's own processes are stopped. No one is there to ask about others.
+fn kill_in_job(tool: String, args: Vec<String>) -> Output {
+    let req = KillRequest { tool, args, caller: std::process::id() as i32, cwd: std::env::current_dir().ok() };
+    let procs = table();
+    let (signal, pids, mut out) = match plan(&req, &procs) {
+        Plan::Done(out) => return out,
+        Plan::Signal { signal, pids, out } => (signal, pids, out),
+    };
+    let by_pid: HashMap<i32, &Proc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let mine = crate::heavy::own_pids();
+    if pids.is_empty() {
+        out.code = out.code.max(1);
+    }
+    let (own, foreign): (Vec<i32>, Vec<i32>) = pids.into_iter().partition(|pid| signal == 0 || os::gone(*pid, &by_pid) || mine.contains(pid));
+    send(&own, signal, &req.tool, &mut out);
+    if !foreign.is_empty() {
+        let pids = foreign.iter().map(i32::to_string).collect::<Vec<_>>().join(" ");
+        out.stderr += &format!("{}: Loft didn't stop {pids}: on a Helper Mac a heavy job can stop only what it started.\n", req.tool);
+        out.code = 1;
+    }
+    out
+}
+
 /// A plain HTTP/1.1 POST to Loft on localhost, with no runtime to start: this runs inside an agent's command (and
 /// in the Bash hook). A kill of someone else's process, or a change to a user's checkout, waits for the user, so it
 /// reads for a little longer than Loft asks: a Loft that takes the call and never answers fails it then.
 pub fn post(url: &str, body: &str) -> anyhow::Result<Value> {
-    let rest = url.strip_prefix("http://").ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
-    let (host, path) = rest.split_once('/').ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
-    let mut s = std::net::TcpStream::connect(host)?;
+    let mut s = open_post(url, body, "HTTP/1.1")?;
     s.set_read_timeout(Some(POST_READ_TIMEOUT))?;
-    // A Loft one member of an org runs wants its instance token (org.rs), which this command inherited.
-    let instance = std::env::var(crate::org::INSTANCE_VAR).map(|t| format!("{}: {t}\r\n", crate::org::INSTANCE_HEADER)).unwrap_or_default();
-    write!(
-        s,
-        "POST /{path} HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\n{instance}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    )?;
     let mut resp = String::new();
     s.read_to_string(&mut resp)?;
     let (head, body) = resp.split_once("\r\n\r\n").ok_or_else(|| anyhow::anyhow!("no answer"))?;
     let status = head.lines().next().unwrap_or_default();
     anyhow::ensure!(status.split_whitespace().nth(1) == Some("200"), "{status}");
     Ok(serde_json::from_str(body)?)
+}
+
+/// Sends that POST: the connection its answer comes on.
+pub fn open_post(url: &str, body: &str, version: &str) -> anyhow::Result<std::net::TcpStream> {
+    let rest = url.strip_prefix("http://").ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
+    let (host, path) = rest.split_once('/').ok_or_else(|| anyhow::anyhow!("bad Loft URL"))?;
+    let mut s = std::net::TcpStream::connect(host)?;
+    // A Loft one member of an org runs wants its instance token (org.rs), which this command inherited.
+    let instance = std::env::var(crate::org::INSTANCE_VAR).map(|t| format!("{}: {t}\r\n", crate::org::INSTANCE_HEADER)).unwrap_or_default();
+    write!(
+        s,
+        "POST /{path} {version}\r\nHost: {host}\r\nContent-Type: application/json\r\n{instance}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )?;
+    Ok(s)
 }
 
 /// How long `post` waits for Loft's answer: past Loft's own wait for the user, and within the hook's (`agents::TOOL_WAIT`).

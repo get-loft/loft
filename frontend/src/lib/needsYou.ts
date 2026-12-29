@@ -258,6 +258,8 @@ export function kindTag(type: string): KindTag {
       return { label: "Checks", tone: "warn" };
     case "ci_recipe":
       return { label: "Loft CI", tone: "warn" };
+    case "helper_mac":
+      return { label: "Helper Mac", tone: "warn" };
     case "follow_up":
       return { label: "Follow-up", tone: "warn" };
     case "loft_big":

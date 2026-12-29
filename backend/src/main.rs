@@ -53,6 +53,8 @@ mod chat_commands;
 mod codex;
 mod codex_commands;
 mod harness;
+mod heavy;
+mod helpers;
 mod login;
 mod loops;
 mod schedules;
@@ -114,6 +116,10 @@ fn main() -> anyhow::Result<()> {
         Some(kill_guard::ARG) => kill_guard::hook(),
         // And as their `kill`, `pkill` and `killall`.
         Some(processes::ARG) => processes::cli(),
+        // And as their `loft-heavy`.
+        Some(heavy::ARG) => heavy::cli(),
+        // And on another Mac of the user, as its helper (helpers.rs).
+        Some(helpers::ARG) => helpers::cli(),
         // And as setup.sh's way to sign the build before the background service points at its signed copy.
         Some(signing::ARG) => signing::cli(),
         _ => {}
@@ -191,6 +197,11 @@ fn api_routes() -> Router<AppState> {
         .route("/loft-ci/queue", get(loft_ci::queue_route))
         .route("/loft-ci/recipe", get(loft_ci::recipe_route))
         .route("/loft-ci/history", get(loft_ci::history_route))
+        .route("/heavy-jobs", get(heavy::list_route))
+        .route("/heavy-jobs/{id}/cancel", post(heavy::cancel_route))
+        .route("/helper-macs/line", get(helpers::line_route))
+        .route("/helper-macs/asks/{id}", post(helpers::answer_route))
+        .route("/helper-macs/{id}", put(helpers::put_route).delete(helpers::remove_route))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
         .route("/deliveries/live", get(delivery::live_route))
@@ -295,11 +306,18 @@ fn api_routes() -> Router<AppState> {
 
 /// The whole server. `dist` is the built frontend, served when present (production mode).
 fn app(state: &AppState, dist: &std::path::Path) -> Router {
+    // Only a Mac has Helper Macs.
+    let helper = if api::ON_MAC && !hosted::on() { helpers::routes(state) } else { Router::new() };
     Router::new()
         .nest("/api", api_routes())
+        // What Helper Macs call, with their own key (helpers.rs).
+        .nest("/helper", helper)
         .route("/mcp/{agent_id}", post(mcp::handle).layer(axum::middleware::from_fn(guard::local_host)))
         // Agents' `kill`, `pkill` and `killall` (processes.rs). JSON only, so a web page can't send one.
         .route("/kill/{agent_id}", post(processes::handle).layer(axum::middleware::from_fn(guard::local_host)))
+        // Agents' `loft-heavy` (heavy.rs). JSON only, likewise.
+        .route("/heavy/{agent_id}", post(heavy::ask_route).layer(axum::middleware::from_fn(guard::local_host)))
+        .route("/heavy/{agent_id}/{job}", post(heavy::report_route).layer(axum::middleware::from_fn(guard::local_host)))
         // The Bash hook asking before an agent changes a user's checkout (kill_guard.rs). JSON only, likewise.
         .route("/guard/{agent_id}", post(kill_guard::handle).layer(axum::middleware::from_fn(guard::local_host)))
         // No CORS layer: every client is same-origin (the built frontend, the Vite proxy, `tailscale serve`)
@@ -373,6 +391,8 @@ async fn serve() -> anyhow::Result<()> {
         xcode: Arc::new(Default::default()),
         needs_you: Arc::new(Default::default()),
         ci: Arc::new(Default::default()),
+        heavy: Arc::new(Default::default()),
+        helpers: Arc::new(Default::default()),
         claude_models: Arc::new(Default::default()),
     };
     // Needs you says why, until the move happens.
@@ -380,6 +400,8 @@ async fn serve() -> anyhow::Result<()> {
     setup::ensure_loft(&state);
     // A CI run left running by the Loft before this one never ends: its processes are ended, and it is an error.
     loft_ci::interrupted(&state);
+    // Nor does a heavy job.
+    heavy::interrupted(&state);
     // Stopped on purpose, Loft ends the CI commands it runs first.
     #[cfg(unix)]
     tokio::spawn(loft_ci::stop_on_signals(state.clone()));
@@ -439,6 +461,7 @@ async fn serve() -> anyhow::Result<()> {
     // macOS folder access belongs to a Mac, Tailscale's HTTPS name to the user's own machine; a hosted machine has neither.
     if api::ON_MAC && !hosted::on() {
         tokio::spawn(mac_access::watcher(state.clone()));
+        tokio::spawn(helpers::watcher(state.clone()));
     }
     if !hosted::on() {
         let port = state.cfg.port;

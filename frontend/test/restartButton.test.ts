@@ -39,6 +39,7 @@ test("a restart held by CI runs says how many, and keeps Restart on offer: it wa
   const since = "2026-12-23T10:00:00Z";
   const held = (over: object) => ({ before_restart: { what: "ci_runs" as const, since }, running_agents: 0, ...over });
   assert.deepEqual(restartHeld(held({ ci_runs: 1 })), { text: "Waiting for 1 CI run to finish before restarting", log: null, since });
+  assert.equal(restartHeld({ before_restart: { what: "heavy_jobs", since }, heavy_jobs: 1 })?.text, "Waiting for 1 heavy job to finish before restarting");
   assert.equal(restartHeld(held({ ci_runs: 2, held_runs: 1 }))?.text, "Waiting for 2 CI runs to finish before restarting; 1 new run waits for it");
   assert.equal(restartOffered(held({})), true);
   for (const what of ["runs", "sweeping", "sweep", "clean"] as const) assert.equal(restartOffered({ before_restart: { what, since } }), false, what);

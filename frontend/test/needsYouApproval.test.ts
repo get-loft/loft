@@ -204,3 +204,26 @@ test("a reply still starts empty, to the agent, with Send", () => {
   assert.ok(/\bflex\b/.test(div.querySelector("form")!.className) && /flex-1/.test(box.className));
   unmount();
 });
+
+test("a Mac that asks to be a Helper Mac shows its code large with the time left, and Allow, Deny and Open Heavy jobs", async () => {
+  const path = "/api/helper-macs/asks/x";
+  const it = item({
+    id: "helper_mac:x", type: "helper_mac", urgency: 2, agent: null, title: "Attic MacBook asks to be a Helper Mac", text: "482 913", age_seconds: 18,
+    actions: [
+      { kind: "approve", label: "Allow", method: "POST", path, body: { allow: true } },
+      { kind: "deny", label: "Deny", method: "POST", path, body: { allow: false } },
+      { kind: "open", label: "Open Heavy jobs", target: { url: "http://localhost/settings/heavy" } },
+    ],
+  });
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  await act(async () => root.render(h(MemoryRouter, null, h(ItemCard, { item: it, fresh: true, onDone: () => {} }))));
+  assert.equal(div.querySelector(".chip")!.textContent, "Helper Mac");
+  assert.match(div.querySelector("[aria-label=Code]")!.textContent!, /^482 913expires in 1m 4[12]s$/);
+  assert.equal(div.textContent!.split("482 913").length, 2, "once");
+  assert.equal(div.querySelector("a")!.getAttribute("href"), "/settings/heavy");
+  calls = [];
+  await act(async () => [...div.querySelectorAll("button")].find((b) => b.textContent === "Allow")!.click());
+  assert.deepEqual(calls, [{ url: path, body: { allow: true } }]);
+  await act(async () => root.unmount());
+});

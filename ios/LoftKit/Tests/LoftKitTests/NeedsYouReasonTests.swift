@@ -23,6 +23,17 @@ final class NeedsYouReasonTests: XCTestCase {
         XCTAssertEqual(item("handoff", reason: handOff, text: "Deploy the site…").reasonAboveText([]), handOff)
     }
 
+    /// A Mac that asks to be a Helper Mac (#1344): its code is the text, whole beside Allow, under what to compare it with.
+    func testAHelperMacShowsItsCodeWholeUnderWhatToCompare() {
+        let why = "Allow only if the Terminal on that Mac shows this code."
+        var i = item("helper_mac", reason: why, text: "482 913")
+        i.actions = [NeedsYouAction(kind: "approve", label: "Allow", method: "POST", path: "/api/helper-macs/asks/x", body: .object(["allow": .bool(true)]), target: nil),
+                     NeedsYouAction(kind: "deny", label: "Deny", method: "POST", path: "/api/helper-macs/asks/x", body: .object(["allow": .bool(false)]), target: nil)]
+        XCTAssertEqual(i.reasonAboveText([]), why)
+        XCTAssertTrue(i.approvesText)
+        XCTAssertEqual(i.shownActions([]).map(\.label), ["Allow", "Deny"])
+    }
+
     func testNothingMoreWhenTheReasonIsAlreadyShownOrThereIsNone() {
         XCTAssertNil(item("permission", reason: "Waiting.", text: "").reasonAboveText([]), "no command: the reason is the row's text")
         XCTAssertNil(item("permission", reason: "", text: "$ ls").reasonAboveText([]))

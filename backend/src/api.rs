@@ -63,7 +63,7 @@ const FEATURES: [&str; 21] = ["tasks", "voice", "activity", "idempotent_messages
 
 /// The Mac-only features: the web app hides each one the server doesn't list. Voice isn't one: Windows and Linux
 /// transcribe with whisper.cpp (whisper.rs).
-pub const MAC_ONLY: [&str; 4] = ["simulator", "mac_access", "terminal_login", "herdr"];
+pub const MAC_ONLY: [&str; 5] = ["simulator", "mac_access", "terminal_login", "herdr", "heavy_jobs"];
 
 /// Whether Loft runs on a Mac: the Mac-only features and their background work (Mac access's watcher, the Simulator's
 /// tidier) exist only then.
@@ -135,7 +135,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
     // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
-    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)).or_else(|| body.get("disk_writes_day_gb").and_then(crate::settings::disk_writes_day_gb_refused)).or_else(|| body.get("ci_slots").and_then(crate::settings::ci_slots_refused)).or_else(|| body.get("max_agents").and_then(crate::settings::max_agents_refused)) {
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)).or_else(|| body.get("disk_writes_day_gb").and_then(crate::settings::disk_writes_day_gb_refused)).or_else(|| body.get("ci_slots").and_then(crate::settings::ci_slots_refused)).or_else(|| body.get("max_agents").and_then(crate::settings::max_agents_refused)).or_else(|| body.get("heavy_jobs").and_then(crate::settings::heavy_jobs_refused)) {
         return Err(bad(why));
     }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
@@ -195,6 +195,8 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     if slots_changed {
         crate::loft_ci::slots_changed(&state);
     }
+    // The same for heavy jobs.
+    crate::heavy::admit(&state);
     Ok(Json(settings_view(&state)))
 }
 

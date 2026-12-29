@@ -119,6 +119,9 @@ final class LoftUpdateTests: XCTestCase {
         XCTAssertFalse(s.restartDisabled(busy: false))
         s.ciRuns = 2
         XCTAssertEqual(s.held, "Waiting for 2 CI runs to finish before restarting")
+        (s.beforeRestart, s.heavyJobs) = (.init(what: "heavy_jobs"), 1)
+        XCTAssertEqual(s.held, "Waiting for 1 heavy job to finish before restarting")
+        XCTAssertTrue(s.offersRestart)
         s.beforeRestart = .init(what: "runs")
         XCTAssertFalse(s.offersRestart)
         XCTAssertTrue(FixtureAPI.update("restart").offersRestart)

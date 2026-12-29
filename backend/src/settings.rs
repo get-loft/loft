@@ -82,6 +82,8 @@ pub struct Settings {
     /// How many agents Loft can have before agents can't create more ([`crate::setup`]); the user always can, from the
     /// dashboard. Within [`MAX_AGENTS`].
     pub max_agents: u32,
+    /// How many heavy jobs run at once on this Mac (heavy.rs). A change applies at once, but stops none that runs.
+    pub heavy_jobs: u32,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -144,6 +146,7 @@ impl Default for Settings {
             ci_slots: 1,
             ci_slots_changed_at: None,
             max_agents: 60,
+            heavy_jobs: 2,
             handoff_auto_approve: "low".into(),
             voice: false,
             upload_types: crate::uploads::DEFAULT_FILE_TYPES.map(String::from).to_vec(),
@@ -220,6 +223,15 @@ pub fn ci_slots_refused(v: &serde_json::Value) -> Option<String> {
     (!ok).then(|| format!("CI slots must be a whole number from {} to {}: how many CI runs run at once on this machine", CI_SLOTS.start(), CI_SLOTS.end()))
 }
 
+/// How many heavy jobs run at once on this Mac.
+pub const HEAVY_JOBS: std::ops::RangeInclusive<u32> = 1..=16;
+
+/// Why the setting refuses `v` as the number of heavy jobs at once.
+pub fn heavy_jobs_refused(v: &serde_json::Value) -> Option<String> {
+    let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| HEAVY_JOBS.contains(&n));
+    (!ok).then(|| format!("Jobs at once must be a whole number from {} to {}", HEAVY_JOBS.start(), HEAVY_JOBS.end()))
+}
+
 /// The numbers Settings → General accepts for `max_agents`.
 pub const MAX_AGENTS: std::ops::RangeInclusive<u32> = 1..=1000;
 
@@ -256,7 +268,8 @@ impl Store {
         // A hand-edited `ci_slots` out of range: with 0 Loft CI would never start a run, and every Settings save would
         // be refused for it.
         s.ci_slots = s.ci_slots.clamp(*CI_SLOTS.start(), *CI_SLOTS.end());
-        // The same for `max_agents`, so it never blocks a save either.
+        // The same for `heavy_jobs`, and for `max_agents`, so it never blocks a save either.
+        s.heavy_jobs = s.heavy_jobs.clamp(*HEAVY_JOBS.start(), *HEAVY_JOBS.end());
         s.max_agents = s.max_agents.clamp(*MAX_AGENTS.start(), *MAX_AGENTS.end());
         Ok(Self { path, current: RwLock::new(s.clone()), boot: s })
     }
@@ -297,7 +310,7 @@ impl Store {
         if s.idle_timeout_hours == 0 {
             bail!("Idle timeout must be at least 1 hour");
         }
-        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())).or_else(|| loft_warn_gb_refused(&s.loft_warn_gb.into())).or_else(|| ci_slots_refused(&s.ci_slots.into())).or_else(|| max_agents_refused(&s.max_agents.into())) {
+        if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())).or_else(|| loft_warn_gb_refused(&s.loft_warn_gb.into())).or_else(|| ci_slots_refused(&s.ci_slots.into())).or_else(|| max_agents_refused(&s.max_agents.into())).or_else(|| heavy_jobs_refused(&s.heavy_jobs.into())) {
             bail!(why);
         }
         let before = self.get();
