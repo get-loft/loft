@@ -712,7 +712,7 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !call.is_finished() {
                     if let Some(p) = pending() {
-                        agents::decide(&st, &p.id, "allow_once", None, None, None).unwrap();
+                        agents::decide(&st, &p.id, "allow_always", None, None, None).unwrap();
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }

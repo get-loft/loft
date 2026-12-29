@@ -13,6 +13,8 @@ export default defineConfig({
   server: {
     port: Number(process.env.LOFT_WEB_PORT ?? 7421),
     strictPort: true,
+    // No other site may frame Loft, as the backend says on everything it serves (guard::never_framed).
+    headers: { "X-Frame-Options": "DENY", "Content-Security-Policy": "frame-ancestors 'none'" },
     // The Help menu's Glossary imports the repo's GLOSSARY.md: only that file outside the frontend is served.
     fs: { allow: [".", "../GLOSSARY.md"] },
     proxy: {

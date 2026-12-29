@@ -25,10 +25,11 @@ import { ElasticPill } from "../components/ElasticPill";
 import { parseTypes } from "../lib/video";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
+import { AgentLimit } from "./AgentLimit";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
 import { OlderBuildNotice, UpdateFrom } from "./UpdateFrom";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, MAX_AGENTS, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, diskWritesDayGbError, idleCloneDaysError, loftWarnGbError, maxAgentsError, notesWarnMbError, transcriptDaysError } from "../lib/format";
-import { DaysInput, DiskSettings } from "./DiskSettings";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, diskWritesDayGbError, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
+import { DiskSettings } from "./DiskSettings";
 import { LoftCiSettings } from "./LoftCiSettings";
 import { HeavyJobs } from "./HeavyJobs";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
@@ -43,9 +44,9 @@ import { ComponentsGallery } from "./ComponentsGallery";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
-/** The settings the page's Save sends: the CI slots (and when they changed, which the server says) and the heavy jobs at
- *  once are saved by their own cards, so a draft from before never puts an older number back, nor counts as changed. */
-const inDraft = (s: Settings): Settings => ({ ...s, ci_slots: undefined, ci_slots_changed_at: undefined, heavy_jobs: undefined });
+/** The `edits` that differ from what's saved. A number field left empty (NaN) always does: JSON would call it null. */
+const unsaved = (edits: Partial<Settings>, saved: Settings): Partial<Settings> =>
+  Object.fromEntries(Object.entries(edits).filter(([k, v]) => Number.isNaN(v) || JSON.stringify(v) !== JSON.stringify(saved[k as keyof Settings])));
 
 /** Window event fired after a save, with the saved Settings as detail, so the navbar can follow. */
 export const SETTINGS_SAVED = "loft:settings-saved";
@@ -513,7 +514,10 @@ export default function SettingsPage() {
   const { page: id } = useParams();
   const page = SETTINGS_PAGES.find((p) => p.id === id);
   const [view, setView] = useState<SettingsView | null>(null);
-  const [draft, setDraft] = useState<Settings | null>(null);
+  // Only what the user changed here, over what's saved: a page open since before never sends an older value back.
+  const [edits, setEdits] = useState<Partial<Settings>>({});
+  const changed = view ? unsaved(edits, view.settings) : {};
+  const draft = view && { ...view.settings, ...changed };
   // Write-only: undefined keeps the saved token, "" clears it.
   const [token, setToken] = useState<string | undefined>(undefined);
   const save = useAction();
@@ -535,7 +539,7 @@ export default function SettingsPage() {
     return v;
   }), []);
   useEffect(() => {
-    load().then((v) => setDraft(v.settings)).catch((e) => setErr(errorText(e)));
+    load().catch((e) => setErr(errorText(e)));
   }, [load]);
   // Keep the running-agents count fresh; it gates the restart.
   useServerEvents(
@@ -554,7 +558,7 @@ export default function SettingsPage() {
     // It reads its own.
     if (page.id === "heavy") return offers.heavy_jobs && <HeavyJobs />;
     if (!view || !draft) return err ? <ErrorLine error={err} /> : <div className="skeleton h-96 rounded-2xl" />;
-    const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
+    const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setEdits((e) => unsaved({ ...e, [k]: v }, view.settings));
     switch (page.id) {
       case "general":
         return (
@@ -586,11 +590,7 @@ export default function SettingsPage() {
                     end
                   />
                 </div>
-                <div className="py-3">
-                  <Field label="Agent limit" hint="With this many agents in Loft, agents can't create more. You can always create one from the dashboard.">
-                    {(id) => <DaysInput id={id} days={draft.max_agents ?? MAX_AGENTS.default} range={MAX_AGENTS} error={maxAgentsError(draft.max_agents ?? MAX_AGENTS.default)} onDays={(v) => set("max_agents", v)} />}
-                  </Field>
-                </div>
+                <AgentLimit saved={view.settings.max_agents} onSaved={setView} />
                 <LeadDeliveryOption />
               </div>
             </SettingsCard>
@@ -627,7 +627,7 @@ export default function SettingsPage() {
                 <Toggle
                   on={draft.auto_update}
                   // Off hides Update from, so a branch typed there goes back to the saved one: none is saved unseen.
-                  onChange={(v) => setDraft({ ...draft, auto_update: v, update_from: v ? draft.update_from : view.settings.update_from })}
+                  onChange={(v) => setEdits(({ update_from: _, ...e }) => unsaved({ ...e, auto_update: v }, view.settings))}
                   label="Install updates automatically"
                   help="Checks for new commits every minute. Installs once no agent is running, then restarts once the CI runs under way end."
                   end
@@ -712,42 +712,34 @@ export default function SettingsPage() {
     }
   };
 
-  const dirty = !!view && !!draft && (JSON.stringify(inDraft(draft)) !== JSON.stringify(inDraft(view.settings)) || token !== undefined);
+  const dirty = Object.keys(changed).length > 0 || token !== undefined;
   const restartFields = (view?.restart_fields ?? []) as string[];
-  const dirtyRestart = !view || !draft ? [] : restartFields.filter((f) => JSON.stringify(draft[f as keyof Settings]) !== JSON.stringify(view.settings[f as keyof Settings]));
+  const dirtyRestart = restartFields.filter((f) => f in changed);
+
+  /** Saves `part`, which is then no longer an edit, unless it was changed again meanwhile. */
+  const send = async (part: Partial<Settings>) => {
+    const v = await api.saveSettings(part);
+    setView(v);
+    setEdits((e) => Object.fromEntries(Object.entries(e).filter(([k, x]) => !(k in part) || x !== part[k as keyof Settings])));
+    window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: v.settings }));
+  };
 
   const saveAll = () => {
     if (!draft) return;
     setErr(null);
     setFolderErr(null);
     setTypesErr(null);
-    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default) ?? diskWritesDayGbError(draft.disk_writes_day_gb ?? null) ?? maxAgentsError(draft.max_agents ?? MAX_AGENTS.default);
+    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default) ?? diskWritesDayGbError(draft.disk_writes_day_gb ?? null);
     if (daysErr) return setErr(daysErr);
     save.run(async () => {
       // The file types and the backups folder go on their own, after the rest: a list or a folder the server refuses
       // fails only that field, and says why only there.
-      let v = await api.saveSettings({ ...inDraft(draft), github_token: token, backup_dir: undefined, upload_types: undefined });
-      let typesRefused = false;
-      if (draft.upload_types && JSON.stringify(draft.upload_types) !== JSON.stringify(v.settings.upload_types)) {
-        try {
-          v = await api.saveSettings({ ...inDraft(v.settings), github_token: undefined, upload_types: draft.upload_types });
-        } catch (e) {
-          typesRefused = true;
-          setTypesErr(errorText(e));
-        }
-      }
-      if (draft.backup_dir !== v.settings.backup_dir) {
-        try {
-          // No github_token: the view's is blank, and blank would clear it.
-          v = await api.saveSettings({ ...inDraft(v.settings), github_token: undefined, backup_dir: draft.backup_dir });
-        } catch (e) {
-          setFolderErr(errorText(e));
-        }
-      }
-      setView(v);
-      setDraft({ ...v.settings, backup_dir: draft.backup_dir, upload_types: typesRefused ? draft.upload_types : v.settings.upload_types });
+      const { upload_types, backup_dir, ...rest } = changed;
+      if (token !== undefined) rest.github_token = token;
+      if (Object.keys(rest).length > 0) await send(rest);
       setToken(undefined);
-      window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: v.settings }));
+      if (upload_types) await send({ upload_types }).catch((e) => setTypesErr(errorText(e)));
+      if (backup_dir !== undefined) await send({ backup_dir }).catch((e) => setFolderErr(errorText(e)));
     });
   };
 
@@ -819,7 +811,7 @@ export default function SettingsPage() {
             )}
             {dirty && view && (
               <>
-                <button className="btn-ghost" onClick={() => { setDraft(view.settings); setToken(undefined); setErr(null); setTypesErr(null); save.setError(null); }}>
+                <button className="btn-ghost" onClick={() => { setEdits({}); setToken(undefined); setErr(null); setTypesErr(null); save.setError(null); }}>
                   Discard
                 </button>
                 <ActionButton pending={save.busy} pendingLabel="Saving…" onClick={saveAll}>

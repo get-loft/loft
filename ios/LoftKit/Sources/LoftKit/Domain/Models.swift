@@ -133,6 +133,9 @@ public struct Agent: Codable, Identifiable, Hashable {
     /// A coordinating Lead on Codex: Codex compacts its context on its own, so Loft never does and the setting is hidden (#1259).
     public var compactsOnItsOwn: Bool { compactsBeforeRun && harness == "codex" }
 
+    /// Codex asks for no approvals: on it an agent runs without asking, unless it's in Plan only, whatever its saved mode says.
+    public var runsWithoutAsking: Bool { harness == "codex" && permissionMode != "plan" }
+
     /// The web's hint for that setting (`LEAD_COMPACT_HINT` in `frontend/src/pages/agents/Inspector.tsx`).
     public static let leadCompactHint = "This Lead coordinates, so Loft compacts its context instead of clearing it. Always does it before every run; Above 80k or a higher threshold only once its context reaches that size. Claude Code summarises the session, so the Lead keeps the thread, and long-term memory is saved first."
 
@@ -306,6 +309,16 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
         // ever allowed once.
         !["Checkout", "Probe", "LoftCiTry"].contains(toolName) && !(rule ?? "").isEmpty
     }
+
+    /// Whether it can be allowed this once. An agent's own request (`request_permission`) asks for the rule itself:
+    /// allowing it always saves the rule (the backend refuses Allow once), so its card offers only that and Deny.
+    public var canAllowOnce: Bool { source != "request" }
+
+    /// The rule Always allow saves, as the card shows it.
+    public var alwaysRule: String { rule ?? toolName }
+
+    /// What Always allow's confirmation says. The rule is as drawn on the button: the dialog would hyphenate a long word.
+    public var alwaysMessage: String { "\(alwaysRule.breakableInLongWords) is added to the agent's allowed tools, so it won't ask again." }
 
     /// A new heartbeat probe or watch command: allowing it is remembered for the agent, so its button says Allow, not
     /// Allow once (and it's no saved rule, so not Always allow either).

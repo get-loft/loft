@@ -21,6 +21,8 @@ pub enum Msg {
 pub struct Note {
     pub text: String,
     pub error: bool,
+    /// The pending request it's about: shown only while that one waits.
+    pub request: Option<String>,
 }
 
 pub enum Overlay {
@@ -41,6 +43,8 @@ pub struct App {
     pub agent: Value,
     pub messages: Vec<Value>,
     pub perms: HashMap<String, Value>,
+    /// The request whose rule the last draw showed whole in the chat: `a` saves only that one.
+    pub rule_seen: Option<String>,
     pub grill: Option<Value>,
     pub grill_sel: usize,
     pub view: View,
@@ -90,6 +94,7 @@ impl App {
             agent: Value::Null,
             messages: vec![],
             perms: HashMap::new(),
+            rule_seen: None,
             grill: None,
             grill_sel: 0,
             view: View::default(),
@@ -153,6 +158,7 @@ impl App {
         let was_running = self.running();
         let harness = str_of(&self.agent, "harness") != str_of(&a, "harness");
         let first = self.agent.is_null();
+        self.inspector.see(&a);
         self.agent = a;
         if !first && (harness || (was_running && !self.running())) {
             self.load_commands();
@@ -165,10 +171,20 @@ impl App {
     }
 
     fn say(&mut self, text: impl Into<String>) {
-        self.note = Some(Note { text: text.into(), error: false });
+        self.note = Some(Note { text: text.into(), error: false, request: None });
     }
     fn fail(&mut self, text: impl Into<String>) {
-        self.note = Some(Note { text: text.into(), error: true });
+        self.note = Some(Note { text: text.into(), error: true, request: None });
+    }
+
+    /// A note about the pending request `id`: it goes when the request does.
+    fn say_on(&mut self, id: String, text: &str) {
+        self.note = Some(Note { text: text.into(), error: false, request: Some(id) });
+    }
+
+    /// The note to show: one about a request only while that request is the one that waits.
+    pub fn note(&self) -> Option<&Note> {
+        self.note.as_ref().filter(|n| n.request.is_none() || n.request.as_deref() == self.pending().map(|p| str_of(p, "id")))
     }
 
     pub fn pending(&self) -> Option<&Value> {
@@ -490,8 +506,12 @@ impl App {
                 }
             }
             KeyCode::Char(c @ ('y' | 'a' | 'n')) if empty && !ctrl && !alt && self.pending().is_some() => {
-                let id = str_of(self.pending().unwrap(), "id").to_string();
+                let p = self.pending().unwrap();
+                let (id, asks_rule) = (str_of(p, "id").to_string(), inspector::asks_rule(p));
                 let decision = match c {
+                    // Swallowed, not typed: the next Enter would send it to the agent.
+                    'y' if asks_rule => return self.say_on(id, "Not once: a allows it always and saves the rule, n denies"),
+                    'a' if asks_rule && self.rule_seen.as_ref() != Some(&id) => return self.say_on(id, "Too long to show here: make the terminal bigger, or allow it on the web"),
                     'y' => "allow_once",
                     'a' => "allow_always",
                     _ => "deny",
@@ -677,6 +697,7 @@ impl App {
     }
 
     fn decide(&mut self, id: String, decision: &'static str) {
+        self.note = None;
         self.work("decide", move |l| l.decide(&id, decision));
     }
 
@@ -922,11 +943,103 @@ mod command_tests {
     }
 
     #[test]
+    fn the_chat_never_allows_a_request_for_a_rule_once() {
+        let screen = |a: &mut App, h: u16| {
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, h)).unwrap();
+            t.draw(|f| crate::ui::draw(f, a)).unwrap();
+            t.backend().to_string()
+        };
+        let ask = |source: &str, rule: &str| json!({ "type": "permission", "request": { "id": "p1", "agent_id": "a1", "status": "pending", "source": source, "tool_name": "Bash", "rule": rule, "input": {}, "reason": "I need it." } });
+        let press = |a: &mut App, c: KeyCode| a.key(KeyEvent::from(c));
+
+        let (mut a, rx) = claude();
+        a.on_event(ask("request", "Bash(npm *)"));
+        let s = screen(&mut a, 30);
+        assert!(s.contains("a always allow Bash(npm *)") && s.contains("n deny") && !s.contains("once"), "{s}");
+        press(&mut a, KeyCode::Char('y'));
+        press(&mut a, KeyCode::Enter);
+        assert!(asked_nothing(&rx), "neither key allows it");
+        assert_eq!(a.composer.text, "", "nor is y left for the next Enter to send");
+        assert!(note(&a).0.contains("a allows it always"));
+        press(&mut a, KeyCode::Char('a'));
+        assert_eq!(asked(&rx).unwrap().0, "decide");
+        assert!(a.note.is_none(), "the note goes with the answer");
+
+        // Answered somewhere else, or with another one waiting, the note about it is gone too.
+        press(&mut a, KeyCode::Char('y'));
+        assert!(screen(&mut a, 30).contains("Not once"));
+        let mut other = ask("prompt", "Bash(npm *)");
+        other["request"]["id"] = json!("p2");
+        a.on_event(other);
+        let mut done = ask("request", "Bash(npm *)");
+        done["request"]["status"] = json!("denied");
+        a.on_event(done);
+        let s = screen(&mut a, 30);
+        assert!(s.contains("y allow once") && !s.contains("Not once"), "{s}");
+        a.perms.clear();
+
+        // A rule the screen can't show whole isn't saved from here; it can still be denied.
+        a.on_event(ask("request", &format!("Bash({}END *)", "make-it-long ".repeat(60))));
+        let s = screen(&mut a, 20);
+        assert!(s.contains("Too long to show here: allow it on the web"), "{s}");
+        press(&mut a, KeyCode::Char('a'));
+        assert!(asked_nothing(&rx));
+        press(&mut a, KeyCode::Char('n'));
+        assert_eq!(asked(&rx).unwrap().0, "decide");
+
+        // A blocked tool call keeps y.
+        a.on_event(ask("prompt", "Bash(npm *)"));
+        assert!(screen(&mut a, 30).contains("y allow once · a always allow · n deny"));
+        press(&mut a, KeyCode::Char('y'));
+        assert_eq!(asked(&rx).unwrap().0, "decide");
+    }
+
+    #[test]
     fn a_new_harness_reads_the_commands_again() {
         let (mut a, rx) = claude();
         a.on_event(json!({ "type": "agent_updated", "agent": { "id": "a1", "harness": "codex" } }));
         assert!(asked_nothing(&rx), "the same harness");
         a.on_event(json!({ "type": "agent_updated", "agent": { "id": "a1", "harness": "claude" } }));
         assert_eq!(asked(&rx).unwrap().0, "commands");
+    }
+
+    #[test]
+    fn the_inspector_follows_a_new_harness_and_keeps_the_mode() {
+        use crate::inspector::Tab;
+        for (tab, row) in [(Tab::Access, 0), (Tab::Config, 6)] {
+            let (mut a, _rx) = claude();
+            let turns = |a: &mut App, harness: &str, mode: &str| {
+                a.on_event(json!({ "type": "agent_updated", "agent": { "id": "a1", "harness": harness, "permission_mode": mode } }));
+            };
+            let screen = |a: &mut App| {
+                let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+                t.draw(|f| crate::ui::draw(f, a)).unwrap();
+                t.backend().to_string()
+            };
+            let enter = |a: &mut App| {
+                let (agent, perms) = (a.agent.clone(), a.perms.clone());
+                a.inspector.key(KeyEvent::from(KeyCode::Enter), &agent, &perms)
+            };
+            turns(&mut a, "claude", "default");
+            a.toggle_sidebar();
+            a.inspector.set_tab(tab);
+            for _ in 0..row {
+                a.key(KeyEvent::from(KeyCode::Down));
+            }
+            assert!(screen(&mut a).contains(" Ask "));
+
+            turns(&mut a, "codex", "default");
+            let s = screen(&mut a);
+            assert!(s.contains("Runs without asking") && !s.contains(" Ask "), "{s}");
+            assert_eq!(enter(&mut a), Do::Patch(json!({ "permission_mode": "plan" })));
+            turns(&mut a, "codex", "plan");
+            assert!(screen(&mut a).contains("Plan only"));
+            assert_eq!(enter(&mut a), Do::Patch(json!({ "permission_mode": "default" })));
+
+            turns(&mut a, "claude", "default");
+            let s = screen(&mut a);
+            assert!(s.contains(" Ask ") && !s.contains("Runs without asking"), "{s}");
+            assert_eq!(enter(&mut a), Do::Patch(json!({ "permission_mode": "acceptEdits" })));
+        }
     }
 }

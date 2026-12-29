@@ -10620,8 +10620,32 @@ pub(crate) mod tests {
         assert_eq!(done[0]["title"], json!("Delivery done: Offline mode"));
         // A plan kept in Loft measures its time and Change rounds, with no Actions.
         let reason = done[0]["reason"].as_str().unwrap();
-        assert!(reason.starts_with("Every ticket is done and its reviews passed: merge `spec/1-offline-mode` into `main`. Took ") && reason.ends_with(", 2 Change rounds."), "{reason}");
+        assert!(reason.starts_with("Every ticket is done and its reviews passed. Took ") && reason.ends_with(", 2 Change rounds."), "{reason}");
         assert!(done[0]["text"].as_str().unwrap().contains(", from Start to its spec branch ready to merge. 2 Change rounds: "), "{done:#?}");
+        // Both say from which branch into which, and Merge sends where it goes (#901).
+        for i in [item, &done[0]] {
+            assert_eq!(i["branches"], json!({ "from": "spec/1-offline-mode", "into": "main" }));
+            let merge = i["actions"].as_array().unwrap().iter().find(|a| a["kind"] == "merge").unwrap();
+            assert_eq!(merge["body"]["into"], "main");
+        }
+        // Over HTTP: a client that doesn't say it draws `branches`, as the main branch's iPhone and Mac apps, reads them
+        // in the reason; one that does reads them once.
+        let app = axum::Router::new().nest("/api", crate::api_routes()).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/needs-you", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let built = item["reason"].as_str().unwrap().strip_prefix("Its reviews passed.").unwrap();
+        let measures = reason.strip_prefix("Every ticket is done and its reviews passed.").unwrap();
+        for (query, merge) in [("", ": merge `spec/1-offline-mode` into `main`"), ("?shows=recipe_diff", ": merge `spec/1-offline-mode` into `main`"), ("?shows=recipe_diff,branches", "")] {
+            let v: Value = reqwest::get(format!("{url}{query}")).await.unwrap().json().await.unwrap();
+            let of = |kind: &str| v["items"].as_array().unwrap().iter().find(|i| i["type"] == kind).unwrap().clone();
+            let (ready, done) = (of("delivery_merge"), of("delivery_done"));
+            assert_eq!(ready["reason"], format!("Its reviews passed{merge}.{built}"), "{query}");
+            assert_eq!(done["reason"], format!("Every ticket is done and its reviews passed{merge}.{measures}"), "{query}");
+            for i in [ready, done] {
+                assert_eq!(i["branches"], json!({ "from": "spec/1-offline-mode", "into": "main" }), "{query}");
+            }
+        }
         let acts = done[0]["actions"].as_array().unwrap();
         assert_eq!((&acts[0]["target"], &acts[1]["kind"], &acts[1]["path"]), (&json!({ "screen": "task", "task_id": spec.id }), &json!("merge"), &json!("/api/deliveries/merge")));
         let w: Vec<String> = woken(&st, &a).into_iter().filter(|p| p.contains("is done.")).collect();
@@ -10661,7 +10685,7 @@ pub(crate) mod tests {
         let (a, m, _team, dir) = local_plan(&st, "local-merge", &["dev"]).await;
         press(&st, &a, &m).await.unwrap();
         let d = crate::delivery::local_of(&st, "local-merge", &loft_ticket(&st, "local-merge", "Offline mode").id).unwrap();
-        let merge = || crate::delivery::merge(&st, &d.repo, d.spec);
+        let merge = || crate::delivery::merge(&st, &d.repo, d.spec, None);
         assert!(merge().await.unwrap_err().ends_with("isn't ready to merge yet: its reviews haven't all passed."), "only after the last review");
         crate::delivery::update(&st, &d.repo, d.spec, |d| d.state = "ready".into());
         assert!(merge().await.unwrap_err().starts_with("Nothing was merged: the Dev has no clone of "), "no clone, no merge");
@@ -10703,7 +10727,7 @@ pub(crate) mod tests {
         crate::delivery::update(&st, &d.repo, d.spec, |d| d.state = "ready".into());
         let before = user_copy(&dir);
 
-        crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap();
+        crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap();
         // Git for Windows checks text out with CRLF (core.autocrlf).
         assert_eq!(std::fs::read_to_string(clone.join("store.rs")).unwrap().replace("\r\n", "\n"), "fn store() {}\n", "the Dev's files follow its main");
         assert_eq!(git_in(&clone, &["status", "--porcelain"]), "");
@@ -10724,7 +10748,7 @@ pub(crate) mod tests {
         crate::delivery::update(&st, &d.repo, d.spec, |d| d.state = "ready".into());
         let (main, before) = (git_in(&clone, &["rev-parse", "main"]), user_copy(&dir));
 
-        let err = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap_err();
+        let err = crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap_err();
         assert_eq!(err, "`spec/1-offline-mode` doesn't merge cleanly into `main`, so nothing was merged.");
         assert_eq!(git_in(&clone, &["rev-parse", "main"]), main, "the clone's main didn't move");
         assert_eq!(git_in(&clone, &["status", "--porcelain"]), "");
@@ -10806,7 +10830,7 @@ pub(crate) mod tests {
 
         let d = crate::delivery::local_of(&st, project, &t.id).unwrap();
         let clone = dev_builds(&st, &d, &dir, "dark.css", "body { background: black }\n");
-        let merged = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap();
+        let merged = crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap();
         assert_eq!(merged, format!("Merged `ticket/1-dark-mode` into `main` in the Dev's clone `{}`.", clone.display()));
         assert_eq!(st.db.get_task(&t.id).unwrap().unwrap().status, "done");
         assert!(fake.seen("/").is_empty(), "no GitHub at all");
@@ -10884,7 +10908,7 @@ pub(crate) mod tests {
         assert_eq!(err, "The Delivery didn't start: the project folder of sneaky isn't a git repo of its own in the projects folder, so Loft won't run git there.");
         assert!(git_in(&inside, &["branch", "--list", "spec/*"]).is_empty(), "no branch was made there");
         crate::delivery::update(&st, &d.repo, d.spec, |d| (d.state, d.base) = ("ready".into(), "main".into()));
-        let err = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap_err();
+        let err = crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap_err();
         assert!(err.starts_with("Nothing was merged: the project folder of sneaky isn't a git repo of its own"), "{err}");
     }
 
@@ -10956,7 +10980,7 @@ pub(crate) mod tests {
         assert!(woken(&st, &dev).is_empty());
         let d = crate::delivery::local_of(&st, "gitdir-file", &loft_ticket(&st, "gitdir-file", "Offline mode").id).unwrap();
         crate::delivery::update(&st, &d.repo, d.spec, |d| (d.state, d.base) = ("ready".into(), "main".into()));
-        assert!(crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap_err().starts_with("Nothing was merged: the project folder of gitdir-file isn't a git repo of its own"));
+        assert!(crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap_err().starts_with("Nothing was merged: the project folder of gitdir-file isn't a git repo of its own"));
     }
 
     #[tokio::test]
@@ -11057,17 +11081,22 @@ pub(crate) mod tests {
         git_in(&clones[1], &["add", "."]);
         git_in(&clones[1], &["commit", "-q", "-m", "ui"]);
         let api_main = git_in(&clones[0], &["rev-parse", "main"]);
-        let err = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap_err();
+        let err = crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap_err();
         assert_eq!(err, "`spec/1-menu-sync` doesn't merge cleanly into `master` in web, so nothing was merged.");
         assert_eq!(git_in(&clones[0], &["rev-parse", "main"]), api_main, "api, checked first, wasn't merged either");
         git_in(&clones[1], &["reset", "-q", "--hard", "HEAD~1"]);
 
-        let merged = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap();
+        // Confirmed in Needs you for somewhere else than it goes by now (#901): nothing is merged.
+        let err = crate::delivery::merge(&st, &d.repo, d.spec, Some("main in api and master in web")).await.unwrap_err();
+        assert!(err.starts_with("Nothing was merged: ") && err.ends_with(" now goes into `main` in api, `master` in web and `main` in pos. Check it again before merging."), "{err}");
+        assert_eq!(git_in(&clones[0], &["rev-parse", "main"]), api_main);
+
+        let merged = crate::delivery::merge(&st, &d.repo, d.spec, Some("main in api, master in web and main in pos")).await.unwrap();
         let shown: Vec<String> = clones.iter().map(|c| c.display().to_string()).collect();
         assert_eq!(merged, format!("Merged `spec/1-menu-sync` into `main` in the Dev's clone `{}`. Merged `spec/1-menu-sync` into `master` in the Dev's clone `{}`. Merged `spec/1-menu-sync` into `main` in the Dev's clone `{}`.", shown[0], shown[1], shown[2]));
         assert_eq!(git_in(&clones[1], &["-c", "core.fsmonitor=false", "show", "master:ui.ts"]), "x");
         assert_eq!(st.db.get_task(&spec.id).unwrap().unwrap().status, "done");
-        assert_eq!(crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap(), "`spec/1-menu-sync` is already merged into `main` in api, `master` in web and `main` in pos.");
+        assert_eq!(crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap(), "`spec/1-menu-sync` is already merged into `main` in api, `master` in web and `main` in pos.");
         assert!(fake.seen("/").is_empty(), "no GitHub at all");
     }
 
@@ -16916,6 +16945,69 @@ if [ -f store.rs ]; then exit 1; fi";
         assert!(notes.contains(&loft), "{notes}");
     }
 
+    /// #898, over HTTP: only a client that says it draws the recipe's diff is offered Approve, and only while everything
+    /// the branch adds shows on the card.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_change_to_the_ci_recipe_is_approved_only_where_the_client_shows_all_the_branch_adds() {
+        let (fake, st) = (fake_github(), state());
+        let (name, slug) = ("lci-shown", "octo/lci-shown");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        let file = crate::loft_ci::RECIPE_FILE;
+        let recipe = crate::loft_ci::tests::recipe(&[], &[("base", "true", "1m")]);
+        let base = format!("# token: hunter2\n# password:\n{recipe}");
+        let repo = loft_ci_project(&st, &fake, name, &base).await;
+        let mine = format!("# token: hunter2\n# password:\n# mine\n{recipe}");
+        let sha = delivered_with(&fake, slug, &repo, &[("store.rs", "work\n"), (file, &mine)]);
+        tool(&st, &dev, "submit_ticket", json!({ "number": 41, "commits": [sha] })).await.unwrap();
+        ci_run_ended(&st, slug, 41).await;
+
+        let app = axum::Router::new().nest("/api", crate::api_routes()).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/needs-you", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let item = |query: &'static str| {
+            let url = format!("{url}{query}");
+            async move {
+                let v: Value = reqwest::get(url).await.unwrap().json().await.unwrap();
+                v["items"].as_array().unwrap().iter().find(|i| i["type"] == "ci_recipe").unwrap().clone()
+            }
+        };
+        let kinds = |i: &Value| i["actions"].as_array().unwrap().iter().map(|a| a["kind"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+
+        // As the main branch's iPhone and Mac apps ask: Refuse and the PR's link, and where to approve it.
+        let old = item("").await;
+        assert_eq!(kinds(&old), ["refuse_recipe", "open"]);
+        let asks = "The spec branch changes the CI recipe. Until you approve it, CI runs keep using the version on main.";
+        assert_eq!(old["reason"], format!("{asks}\nThis app doesn't show the change, so it can't approve it: open Loft on the web, or update the app."));
+        assert_eq!(kinds(&item("?shows=other").await), ["refuse_recipe", "open"]);
+
+        // This version's: Approve, with the added line as it is and the base branch's own secret hidden.
+        let new = item("?shows=recipe_diff,branches").await;
+        assert_eq!((kinds(&new), &new["reason"]), (vec!["approve_recipe".to_string(), "refuse_recipe".into(), "open".into()], &json!(asks)));
+        let shown = new["diff"]["text"].as_str().unwrap();
+        assert!(shown.starts_with(" # token: [redacted]\n # password:\n+# mine\n"), "{shown}");
+
+        // The base branch drops the line with the secret: it's now one the branch adds, so no Approve, and why.
+        crate::delivery::update(&st, slug, 40, |d| d.recipe_changes[0].base = recipe.clone()).unwrap();
+        let held = item("?shows=recipe_diff,branches").await;
+        assert_eq!(kinds(&held), ["refuse_recipe", "open"]);
+        let why = "a line the branch adds has something that looks like a secret or a token";
+        assert_eq!((&held["id"], &held["title"]), (&new["id"], &json!("Refuse the CI recipe change: spec #40 Rounds")), "the same item, asking for what's left");
+        assert_eq!(held["reason"], format!("The spec branch changes the CI recipe. CI runs keep using the version on main.\nYou can't approve it: {why}. Refuse it instead."));
+        assert!(held["diff"]["text"].as_str().unwrap().starts_with("+# token: hunter2\n"), "still as it is");
+        assert_eq!(item("").await["reason"], held["reason"], "opening the web wouldn't help");
+        // The same for a Delivery's first recipe, whose base branch has none.
+        crate::delivery::update(&st, slug, 40, |d| d.recipe_changes[0].base.clear()).unwrap();
+        let first = item("?shows=recipe_diff,branches").await;
+        assert_eq!((kinds(&first), &first["title"]), (vec!["refuse_recipe".to_string(), "open".into()], &json!("Refuse the CI recipe: spec #40 Rounds")));
+        assert_eq!(first["reason"], format!("The spec branch adds a CI recipe. This Delivery's tickets wait for the CI on GitHub.\nYou can't approve it: {why}. Refuse it instead."));
+        crate::delivery::update(&st, slug, 40, |d| d.recipe_changes[0].base = recipe.clone()).unwrap();
+        let version = crate::loft_ci::recipe_version(&mine);
+        assert_eq!(decide(&st, slug, &version, true).await.unwrap_err(), format!("You can't approve this change to {file}: {why}."));
+        decide(&st, slug, &version, false).await.unwrap();
+        assert!(recipe_items(&st).is_empty(), "Refuse still works");
+    }
+
     #[tokio::test]
     async fn only_the_user_decides_a_change_to_the_ci_recipe_not_agents_or_other_sites() {
         let st = crate::tasks::tests::state();
@@ -22651,7 +22743,7 @@ if [ -f store.rs ]; then exit 1; fi";
         assert_eq!(card(&st).merge_method, "rebase");
         let v = crate::needs_you::snapshot(&st).unwrap();
         let ready = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "pr_ready").unwrap_or_else(|| panic!("{v:#}"));
-        assert_eq!(ready["actions"][0]["body"], json!({ "method": "rebase", "sha": "abc" }), "Needs you's Merge too");
+        assert_eq!(ready["actions"][0]["body"], json!({ "method": "rebase", "sha": "abc", "base": "main", "ready": true }), "Needs you's Merge too");
         merge(Value::Null).await.unwrap();
         assert_eq!(merged_with(), "rebase");
 

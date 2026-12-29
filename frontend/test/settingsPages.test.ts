@@ -257,6 +257,7 @@ test("a refused File types list says why under the field, and the card scrolls c
   t.after(unmount);
   assert.equal(div.querySelector<HTMLInputElement>("#chat input")!.value, "log, txt, json");
   const input = await typeTypes(div, "log, png");
+  await act(async () => [...div.querySelectorAll<HTMLElement>("#agents [role=switch]")][0].click());
   await clickSave(div);
   await flush();
   assert.equal(div.querySelector("#upload-types-error")?.textContent, why);
@@ -268,8 +269,7 @@ test("a refused File types list says why under the field, and the card scrolls c
   assert.equal(input.value, "log, png", "what was typed stays");
   // The rest went first, without the types; the types then went on their own.
   assert.equal(sent.length, 2);
-  assert.equal(sent[0].upload_types, undefined);
-  assert.deepEqual(sent[1].upload_types, ["log", "png"]);
+  assert.deepEqual(sent, [{ messaging_rules: true }, { upload_types: ["log", "png"] }]);
   delete (dom.window.HTMLElement.prototype as any).scrollIntoView;
 });
 

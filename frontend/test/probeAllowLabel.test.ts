@@ -45,6 +45,13 @@ test("other cards keep Allow once", () => {
   unmount();
 });
 
+test("a permission the agent asked for itself offers Grant and Deny, with its rule", () => {
+  const { div, unmount } = render({ ...bash, source: "request", tool_name: "Bash(npm *)", input: {}, rule: "Bash(npm *)" });
+  assert.deepEqual(buttons(div), ["Grant", "Deny"]);
+  assert.equal(div.querySelector("input")?.value, "Bash(npm *)");
+  unmount();
+});
+
 test("an allowed probe or watch reads Allowed; another card Allowed once", () => {
   for (const [req, label] of [[probe, "Allowed"], [bash, "Allowed once"]] as const) {
     const { div, unmount } = render({ ...req, status: "allowed_once" });

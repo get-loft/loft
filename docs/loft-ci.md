@@ -784,11 +784,17 @@ recipe to the branch's, whole), **Approve**, **Refuse** and the spec PR.
   says "You approved the CI recipe change: CI runs of this Delivery use it from now on." Its CI runs say `approved`.
 - **Refuse**: the base branch's recipe stays, the thread says so, and the Dev hears it in its next Change round, once,
   with the reviewers' notes: put the recipe back as the base branch has it, and make the ticket pass with that one.
+- Approve is only where the whole change shows: on the web, and in an iPhone or Mac app that shows the diff. An older
+  app's item has no Approve, and says to open Loft on the web or update the app.
+- A line the branch adds always shows exactly as it is. What looks like a secret in the base branch's own lines is
+  hidden, which holds nothing back.
+- A change asked about can stop being one you'd see all of, when the base branch moves and a line it had becomes one the
+  branch adds: its item then has no Approve, says why, and asks you to refuse it.
 - A new change after a decision is a new version, asked about again, and until then CI runs use the base branch's.
 - With no recipe on the base branch, the first recipe you approved for the Delivery stands in for the base branch's: a
   later change to it is asked about the same way, as a change to that one.
-- A change Loft can't ask about, because you couldn't see all of it (invisible characters, something that looks like a
-  secret the card would hide, a line the branch adds with a run of 4 or more spaces or tabs inside it, which could push its end out of
+- A change Loft can't ask about, because you couldn't see all of it or shouldn't approve it (invisible characters or a Unicode line separator, a line
+  the branch adds with something that looks like a secret, a line the branch adds with a run of 4 or more spaces or tabs inside it, which could push its end out of
   sight; the base branch's own lines, aligned columns and all, are fine; a command's `name`, `run`, `paths` or `outputs` that a TOML
   escape such as `\n` or `\u007c` changes, so what runs isn't what the card shows)
   or it can't count (it isn't a valid recipe, or the branch removes the file: a branch

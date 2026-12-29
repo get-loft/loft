@@ -9,7 +9,8 @@ import { useAction } from "../../lib/useAction";
 import { ActionButton } from "../../components/ActionButton";
 import { Callout } from "../../components/Callout";
 import { ComponentFrame } from "./ComponentFrame";
-import { Checks, METHOD_LABEL, MetaLine, PullRequestCard, StateBadge, Verdicts, WorkflowsCallout, mergeButtonTone, mergeMethod, mergeTitle, useCatchUp } from "./PullRequestCard";
+import { METHOD_LABEL } from "../../lib/needsYou";
+import { Checks, MetaLine, PullRequestCard, StateBadge, Verdicts, WorkflowsCallout, mergeButtonTone, mergeMethod, mergeTitle, useCatchUp } from "./PullRequestCard";
 
 /** Every tracked pull request, live, for the messages that name them. */
 export const PrsContext = createContext<PullRequest[]>([]);

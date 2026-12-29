@@ -7,7 +7,7 @@
 //! bookmark is `none`. Clients that aren't browsers (the iOS app, curl, agents' MCP calls) don't send it.
 
 use axum::extract::Request;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -91,6 +91,19 @@ fn tailnet_name() -> Option<String> {
     let h = crate::tailnet::host();
     *miss = h.is_none().then(std::time::Instant::now);
     h
+}
+
+/// Forbids every response from being drawn in a frame: a page on another site could load Loft in an invisible one and
+/// have the user click Merge or Approve unseen, and what the framed Loft sends is `same-origin`, so
+/// `same_origin_writes` lets it pass. A policy the response already has (an upload's `sandbox`) is kept. The Vite dev
+/// server serves the page itself, with the same two headers (frontend/vite.config.ts).
+pub async fn never_framed(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Appended, never inserted: a browser enforces every policy a response carries.
+    h.append(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
+    res
 }
 
 /// Refuses a request whose `Host` isn't this Mac's. A request with no `Host` (not a browser) passes.

@@ -133,9 +133,10 @@ export function initialTicks(items: CleanItem[]): Set<string> {
   return new Set(items.filter((i) => i.ticked && !cleanStatus(i, 0).locked && !canCheck(i, 0)).map((i) => i.path));
 }
 
-/** Clean's Delete anyway on a row a git check locks, never one whose agent is Working: what its confirmation lists
- * (per its row's Check when that ran, else the listing's), or null when there's nothing to override (safe, not locked
- * by a check, a check running, or a main clone not checked yet: Check git comes first). */
+/** Clean's Delete anyway on a row a git check locks, or another Loft's data that may be in use, never one whose agent is
+ * Working: what its confirmation lists (per its row's Check when that ran, else the listing's), or null when there's
+ * nothing to override (safe, not locked by a check, a check running, or a main clone not checked yet: Check git comes
+ * first). */
 export function anywayOffer(i: CleanItem, depth: number, check?: GitCheck | null): Loses | null {
   if (depth !== 0 || i.blocked === "Working" || check === null) return null;
   if (check) return check.state === "safe" ? null : (check.loses ?? null);
@@ -158,8 +159,9 @@ function names(xs: string[], count = xs.length): string {
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
 /** Delete anyway's confirmation: one line per kind of thing deleting the item loses, each repo of a folder named
- * first ("demo: 1 commit not pushed on main"). */
-export function anywayLines(l: Loses): LostLine[] {
+ * first ("demo: 1 commit not pushed on main"); another Loft's data has its own, as no Check looks in it. */
+export function anywayLines(l: Loses, i?: CleanItem): LostLine[] {
+  if (i?.kind === "other_loft") return [{ text: "Its settings and chats" }, { text: "Its agents' workspaces, with any work in them" }];
   const out: LostLine[] = [];
   for (const r of l.repos) {
     const at = r.repo ? `${r.repo}: ` : "";
@@ -179,16 +181,20 @@ export function anywayLines(l: Loses): LostLine[] {
 }
 
 /** Delete anyway's sentence before the list: "in this clone", "in this worktree" or "in this folder"; when a remote
- * couldn't be reached or the Check couldn't look, it may lose them rather than surely. */
+ * couldn't be reached or the Check couldn't look, it may lose them rather than surely. Another Loft's data may be in use. */
 export function anywayIntro(i: CleanItem, l: Loses): string {
+  if (i.kind === "other_loft") return "This is another Loft's data, and that Loft may be open right now. This Loft can't tell: the folder has no lock file, which older versions don't make. Deleting it loses:";
   const where = i.kind === "clone" ? "clone" : i.kind === "worktree" ? "worktree" : "folder";
   if (l.repos.some((r) => r.unreachable)) return "Loft couldn't reach the remote, so it can't confirm what is pushed. Deleting it may lose:";
   if (l.repos.some((r) => r.unchecked)) return `The Check couldn't look at everything in this ${where}. Deleting it may lose:`;
   return `The Check found work that exists only in this ${where}. Deleting it loses:`;
 }
 
-/** What Delete anyway's confirmation says under the list. */
-export const ANYWAY_NOTE = "Loft checks again just before. If it finds anything not on this list, nothing is deleted.";
+/** What Delete anyway's confirmation says under the list; no check can see an older Loft running. */
+export function anywayNote(i: CleanItem): string {
+  if (i.kind === "other_loft") return "Close that Loft first if it's open: Loft can't check for you.";
+  return "Loft checks again just before. If it finds anything not on this list, nothing is deleted.";
+}
 
 /** Whether a clone's checkbox can be used: only once its Check found it safe (not while it runs, not when unsafe). */
 export function tickable(i: CleanItem, check?: GitCheck | null): boolean {

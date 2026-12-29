@@ -406,6 +406,165 @@ fn loft_ci_on_a_sample_project_reads_and_fetches_its_local_remote_never_github_c
     up.down();
 }
 
+/// Another Loft process on the folders of the test Loft in `folder`, as `up` starts it but on `port`, stopped when the
+/// test ends. Its output goes to the file `log`.
+struct Another {
+    child: std::process::Child,
+    log: PathBuf,
+}
+
+impl Another {
+    fn start(folder: &Path, port: u16, log: &str, by_exit: bool) -> Self {
+        let log = folder.join("logs").join(log);
+        let out = std::fs::File::create(&log).unwrap();
+        let mut cmd = Command::new(LOFT);
+        for var in ["GH_TOKEN", "GITHUB_TOKEN", "GH_HOST", "LOFT_MODE", "LOFT_AGENT_PORTS", "LOFT_RESTART_BY_EXIT", "HERDR_SOCKET_PATH", "NEEDS_YOU_FIXTURE", "LOFT_DREAM_ANYTIME", "LOFT_MODELS_DIR"] {
+            cmd.env_remove(var);
+        }
+        let env = std::fs::read_to_string(folder.join("env")).unwrap();
+        cmd.envs(env.lines().filter_map(|l| l.split_once('='))).env("LOFT_PORT", port.to_string());
+        if by_exit {
+            cmd.env("LOFT_RESTART_BY_EXIT", "1");
+        }
+        let child = cmd.current_dir(folder.join("root")).stdin(std::process::Stdio::null()).stdout(out.try_clone().unwrap()).stderr(out).spawn().unwrap();
+        Another { child, log }
+    }
+
+    fn said(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap()
+    }
+
+    /// Its exit code and what it said, once it ended by itself.
+    fn ended(&mut self) -> (Option<i32>, String) {
+        let mut code = None;
+        wait_for("the other Loft to exit", || self.child.try_wait().unwrap().inspect(|s| code = s.code()).is_some());
+        (code, self.said())
+    }
+
+    /// Waits until it has opened `times` times, a restart in place counting as one more.
+    fn opened(&mut self, times: usize) {
+        wait_for("the Loft to open", || {
+            let said = self.said();
+            assert!(self.child.try_wait().unwrap().is_none(), "it exited: {said}");
+            said.matches("loft listening on").count() == times
+        });
+    }
+
+    fn signal(&self, sig: &str) {
+        assert!(Command::new("kill").args([sig, &self.child.id().to_string()]).status().unwrap().success());
+    }
+}
+
+impl Drop for Another {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The folder in the machine's data home that the test Loft in `folder` locks.
+fn data_folder(folder: &Path) -> PathBuf {
+    let storage = std::fs::read_to_string(folder.join("root/.loft/storage-dir")).unwrap();
+    Path::new(storage.trim()).parent().unwrap().to_path_buf()
+}
+
+/// Asks the Loft on `port` to restart, once no agent runs.
+fn restart(port: u16) {
+    wait_for("the restart to be taken", || (200..300).contains(&http(port, "POST", "/api/restart", Some(&serde_json::json!({}))).0));
+}
+
+/// #896: with a CI command running in the first Loft, a second one on its data folder, on its port or another, exits
+/// and says which folder is in use; the CI run ends as it would have, and a tried recipe's checkout stays.
+#[test]
+fn a_second_loft_on_the_data_folder_exits_and_leaves_the_firsts_ci_run_alone() {
+    let machine = testdir::TempDir::new("kit-machine-second");
+    let scratch = testdir::TempDir::new("kit-second");
+    let up = Up::new(&machine, scratch.join("896"));
+    let (port, folder) = (up.port, up.folder.clone());
+    let demo = folder.join("projects/demo");
+    let (started, go) = (folder.join("ci-started"), folder.join("ci-go"));
+    // It ends once the test says so, or by itself after a minute.
+    let run = format!("touch '{}'; for _ in $(seq 1 300); do [ -e '{}' ] && echo went on && exit 0; sleep 0.2; done; exit 1", started.display(), go.display());
+    std::fs::write(demo.join("loft-ci.toml"), format!("[[check]]\nname = \"slow\"\nrun = \"\"\"\n{run}\n\"\"\"\ntimeout = \"2m\"\n")).unwrap();
+    git_in(&folder, &demo, &["add", "loft-ci.toml"]);
+    git_in(&folder, &demo, &["commit", "-q", "-m", "Loft CI recipe"]);
+    git_in(&folder, &demo, &["push", "-q", "origin", "HEAD:main"]);
+    let sha = git_in(&folder, &demo, &["rev-parse", "HEAD"]);
+    let asked = json(port, "POST", "/api/loft-ci/runs", Some(serde_json::json!({ "project": "demo", "sha": sha })));
+    let id = asked["run"]["id"].as_str().unwrap().to_string();
+    wait_for("the CI command to start", || started.exists());
+    let data = data_folder(&folder);
+    let tried = data.join("loft-ci/tries/a-try/README.md");
+    std::fs::create_dir_all(tried.parent().unwrap()).unwrap();
+    std::fs::write(&tried, "a tried recipe's checkout").unwrap();
+
+    for (port, log) in [(port, "same-port.log"), (free_port(), "other-port.log")] {
+        let (code, said) = Another::start(&folder, port, log, false).ended();
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(&format!("another Loft is already using the data folder {}", data.display())), "{said}");
+    }
+
+    let read = || json(port, "GET", &format!("/api/loft-ci/runs/{id}?logs="), None)["run"].clone();
+    assert_eq!(read()["state"], "running");
+    std::fs::write(&go, "").unwrap();
+    wait_for("the CI run to end", || !matches!(read()["state"].as_str(), Some("queued" | "running")));
+    let ended = read();
+    assert_eq!((&ended["state"], &ended["error"]), (&Value::from("passed"), &Value::Null), "{ended}");
+    assert!(tried.exists(), "the tried recipe's checkout is gone");
+    up.down();
+}
+
+/// #896: what lets the lock go lets the next Loft open: a restart in place, one by exit (as start.sh and an update on
+/// Windows do), a stop with the next one started right away, and a `kill -9`.
+#[test]
+fn a_loft_opens_after_a_restart_a_stop_and_a_kill() {
+    let machine = testdir::TempDir::new("kit-machine-again");
+    let scratch = testdir::TempDir::new("kit-again");
+    let up = Up::new(&machine, scratch.join("896"));
+    let (port, folder) = (up.port, up.folder.clone());
+    let first = std::fs::read_to_string(folder.join("pids/loft")).unwrap().lines().next().unwrap().to_string();
+    let log = || std::fs::read_to_string(folder.join("logs/loft.log")).unwrap();
+    restart(port);
+    wait_for("Loft to open again in place", || log().matches("loft listening on").count() == 2);
+
+    // Stopped, with the next one started before it has ended.
+    assert!(Command::new("kill").args(["-TERM", &first]).status().unwrap().success());
+    let port = free_port();
+    let mut second = Another::start(&folder, port, "second.log", true);
+    second.opened(1);
+    restart(port);
+    let (code, said) = second.ended();
+    assert_eq!(code, Some(75), "{said}");
+    let mut third = Another::start(&folder, port, "third.log", true);
+    third.opened(1);
+
+    third.signal("-KILL");
+    let mut fourth = Another::start(&folder, free_port(), "fourth.log", false);
+    fourth.opened(1);
+    for said in [log(), said, third.said(), fourth.said()] {
+        assert!(!said.contains("data folder lock not taken"), "{said}");
+    }
+    drop(fourth);
+    up.down();
+}
+
+/// #896: a lock that can't be taken for another reason (here `loft.lock` is a folder, as a file system without locks
+/// would fail) is only logged.
+#[test]
+fn a_loft_that_cant_lock_its_data_folder_logs_it_and_opens() {
+    let machine = testdir::TempDir::new("kit-machine-unlockable");
+    let scratch = testdir::TempDir::new("kit-unlockable");
+    let first = Up::new(&machine, scratch.join("896"));
+    first.down();
+    let lock = data_folder(&first.folder).join("loft.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    let up = Up::new(&machine, scratch.join("896"));
+    let log = std::fs::read_to_string(up.folder.join("logs/loft.log")).unwrap();
+    assert_eq!(log.matches("data folder lock not taken").count(), 1, "{log}");
+    up.down();
+}
+
 /// A Loft started with the `ulimit` commands `limits` runs a CI run: its command's soft and hard limits of open files,
 /// and Loft's log.
 fn open_files_of_a_ci_command(name: &str, limits: &str) -> (String, String, String) {
