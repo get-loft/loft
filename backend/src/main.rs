@@ -327,6 +327,10 @@ async fn serve() -> anyhow::Result<()> {
     let root = std::env::var("LOFT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf());
+    // Before anything is changed there: a second Loft on the same data folder would end the first one's CI commands and
+    // delete its checkouts. Held until Loft exits, so another Loft's Clean all never offers this Loft's data folder either
+    // (sweep.rs).
+    let _lock = storage::claim(&storage::to_choose(&root, &root.join(".loft"), storage::data_home)?)?;
     let data_dir = settings::data_dir(&root)?;
     let db = db::Db::open(&data_dir.join("loft.db"))?;
     // Agents' workspaces live outside any repo (ADR 0005); an older install's move out of the checkout, before any run.
@@ -346,8 +350,6 @@ async fn serve() -> anyhow::Result<()> {
         lofts: storage::data_home().ok().map(|h| h.join("loft")),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
-    // Held until Loft exits, so another Loft's Clean all never offers this Loft's data folder (sweep.rs).
-    let _lock = storage::hold_lock(&cfg.storage_dir).inspect_err(|e| tracing::warn!("data folder lock not taken: {e}"));
     agents::remove_old_agent_files(&cfg.storage_dir);
 
     let (events, _) = broadcast::channel(1024);

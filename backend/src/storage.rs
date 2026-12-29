@@ -2,6 +2,7 @@
 //! so a command in a workspace whose clone is missing finds no checkout above it. They used to live in Loft's own
 //! checkout; [`migrate`] moves them out on start, and finishes a move a crash interrupted.
 
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 
 use crate::db::Db;
@@ -18,26 +19,56 @@ const DB_COPY: &str = "loft.db.before-0005";
 /// Files bigger than this in a workspace aren't notes to rewrite.
 const TEXT_MAX: u64 = 1_000_000;
 /// Beside the storage folder, in the folder Clean all lists as a Loft's data (`<data home>/loft/loft-1a2b3c4d`): the
-/// file a running Loft holds locked for its whole life ([`hold_lock`]), so another Loft's Clean all knows that folder is
-/// in use ([`in_use`]).
+/// file a running Loft holds locked for its whole life ([`hold_lock`]), so a second Loft doesn't open on that folder
+/// ([`claim`]) and another Loft's Clean all knows it is in use ([`in_use`]).
 const LOCK: &str = "loft.lock";
 
 /// Locks [`LOCK`] beside the storage folder `storage`, for as long as the file returned stays open: Loft keeps it for
 /// its whole life, and the system lets go when the process ends, however it ends (an `exec` restart too: std opens
 /// files close-on-exec). Another Loft's Clean all holds it for an instant ([`in_use`]), so a taken lock is tried again
-/// every 50 ms for about a second; errors when another process holds it longer.
-pub fn hold_lock(storage: &Path) -> std::io::Result<std::fs::File> {
-    let dir = storage.parent().ok_or_else(|| std::io::Error::other("the storage folder has no parent"))?;
-    let f = crate::owner_only::options().create(true).truncate(false).write(true).open(dir.join(LOCK))?;
+/// every 50 ms for about a second; `WouldBlock` when another process holds it longer.
+pub fn hold_lock(storage: &Path) -> Result<std::fs::File, TryLockError> {
+    let dir = storage.parent().ok_or_else(|| TryLockError::Error(std::io::Error::other("the storage folder has no parent")))?;
+    let f = lock_file(dir).map_err(TryLockError::Error)?;
     let mut tries = 0;
     loop {
         match f.try_lock() {
             Ok(()) => return Ok(f),
-            Err(std::fs::TryLockError::WouldBlock) if tries < 20 => {
+            Err(TryLockError::WouldBlock) if tries < 20 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            Err(e) => return Err(e.into()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// [`LOCK`] in `dir`, opened. Both are made when missing (a first start), but never through a `<data home>/loft` that is
+/// a symlink, which [`safe_destination`] refuses.
+fn lock_file(dir: &Path) -> std::io::Result<std::fs::File> {
+    if !dir.is_dir() {
+        if let Some(loft) = dir.parent().filter(|l| l.is_symlink()) {
+            return Err(std::io::Error::other(format!("{} is a symlink", loft.display())));
+        }
+        make_data_folder(dir)?;
+    }
+    crate::owner_only::options().create(true).truncate(false).write(true).open(dir.join(LOCK))
+}
+
+/// Takes the lock of the data folder that holds the storage folder `storage` ([`hold_lock`]) for this Loft, which calls
+/// it before it changes anything there or in `.loft`. An error when another process holds it: that Loft's CI commands,
+/// checkouts and database are in use, and this one must not start. A lock that fails for another reason (a file system
+/// without locks) is only logged, and gives None.
+pub fn claim(storage: &Path) -> anyhow::Result<Option<std::fs::File>> {
+    match hold_lock(storage) {
+        Ok(f) => Ok(Some(f)),
+        Err(TryLockError::WouldBlock) => {
+            let dir = storage.parent().unwrap_or(storage);
+            anyhow::bail!("another Loft is already using the data folder {}. Stop that one first, or give this one a folder of its own with LOFT_ROOT", dir.display())
+        }
+        Err(TryLockError::Error(e)) => {
+            tracing::warn!("data folder lock not taken: {e}");
+            Ok(None)
         }
     }
 }
@@ -89,15 +120,24 @@ pub fn data_home() -> anyhow::Result<PathBuf> {
     xdg.or_else(home).ok_or_else(|| anyhow::anyhow!("no home folder to keep the agents' workspaces in: set HOME"))
 }
 
+/// The storage folder recorded in Loft's data folder `data_dir`, when there is one and it's a full path.
+fn recorded(data_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_to_string(data_dir.join(CHOSEN)).ok().map(|text| PathBuf::from(text.trim())).filter(|dir| dir.is_absolute())
+}
+
+/// The storage folder [`chosen`] will give, writing nothing: what a Loft locks ([`claim`]) before it changes anything.
+pub fn to_choose(root: &Path, data_dir: &Path, data_home: impl FnOnce() -> anyhow::Result<PathBuf>) -> anyhow::Result<PathBuf> {
+    recorded(data_dir).map_or_else(|| Ok(dir_for(root, &data_home()?)), Ok)
+}
+
 /// The storage folder Loft uses: the one recorded in its data folder `data_dir`, else [`dir_for`] `data_home()`,
 /// recorded now, so a later start with another `$XDG_DATA_HOME` (launchd's, a shell's), or none, keeps the same one.
 pub fn chosen(root: &Path, data_dir: &Path, data_home: impl FnOnce() -> anyhow::Result<PathBuf>) -> anyhow::Result<PathBuf> {
     let file = data_dir.join(CHOSEN);
-    if let Ok(text) = std::fs::read_to_string(&file) {
-        let dir = PathBuf::from(text.trim());
-        if dir.is_absolute() {
-            return Ok(dir);
-        }
+    if let Some(dir) = recorded(data_dir) {
+        return Ok(dir);
+    }
+    if file.exists() {
         tracing::warn!("agents' workspaces: {} doesn't hold a full path; choosing again", file.display());
     }
     let dir = dir_for(root, &data_home()?);
@@ -261,6 +301,14 @@ pub fn reappeared(root: &Path, storage: &Path) -> Option<PathBuf> {
     (old != storage && old.symlink_metadata().is_ok()).then_some(old)
 }
 
+/// Makes the folder for a checkout, `key` (`<data home>/loft/<checkout>`), and `<data home>/loft`, owner-only.
+fn make_data_folder(key: &Path) -> std::io::Result<()> {
+    if let Some(data_home) = key.parent().and_then(Path::parent) {
+        std::fs::create_dir_all(data_home)?;
+    }
+    crate::owner_only::create_dir(key, true)
+}
+
 /// Why `new` (`<data home>/loft/<checkout>/agent-local-storage`) isn't a safe place for the workspaces, if it isn't:
 /// it, its parent or `<data home>/loft` is a symlink (an agent could have planted one), or its real path is in Loft's
 /// checkout `root` or in the projects folder `projects_dir` (unless that is the home folder or above it, which holds
@@ -274,8 +322,7 @@ fn safe_destination(new: &Path, root: &Path, projects_dir: &Path) -> Result<(), 
             return Err(format!("{} is a symlink", p.display()));
         }
     }
-    let made = std::fs::create_dir_all(loft.parent().unwrap_or(loft)).and_then(|_| crate::owner_only::create_dir(key, true));
-    made.map_err(|e| format!("couldn't make {}: {e}", key.display()))?;
+    make_data_folder(key).map_err(|e| format!("couldn't make {}: {e}", key.display()))?;
     for p in [loft, key] {
         crate::owner_only::dir(p).map_err(|e| format!("couldn't make {} owner-only: {e}", p.display()))?;
     }
@@ -480,6 +527,30 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!in_use(&dir), "let go when this one dropped it");
+    }
+
+    /// #896: what a start does before it holds the lock writes nothing in `.loft`, and makes no folder through a
+    /// `<data home>/loft` that is a symlink; that lock only fails, as one on a file system without locks.
+    #[cfg(unix)]
+    #[test]
+    fn claiming_a_first_starts_folder_makes_only_the_lock_and_never_through_a_symlink() {
+        let tmp = crate::testdir::TempDir::new("claim");
+        let (root, data) = (tmp.join("checkout"), tmp.join("data"));
+        std::fs::create_dir_all(root.join(".loft")).unwrap();
+        let storage = to_choose(&root, &root.join(".loft"), || Ok(data.clone())).unwrap();
+        let held = claim(&storage).unwrap();
+        assert!(held.is_some() && in_use(storage.parent().unwrap()));
+        assert_eq!(std::fs::read_dir(storage.parent().unwrap()).unwrap().count(), 1, "the lock alone");
+        assert_eq!(std::fs::read_dir(root.join(".loft")).unwrap().count(), 0);
+        assert_eq!(chosen(&root, &root.join(".loft"), || Ok(data.clone())).unwrap(), storage);
+        assert_eq!(to_choose(&root, &root.join(".loft"), || anyhow::bail!("not asked")).unwrap(), storage);
+
+        let (elsewhere, planted) = (tmp.join("elsewhere"), tmp.join("planted"));
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::create_dir_all(&planted).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, planted.join("loft")).unwrap();
+        assert!(claim(&dir_for(&root, &planted)).unwrap().is_none());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     /// #1215: a Loft starting while another Loft's Clean all probes its lock (a shared lock, held for an instant) still

@@ -61,7 +61,7 @@ loft runs on macOS, Linux and Windows 10/11 (natively in Git Bash, or in WSL2). 
 curl -fsSL https://get-loft.com/install.sh | bash
 ```
 
-The installer downloads loft to `~/loft` (set `LOFT_DIR` to change it) and runs `setup.sh`, which asks where your git repos live, builds loft and can start it at login. Already have a clone? Run `./setup.sh` from it. To run it in the foreground, use `./start.sh`.
+The installer downloads loft to `~/loft` (set `LOFT_DIR` to change it) and runs `setup.sh`, which asks where your git repos live, builds loft and can start it at login. Already have a clone? Run `./setup.sh` from it. To run it in the foreground, use `./start.sh`. Only one loft runs per checkout: a second one, on any port, says which data folder is in use and exits.
 
 On a Mac, if you started loft at login with an older version, run `./setup.sh` again and accept reinstalling the service: macOS limits the CPU and disk speed of the old one, and of every build and test it runs. An update doesn't change it.
 
