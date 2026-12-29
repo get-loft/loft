@@ -327,11 +327,15 @@ fn with_answers(input: &Value, answers: Option<Value>) -> Result<Result<Value, S
     Ok(Ok(done))
 }
 
-/// Rule suggested for "always allow" on a blocked tool call.
+/// Rule suggested for "always allow" on a blocked tool call: empty when there is none to save.
 pub fn suggest_rule(tool: &str, input: &Value) -> String {
     match tool {
         "Bash" => {
-            let cmd = crate::heavy::unwrapped(input["command"].as_str().unwrap_or(""));
+            let command = input["command"].as_str().unwrap_or("");
+            if crate::heavy::unreadable(command) {
+                return String::new();
+            }
+            let cmd = crate::heavy::unwrapped(command);
             let first = cmd.split_whitespace().next().unwrap_or("");
             if first.is_empty() { "Bash".into() } else { format!("Bash({first} *)") }
         }
@@ -528,6 +532,7 @@ pub(crate) fn reconcile_status(state: &AppState) {
 pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, note: Option<String>, answers: Option<Value>) -> Result<PermissionRequest> {
     let mut req = state.db.get_permission(id)?.ok_or_else(|| anyhow::anyhow!("no such request"))?;
     anyhow::ensure!(req.status == "pending", "request already {}", req.status);
+    let no_rule = req.rule.trim().is_empty();
     // A kill's rule is the one Loft made from the processes, not one posted with the answer.
     if let Some(r) = rule.filter(|r| !r.trim().is_empty() && req.tool_name != "Kill") {
         req.rule = r.trim().to_string();
@@ -559,6 +564,7 @@ pub fn decide(state: &AppState, id: &str, decision: &str, rule: Option<String>, 
     anyhow::ensure!(!(req.tool_name == crate::loft_ci::TRY_TOOL && decision == "allow_always"), "a CI recipe to try can only be allowed once");
     // Answers are for these questions only: they are never saved.
     let persist = !asks && (decision == "allow_always" || (allow && req.source == "request"));
+    anyhow::ensure!(!(persist && no_rule), "there is no rule to save for this: allow it once");
     req.status = match (allow, persist) {
         (false, _) => "denied",
         (true, true) => "allowed_always",
@@ -632,9 +638,17 @@ fn simulator_line(state: &AppState, a: &Agent) -> String {
 }
 
 /// When and how to run a heavy job (heavy.rs), which only a Mac has.
-fn heavy_lines() -> String {
-    format!(
-        "\n\nPut `{c}` in front of a heavy command, one that keeps this Mac's processor busy for more than a minute or so, like a render or a game test: `{c} blender -b scene.blend -a`. Loft runs only a few heavy jobs at once on each Mac, whichever agents they come from, and the others wait their turn. It is still your command: the same folder, output, exit code and permission rules, with a line for its place in the queue while it waits and a last one like `Ran on Mac mini in 4 min`. It takes one command: for several, or a pipe, put them in a script or in `sh -c '…'`. Waiting counts in the Bash call's `timeout`, so run a job that may take longer than a call allows with `run_in_background`. Don't use it for quick commands or for servers, which would hold a place for as long as they run.\n\nThe user may have Helper Macs, other Macs of theirs that take heavy jobs. Name the folder the job needs and what to bring back, and it goes to one with room, else it runs here: `{c} --folder game --bring game/out blender -b game/scene.blend -o //out/ -a`. Without `--folder` it runs on this Mac.\n- `--folder <folder>`: a folder in your workspace. The Helper Mac gets a copy, and the next job sends only what changed. The command runs there in the same place in your workspace, so use relative paths, and only to what is in that folder. It gets no input and none of your shell's variables: put them in the command (`env SEED=4 …`).\n- `--bring <path>`: a file or folder it makes in that folder. Name each one (repeat the option): anything else it writes stays there and is gone at the next job. They replace yours once the job ended and all arrived, also when it failed.\n- `--mac '<name>'`: only on that Mac, this one included. The job waits for it. Measurements you compare (times, frame rates) must all ask for one Mac. A wrong name lists the Macs there are.\n- `--needs <program>`: a program the command runs, by name (repeat the option). The command's own program counts by itself, but name those a script or `sh -c` uses. When a Helper Mac lacks one, the job runs on another Mac, and its output says what is missing there and the version this Mac has. With `--mac` it fails instead.\n- You set up a Helper Mac yourself, as you do this Mac: install what is missing there with a job of its own (`{c} --mac '<name>' brew install ffmpeg`), in the same version as on this Mac, so both give the same result. The next job finds it. When an install needs the user's password or a click on that Mac, ask the user to do it there.\n- A job may run twice, from the beginning, so it must be safe to repeat. What it leaves running on a Helper Mac is stopped when it ends, and `kill` there reaches only what the job started.",
+fn heavy_lines(a: &Agent) -> String {
+    let here = format!(
+        "\n\nPut `{c}` in front of a heavy command, one that keeps this Mac's processor busy for more than a minute or so, like a render or a game test: `{c} blender -b scene.blend -a`. Loft runs only a few heavy jobs at once on each Mac, whichever agents they come from, and the others wait their turn. It is still your command: the same folder, output, exit code and permission rules, with a line for its place in the queue while it waits and a last one like `Ran on Mac mini in 4 min`. It takes one command: for several, or a pipe, put them in a script or in `sh -c '…'`. Waiting counts in the Bash call's `timeout`, so run a job that may take longer than a call allows with `run_in_background`. Don't use it for quick commands or for servers, which would hold a place for as long as they run.",
+        c = crate::heavy::COMMAND
+    );
+    // A Codex agent's heavy jobs stay on this Mac (heavy.rs).
+    if a.harness() == crate::harness::CODEX {
+        return here;
+    }
+    here + &format!(
+        "\n\nThe user may have Helper Macs, other Macs of theirs that take heavy jobs. Name the folder the job needs and what to bring back, and it goes to one with room, else it runs here: `{c} --folder game --bring game/out blender -b game/scene.blend -o //out/ -a`. Without `--folder` it runs on this Mac.\n- `--folder <folder>`: a folder in your workspace. The Helper Mac gets a copy, and the next job sends only what changed. The command runs there in the same place in your workspace, so use relative paths, and only to what is in that folder. It gets no input and none of your shell's variables: put them in the command (`env SEED=4 …`).\n- `--bring <path>`: a file or folder it makes in that folder. Name each one (repeat the option): anything else it writes stays there and is gone at the next job. They replace yours once the job ended and all arrived, also when it failed.\n- `--mac '<name>'`: only on that Mac, this one included. The job waits for it. Measurements you compare (times, frame rates) must all ask for one Mac. A wrong name lists the Macs there are.\n- `--needs <program>`: a program the command runs, by name (repeat the option). The command's own program counts by itself, but name those a script or `sh -c` uses. When a Helper Mac lacks one, the job runs on another Mac, and its output says what is missing there and the version this Mac has. With `--mac` it fails instead.\n- You set up a Helper Mac yourself, as you do this Mac: install what is missing there with a job of its own (`{c} --mac '<name>' brew install ffmpeg`), in the same version as on this Mac, so both give the same result. The next job finds it. When an install needs the user's password or a click on that Mac, ask the user to do it there.\n- A job may run twice, from the beginning, so it must be safe to repeat. What it leaves running on a Helper Mac is stopped when it ends, and `kill` there reaches only what the job started.",
         c = crate::heavy::COMMAND
     )
 }
@@ -752,7 +766,7 @@ Be concise in chat. Lead with the answer or the result. When you finish a task, 
         ws = shown(&ws),
         at = shown(&at_base(state, a)),
         projects = shown(&state.settings.boot().projects_dir),
-        heavy = if mac { heavy_lines() } else { String::new() },
+        heavy = if mac { heavy_lines(a) } else { String::new() },
         simulator = if mac { simulator_line(state, a) } else { String::new() },
         host = crate::tailnet::host().unwrap_or_else(|| if mac { "<this Mac's Tailscale or LAN host name>" } else { "<this computer's Tailscale or LAN host name>" }.into()),
         ports = crate::ports::range(state, &a.id).map(|r| format!("{}–{}", r.start(), r.end())).unwrap_or_else(|_| "your port range".into()),

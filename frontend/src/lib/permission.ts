@@ -10,11 +10,11 @@ export function approvalNote(x: { enabled?: boolean; approved?: boolean; refused
 /** A new probe or watch command: allowing it is remembered for the agent (not "once"), but it's no saved rule either. */
 export const remembersAllow = (req: Pick<PermissionRequest, "tool_name" | "source">): boolean => req.tool_name === "Probe" && req.source === "prompt";
 
-/** Whether "Always allow" can save something. A Kill's rule is only ever one Loft made for a program it can name
- * (the backend checks it, and the answer can't post another), so an empty rule means none: only Allow once and Deny.
+/** Whether "Always allow" can save something. An empty rule means there is none to save (a Kill with no program Loft can
+ * name, a heavy job whose command it can't read), and the backend refuses one: only Allow once and Deny.
  * A change to the user's checkout (`Checkout`), a new heartbeat probe or watch command (`Probe`) and a CI recipe a
  * Lead tries (`LoftCiTry`) are only ever allowed once: each new one is shown to the user. */
 export function canAlwaysAllow(req: Pick<PermissionRequest, "tool_name" | "rule">): boolean {
   if (req.tool_name === "Checkout" || req.tool_name === "Probe" || req.tool_name === "LoftCiTry") return false;
-  return req.tool_name !== "Kill" || req.rule !== "";
+  return req.rule.trim() !== "";
 }

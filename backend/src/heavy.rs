@@ -7,6 +7,8 @@
 //! When that Mac drops off, Loft waits for it, then starts the job again on another, and at once when it lacks a program
 //! the job needs ([`Ask::needs`]). The rest of this page is a job on this Mac.
 //!
+//! An agent on Codex runs its heavy jobs on this Mac only ([`only_here`]).
+//!
 //! `loft-heavy <command>` is `loft heavy-job <command>` ([`cli`]), in the agent's own shell: it asks Loft for a place
 //! (`POST /heavy/<agent id>`), waits to be told to start, and then runs the command itself. So the folder, the
 //! environment, the output and the exit code are the command's own, and nothing goes through Loft. The kill guard, the
@@ -417,6 +419,17 @@ pub fn unwrapped(command: &str) -> &str {
     rest
 }
 
+/// Whether `command`, a Bash call's text, is a heavy job and Loft can't read which program it runs: there is no rule to
+/// save for it.
+pub fn unreadable(command: &str) -> bool {
+    let heavy = |text: &str| {
+        let first = text.trim_start().split(|c: char| c.is_whitespace() || ";&|<>()".contains(c)).next().unwrap_or_default();
+        first.replace(['"', '\'', '\\'], "").rsplit('/').next() == Some(COMMAND)
+    };
+    let runs = unwrapped(command);
+    heavy(command) && (word(runs).is_none() || heavy(runs))
+}
+
 /// What ends a word for a shell, on one line. Other white space, like a no-break space, is part of the word.
 const BLANK: [char; 2] = [' ', '\t'];
 
@@ -528,6 +541,15 @@ fn wanted(ws: &Path, ask: &Ask) -> Result<Want, String> {
     Ok(Want { command: ask.command.clone(), cwd, folder: Some(sent), bring, needs, lacks_here, ..Default::default() })
 }
 
+/// Why an agent on Codex can't have what `ask` wants: its heavy jobs run on this Mac, `here`.
+fn only_here(here: &str, ask: &Ask) -> Result<(), String> {
+    let elsewhere = ask.mac.as_ref().is_some_and(|m| m.trim().to_lowercase() != here.to_lowercase());
+    if elsewhere || ask.folder.is_some() || !ask.bring.is_empty() {
+        return Err(format!("an agent on Codex runs its heavy jobs only on this Mac, {here}, so leave out --folder, --bring and --mac"));
+    }
+    Ok(())
+}
+
 /// The Mac called `name`, as it is written, or why there is none: this one (`here`) or a Helper Mac.
 fn named(state: &AppState, here: &str, name: &str) -> Result<String, String> {
     let macs: Vec<String> = std::iter::once(here.to_string()).chain(state.db.helper_macs().unwrap_or_default().into_iter().map(|m| m.name)).collect();
@@ -563,10 +585,16 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
     }
     let asks = ask.needs.iter().filter(|p| may_run(&a, &ask.command, p)).cloned().collect();
     let ws = crate::agents::workspace(&state, &a.id);
+    let codex = a.harness() == crate::harness::CODEX;
     let (st, asked) = (state.clone(), ask.mac.clone());
     let read = move || {
         let mac = mac_name();
-        let only = asked.map(|name| named(&st, &mac, &name)).transpose()?;
+        let only = if codex {
+            only_here(&mac, &ask)?;
+            None
+        } else {
+            asked.map(|name| named(&st, &mac, &name)).transpose()?
+        };
         // The workspace is there once the agent ran.
         let _ = std::fs::create_dir_all(&ws);
         Ok::<_, String>((Want { asks, ..wanted(&ws, &ask)? }, only, mac))

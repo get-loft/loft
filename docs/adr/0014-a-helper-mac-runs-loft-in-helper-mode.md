@@ -11,7 +11,7 @@ Loft listens only on this machine's loopback address and has no token (ADR 0004)
 - **One Loft is in charge.** It keeps the agents, chat, memory, tickets and the queue of heavy jobs. A Helper Mac only runs the heavy jobs it is given; jobs never go the other way.
 - **The Helper Mac runs the same Loft program in a helper mode**, in the background, as the user. The Loft in charge supplies the program and keeps it on its own version.
 - **The Helper Mac connects to the Loft in charge, over Tailscale only.** It opens no port of its own. The user approves it once, by comparing a short code, and each Helper Mac has its own key, which stops working as soon as the Helper Mac is removed.
-- **A heavy job has the user's full access on the Helper Mac**, as an agent's commands have on the main Mac, and follows the agent's same permission rules. Agents may install the programs their jobs need there.
+- **A heavy job has the user's full access on the Helper Mac**, as an agent's commands have on the main Mac, and follows the agent's same permission rules. Agents may install the programs their jobs need there. An agent on Codex doesn't use it: its heavy jobs stay on the main Mac.
 - **The files on the main Mac are the originals.** An agent has a workspace on the Helper Mac with copies of the folders its jobs named, and results come back only when a job ends.
 
 Rejected:

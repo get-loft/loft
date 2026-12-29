@@ -14,7 +14,7 @@ final class NeedsYouTests: XCTestCase {
         XCTAssertTrue(request("Kill", "Kill(/d/*/App)").canAlwaysAllow)
         for rule in [nil, ""] { XCTAssertFalse(request("Kill", rule).canAlwaysAllow, rule ?? "nil") }
         XCTAssertTrue(request("Bash", "Bash(git *)").canAlwaysAllow)
-        XCTAssertTrue(request("Bash", nil).canAlwaysAllow)
+        for rule in [nil, ""] { XCTAssertFalse(request("Bash", rule).canAlwaysAllow, rule ?? "nil") }
         for rule in [nil, "", "Checkout(/d/loft)"] { XCTAssertFalse(request("Checkout", rule).canAlwaysAllow, rule ?? "nil") }
     }
 

@@ -21,7 +21,8 @@ itself on your Loft's version. The number beside each Mac is how many heavy jobs
 
 **A job runs as you, with your full access on that Mac**, as an agent's commands do on the main Mac. It follows the same
 permission rules of its agent, but nothing locks it into a folder: a mistake in a job can change or delete your own
-files there. Only add a Mac you are fine sharing with your agents.
+files there. Only add a Mac you are fine sharing with your agents. Agents on Codex never use it: their heavy jobs stay on
+the main Mac.
 
 - **Files:** a job gets a copy of the folder its agent named, under `~/.local/share/loft-helper/workspaces`. The
   originals stay on the main Mac, and only the files the agent asked for come back. A copy unused for 2 days is deleted.

@@ -143,7 +143,7 @@ function QuestionsCard({ req, compact }: { req: PermissionRequest; compact: bool
 
 function ToolCard({ req, compact }: { req: PermissionRequest; compact: boolean }) {
   const [rule, setRule] = useState(req.rule);
-  // A kill with no program to name has no rule to save: Allow once or Deny only. Its rule is Loft's, not editable.
+  // With no rule to save: Allow once or Deny only. A Kill's rule is Loft's, not editable.
   const noRule = !canAlwaysAllow(req);
   const decide = useAction();
   // Which button the running decision came from: it shows the spinner, the others just wait.

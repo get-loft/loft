@@ -48,6 +48,15 @@ fn an_allow_rule_covers_the_same_command_as_a_heavy_job_and_nothing_else() {
     // Always allow saves a rule for the command, never one for every heavy job.
     assert_eq!(suggest_rule("Bash", &bash("loft-heavy godot --test")), "Bash(godot *)");
     assert_eq!(unwrapped("loft-heavyish x"), "loft-heavyish x");
+    assert_eq!(suggest_rule("Bash", &bash("loft-heavyish x")), "Bash(loft-heavyish *)");
+    // None when Loft can't read which command it is.
+    for unread in [
+        "loft-heavy", "loft-heavy --", "loft-heavy --folder", "loft-heavy --folder game", "loft-heavy --folder=game", "loft-heavy --mac 'Attic'", "loft-heavy --folder game --bring game/out --needs ffmpeg",
+        "loft-heavy --folder game --", "loft-heavy --folder $PWD/game blender -b x", "loft-heavy --folder game --bring game/out/*.png blender -b x", "loft-heavy --folder game\\ assets blender -b x",
+        "loft-heavy --verbose blender -b x", "loft-heavy $TOOL -b x", "loft-heavy loft-heavy blender", "loft-heavy\nblender", "loft-heavy; blender", "'loft-heavy' blender", "/opt/loft/loft-heavy blender",
+    ] {
+        assert_eq!(suggest_rule("Bash", &bash(unread)), "", "{unread}");
+    }
     // Past its own options, unless they could hide another command.
     for options in ["--needs ffmpeg --needs=/opt/x/node", "--folder game", "--folder=game --bring 'game/my out' --mac \"Attic\"", "--mac Attic --"] {
         assert_eq!(unwrapped(&format!("loft-heavy {options} blender -b x")), "blender -b x", "{options}");
@@ -63,7 +72,7 @@ fn an_allow_rule_covers_the_same_command_as_a_heavy_job_and_nothing_else() {
         for option in ["--folder . --bring x", "--folder=.", "--mac Attic", "--"] {
             let command = bash(&format!("loft-heavy {option}{blank}blender rm -v victim"));
             assert!(!rule_matches("Bash(blender *)", "Bash", &command), "{command}");
-            assert_ne!(suggest_rule("Bash", &command), "Bash(blender *)", "{command}");
+            assert_eq!(suggest_rule("Bash", &command), "", "{command}");
         }
     }
 }
@@ -147,6 +156,13 @@ fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
     assert!(mac.contains("Put `loft-heavy` in front of a heavy command") && mac.contains("`run_in_background`") && mac.contains("Ran on Mac mini in 4 min"));
     for says in ["`--needs <program>`", "in the same version as on this Mac", "When an install needs the user's password or a click on that Mac, ask the user", "`--folder <folder>`", "`--bring <path>`", "`--mac '<name>'`", "A job may run twice", "Measurements you compare (times, frame rates) must all ask for one Mac"] {
         assert!(mac.contains(says), "{says}");
+    }
+    // One on Codex runs its heavy jobs on this Mac: the same words, without the Helper Mac parts.
+    let codex = st.db.update_agent(&a.id, |a| a.harness = crate::harness::CODEX.into()).unwrap().unwrap();
+    let mac = crate::agents::system_prompt_on(&st, &codex, "macos");
+    assert!(mac.contains("Put `loft-heavy` in front of a heavy command") && mac.contains("which would hold a place for as long as they run."));
+    for says in ["Helper Mac", "--folder", "--bring", "--mac", "--needs"] {
+        assert!(!mac.contains(says), "{says}");
     }
     for os in ["windows", "linux"] {
         assert!(!crate::agents::system_prompt_on(&st, &a, os).contains(COMMAND), "{os}");
