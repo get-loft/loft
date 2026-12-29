@@ -59,6 +59,17 @@ impl Attic {
     fn copy(&self, a: &Agent) -> PathBuf {
         self.folder.join("workspaces").join(&a.id)
     }
+
+    /// Until its helper ended by itself.
+    async fn ends(&mut self) {
+        for _ in 0..800 {
+            if self.child.try_wait().unwrap().is_some() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("its helper still runs");
+    }
 }
 
 /// A Loft that answers, an agent, and its workspace with the folder `game` in it.
@@ -1131,4 +1142,177 @@ async fn only_programs_the_job_needs_are_taken_as_missing() {
     let out = child.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.code() == Some(1) && !err.contains("/bin/date") && err.contains("it didn't say how it ended"), "{err}");
+}
+
+/// Pauses or resumes Helper Mac `id`.
+async fn pause(st: &AppState, id: &str, paused: bool) {
+    assert_eq!(st.http.put(url(st, &format!("/api/helper-macs/{id}"))).json(&json!({ "paused": paused })).send().await.unwrap().status(), 200);
+}
+
+async fn remove(st: &AppState, id: &str) {
+    assert_eq!(st.http.delete(url(st, &format!("/api/helper-macs/{id}"))).timeout(Duration::from_secs(10)).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_mac_ends_its_job_and_gets_no_more_until_it_is_resumed() {
+    let (st, a, ws) = setup().await;
+    let mac = attic(&st, "Attic").await;
+    st.db.set_helper_mac_at_once(&mac.id, 4).unwrap();
+    let job = heavy(&st, &a, &["--folder", "game", "sh", "-c", "echo $$ > pid; while [ ! -f go ]; do sleep 0.05; done; echo done"]);
+    pids(mac.copy(&a).join("pid"), 1).await;
+    pause(&st, &mac.id, true).await;
+    let shown = list(&st).await["helpers"][0].clone();
+    assert_eq!((&shown["paused"], &shown["running"], &shown["state"]), (&json!(true), &json!(1), &json!("online")));
+    std::fs::create_dir_all(ws.join("film")).unwrap();
+    let (_, _, err) = ran(&st, &a, &["--folder", "film", "true"]).await;
+    assert!(err.contains(&format!("Ran on {} in ", mac_name())), "it has room, but is paused: {err}");
+    let mut waits = heavy(&st, &a, &["--mac", "Attic", "--folder", "film", "echo", "ran"]);
+    let said = listen(&mut waits);
+    until("why it waits", 30, || said.lock().unwrap().contains('\n')).await;
+    assert_eq!(said.lock().unwrap().as_str(), "Attic is paused in Loft. This heavy job waits for it: place 1 of 1 in the queue.\n");
+
+    std::fs::write(mac.copy(&a).join("go"), "").unwrap();
+    let out = job.wait_with_output().unwrap();
+    assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(0), &b"done\n"[..]), "it ran to its end: {out:?}");
+    assert_eq!((running_on(&st, &mac.id), under_way(&st)), (0, 1), "the other still waits");
+    pause(&st, &mac.id, false).await;
+    let out = ends(waits).await;
+    assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(0), &b"ran\n"[..]));
+    until("its last line", 30, || said.lock().unwrap().contains("Ran on Attic in ")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_mac_moves_its_job_fails_those_that_asked_for_it_and_cleans_it_up() {
+    let (st, a, ws) = setup().await;
+    let mut mac = attic(&st, "Attic").await;
+    // Its folder goes too: what the test looks at later is elsewhere.
+    let notes = crate::testdir::TempDir::new("notes");
+    st.db.set_helper_mac_at_once(&mac.id, 2).unwrap();
+    std::fs::create_dir_all(ws.join("film")).unwrap();
+    let there = std::fs::canonicalize(&*mac.folder).unwrap();
+    let on = |file: &str, more: &str| format!("case $PWD in {}/*) echo $$ > {}; {more} sleep 45;; esac; echo here", there.display(), notes.join(file).display());
+    // A program it installs, out of Loft's folder.
+    let mut moves = heavy(&st, &a, &["--folder", "game", "sh", "-c", &on("moves", &format!("echo tool > {}; chmod 555 game;", notes.join("tool").display()))]);
+    let mut stuck = heavy(&st, &a, &["--mac", "Attic", "--folder", "film", "sh", "-c", &on("stuck", "")]);
+    let started = [pids(notes.join("moves"), 1).await[0], pids(notes.join("stuck"), 1).await[0]];
+    let mut waits = heavy(&st, &a, &["--mac", "Attic", "true"]);
+    until("the third", 30, || under_way(&st) == 3).await;
+    let said = [&mut moves, &mut stuck, &mut waits].map(listen);
+
+    remove(&st, &mac.id).await;
+    assert_eq!(list(&st).await["helpers"], json!([]));
+    let [moved, stuck, waited] = [ends(moves).await, ends(stuck).await, ends(waits).await];
+    assert_eq!((moved.status.code(), moved.stdout.as_slice()), (Some(0), &b"here\n"[..]));
+    assert_eq!((stuck.status.code(), waited.status.code()), (Some(1), Some(1)));
+    let why = "Attic was removed from Loft, and this job may run only there.\n";
+    for (said, starts, ends) in [
+        (&said[0], "Attic was removed from Loft. The job starts again from the beginning on another Mac.\n".to_string(), String::new()),
+        (&said[1], "Failed on Attic after ".into(), why.into()),
+        (&said[2], "Waiting for room on Attic: place 1 of 1 in the queue of heavy jobs.\n".into(), format!("Not run: {why}")),
+    ] {
+        until("its last line", 30, || said.lock().unwrap().starts_with(&starts) && said.lock().unwrap().ends_with(&ends)).await;
+    }
+
+    mac.ends().await;
+    assert!(!there.exists(), "with its program, key and workspaces, one of them read-only");
+    assert!(started.iter().all(|p| !alive(*p)));
+    assert_eq!(text(notes.join("tool")), "tool\n", "what an agent installed stays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mac_removed_while_away_cleans_itself_up_when_it_is_back_but_not_one_added_again() {
+    let (st, a, _) = setup().await;
+    let wire = Wire::new(&st).await;
+    let mut mac = attic_by(&st, "Attic", &wire.url()).await;
+    let notes = crate::testdir::TempDir::new("notes");
+    let script = format!("case $PWD in {}/*) echo $$ > {}; sleep 45;; esac", std::fs::canonicalize(&*mac.folder).unwrap().display(), notes.join("pid").display());
+    let mut job = heavy(&st, &a, &["--folder", "game", "sh", "-c", &script]);
+    let said = listen(&mut job);
+    let pid = pids(notes.join("pid"), 1).await[0];
+    wire.cut();
+    crate::helpers::tests::later(&st, GONE);
+    remove(&st, &mac.id).await;
+    assert_eq!(ends(job).await.status.code(), Some(0), "at once, not after 5 minutes");
+    assert!(said.lock().unwrap().contains("Attic was removed from Loft."));
+    assert!(alive(pid) && mac.copy(&a).exists(), "Loft can't reach it yet");
+    wire.restore(&st);
+    mac.ends().await;
+    assert!(!mac.folder.exists() && !alive(pid));
+
+    // The line was pasted there again before the old helper heard.
+    let mut mac = attic(&st, "Attic").await;
+    std::fs::write(mac.folder.join("loft"), "the new one").unwrap();
+    std::fs::write(mac.folder.join("key"), "the new key").unwrap();
+    remove(&st, &mac.id).await;
+    mac.ends().await;
+    assert_eq!((text(mac.folder.join("key")).as_str(), text(mac.folder.join("loft")).as_str()), ("the new key", "the new one"));
+}
+
+/// The Mac is removed while Loft takes in what it sent, and while one of its jobs is being cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_mac_s_last_results_don_t_mix_with_the_next_one_s_and_a_cancelled_job_ends() {
+    const FILES: usize = 10_000;
+    let (st, a, ws) = setup().await;
+    add(&st, "Attic");
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    let (child, id) = given(&st, &a, "game/out").await;
+    let files = |n: usize, what: &str| (0..n).map(|i| format!("{}\n{what}", json!({ "path": format!("game/out/{i}"), "kind": "file", "size": 3, "mtime": 0, "mode": 420 }))).collect::<String>();
+    add(&st, "Cellar");
+    let results = format!("/helper/jobs/{id}/results/0");
+    let first = async { post(&st, "Attic", &results, files(FILES, "old")).await.0 };
+    let removes = async {
+        until("the first Mac's results to come", 30, || remote::aside(&st, &id).join("50").exists()).await;
+        assert!(!remote::aside(&st, &id).join((FILES - 1).to_string()).exists(), "too late to test it");
+        post(&st, "Cellar", "/helper/hello", hello(json!([]))).await;
+        remove(&st, "Attic").await;
+        assert!(remote::aside(&st, &id).join((FILES - 1).to_string()).exists(), "that call ended first");
+    };
+    tokio::join!(first, removes);
+    assert_eq!(running_on(&st, "Cellar"), 1);
+    assert_eq!(post(&st, "Attic", &format!("/helper/jobs/{id}/results/1"), files(1, "old")).await.0, 410);
+    post(&st, "Cellar", "/helper/hello", hello(json!([]))).await;
+    assert_eq!(post(&st, "Cellar", &results, files(100, "new")).await.0, 200);
+    assert_eq!(post(&st, "Cellar", &format!("/helper/jobs/{id}/end/1"), json!({ "code": 0, "missing": [] }).to_string()).await.0, 200);
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(0));
+    assert_eq!(std::fs::read_dir(ws.join("game/out")).unwrap().count(), 100);
+
+    let child = heavy(&st, &a, &["--folder", "game", "x"]);
+    until("the job to start", 30, || running_on(&st, "Cellar") == 1).await;
+    post(&st, "Cellar", "/helper/hello", hello(json!([]))).await;
+    stop_agent(&st, &a.id);
+    assert_eq!(under_way(&st), 1, "until that Mac says it ended");
+    remove(&st, "Cellar").await;
+    assert_eq!((under_way(&st), child.wait_with_output().unwrap().status.code()), (0, Some(143)));
+    assert_eq!(list(&st).await["finished"][0]["state"], "cancelled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_unused_for_2_days_and_a_deleted_agent_s_workspace_go_from_that_mac() {
+    let (st, a, ws) = setup().await;
+    let mut mac = attic(&st, "Attic").await;
+    std::fs::create_dir_all(ws.join("film")).unwrap();
+    for folder in ["film", "game"] {
+        let (code, _, err) = ran(&st, &a, &["--folder", folder, "true"]).await;
+        assert!(code == 0 && err.contains("Ran on Attic"), "{err}");
+    }
+    let b = agent(&st, "Bob", "");
+    std::fs::create_dir_all(workspace(&st, &b.id).join("game")).unwrap();
+    ran(&st, &b, &["--folder", "game", "true"]).await;
+    // As if the film was used 2 days ago: it is gone once the helper looks, as it does when it starts.
+    until("its last use to be noted", 30, || text(mac.folder.join("used.json")).contains(&b.id)).await;
+    mac.child.kill().unwrap();
+    mac.child.wait().unwrap();
+    let mut used: Value = serde_json::from_str(&text(mac.folder.join("used.json"))).unwrap();
+    let last = used[&a.id]["film"].as_u64().unwrap();
+    used[&a.id]["film"] = json!(last - 2 * 24 * 60 * 60);
+    std::fs::write(mac.folder.join("used.json"), used.to_string()).unwrap();
+    mac.child = start(&mac.folder);
+    until("the film to go", 30, || !mac.copy(&a).join("film").exists()).await;
+    assert_eq!(text(mac.copy(&a).join("game/scene")), "a scene", "the game was used since");
+
+    st.db.delete_agent(&b.id).unwrap();
+    until("Bob's workspace to go", 40, || !mac.copy(&b).exists()).await;
+    assert!(mac.copy(&a).join("game/scene").exists());
+    let (_, _, err) = ran(&st, &a, &["--folder", "film", "true"]).await;
+    assert!(err.contains("Ran on Attic"), "its copy is made again: {err}");
 }

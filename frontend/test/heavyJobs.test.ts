@@ -50,7 +50,8 @@ const ENDED = [
   ended("cut", 9, { state: "interrupted" }),
   ended("never", 1, { state: "cancelled", started_at: null }),
 ];
-const queue = (more: object = {}) => ({ mac: "Studio", at_once: 2, running: [], waiting: [], finished: [], helpers: [], asks: [], ...more });
+const REMOVE_LINE = "~/.local/share/loft-helper/loft helper remove";
+const queue = (more: object = {}) => ({ mac: "Studio", at_once: 2, running: [], waiting: [], finished: [], helpers: [], asks: [], remove_line: REMOVE_LINE, ...more });
 
 const flush = () => act(async () => new Promise((r) => setTimeout(r, 15)));
 async function render(at = "/settings/heavy") {
@@ -263,7 +264,7 @@ test("each job shows the Mac it runs on or asked for, and each Mac counts its ow
   assert.match(c.macs().textContent!, /StudioThis Mac1 running.*Attic MacBookOnline1 running/);
 });
 
-const helper = (id: string, name: string, more: object = {}) => ({ id, name, state: "online", at_once: 1, running: 0, update_error: null, last_seen_at: ago(0), ...more });
+const helper = (id: string, name: string, more: object = {}) => ({ id, name, state: "online", paused: false, at_once: 1, running: 0, update_error: null, last_seen_at: ago(0), ...more });
 const asks = (more: object = {}) => ({ id: "a1", name: "Attic MacBook", state: "waiting", code: "482 913", expires_in: 102, ...more });
 const LINE = "curl -fsSL https://studio.tail1234.ts.net/helper/install | sh";
 const add = (c: { macs: () => HTMLElement }) => press([...c.macs().querySelectorAll("button")].find((b) => b.textContent === "+ Add a Helper Mac")!);
@@ -358,6 +359,95 @@ test("Deny, or an answer in Needs you, closes the dialog; a code that expired go
   line = queue({ helpers: [helper("a3", "Attic MacBook")], asks: [asks({ id: "a3", state: "allowed", code: null, expires_in: null })] });
   await moved();
   assert.equal(dialog(), null);
+});
+
+test("Pause and Resume act at once in every state, the button breathes meanwhile, and one that fails says why", async () => {
+  serve(queue({ helpers: [helper("m1", "Attic MacBook", { running: 1 }), helper("m2", "Old Mini", { state: "offline", last_seen_at: ago(180) }), helper("m3", "Travel Air", { state: "updating" })] }));
+  const c = await render();
+  const rows = () => [...c.macs().querySelectorAll("li")];
+  const button = (name: string) => c.macs().querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+  assert.deepEqual(rows().map((r) => [...r.querySelectorAll("button")].map((b) => b.getAttribute("aria-label"))), [
+    [],
+    ["Pause Attic MacBook", "Remove Attic MacBook"],
+    ["Pause Old Mini", "Remove Old Mini"],
+    ["Pause Travel Air", "Remove Travel Air"],
+  ]);
+  const sent: any[] = [];
+  let answer = () => {};
+  api.pauseHelper = (id: string, paused: boolean) => {
+    sent.push([id, paused]);
+    return new Promise((r) => (answer = () => ((line = { ...line, helpers: line.helpers.map((m: any) => (m.id === id ? { ...m, paused } : m)) }), r({ ok: true }))));
+  };
+  await press(button("Pause Attic MacBook"));
+  assert.equal(dialog(), null, "no dialog");
+  const waits = button("Pause Attic MacBook");
+  await press(waits);
+  assert.deepEqual([sent, waits.getAttribute("aria-busy"), waits.disabled, waits.classList.contains("animate-breathe")], [[["m1", true]], "true", false, true], "sent once, and it keeps the focus");
+  await act(async () => answer());
+  await flush();
+  const said = (n: number) => [rows()[n].querySelector(".chip")!.textContent, rows()[n].querySelector(".text-fg-3")!.textContent];
+  assert.deepEqual(said(1), ["Paused", "Finishing 1 job, then gets no more until you resume it"]);
+  assert.match(rows()[1].querySelector(".chip")!.className, /text-fg-2/);
+  line = { ...line, helpers: line.helpers.map((m: any) => ({ ...m, running: 0 })) };
+  await moved();
+  assert.deepEqual(said(1), ["Paused", "Gets no jobs until you resume it"]);
+  await press(button("Pause Old Mini"));
+  await act(async () => answer());
+  await flush();
+  assert.equal(said(2)[0], "Paused", "also one that is offline");
+
+  api.pauseHelper = async () => Promise.reject(new Error("Loft is restarting"));
+  await press(button("Resume Attic MacBook"));
+  assert.equal(c.macs().querySelector("[role=alert]")!.textContent, "Couldn't resume Attic MacBook: Loft is restarting");
+  assert.deepEqual([said(1)[0], button("Resume Attic MacBook").getAttribute("aria-busy")], ["Paused", "false"], "nothing changed");
+  api.pauseHelper = async (id: string, paused: boolean) => (sent.push([id, paused]), (line = { ...line, helpers: line.helpers.map((m: any) => (m.id === id ? { ...m, paused } : m)) }), { ok: true });
+  await press(button("Resume Attic MacBook"));
+  assert.deepEqual([sent.at(-1), said(1)[0], c.macs().querySelector("[role=alert]")], [["m1", false], "Online", null]);
+});
+
+test("a job that waits for a paused Mac says so under its command", async () => {
+  const waiting = [{ ...WAITS[0], only: "Attic MacBook" }, { ...WAITS[1], only: "Old Mini" }, { ...WAITS[1], id: "w3" }];
+  serve(queue({ waiting, helpers: [helper("m1", "Attic MacBook", { paused: true }), helper("m2", "Old Mini", { state: "offline" })] }));
+  const c = await render();
+  const under = () => [...c.jobs().querySelectorAll("li")].map((li) => li.querySelector(".flex-1")!.children[2]?.textContent);
+  assert.deepEqual(under(), ["Waits for Attic MacBook, which is paused", undefined, undefined]);
+  line = { ...line, helpers: [helper("m1", "Attic MacBook")] };
+  await moved();
+  assert.deepEqual(under(), [undefined, undefined, undefined]);
+});
+
+test("Remove asks first, saying what is deleted, what stays and how to do it by hand, then takes the Mac off with a toast", async () => {
+  serve(queue({ helpers: [helper("m1", "Attic MacBook", { running: 1 }), helper("m2", "Old Mini", { state: "offline", last_seen_at: ago(180) })] }));
+  const c = await render();
+  const { Toaster } = await vite.ssrLoadModule("/src/components/FloatingBar.tsx");
+  const root = createRoot(document.body.appendChild(document.createElement("div")));
+  mounted.push(() => act(() => root.unmount()));
+  await act(async () => root.render(h(Toaster)));
+  const button = (name: string) => c.macs().querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+  const sent: string[] = [];
+  let answer = (_?: Error) => {};
+  api.removeHelper = (id: string) => (sent.push(id), new Promise((ok, no) => (answer = (e) => (e ? no(e) : ((line = { ...line, helpers: line.helpers.filter((m: any) => m.id !== id) }), ok({ ok: true }))))));
+  const REST = "Deleted from that Mac: Loft's helper, its key, its background service and the agents' workspaces there.Stays: the programs agents installed there, such as Blender.To clean it up yourself, paste this in that Mac's Terminal:Copy" + REMOVE_LINE + "CancelRemove";
+  await press(button("Remove Attic MacBook"));
+  assert.equal(dialog()!.textContent, "Remove Attic MacBook?It stops being a Helper Mac at once. Its running job goes back to the queue and starts again on another Mac." + REST);
+  await press(inDialog("Cancel"));
+  assert.deepEqual([dialog(), sent], [null, []]);
+  await press(button("Remove Old Mini"));
+  assert.equal(dialog()!.textContent, "Remove Old Mini?It stops being a Helper Mac at once. It is offline, so it cleans itself up when it next connects." + REST);
+
+  await press(inDialog("Remove"));
+  await press(inDialog("Remove"));
+  assert.deepEqual([sent, inDialog("Remove").getAttribute("aria-busy"), inDialog("Remove").classList.contains("animate-breathe")], [["m2"], "true", true], "sent once");
+  await act(async () => answer(new Error("Loft is restarting")));
+  await flush();
+  assert.equal(dialog()!.querySelector("[role=alert]")!.textContent, "Loft is restarting", "a failed one says why and stays");
+  assert.match(c.macs().textContent!, /Old Mini/);
+  await press(inDialog("Remove"));
+  await act(async () => answer());
+  await flush();
+  assert.equal(dialog(), null);
+  assert.doesNotMatch(c.macs().textContent!, /Old Mini/);
+  assert.match(document.body.textContent!, /Old Mini was removed\./);
 });
 
 test("with no Tailscale https address the dialog has no line and leads to Other devices", async () => {

@@ -1494,6 +1494,10 @@ export const api = {
   answerHelper: (id: string, allow: boolean) => req<{ ok: boolean }>("POST", `/helper-macs/asks/${encodeURIComponent(id)}`, { allow }),
   /** How many heavy jobs a Helper Mac runs at once. */
   saveHelper: (id: string, at_once: number) => req<{ ok: boolean }>("PUT", `/helper-macs/${encodeURIComponent(id)}`, { at_once }),
+  /** Whether a Helper Mac gets no more jobs until resumed. */
+  pauseHelper: (id: string, paused: boolean) => req<{ ok: boolean }>("PUT", `/helper-macs/${encodeURIComponent(id)}`, { paused }),
+  /** Removes a Helper Mac, which then deletes what Loft put there. */
+  removeHelper: (id: string) => req<{ ok: boolean }>("DELETE", `/helper-macs/${encodeURIComponent(id)}`),
   /** Cancels a heavy job that waits or runs; the answer comes once it ended. */
   cancelHeavyJob: (id: string) => req<{ ok: boolean }>("POST", `/heavy-jobs/${encodeURIComponent(id)}/cancel`, {}),
   /** Whether a project has Loft CI, and the CI recipe on its base branch. */

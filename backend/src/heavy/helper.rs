@@ -12,6 +12,9 @@
 //!
 //! When Loft says so, between jobs, it updates itself ([`Helper::update`]): it goes on calling meanwhile, and its program
 //! is replaced only by one that is whole and runs here.
+//!
+//! A copy no job used for 2 days is deleted (copies.rs), as is the workspace of an agent Loft no longer has. Once Loft says
+//! this Mac was removed, or with `loft helper remove` in its Terminal ([`remove`]), all that Loft put here is.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -30,6 +33,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
+use super::copies::Copies;
 use super::files::{self, Entry, Kind, Unpack};
 use super::remote::{End, Order, PIECE};
 use super::{File, Root, os};
@@ -64,6 +68,15 @@ const START: &str = r#"PATH="$LOFT_SHIMS:${LOFT_PATH:-$PATH}"; unset LOFT_SHIMS 
 /// Prints the PATH of the shell it runs in between two NULs, which tell it from what the user's profile prints.
 const SAY_PATH: &str = r#"/usr/bin/printf '\0%s\0' "$PATH""#;
 
+/// How often copies nobody uses are looked for.
+const SWEEPS: Duration = Duration::from_secs(60 * 60);
+
+/// What the script (helpers/install.sh) makes in the user's home, and the name of its service.
+const FOLDER: &str = ".local/share/loft-helper";
+const PLIST: &str = "Library/LaunchAgents/dev.loft.helper.plist";
+const LOG: &str = "Library/Logs/loft-helper.log";
+const LABEL: &str = "dev.loft.helper";
+
 /// How long the user's profile may take to set the PATH.
 const PROFILE: Duration = Duration::from_secs(20);
 
@@ -74,6 +87,7 @@ struct Helper {
     folder: PathBuf,
     /// The jobs it has, each with the way to stop it.
     jobs: Mutex<HashMap<String, watch::Sender<bool>>>,
+    copies: Arc<Copies>,
     /// The update under way, or why the last one failed until Loft was told.
     update: Mutex<Update>,
     /// A job is gone, or an update failed.
@@ -113,7 +127,8 @@ pub fn run(url: String, key: String, folder: &Path) -> ! {
         // No limit on a whole call, which may be a big file: only on how long nothing comes.
         let http = reqwest::Client::builder().read_timeout(Duration::from_secs(60)).connect_timeout(EVERY).build()?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
-        anyhow::Ok((rt, Helper { http, url, key, folder, jobs: Default::default(), update: Default::default(), news: Notify::new() }))
+        let copies = Arc::new(Copies::open(&folder));
+        anyhow::Ok((rt, Helper { http, url, key, folder, copies, jobs: Default::default(), update: Default::default(), news: Notify::new() }))
     })();
     match started {
         Ok((rt, helper)) => rt.block_on(Arc::new(helper).call()),
@@ -135,16 +150,86 @@ pub(super) fn end_left(folder: &Path) {
     }
 }
 
+fn home(at: &str) -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(at)
+}
+
+/// Whether `launchctl <what>` works on the helper's service. Unloading it (`bootout`) also ends it.
+fn service(what: &str) -> bool {
+    // SAFETY: no arguments.
+    let target = format!("gui/{}/{LABEL}", unsafe { libc::getuid() });
+    crate::sys::command("launchctl").args([what, &target]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// Deletes all that Loft put on this Mac: what is in `folder` and the service's files. The key and the program go last, so one
+/// cut short is done again when the service next starts. They stay when the key there isn't `key` any more, as the line was
+/// pasted again. False when something couldn't be deleted, which it says.
+fn clean(folder: &Path, key: Option<&str>) -> bool {
+    end_left(folder);
+    let mut all = true;
+    let mut wipe = |at: PathBuf| {
+        if let Err(e) = files::wipe(&at) {
+            println!("{e:#}");
+            all = false;
+        }
+    };
+    for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        if !["key", "url", "loft"].iter().any(|kept| e.file_name() == *kept) {
+            wipe(e.path());
+        }
+    }
+    let now = std::fs::read_to_string(folder.join("key"));
+    if key.is_none_or(|key| !now.is_ok_and(|now| now.trim() != key)) {
+        for at in [home(PLIST), home(LOG), folder.into()] {
+            wipe(at);
+        }
+    }
+    all
+}
+
+/// `loft helper remove`: takes the helper off this Mac, whether Loft can be reached or not.
+pub fn remove() -> ! {
+    let folder = home(FOLDER);
+    if !folder.exists() {
+        println!("Loft's helper isn't on this Mac.");
+        std::process::exit(0);
+    }
+    // It ends first, so it makes nothing again.
+    if home(PLIST).exists() {
+        service("bootout");
+        for _ in 0..40 {
+            if !service("print") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    if !clean(&folder, None) {
+        println!("The rest of Loft's helper was removed from this Mac. Delete what is named above yourself.");
+        std::process::exit(1);
+    }
+    println!("Loft's helper was removed from this Mac. Programs that agents installed here stay.\nIf Loft still lists this Mac, remove it there too: Settings > Heavy jobs.");
+    std::process::exit(0)
+}
+
 impl Helper {
     /// Calls the Loft in charge for as long as it runs. What it says goes to its log, once until it changes.
     async fn call(self: Arc<Self>) -> ! {
+        let copies = self.copies.clone();
+        tokio::spawn(async move {
+            loop {
+                let copies = copies.clone();
+                let _ = tokio::task::spawn_blocking(move || copies.sweep(std::time::SystemTime::now())).await;
+                tokio::time::sleep(SWEEPS).await;
+            }
+        });
         let mut said = String::new();
         // Held by Loft until there is something to do, but not while it isn't known to be there.
         let mut wait = false;
         loop {
             let has: Vec<String> = self.jobs.lock().unwrap().keys().cloned().collect();
             let failed = self.update.lock().unwrap().failed.clone();
-            let hello = self.http.post(format!("{}/helper/hello", self.url)).bearer_auth(&self.key).timeout(EVERY * 2).json(&json!({ "version": BUILT_FROM, "jobs": has, "wait": wait, "failed": failed }));
+            let hello = self.http.post(format!("{}/helper/hello", self.url)).bearer_auth(&self.key).timeout(EVERY * 2).json(&json!({ "version": BUILT_FROM, "jobs": has, "wait": wait, "failed": failed, "agents": self.copies.agents() }));
             let sent = tokio::select! {
                 sent = hello.send() => sent,
                 // Loft gives its place away once it hears.
@@ -152,6 +237,7 @@ impl Helper {
             };
             let (say, orders) = match sent {
                 Ok(r) if r.status().is_success() => (format!("connected to {}", self.url), r.json::<Value>().await.ok()),
+                Ok(r) if r.status() == StatusCode::GONE => self.removed().await,
                 Ok(r) if r.status() == StatusCode::UNAUTHORIZED => (format!("{} doesn't know this Mac's key", self.url), None),
                 Ok(r) => (format!("{} answered {}", self.url, r.status()), None),
                 Err(e) if e.is_timeout() => (format!("{} doesn't answer", self.url), None),
@@ -173,6 +259,10 @@ impl Helper {
             for id in ids("start") {
                 self.clone().start(id);
             }
+            for agent in ids("gone").into_iter().filter(|a| self.copies.agents().contains(a)) {
+                let copies = self.copies.clone();
+                tokio::task::spawn_blocking(move || copies.forget(&agent));
+            }
             let stop = ids("stop");
             for id in &stop {
                 if let Some(tell) = self.jobs.lock().unwrap().get(id) {
@@ -187,6 +277,29 @@ impl Helper {
                 self.clone().update(version.into());
             }
         }
+    }
+
+    /// The user removed this Mac: ends its jobs, deletes all that Loft put here, and its service with this program.
+    async fn removed(&self) -> ! {
+        println!("{} removed by Loft: cleaning up", now());
+        for tell in self.jobs.lock().unwrap().values() {
+            let _ = tell.send(true);
+        }
+        // What is still there after that, `clean` ends.
+        for _ in 0..300 {
+            if self.jobs.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let installed = home(PLIST).exists();
+        let (folder, key) = (self.folder.clone(), self.key.clone());
+        let _ = tokio::task::spawn_blocking(move || clean(&folder, Some(&key))).await;
+        // Not when the line was pasted again: the service starts again, with the new key.
+        if installed && !home(PLIST).exists() {
+            service("bootout");
+        }
+        std::process::exit(0)
     }
 
     /// Replaces this program with the Loft in charge's, of `version`, and restarts into it, unless it is doing so.
@@ -267,6 +380,8 @@ impl Helper {
                 let _ = job.send("end", |r| r.json(&End { error: Some(why.clone()), ..Default::default() })).await;
             }
             let _ = std::fs::remove_dir_all(job.parts());
+            let (copies, job) = (self.copies.clone(), id.clone());
+            let _ = tokio::task::spawn_blocking(move || copies.end(&job)).await;
             drop(awake);
             self.jobs.lock().unwrap().remove(&id);
             self.news.notify_one();
@@ -370,7 +485,11 @@ impl Running {
                 return self.send("end", |r| r.json(&End { lacks: lacks.clone(), ..Default::default() })).await;
             }
         }
-        let ws = self.helper.folder.join("workspaces").join(&order.agent);
+        let ws = self.helper.copies.workspace(&order.agent);
+        let (copies, id, agent) = (self.helper.copies.clone(), self.id.clone(), order.agent.clone());
+        // A job with no folder may use any of them.
+        let uses = [order.folder.clone().unwrap_or_default(), order.cwd.clone()];
+        blocking(move || Ok(copies.begin(&id, &agent, uses))).await?;
         let entries = Arc::new(order.entries);
         if let Some(folder) = order.folder.clone() {
             self.copy(&ws, folder, entries.clone()).await?;

@@ -17,10 +17,12 @@ pub struct HelperMac {
     pub name: String,
     pub at_once: u32,
     pub last_seen_at: String,
+    /// The user keeps it for themselves: it gets no more jobs.
+    pub paused: bool,
 }
 
 fn helper_mac(r: &rusqlite::Row) -> rusqlite::Result<HelperMac> {
-    Ok(HelperMac { id: r.get(0)?, name: r.get(1)?, at_once: r.get(2)?, last_seen_at: r.get(3)? })
+    Ok(HelperMac { id: r.get(0)?, name: r.get(1)?, at_once: r.get(2)?, last_seen_at: r.get(3)?, paused: r.get(4)? })
 }
 
 #[derive(Clone)]
@@ -1784,7 +1786,13 @@ CREATE TABLE IF NOT EXISTS helper_macs (
     key_hash TEXT NOT NULL UNIQUE,
     at_once INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
-    last_seen_at TEXT NOT NULL
+    last_seen_at TEXT NOT NULL,
+    paused INTEGER NOT NULL DEFAULT 0
+);
+-- The keys, as hashes, of the Helper Macs the user removed: one that calls with it is told so, and cleans itself up.
+CREATE TABLE IF NOT EXISTS removed_helper_macs (
+    key_hash TEXT PRIMARY KEY,
+    removed_at TEXT NOT NULL
 );
 -- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
 -- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
@@ -3303,7 +3311,7 @@ impl Db {
     /// The Helper Macs, in the order they were added.
     pub fn helper_macs(&self) -> Result<Vec<HelperMac>> {
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare("SELECT id, name, at_once, last_seen_at FROM helper_macs ORDER BY created_at, rowid")?;
+        let mut st = c.prepare("SELECT id, name, at_once, last_seen_at, paused FROM helper_macs ORDER BY created_at, rowid")?;
         let rows = st.query_map([], helper_mac)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -3311,7 +3319,7 @@ impl Db {
     /// The Helper Mac whose key has this hash.
     pub fn helper_mac_with(&self, key_hash: &str) -> Result<Option<HelperMac>> {
         let c = self.0.lock().unwrap();
-        Ok(c.query_row("SELECT id, name, at_once, last_seen_at FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
+        Ok(c.query_row("SELECT id, name, at_once, last_seen_at, paused FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
     }
 
     pub fn helper_mac_seen(&self, id: &str, at: &str) -> Result<()> {
@@ -3322,6 +3330,27 @@ impl Db {
     /// False when there's no such Helper Mac.
     pub fn set_helper_mac_at_once(&self, id: &str, n: u32) -> Result<bool> {
         Ok(self.0.lock().unwrap().execute("UPDATE helper_macs SET at_once = ?2 WHERE id = ?1", params![id, n])? > 0)
+    }
+
+    /// False when there's no such Helper Mac.
+    pub fn set_helper_mac_paused(&self, id: &str, paused: bool) -> Result<bool> {
+        Ok(self.0.lock().unwrap().execute("UPDATE helper_macs SET paused = ?2 WHERE id = ?1", params![id, paused])? > 0)
+    }
+
+    /// Takes Helper Mac `id` off, keeping its key's hash as a removed one's: what it was, None when there's no such one.
+    pub fn remove_helper_mac(&self, id: &str, at: &str) -> Result<Option<HelperMac>> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO removed_helper_macs (key_hash, removed_at) SELECT key_hash, ?2 FROM helper_macs WHERE id = ?1", params![id, at])?;
+        let mac = tx.query_row("DELETE FROM helper_macs WHERE id = ?1 RETURNING id, name, at_once, last_seen_at, paused", [id], helper_mac).optional()?;
+        tx.commit()?;
+        Ok(mac)
+    }
+
+    /// Whether the key with this hash was a Helper Mac's that the user removed.
+    pub fn helper_mac_removed(&self, key_hash: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM removed_helper_macs WHERE key_hash = ?1)", [key_hash], |r| r.get(0))?)
     }
 
     /// CI run `id`, as JSON.

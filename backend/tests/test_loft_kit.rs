@@ -1036,7 +1036,7 @@ fn a_helper_mac_is_approved_by_its_code_then_runs_loft_in_helper_mode_and_reconn
     let bin = scratch.join("bin");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    let service = "#!/bin/sh\n[ \"$1\" = print ] && exit 1\n[ \"$1\" = bootstrap ] || exit 0\nat() { plutil -extract \"$1\" raw \"$plist\"; }\nplist=$3\n\"$(at ProgramArguments.0)\" \"$(at ProgramArguments.1)\" \"$(at ProgramArguments.2)\" >> \"$(at StandardOutPath)\" 2>&1 < /dev/null &\necho $! > \"$HOME/pid\"\n";
+    let service = "#!/bin/sh\necho \"$1 $2\" >> \"$HOME/launchctl\"\n[ \"$1\" = print ] && exit 1\n[ \"$1\" = bootout ] && { [ -f \"$HOME/pid\" ] && kill $(cat \"$HOME/pid\"); exit; }\n[ \"$1\" = bootstrap ] || exit 0\nat() { plutil -extract \"$1\" raw \"$plist\"; }\nplist=$3\n\"$(at ProgramArguments.0)\" \"$(at ProgramArguments.1)\" \"$(at ProgramArguments.2)\" >> \"$(at StandardOutPath)\" 2>&1 < /dev/null &\necho $! > \"$HOME/pid\"\n";
     std::fs::write(bin.join("launchctl"), service).unwrap();
     std::fs::set_permissions(bin.join("launchctl"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let _helper = Helper(home.join("pid"));
@@ -1097,5 +1097,30 @@ fn a_helper_mac_is_approved_by_its_code_then_runs_loft_in_helper_mode_and_reconn
     wait_for("the helper to notice", || log().contains("can't reach"));
     let up = Up::on(&machine, up.folder.clone(), || port);
     wait_for("the helper to reconnect", || json(port, "GET", "/api/heavy-jobs", None)["helpers"][0]["state"] == "online");
+
+    // Removed on the page, it deletes all the script made, with its service. What the user has there stays.
+    let made = |all: &[PathBuf]| all.iter().filter(|f| home.join(f).is_file() && f.to_string_lossy().contains("oft") && !f.starts_with("bin")).cloned().collect::<Vec<_>>();
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(home.join("bin/blender"), "installed by an agent").unwrap();
+    let id = view()["helpers"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(made(&listing(&home)).len(), 6, "the program, key, url, used.json, service and log: {:?}", listing(&home));
+    std::fs::remove_file(home.join("launchctl")).unwrap();
+    json(port, "DELETE", &format!("/api/helper-macs/{id}"), None);
+    let calls = || std::fs::read_to_string(home.join("launchctl")).unwrap_or_default();
+    wait_for("the service to go", || calls().starts_with("bootout gui/") && calls().trim().ends_with("/dev.loft.helper"));
+    assert!(!folder.exists() && !plist.exists(), "{:?}", listing(&home));
+    assert_eq!(made(&listing(&home)), Vec::<PathBuf>::new());
+    assert!(home.join("bin/blender").exists());
+
+    // The line of the page does the same in that Mac's Terminal, with Loft gone.
+    std::fs::create_dir_all(folder.join("workspaces/a")).unwrap();
+    std::fs::copy(LOFT, folder.join("loft")).unwrap();
+    std::fs::write(&plist, "").unwrap();
+    let line = view()["remove_line"].as_str().unwrap().to_string();
     up.down();
+    let paste = || Command::new("sh").args(["-c", &line]).env("HOME", &home).env("PATH", format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", bin.display())).output().unwrap();
+    let out = paste();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).starts_with("Loft's helper was removed from this Mac."), "{out:?}");
+    assert!(!folder.exists() && !plist.exists());
+    assert!(home.join("bin/blender").exists());
 }

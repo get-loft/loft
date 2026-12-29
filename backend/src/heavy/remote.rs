@@ -6,7 +6,8 @@
 //! numbered, so a call it had to make twice counts once.
 //!
 //! When its calls stop, its jobs go on there and Loft waits ([`lost`]): what it couldn't send comes once it calls again.
-//! After [`WAITS`] a job starts again on another Mac ([`give_up`]), and the one there is stopped if that Mac returns.
+//! After [`WAITS`] a job starts again on another Mac ([`give_up`]), and the one there is stopped if that Mac returns. When the
+//! user removes a Mac, its jobs do so at once ([`removed`]).
 //!
 //! Before anything is sent, the Helper Mac looks for the programs the job needs. When one is missing, the job goes to
 //! another Mac ([`missing`]).
@@ -52,6 +53,8 @@ pub(super) struct Link {
     pub(super) lost: Option<Instant>,
     /// It ended, and Loft is taking that in: it isn't started again any more.
     done: bool,
+    /// Its Mac was removed: no call about it is taken any more.
+    gone: bool,
     /// The output `loft-heavy` hasn't read yet, as [`weight`] counts it.
     pub(super) unread: Arc<AtomicUsize>,
     inbox: Arc<tokio::sync::Mutex<Inbox>>,
@@ -141,7 +144,7 @@ pub async fn orders(state: &AppState, mac: &HelperMac, jobs: &[String], wait: bo
 }
 
 fn on(l: &Live, mac: &HelperMac) -> bool {
-    l.job.state == "running" && l.job.helper.as_deref() == Some(&mac.id)
+    l.job.state == "running" && l.job.helper.as_deref() == Some(&mac.id) && !l.link.gone
 }
 
 /// `mac` says it has `jobs`: Loft stops waiting for it. A cancelled one it no longer has is over, and one it had but lost
@@ -209,10 +212,47 @@ pub fn give_up(state: &AppState, now: Instant) {
     }
 }
 
+/// The user removed Helper Mac `mac`, whose key is dead already: its jobs wait for a place again, on another Mac, and one that
+/// asked for it fails. [`super::admit`] fails those that wait for it.
+pub async fn removed(state: &AppState, mac: &HelperMac) {
+    let mut inboxes = vec![];
+    for l in state.heavy.queue().live.iter_mut().filter(|l| on(l, mac) && !l.link.done) {
+        l.link.gone = true;
+        inboxes.push(l.link.inbox.clone());
+    }
+    // A call Loft still works on ends first: the next Mac's results go in the same folder.
+    for inbox in inboxes {
+        drop(inbox.lock().await);
+    }
+    let mut over = vec![];
+    // Another Mac may have the same name.
+    let others = state.db.helper_macs().unwrap_or_default();
+    for l in state.heavy.queue().live.iter_mut().filter(|l| l.link.gone && l.job.helper.as_deref() == Some(&mac.id)) {
+        if l.ending {
+            over.push((l.job.id.clone(), "cancelled", None, None));
+        } else if l.job.only.is_some() && !others.iter().any(|m| m.name == mac.name) {
+            let why = only_there(&mac.name);
+            let _ = l.tell.send(json!({ "failed": why }));
+            over.push((l.job.id.clone(), "finished", Some(1), Some(why)));
+        } else {
+            elsewhere(state, l, &format!("{} was removed from Loft. The job starts again from the beginning on another Mac.", mac.name));
+        }
+    }
+    for (id, how, code, why) in over {
+        ended(state, &id, how, code, why);
+    }
+    super::admit(state);
+}
+
+/// Why a job that asked for `mac`, which was removed, fails.
+pub(super) fn only_there(mac: &str) -> String {
+    format!("{mac} was removed from Loft, and this job may run only there")
+}
+
 /// Has job `l` wait for a place again, on another Mac than the one it was given to, and tells its command `why`.
 fn elsewhere(state: &AppState, l: &mut Live, why: &str) {
     l.left.extend(l.job.helper.take());
-    (l.job.state, l.job.mac, l.job.started_at, l.told) = ("waiting".into(), super::mac_name(), None, (0, false));
+    (l.job.state, l.job.mac, l.job.started_at, l.told) = ("waiting".into(), super::mac_name(), None, (0, None));
     l.link = Link { unread: l.link.unread.clone(), ..Default::default() };
     super::save(state, &l.job);
     let _ = l.tell.send(json!({ "note": why, "again": true }));

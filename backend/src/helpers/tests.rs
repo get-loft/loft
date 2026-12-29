@@ -21,7 +21,7 @@ async fn loft(lasts: Duration) -> Loft {
         .route("/needs-you", get(crate::needs_you::list))
         .route("/needs-you/{id}/dismiss", post(crate::needs_you::dismiss_item))
         .route("/helper-macs/asks/{id}", post(answer_route))
-        .route("/helper-macs/{id}", axum::routing::put(put_route));
+        .route("/helper-macs/{id}", axum::routing::put(put_route).delete(remove_route));
     let router = Router::new().nest("/api", api).nest("/helper", routes(&st)).with_state(st.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -284,6 +284,33 @@ async fn a_helper_mac_with_another_version_is_told_to_update_between_jobs_and_ag
     let mac = st.db.helper_macs().unwrap()[0].id.clone();
     st.helpers.lock().online.insert(mac.clone(), Seen { until: Instant::now() + LONG, at: now(), saved: Instant::now(), version: "old".into(), called: true, failed: None });
     assert_eq!(update_to(&st, &mac), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_mac_s_key_opens_nothing_and_it_is_told_and_the_line_pasted_there_again_makes_a_new_one() {
+    let l = loft(LONG).await;
+    let (key, other) = (l.add("Attic", "").await, l.add("Cellar", "").await);
+    let id = l.get("/heavy-jobs").await["helpers"][0]["id"].as_str().unwrap().to_string();
+    let send = async |id: &str, method: reqwest::Method, body: Value| l.http.request(method, format!("{}/api/helper-macs/{id}", l.base)).json(&body).send().await.unwrap().status().as_u16();
+    for (body, expected) in [(json!({ "paused": 1 }), 400), (json!({ "paused": null }), 400), (json!({ "paused": true }), 200)] {
+        assert_eq!(send(&id, reqwest::Method::PUT, body.clone()).await, expected, "{body}");
+    }
+    assert_eq!(send("nobody", reqwest::Method::PUT, json!({ "paused": true })).await, 404);
+    assert_eq!(l.hello(Some(&key), BUILT_FROM).await, 200, "a paused one still calls");
+    let mac = l.get("/heavy-jobs").await["helpers"][0].clone();
+    assert_eq!((&mac["paused"], &mac["state"], ready(&l.st).len()), (&json!(true), &json!("online"), 0));
+
+    assert_eq!((send(&id, reqwest::Method::DELETE, Value::Null).await, send(&id, reqwest::Method::DELETE, Value::Null).await), (200, 404));
+    assert_eq!(l.macs().await.iter().map(|m| m.0.as_str()).collect::<Vec<_>>(), ["Cellar"]);
+    for (method, path) in [("POST", "hello"), ("GET", "program"), ("GET", "jobs/x"), ("POST", "jobs/x/files"), ("POST", "jobs/x/end/0")] {
+        let r = l.http.request(method.parse().unwrap(), format!("{}/helper/{path}", l.base)).bearer_auth(&key).json(&json!({ "version": BUILT_FROM })).send().await.unwrap();
+        assert_eq!(r.status(), 410, "{path}");
+    }
+    assert_eq!((l.hello(Some("nope"), BUILT_FROM).await, l.hello(Some(&other), BUILT_FROM).await), (401, 200));
+    let again = l.add("Attic", &key).await;
+    assert_eq!((l.hello(Some(&key), BUILT_FROM).await, l.hello(Some(&again), BUILT_FROM).await), (410, 200));
+    let new = l.get("/heavy-jobs").await["helpers"][1].clone();
+    assert!(new["id"] != json!(id) && new["paused"] == false, "{new}");
 }
 
 #[test]

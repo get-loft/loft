@@ -14,6 +14,10 @@
 //! A Helper Mac of another version than this Loft's gets no job. Once it has none, Loft's answer names the version it is to
 //! `update` to, and it gets that program from here, checks it, and restarts into it (heavy/helper.rs). An older helper
 //! must always find its way: keep `/helper/hello` and `/helper/program` readable to it.
+//!
+//! A paused one gets no more jobs until the user resumes it. A removed one's key opens nothing from then on: each call with
+//! it is answered 410, at which that Mac deletes all that Loft put there, now or when it next calls. [`REMOVE_LINE`] does
+//! the same from its Terminal.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -64,6 +68,9 @@ const RETRY: Duration = Duration::from_secs(5 * 60);
 pub const CHECKSUM: &str = "x-loft-sha256";
 /// `loft helper --version` says the commit it was built from.
 pub const VERSION: &str = "--version";
+/// `loft helper remove` deletes the helper from the Mac it runs on, and the line that does, where the script put the program.
+pub const REMOVE: &str = "remove";
+pub const REMOVE_LINE: &str = "~/.local/share/loft-helper/loft helper remove";
 
 /// A Mac that asked to be a Helper Mac.
 struct Ask {
@@ -167,11 +174,15 @@ pub fn routes(state: &AppState) -> Router<AppState> {
         .layer(from_fn(crate::guard::local_host))
 }
 
+/// The hash of the key the request carries.
+fn key_hash(headers: &HeaderMap) -> Option<String> {
+    headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).filter(|k| !k.is_empty()).map(hash)
+}
+
 /// The Helper Mac whose key the request carries.
 fn caller(state: &AppState, headers: &HeaderMap) -> Result<Option<HelperMac>, ApiError> {
-    let key = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).map(str::trim).filter(|k| !k.is_empty());
-    Ok(match key {
-        Some(key) => state.db.helper_mac_with(&hash(key))?,
+    Ok(match key_hash(headers) {
+        Some(hash) => state.db.helper_mac_with(&hash)?,
         None => None,
     })
 }
@@ -182,6 +193,7 @@ async fn need_key(State(state): State<AppState>, mut req: Request, next: Next) -
             req.extensions_mut().insert(mac);
             next.run(req).await
         }
+        Ok(None) if key_hash(req.headers()).is_some_and(|h| state.db.helper_mac_removed(&h).unwrap_or(false)) => (StatusCode::GONE, "This Mac was removed from this Loft.\n").into_response(),
         Ok(None) => (StatusCode::UNAUTHORIZED, "This needs the key of a Helper Mac of this Loft.\n").into_response(),
         Err(e) => e.into_response(),
     }
@@ -298,10 +310,14 @@ struct Hello {
     /// Why the update it was told to make failed, once.
     #[serde(default)]
     failed: Option<String>,
+    /// The agents it has a workspace of.
+    #[serde(default)]
+    agents: Vec<String>,
 }
 
-/// `POST /helper/hello {version, jobs, wait, failed}`: a Helper Mac is there. Answers with the ids of the heavy jobs it is to
-/// `start` and to `stop`, and the version it is to `update` to, null when it isn't to.
+/// `POST /helper/hello {version, jobs, wait, failed, agents}`: a Helper Mac is there. Answers with the ids of the heavy jobs it
+/// is to `start` and to `stop`, the version it is to `update` to, null when it isn't to, and those of its agents that are
+/// `gone`: deleted here, so their workspaces there go too.
 async fn hello_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, Json(hello): Json<Hello>) -> ApiResult<Value> {
     let (news, save) = {
         let mut h = state.helpers.lock();
@@ -323,7 +339,9 @@ async fn hello_route(State(state): State<AppState>, Extension(mac): Extension<He
     }
     let (start, stop) = crate::heavy::remote::orders(&state, &mac, &hello.jobs, hello.wait).await;
     let update = if hello.jobs.is_empty() && start.is_empty() && stop.is_empty() { update_to(&state, &mac.id) } else { None };
-    Ok(Json(json!({ "start": start, "stop": stop, "update": update })))
+    // Only one Loft surely doesn't have: not when it can't be read.
+    let gone: Vec<&String> = hello.agents.iter().filter(|a| matches!(state.db.get_agent(a), Ok(None))).collect();
+    Ok(Json(json!({ "start": start, "stop": stop, "update": update, "gone": gone })))
 }
 
 /// The version Helper Mac `id` is to update to now: it has another one, and its last try didn't just fail. None while this
@@ -335,11 +353,11 @@ fn update_to(state: &AppState, id: &str) -> Option<String> {
     (due && !crate::updater::newer_build_on_disk(state.helpers.started)).then(|| h.version.clone())
 }
 
-/// The Helper Macs that can take heavy jobs now: online, with this Loft's version.
+/// The Helper Macs that can take heavy jobs now: online, with this Loft's version, and not paused.
 pub fn ready(state: &AppState) -> Vec<HelperMac> {
     let mut macs = state.db.helper_macs().unwrap_or_default();
     let h = state.helpers.lock();
-    macs.retain(|m| h.online.get(&m.id).is_some_and(|s| s.called && s.version == h.version));
+    macs.retain(|m| !m.paused && h.online.get(&m.id).is_some_and(|s| s.called && s.version == h.version));
     macs
 }
 
@@ -374,7 +392,7 @@ pub fn waiting(state: &AppState) -> Vec<(String, String, String, String)> {
 }
 
 /// For `GET /api/heavy-jobs`: the Helper Macs (`state` is `online`, `offline` or `updating`: another version than this
-/// Loft's, with why its last update failed), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
+/// Loft's, with why its last update failed; and whether it is `paused`), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
 pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
     let macs = state.db.helper_macs()?;
     let running: Vec<usize> = macs.iter().map(|m| crate::heavy::running_on(state, &m.id)).collect();
@@ -385,7 +403,7 @@ pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
         .map(|(m, running)| {
             let seen = h.online.get(&m.id);
             let is = seen.map_or("offline", |s| if s.version == h.version { "online" } else { "updating" });
-            json!({ "id": m.id, "name": m.name, "state": is, "at_once": m.at_once, "running": running, "update_error": seen.filter(|_| is == "updating").and_then(|s| s.failed.as_ref()).map(|(why, _)| why), "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
+            json!({ "id": m.id, "name": m.name, "state": is, "paused": m.paused, "at_once": m.at_once, "running": running, "update_error": seen.filter(|_| is == "updating").and_then(|s| s.failed.as_ref()).map(|(why, _)| why), "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
         })
         .collect();
     let asks = h
@@ -437,22 +455,38 @@ pub async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
     Ok(Json(json!({ "ok": true })))
 }
 
-/// `PUT /api/helper-macs/{id} {at_once}`: how many heavy jobs that Helper Mac runs at once.
+/// `PUT /api/helper-macs/{id} {at_once} | {paused}`: how many heavy jobs that Helper Mac runs at once, or whether it gets no
+/// more until resumed. Those it runs go on.
 pub async fn put_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, Json(body): Json<Value>) -> ApiResult<Value> {
-    if let Some(why) = crate::settings::heavy_jobs_refused(&body["at_once"]) {
-        return Err(bad(why));
-    }
-    if !state.db.set_helper_mac_at_once(&id, body["at_once"].as_u64().unwrap_or(1) as u32)? {
+    let there = if let Some(paused) = body.get("paused") {
+        state.db.set_helper_mac_paused(&id, paused.as_bool().ok_or_else(|| bad("paused must be true or false"))?)?
+    } else {
+        if let Some(why) = crate::settings::heavy_jobs_refused(&body["at_once"]) {
+            return Err(bad(why));
+        }
+        state.db.set_helper_mac_at_once(&id, body["at_once"].as_u64().unwrap_or(1) as u32)?
+    };
+    if !there {
         return Err(not_found());
     }
     crate::heavy::admit(&state);
     Ok(Json(json!({ "ok": true })))
 }
 
+/// `DELETE /api/helper-macs/{id}`: it is no Helper Mac from now on. Its key opens nothing any more, its jobs go back to the
+/// queue, and it cleans itself up at its next call.
+pub async fn remove_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Value> {
+    let mac = state.db.remove_helper_mac(&id, &now())?.ok_or_else(not_found)?;
+    state.helpers.lock().online.remove(&id);
+    // To its end, also when the page that asked is gone.
+    tokio::spawn(async move { crate::heavy::remote::removed(&state, &mac).await }).await.map_err(anyhow::Error::from)?;
+    Ok(Json(json!({ "ok": true })))
+}
+
 // ---- the Helper Mac's side: `loft helper <folder>` -------------------------
 
 /// Runs in helper mode: `folder` holds the Loft in charge's `url` and this Mac's `key`, as the script left them. With
-/// [`VERSION`] in its place, only says its version.
+/// [`VERSION`] in its place, only says its version, and with [`REMOVE`] takes the helper off this Mac.
 pub fn cli() -> ! {
     let Some(folder) = std::env::args_os().nth(2) else {
         eprintln!("usage: loft {ARG} <folder>");
@@ -461,6 +495,10 @@ pub fn cli() -> ! {
     if folder == VERSION {
         println!("{BUILT_FROM}");
         std::process::exit(0);
+    }
+    #[cfg(unix)]
+    if folder == REMOVE {
+        crate::heavy::helper::remove();
     }
     let read = |name: &str| {
         let file = Path::new(&folder).join(name);

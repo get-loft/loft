@@ -218,7 +218,7 @@ impl Unpack {
 }
 
 /// Lets this user change what is in the folder at `path`, which a job may have made read-only.
-fn unlock(path: &Path) -> Result<()> {
+pub fn unlock(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -245,6 +245,19 @@ fn unlock_all(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Deletes what is at `path`, with what a job made read-only. A link goes, not what it leads to.
+pub fn wipe(path: &Path) -> Result<()> {
+    let gone = match path.symlink_metadata() {
+        Ok(m) if m.is_dir() => {
+            let _ = unlock_all(path);
+            fs::remove_dir_all(path)
+        }
+        Ok(_) => fs::remove_file(path),
+        Err(_) => return Ok(()),
+    };
+    gone.with_context(|| format!("can't delete {}", path.display()))
 }
 
 /// Makes the folders of `path` in `root` that aren't there. One that is a link or a file is refused. With `replace`, for

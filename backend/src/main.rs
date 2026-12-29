@@ -201,7 +201,7 @@ fn api_routes() -> Router<AppState> {
         .route("/heavy-jobs/{id}/cancel", post(heavy::cancel_route))
         .route("/helper-macs/line", get(helpers::line_route))
         .route("/helper-macs/asks/{id}", post(helpers::answer_route))
-        .route("/helper-macs/{id}", put(helpers::put_route))
+        .route("/helper-macs/{id}", put(helpers::put_route).delete(helpers::remove_route))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
         .route("/deliveries/live", get(delivery::live_route))

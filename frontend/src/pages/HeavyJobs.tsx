@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, jobResult, MAX_AT_ONCE, runningLine, type HeavyJob, type HeavyJobsView } from "../lib/heavyJobs";
+import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, jobResult, MAX_AT_ONCE, runningLine, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -10,11 +10,13 @@ import { useAgents } from "../hooks/lists";
 import { useHeavyJobs } from "../hooks/useHeavyJobs";
 import { ErrorLine } from "../components/Callout";
 import { Dialog } from "../components/Dialog";
+import { toast } from "../components/FloatingBar";
 import { LiveDot } from "../components/LoftCiRun";
 import { SettingsCard } from "../components/SettingsCard";
 import { SlotsField } from "../components/SlotsField";
 import { Sticker } from "../components/Sticker";
 import { AddHelperMac } from "./AddHelperMac";
+import { CodeBlock } from "./agents/Components";
 
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
@@ -47,10 +49,22 @@ const Loading = ({ what }: { what: string }) => (
 );
 
 /** A Mac's row. Its number is saved on its own, not with the page's Save. */
-function MacRow({ jobs, name, chip, sub, atOnce, save: send, onSaved }: { jobs: HeavyJobsView; name: string; chip: ReactNode; sub: string; atOnce: number; save: (n: number) => Promise<unknown>; onSaved: () => void }) {
+function MacRow({ jobs, name, chip, sub, atOnce, save: send, onSaved, helper }: { jobs: HeavyJobsView; name: string; chip: ReactNode; sub: string; atOnce: number; save: (n: number) => Promise<unknown>; onSaved: () => void; helper?: HelperMac }) {
   // The number just saved, until the queue is read again.
   const [saved, setSaved] = useState<{ n: number; read: HeavyJobsView } | null>(null);
   const save = useAction();
+  const pause = useAction();
+  const [removing, setRemoving] = useState(false);
+  const verb = helper?.paused ? "Resume" : "Pause";
+  const turn = (m: HelperMac) =>
+    pause.run(async () => {
+      try {
+        await api.pauseHelper(m.id, !m.paused);
+      } catch (e) {
+        throw new Error(`Couldn't ${verb.toLowerCase()} ${name}: ${errorText(e)}`);
+      }
+      onSaved();
+    });
   const choose = (n: number) =>
     save.run(async () => {
       await send(n);
@@ -80,8 +94,25 @@ function MacRow({ jobs, name, chip, sub, atOnce, save: send, onSaved }: { jobs: 
           onChoose={choose}
           onRefuse={save.setError}
         />
+        {helper && (
+          <div className="flex shrink-0 items-center gap-1 max-sm:ml-auto">
+            {/* Not disabled meanwhile, which would take the keyboard's focus away: a second press does nothing. */}
+            <button
+              type="button"
+              className={cx("btn max-sm:h-11", FOCUS, pause.busy && "animate-breathe")}
+              aria-label={`${verb} ${name}`}
+              aria-busy={pause.busy}
+              onClick={() => void turn(helper)}
+            >
+              {verb}
+            </button>
+            <button type="button" className={cx("btn-ghost max-sm:h-11", FOCUS)} aria-label={`Remove ${name}`} onClick={() => setRemoving(true)}>Remove</button>
+          </div>
+        )}
       </div>
       <ErrorLine error={save.error} />
+      <ErrorLine error={pause.error} />
+      {helper && removing && <RemoveDialog mac={helper} line={jobs.remove_line} onRemoved={onSaved} onClose={() => setRemoving(false)} />}
     </li>
   );
 }
@@ -94,7 +125,7 @@ function Macs({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
       <MacRow jobs={jobs} name={jobs.mac} chip={<Chip className="font-normal">This Mac</Chip>} sub={runningLine(jobs.running.filter((j) => !j.helper).length)} atOnce={jobs.at_once} save={api.saveHeavyJobs} onSaved={onSaved} />
       {jobs.helpers.map((m) => {
         const is = helperState(m);
-        return <MacRow key={m.id} jobs={jobs} name={m.name} chip={<StateChip {...is} />} sub={is.sub} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} />;
+        return <MacRow key={m.id} jobs={jobs} name={m.name} chip={<StateChip {...is} />} sub={is.sub} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} helper={m} />;
       })}
     </ul>
   );
@@ -108,7 +139,7 @@ function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | nu
       <div>
         <h4 className="eyebrow">{title}</h4>
         <ul>
-          {rows.map((j, i) => <JobRow key={j.id} job={j} place={i + 1} now={now} onError={setError} onCancelled={onCancelled} />)}
+          {rows.map((j, i) => <JobRow key={j.id} job={j} paused={waitsForPaused(j, jobs?.helpers ?? [])} place={i + 1} now={now} onError={setError} onCancelled={onCancelled} />)}
         </ul>
       </div>
     );
@@ -133,9 +164,10 @@ function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | nu
   );
 }
 
-/** One job: the live dot or its place, its agent, its command, its Mac, its time, and Cancel or how it ended. On a phone
+/** One job: the live dot or its place, its agent, its command, its Mac, its time, and Cancel or how it ended. `paused`: the
+ *  Mac it waits for is. On a phone
  *  the Mac and the time go beside the agent's name, and the command wraps. */
-function JobRow({ job: j, place, now, onError, onCancelled }: { job: HeavyJob; place: number; now: number; onError: (why: string | null) => void; onCancelled: () => void }) {
+function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: HeavyJob; paused: boolean; place: number; now: number; onError: (why: string | null) => void; onCancelled: () => void }) {
   const [asking, setAsking] = useState(false);
   const cancel = useAction();
   const live = j.state === "running" || j.state === "waiting";
@@ -167,6 +199,7 @@ function JobRow({ job: j, place, now, onError, onCancelled }: { job: HeavyJob; p
           <span className="font-mono text-[11px] text-fg-3 tabular-nums sm:hidden">{[mac, time.replaceAll(" ", "\u00a0")].filter(Boolean).map((t) => ` · ${t}`)}</span>
         </div>
         <div className="font-mono text-[12px] text-fg-2 sm:truncate max-sm:[overflow-wrap:anywhere]" title={j.command}>{j.command}</div>
+        {paused && <div className="text-[12.5px] text-fg-3 [overflow-wrap:anywhere]">Waits for {j.only}, which is paused</div>}
       </div>
       {mac && <Chip className="max-w-44 max-sm:hidden"><span className="truncate" title={mac}>{mac}</span></Chip>}
       <span className="min-w-16 shrink-0 text-right font-mono text-[11px] text-fg-2 tabular-nums max-sm:hidden">{time}</span>
@@ -210,6 +243,39 @@ function AgentFace({ id, name }: { id: string; name: string }) {
     <Link to={`/agents/${encodeURIComponent(id)}`} className={cx("hit-44 shrink-0 rounded-full", FOCUS)} aria-label={`Open ${name}`}>
       <Sticker avatar={a.avatar} lead={a.role === "lead"} shared={!!a.shared_by} size={24} />
     </Link>
+  );
+}
+
+/** Asks before a Helper Mac is removed: what goes from it, what stays, and the line to clean it up by hand. */
+function RemoveDialog({ mac, line, onRemoved, onClose }: { mac: HelperMac; line: string; onRemoved: () => void; onClose: () => void }) {
+  const remove = useAction();
+  const title = `Remove ${mac.name}?`;
+  const confirm = () =>
+    remove.run(async () => {
+      await api.removeHelper(mac.id);
+      toast(`${mac.name} was removed.`);
+      onRemoved();
+      onClose();
+    });
+  return (
+    <Dialog title={title} onClose={onClose} size="lg" className="space-y-3 p-5">
+      <h3 className="text-[16px] font-medium tracking-[-0.01em] [overflow-wrap:anywhere]">{title}</h3>
+      <p className="text-[13px] text-fg-2">
+        It stops being a Helper Mac at once. {mac.state === "offline" ? "It is offline, so it cleans itself up when it next connects." : "Its running job goes back to the queue and starts again on another Mac."}
+      </p>
+      <p className="text-[13px] text-fg-2">
+        <strong className="font-medium text-fg">Deleted from that Mac:</strong> Loft's helper, its key, its background service and the agents' workspaces there.
+        <br />
+        <strong className="font-medium text-fg">Stays:</strong> the programs agents installed there, such as Blender.
+      </p>
+      <p className="text-[13px] text-fg-2">To clean it up yourself, paste this in that Mac's Terminal:</p>
+      <CodeBlock code={line} whole />
+      <ErrorLine error={remove.error} />
+      <div className="flex justify-end gap-2 pt-1.5">
+        <button type="button" className={cx("btn-ghost max-sm:h-11", FOCUS)} onClick={onClose}>Cancel</button>
+        <button type="button" className={cx("btn text-bad max-sm:h-11", FOCUS, remove.busy && "animate-breathe")} aria-busy={remove.busy} onClick={() => void confirm()}>Remove</button>
+      </div>
+    </Dialog>
   );
 }
 

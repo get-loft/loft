@@ -36,6 +36,8 @@ use crate::api::{ApiError, ApiResult, not_found};
 use crate::db::{HelperMac, now};
 use crate::state::AppState;
 
+#[cfg(unix)]
+mod copies;
 mod files;
 #[cfg(unix)]
 pub mod helper;
@@ -142,8 +144,8 @@ struct Live {
     job: Job,
     want: Want,
     tell: UnboundedSender<Value>,
-    /// The place in the queue its command was last told, and whether the Mac it asked for was away.
-    told: (usize, bool),
+    /// The place in the queue its command was last told, and why the Mac it asked for didn't take it: `away` or `paused`.
+    told: (usize, Option<&'static str>),
     /// It is being cancelled: it keeps its place until its processes ended.
     ending: bool,
     /// On a Helper Mac, what passed between the two.
@@ -247,18 +249,34 @@ pub fn admit(state: &AppState) {
     }
     let waiting = q.waiting();
     let of = waiting.len();
+    let all = state.db.helper_macs();
+    let mut failed = vec![];
     for (i, id) in waiting.iter().enumerate() {
         let Some(l) = q.at(id) else { continue };
-        let away = l.job.only.as_ref().is_some_and(|only| *only != l.job.mac && !macs.iter().any(|m| m.name == *only));
+        let mut held = None;
+        if let (Some(only), Ok(all)) = (l.job.only.as_ref().filter(|only| **only != l.job.mac), &all) {
+            if !all.iter().any(|m| m.name == *only) {
+                let why = remote::only_there(only);
+                let _ = l.tell.send(json!({ "failed": why }));
+                failed.push((id.clone(), why));
+                continue;
+            }
+            if !macs.iter().any(|m| m.name == *only) {
+                held = Some(if all.iter().any(|m| m.name == *only && m.paused) { "paused" } else { "away" });
+            }
+        }
         // The Mac it waits for: none for one that takes any.
         let mac = l.job.only.clone().or_else(|| (l.want.folder.is_none() || macs.is_empty()).then(|| l.job.mac.clone()));
-        if std::mem::replace(&mut l.told, (i + 1, away)) != (i + 1, away) {
-            let _ = l.tell.send(json!({ "place": i + 1, "of": of, "mac": mac, "away": away }));
+        if std::mem::replace(&mut l.told, (i + 1, held)) != (i + 1, held) {
+            let _ = l.tell.send(json!({ "place": i + 1, "of": of, "mac": mac, "held": held }));
         }
     }
     drop(q);
     state.heavy.news.notify_waiters();
     state.emit(crate::state::Event::HeavyJobs);
+    for (id, why) in failed {
+        ended(state, &id, "finished", Some(1), Some(why));
+    }
 }
 
 /// How many heavy jobs run on Helper Mac `id`.
@@ -530,9 +548,10 @@ impl Drop for Seat {
 }
 
 /// `POST /heavy/{agent id} {command}`: `loft-heavy` asks for a place. The answer stays open until the job ends, one JSON
-/// line at a time: `{place, of, mac, away}` each time its place in the queue changed (`mac`: the one it waits for, none
-/// for any; `away`: that Mac isn't connected), `{start: <job id>, mac, file, there}` when it may run, its processes marked
-/// with that file ([`os::mark`]), and `{cancelled: <why>}`; or only `{refused: <why>}`. With `there` it runs on a Helper
+/// line at a time: `{place, of, mac, held}` each time its place in the queue changed (`mac`: the one it waits for, none
+/// for any; `held`: `away` when that Mac isn't connected, or `paused`), `{start: <job id>, mac, file, there}` when it may run,
+/// its processes marked with that file ([`os::mark`]), and `{cancelled: <why>}`, or `{failed: <why>}` when the Mac it asked
+/// for was removed; or only `{refused: <why>}`. With `there` it runs on a Helper
 /// Mac, and the lines after are remote.rs's.
 pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath<String>, Json(ask): Json<Ask>) -> Result<axum::body::Body, ApiError> {
     use futures::StreamExt;
@@ -581,7 +600,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
     let seat = Seat { state: state.clone(), id: job.id.clone() };
     let link = remote::Link::default();
     let unread = link.unread.clone();
-    state.heavy.queue().live.push(Live { job, want, tell, told: (0, false), ending: false, link, left: vec![] });
+    state.heavy.queue().live.push(Live { job, want, tell, told: (0, None), ending: false, link, left: vec![] });
     admit(&state);
     let lines = tokio_stream::wrappers::UnboundedReceiverStream::new(told).map(move |v| {
         let _ = &seat;
@@ -630,7 +649,8 @@ pub async fn report_route(State(state): State<AppState>, UrlPath((agent_id, id))
 
 /// `GET /api/heavy-jobs`: this Mac's name (`mac`), how many run at once on it (`at_once`), the jobs `running`, those
 /// `waiting` in the order they start, and the last ones that ended (`finished`, latest first), each a [`Job`]; and the
-/// Helper Macs (`helpers`) and the Macs that ask to be one (`asks`), as [`crate::helpers::lists`] gives them.
+/// Helper Macs (`helpers`) and the Macs that ask to be one (`asks`), as [`crate::helpers::lists`] gives them, and the line
+/// that takes the helper off a Mac (`remove_line`).
 pub async fn list_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let ended: Vec<Value> = state.db.heavy_jobs()?.iter().filter_map(|d| serde_json::from_str::<Job>(d).ok()).filter(|j| j.ended_at.is_some()).map(|j| j.json()).collect();
@@ -639,7 +659,7 @@ pub async fn list_route(State(state): State<AppState>, headers: HeaderMap) -> Ap
     let mut q = state.heavy.queue();
     let running: Vec<Value> = q.live.iter().filter(|l| l.job.state == "running").map(|l| l.job.json()).collect();
     let waiting: Vec<Value> = q.waiting().iter().filter_map(|id| Some(q.at(id)?.job.json())).collect();
-    Ok(Json(json!({ "mac": mac, "at_once": state.settings.get().heavy_jobs, "running": running, "waiting": waiting, "finished": ended, "helpers": helpers, "asks": asks })))
+    Ok(Json(json!({ "mac": mac, "at_once": state.settings.get().heavy_jobs, "running": running, "waiting": waiting, "finished": ended, "helpers": helpers, "asks": asks, "remove_line": crate::helpers::REMOVE_LINE })))
 }
 
 /// `POST /api/heavy-jobs/{id}/cancel`: the user cancels a job that waits or runs, and hears back once it
@@ -832,11 +852,15 @@ Runs a long, heavy command when a Mac has room for it.
             }
             if let Some(place) = v["place"].as_u64() {
                 let of = &v["of"];
-                if v["away"] == true {
-                    eprintln!("{mac} isn't connected to Loft now. This heavy job waits for it: place {place} of {of} in the queue.");
-                } else {
-                    let mac = if mac.is_empty() { "any Mac" } else { &mac };
-                    eprintln!("Waiting for room on {mac}: place {place} of {of} in the queue of heavy jobs.");
+                match v["held"].as_str() {
+                    Some(held) => {
+                        let why = if held == "paused" { "is paused in Loft" } else { "isn't connected to Loft now" };
+                        eprintln!("{mac} {why}. This heavy job waits for it: place {place} of {of} in the queue.");
+                    }
+                    None => {
+                        let mac = if mac.is_empty() { "any Mac" } else { &mac };
+                        eprintln!("Waiting for room on {mac}: place {place} of {of} in the queue of heavy jobs.");
+                    }
                 }
             } else if let Some(why) = v["refused"].as_str() {
                 eprintln!("{why}");
@@ -844,6 +868,9 @@ Runs a long, heavy command when a Mac has room for it.
             } else if let Some(why) = v["cancelled"].as_str() {
                 eprintln!("Not run: {why}.");
                 exit(STOPPED);
+            } else if let Some(why) = v["failed"].as_str() {
+                eprintln!("Not run: {why}.");
+                exit(1);
             }
         };
 
