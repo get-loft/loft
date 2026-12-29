@@ -41,6 +41,9 @@ const MARK: &str = "LOFT_HEAVY_JOB";
 /// How many ended jobs Loft keeps.
 const KEPT: usize = 50;
 
+/// How long a cancelled job's command gets to be gone, once its processes ended, before its place is given away anyway.
+const LEAVES: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// How much of a job's command Loft keeps, in characters: it is only shown.
 const SHOWN: usize = 2000;
 
@@ -65,15 +68,17 @@ pub struct Job {
     /// The command's first process, once it runs. Not for clients.
     #[serde(default)]
     root: Option<Root>,
+    /// The file its processes have open ([`os::mark`]), known before any of them starts. Not for clients.
+    #[serde(default)]
+    file: Option<File>,
 }
 
-/// A job's first process, which leads its process group, when it started, which tells it from another process given its
-/// PID later, and the file its processes have open ([`os::mark`]).
+/// A job's first process, which leads its process group, and when it started, which tells it from another process given
+/// its PID later.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Root {
     pid: i32,
     start: u64,
-    file: File,
 }
 
 /// A file, by its device and inode.
@@ -87,7 +92,9 @@ impl Job {
 
     fn json(&self) -> Value {
         let mut v = json!(self);
-        v.as_object_mut().unwrap().remove("root");
+        let fields = v.as_object_mut().unwrap();
+        fields.remove("root");
+        fields.remove("file");
         v
     }
 }
@@ -164,7 +171,7 @@ pub fn admit(state: &AppState) {
         l.job.state = "running".into();
         l.job.started_at = Some(now());
         save(state, &l.job);
-        let _ = l.tell.send(json!({ "start": id, "mac": l.job.mac }));
+        let _ = l.tell.send(json!({ "start": id, "mac": l.job.mac, "file": mark_path(&id) }));
         let team = l.job.team();
         q.served.insert(team, given);
     }
@@ -189,6 +196,12 @@ fn save(state: &AppState, job: &Job) {
     }
 }
 
+/// The file that marks job `id`'s processes. Loft makes it, so it knows which file it is whatever the agent says, and
+/// `loft-heavy` removes its name once it has it open.
+fn mark_path(id: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("{COMMAND}-{id}"))
+}
+
 /// Job `id` ended: its place goes to the next one. Only its first end counts.
 fn ended(state: &AppState, id: &str, how: &str, exit_code: Option<i32>, why: Option<String>) {
     {
@@ -198,25 +211,38 @@ fn ended(state: &AppState, id: &str, how: &str, exit_code: Option<i32>, why: Opt
         (job.state, job.exit_code, job.why, job.ended_at) = (how.into(), exit_code, why, Some(now()));
         save(state, &job);
     }
+    // Still there when its command never ran.
+    let _ = std::fs::remove_file(mark_path(id));
     admit(state);
 }
 
 /// Cancels job `id`, telling its command `why`: it keeps its place until every process it started ended. False when it
 /// neither waits nor runs.
 fn cancel(state: &AppState, id: &str, why: &str) -> bool {
-    let root = {
+    let (running, file, tell) = {
         let mut q = state.heavy.queue();
         let Some(l) = q.at(id) else { return false };
         if std::mem::replace(&mut l.ending, true) {
             return true;
         }
         let _ = l.tell.send(json!({ "cancelled": why }));
-        (l.job.state == "running").then_some(l.job.root)
+        (l.job.state == "running", l.job.file, l.tell.clone())
     };
     let (state, id, why) = (state.clone(), id.to_string(), why.to_string());
     std::thread::spawn(move || {
-        if let Some(root) = root {
-            os::end_tree(root, &id);
+        if running {
+            let end = || {
+                // Read each time: the command may tell its process meanwhile.
+                let root = state.heavy.queue().at(&id).and_then(|l| l.job.root);
+                os::end_tree(root, file, &id);
+            };
+            end();
+            // The command may have been about to start its process: once it is gone (its connection closed), it can't.
+            let since = std::time::Instant::now();
+            while !tell.is_closed() && since.elapsed() < LEAVES {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            end();
         }
         ended(&state, &id, "cancelled", None, Some(why));
     });
@@ -241,15 +267,16 @@ pub fn interrupted(state: &AppState) {
             continue;
         }
         if job.state == "running" {
-            left.push((job.root.filter(os::is_there), job.id.clone()));
+            left.push((job.root.filter(os::is_there), job.file, job.id.clone()));
         }
+        let _ = std::fs::remove_file(mark_path(&job.id));
         job.state = "interrupted".into();
         job.why = Some("Loft stopped before it ended".into());
         job.ended_at = Some(now());
         save(state, &job);
     }
-    for (root, id) in left {
-        std::thread::spawn(move || os::end_tree(root, &id));
+    for (root, file, id) in left {
+        std::thread::spawn(move || os::end_tree(root, file, &id));
     }
 }
 
@@ -309,17 +336,19 @@ impl Drop for Seat {
 }
 
 /// `POST /heavy/{agent id} {command}`: `loft-heavy` asks for a place. The answer stays open until the job ends, one JSON
-/// line at a time: `{place, of, mac}` each time its place in the queue changed, `{start: <job id>, mac}` when it may
-/// run, and `{cancelled: <why>}`; or only `{refused: <why>}`.
+/// line at a time: `{place, of, mac}` each time its place in the queue changed, `{start: <job id>, mac, file}` when it
+/// may run, its processes marked with that file ([`os::mark`]), and `{cancelled: <why>}`; or only `{refused: <why>}`.
 pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath<String>, Json(ask): Json<Ask>) -> Result<axum::body::Body, ApiError> {
     use futures::StreamExt;
     let a = state.db.get_agent(&agent_id)?.ok_or_else(not_found)?;
     if let Some(rule) = denied(&a.disallowed_tools, &ask.command) {
         return Ok(line(&json!({ "refused": format!("Loft didn't run this: your permission rules deny it ({rule}).") })).into());
     }
-    let mac = tokio::task::spawn_blocking(mac_name).await.unwrap_or_default();
+    let id = uuid::Uuid::new_v4().to_string();
+    let path = mark_path(&id);
+    let (mac, file) = tokio::task::spawn_blocking(move || (mac_name(), os::make_mark(&path))).await.unwrap_or_default();
     let job = Job {
-        id: uuid::Uuid::new_v4().to_string(),
+        id,
         agent_id: a.id,
         agent_name: a.name,
         group: a.group,
@@ -332,6 +361,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
         exit_code: None,
         why: None,
         root: None,
+        file,
     };
     save(&state, &job);
     let (tell, told) = unbounded_channel();
@@ -353,20 +383,20 @@ fn line(v: &Value) -> String {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Report {
-    Pid(i32, File),
+    Pid(i32),
     Code(i32),
 }
 
-/// `POST /heavy/{agent id}/{job} {pid: [<pid>, <its file>]} | {code}`.
+/// `POST /heavy/{agent id}/{job} {pid} | {code}`.
 pub async fn report_route(State(state): State<AppState>, UrlPath((agent_id, id)): UrlPath<(String, String)>, Json(report): Json<Report>) -> ApiResult<Value> {
     if !state.heavy.queue().at(&id).is_some_and(|l| l.job.agent_id == agent_id && l.job.state == "running") {
         return Err(not_found());
     }
     match report {
-        Report::Pid(pid, file) => {
+        Report::Pid(pid) => {
             // Loft ends this process when the job is cancelled: only ever one of the agent's.
             let (storage, agent) = (state.cfg.storage_dir.clone(), agent_id.clone());
-            let root = tokio::task::spawn_blocking(move || crate::processes::owns(&storage, &agent, pid).then(|| os::root(pid, file)).flatten()).await.ok().flatten();
+            let root = tokio::task::spawn_blocking(move || crate::processes::owns(&storage, &agent, pid).then(|| os::root(pid)).flatten()).await.ok().flatten();
             if let (Some(root), Some(l)) = (root, state.heavy.queue().at(&id)) {
                 l.job.root = Some(root);
                 save(&state, &l.job);
@@ -422,6 +452,7 @@ mod os {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::Path;
     use std::process::exit;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -459,14 +490,14 @@ mod os {
                 exit(1);
             }
         };
-        let (id, mac) = loop {
+        let (id, mac, path) = loop {
             let Some(v) = next(&mut lines) else {
                 eprintln!("{COMMAND}: not run: Loft stopped while this job waited. Run it again.");
                 exit(STOPPED);
             };
             let mac = v["mac"].as_str().unwrap_or_default().to_string();
             if let Some(id) = v["start"].as_str() {
-                break (id.to_string(), mac);
+                break (id.to_string(), mac, v["file"].as_str().unwrap_or_default().to_string());
             }
             if let Some(place) = v["place"].as_u64() {
                 eprintln!("Waiting for room on {mac}: place {place} of {} in the queue of heavy jobs.", v["of"]);
@@ -482,7 +513,7 @@ mod os {
         let started = Instant::now();
         // The run and its end, told to Loft. It may be gone, which the lines below tell.
         let tell = |report: Value| drop(crate::processes::post(&format!("{url}/{id}"), &report.to_string()));
-        let file = mark(&mut command, &id);
+        let file = mark(&mut command, &id, Path::new(&path));
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -490,7 +521,7 @@ mod os {
                 cant_run(program, &e)
             }
         };
-        let root = root(child.id() as i32, file);
+        let root = root(child.id() as i32);
         // Why the job was stopped; held while its processes are ended.
         let stopped: Arc<Mutex<Option<String>>> = Default::default();
         let done = Arc::new(AtomicBool::new(false));
@@ -502,11 +533,11 @@ mod os {
                 // Once the command ended, what it left running is as it would be without Loft.
                 if !done.load(Ordering::SeqCst) {
                     *stopped = Some(why);
-                    end_tree(root, &id);
+                    end_tree(root, file, &id);
                 }
             }
         });
-        tell(json!({ "pid": [child.id(), file] }));
+        tell(json!({ "pid": child.id() }));
         let status = child.wait();
         done.store(true, Ordering::SeqCst);
         let stopped = stopped.lock().unwrap().take();
@@ -570,36 +601,41 @@ mod os {
     // ---- a job's processes ------------------------------------------------
 
     /// Has `command` start job `id`: in a process group of its own, and marked, so what leaves that group and its parent
-    /// (a daemon) is still known as the job's. The mark is the job's id in the environment, and a file of its own open as
-    /// [`MARK_FD`], which it returns: macOS hides the environment of its own programs, and some programs close every file
-    /// they inherit.
-    pub(super) fn mark(command: &mut std::process::Command, id: &str) -> File {
+    /// (a daemon) is still known as the job's. The mark is the job's id in the environment, and the file Loft
+    /// made for it at `path` ([`make_mark`]) open as [`MARK_FD`], which it returns: macOS hides the environment of its own
+    /// programs, and some programs close every file they inherit.
+    pub(super) fn mark(command: &mut std::process::Command, id: &str, path: &Path) -> Option<File> {
         command.env(MARK, id).process_group(0);
-        let path = std::env::temp_dir().join(format!("{COMMAND}-{id}"));
-        let opened = std::fs::File::create(&path).and_then(|f| Ok((f.metadata()?, f)));
+        let f = std::fs::File::open(path).ok()?;
         // Its name isn't needed: it is there for as long as one of them has it open.
-        let _ = std::fs::remove_file(&path);
-        let Ok((m, f)) = opened else { return (0, 0) };
+        let _ = std::fs::remove_file(path);
+        let m = f.metadata().ok()?;
         // SAFETY: dup2 only, on a file the command keeps open.
         unsafe { command.pre_exec(move || if libc::dup2(f.as_raw_fd(), MARK_FD) == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
-        (m.dev(), m.ino())
+        Some((m.dev(), m.ino()))
     }
 
-    pub(super) fn root(pid: i32, file: File) -> Option<Root> {
-        table()?.into_iter().find(|p| p.pid == pid && p.pgid == pid).map(|p| Root { pid, start: p.start, file })
+    /// Makes the file that marks a job's processes.
+    pub(super) fn make_mark(path: &Path) -> Option<File> {
+        let m = std::fs::File::create_new(path).and_then(|f| f.metadata()).ok()?;
+        Some((m.dev(), m.ino()))
+    }
+
+    pub(super) fn root(pid: i32) -> Option<Root> {
+        table()?.into_iter().find(|p| p.pid == pid && p.pgid == pid).map(|p| Root { pid, start: p.start })
     }
 
     /// Whether `root` still runs, and isn't another process given its PID since.
     pub(super) fn is_there(root: &Root) -> bool {
-        self::root(root.pid, root.file).as_ref() == Some(root)
+        self::root(root.pid).as_ref() == Some(root)
     }
 
     /// The processes of job `id`: its first one's process group, those that have its [`mark`], and what any of them
     /// started.
-    fn tree(root: Option<Root>, id: &str) -> Vec<Proc> {
+    fn tree(root: Option<Root>, file: Option<File>, id: &str) -> Vec<Proc> {
         let table = table().unwrap_or_default();
         let env = format!("{MARK}={id}");
-        let marked = |p: &Proc| environ(p.pid).is_some_and(|e| e.split(|b| *b == 0).any(|v| v == env.as_bytes())) || root.is_some_and(|r| r.file.1 != 0 && open_as(p.pid, MARK_FD) == Some(r.file));
+        let marked = |p: &Proc| environ(p.pid).is_some_and(|e| e.split(|b| *b == 0).any(|v| v == env.as_bytes())) || (file.is_some() && open_as(p.pid, MARK_FD) == file);
         let mut pids: HashSet<i32> = table.iter().filter(|p| root.is_some_and(|r| p.pgid == r.pid && p.start >= r.start) || marked(p)).map(|p| p.pid).collect();
         // SAFETY: no pointers.
         related(&mut pids, &table, unsafe { libc::getpgrp() });
@@ -608,11 +644,11 @@ mod os {
 
     /// Ends every process of job `id` ([`tree`]): SIGTERM, then SIGKILL for those left after [`GRACE`]. Returns once none
     /// is left.
-    pub(super) fn end_tree(root: Option<Root>, id: &str) {
+    pub(super) fn end_tree(root: Option<Root>, file: Option<File>, id: &str) {
         let since = Instant::now();
         let mut asked = HashSet::new();
         loop {
-            let left = tree(root, id);
+            let left = tree(root, file, id);
             if left.is_empty() || since.elapsed() > GRACE * 2 {
                 return;
             }
@@ -639,7 +675,11 @@ mod os {
         std::process::exit(1)
     }
 
-    pub(super) fn root(_: i32, _: File) -> Option<Root> {
+    pub(super) fn make_mark(_: &std::path::Path) -> Option<File> {
+        None
+    }
+
+    pub(super) fn root(_: i32) -> Option<Root> {
         None
     }
 
@@ -647,7 +687,7 @@ mod os {
         false
     }
 
-    pub(super) fn end_tree(_: Option<Root>, _: &str) {}
+    pub(super) fn end_tree(_: Option<Root>, _: Option<File>, _: &str) {}
 }
 
 #[cfg(test)]

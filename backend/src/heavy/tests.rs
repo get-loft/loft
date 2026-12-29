@@ -196,12 +196,15 @@ async fn the_api_lists_what_ended_and_cancels_one_that_waits_or_runs() {
     let mut runs = Fake::ask(&st, &a, "runs").await;
     let mut waits = Fake::ask(&st, &a, "waits").await;
     let cancel = async |id: &str| st.http.post(url(&st, &format!("/api/heavy-jobs/{id}/cancel"))).json(&json!({})).send().await.unwrap().status().as_u16();
+    let id = runs.id.clone();
     for job in [&mut waits, &mut runs] {
         assert_eq!(cancel(&job.id).await, 200);
         job.hears(|l| l["cancelled"] == "the user cancelled it").await;
     }
+    // Told so, the command leaves.
+    drop(runs);
     crate::agents::tests::until("both to end", 10, || under_way(&st) == 0).await;
-    assert_eq!((cancel(&runs.id).await, cancel("nope").await), (409, 409));
+    assert_eq!((cancel(&id).await, cancel("nope").await), (409, 409));
     let done = Fake::ask(&st, &a, "done").await;
     done.ends(&st, &a, 3).await;
     let v = list(&st).await;
@@ -209,7 +212,7 @@ async fn the_api_lists_what_ended_and_cancels_one_that_waits_or_runs() {
     assert_eq!(commands(ended)[0], "done", "the last one that ended first");
     let j = &ended[0];
     assert_eq!((j["agent_name"].as_str(), j["group"].as_str(), j["state"].as_str(), j["exit_code"].as_i64()), (Some("Ann"), Some("films"), Some("finished"), Some(3)));
-    assert!(!j["mac"].as_str().unwrap().is_empty() && j["started_at"].is_string() && j["ended_at"].is_string() && j.get("root").is_none(), "{j}");
+    assert!(!j["mac"].as_str().unwrap().is_empty() && j["started_at"].is_string() && j["ended_at"].is_string() && j.get("root").is_none() && j.get("file").is_none(), "{j}");
     assert!(ended.as_array().unwrap()[1..].iter().all(|j| j["state"] == "cancelled" && j["why"] == "the user cancelled it"), "{ended}");
     // Another site's page can't read the commands.
     let other = st.http.get(url(&st, "/api/heavy-jobs")).header("sec-fetch-site", "cross-site").send().await.unwrap();
@@ -465,7 +468,9 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         std::sync::Arc::get_mut(&mut st.cfg).unwrap().port = port;
         let mut c = heavy(&st, &a, FAMILY);
         let (mut s, _) = loft.accept().unwrap();
-        s.write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"start\":\"j1\",\"mac\":\"Mini\"}\n").unwrap();
+        let file = workspace(&st, &a.id).join("mark");
+        super::super::os::make_mark(&file).unwrap();
+        s.write_all(format!("HTTP/1.0 200 OK\r\n\r\n{}\n", json!({ "start": "j1", "mac": "Mini", "file": file })).as_bytes()).unwrap();
         drop(loft);
         let pids = pids(&st, &a, "pids", 4).await;
         drop(s);
@@ -484,18 +489,21 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         let a = agent(&st, "Ann", "");
         std::fs::create_dir_all(workspace(&st, &a.id)).unwrap();
         let mut left = Command::new("sh");
-        let file = super::super::os::mark(left.args(["-c", FAMILY]).current_dir(workspace(&st, &a.id)), "j1");
+        let path = workspace(&st, &a.id).join("mark");
+        let file = super::super::os::make_mark(&path);
+        assert!(file.is_some() && super::super::os::mark(left.args(["-c", FAMILY]).current_dir(workspace(&st, &a.id)), "j1", &path) == file);
         let mut left = left.spawn().unwrap();
         let pids = pids(&st, &a, "pids", 4).await;
         // One whose PID is another process's by now: that one is left alone.
         let mut other = Command::new("/bin/sleep").arg("45").process_group(0).spawn().unwrap();
-        let job = |id: &str, state: &str, root: Option<Root>| {
-            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), state: state.into(), asked_at: now(), started_at: None, ended_at: None, exit_code: None, why: None, root };
+        let job = |id: &str, state: &str, root: Option<Root>, file: Option<File>| {
+            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), state: state.into(), asked_at: now(), started_at: None, ended_at: None, exit_code: None, why: None, root, file };
             save(&st, &j);
         };
-        job("j1", "running", super::super::os::root(left.id() as i32, file));
-        job("j2", "running", Some(Root { pid: other.id() as i32, start: 1, file: (0, 0) }));
-        job("j3", "waiting", None);
+        // Loft stopped before it was told the process: the file is enough.
+        job("j1", "running", None, file);
+        job("j2", "running", Some(Root { pid: other.id() as i32, start: 1 }), None);
+        job("j3", "waiting", None, None);
         interrupted(&st);
         let v = list(&st).await;
         assert!(v["running"].as_array().unwrap().is_empty() && v["waiting"].as_array().unwrap().is_empty());
