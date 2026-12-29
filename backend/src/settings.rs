@@ -224,12 +224,12 @@ pub fn ci_slots_refused(v: &serde_json::Value) -> Option<String> {
 }
 
 /// How many heavy jobs run at once on this Mac.
-pub const HEAVY_JOBS: std::ops::RangeInclusive<u32> = 1..=64;
+pub const HEAVY_JOBS: std::ops::RangeInclusive<u32> = 1..=16;
 
 /// Why the setting refuses `v` as the number of heavy jobs at once.
 pub fn heavy_jobs_refused(v: &serde_json::Value) -> Option<String> {
     let ok = v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some_and(|n| HEAVY_JOBS.contains(&n));
-    (!ok).then(|| format!("Heavy jobs at once must be a whole number from {} to {}", HEAVY_JOBS.start(), HEAVY_JOBS.end()))
+    (!ok).then(|| format!("Jobs at once must be a whole number from {} to {}", HEAVY_JOBS.start(), HEAVY_JOBS.end()))
 }
 
 /// The numbers Settings → General accepts for `max_agents`.

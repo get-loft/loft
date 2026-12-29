@@ -870,6 +870,8 @@ export type Settings = {
   ci_slots?: number;
   /** When the CI slots last changed, null if never. The server's own: what a client sends is ignored. Missing from older servers. */
   ci_slots_changed_at?: string | null;
+  /** How many heavy jobs run at once on this Mac: a whole number from 1 to 16, 2 by default. Missing from older servers. */
+  heavy_jobs?: number;
   /** How many agents Loft can have before agents can't create more; the user always can: a whole number from 1 to 1000, 60 by default. Missing from older servers. */
   max_agents?: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
@@ -1482,6 +1484,12 @@ export const api = {
   loftCiQueue: () => req<import("./loftCi").CiQueueView>("GET", "/loft-ci/queue"),
   /** The CI slots alone, saved at once. */
   saveCiSlots: (ci_slots: number) => req<SettingsView>("PUT", "/settings", { ci_slots }),
+  /** This Mac's heavy jobs: how many run at once, and those that run, wait and ended. */
+  heavyJobs: () => req<import("./heavyJobs").HeavyJobsView>("GET", "/heavy-jobs"),
+  /** How many heavy jobs run at once on this Mac, saved at once. */
+  saveHeavyJobs: (heavy_jobs: number) => req<SettingsView>("PUT", "/settings", { heavy_jobs }),
+  /** Cancels a heavy job that waits or runs; the answer comes once it ended. */
+  cancelHeavyJob: (id: string) => req<{ ok: boolean }>("POST", `/heavy-jobs/${encodeURIComponent(id)}/cancel`, {}),
   /** Whether a project has Loft CI, and the CI recipe on its base branch. */
   loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
   /** A project's CI runs of the last 30 days: the time lost, its flaky checks and each command's usual time. */

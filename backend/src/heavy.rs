@@ -158,7 +158,7 @@ fn order(mut waiting: Vec<(String, String)>, mut served: HashMap<String, u64>, m
 }
 
 /// Starts the jobs that have room, with the setting as it is now, and tells the others their place when it changed.
-/// Called when a job is asked for or ends, and when the setting changes.
+/// Called when a job is asked for or ends, and when the setting changes: clients are told to read the queue again.
 pub fn admit(state: &AppState) {
     let mut q = state.heavy.queue();
     // Read with the queue locked, so the last change of the setting counts.
@@ -182,6 +182,8 @@ pub fn admit(state: &AppState) {
             let _ = l.tell.send(json!({ "place": i + 1, "of": of, "mac": l.job.mac }));
         }
     }
+    drop(q);
+    state.emit(crate::state::Event::HeavyJobs);
 }
 
 /// How many heavy jobs wait or run: an update of Loft waits for them.
@@ -412,21 +414,26 @@ pub async fn report_route(State(state): State<AppState>, UrlPath((agent_id, id))
     Ok(Json(json!({ "ok": true })))
 }
 
-/// `GET /api/heavy-jobs`: how many run at once on this Mac (`at_once`), the jobs `running`, those `waiting` in the order
-/// they start, and the last ones that ended (`finished`, latest first), each a [`Job`].
+/// `GET /api/heavy-jobs`: this Mac's name (`mac`), how many run at once on it (`at_once`), the jobs `running`, those
+/// `waiting` in the order they start, and the last ones that ended (`finished`, latest first), each a [`Job`].
 pub async fn list_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let ended: Vec<Value> = state.db.heavy_jobs()?.iter().filter_map(|d| serde_json::from_str::<Job>(d).ok()).filter(|j| j.ended_at.is_some()).map(|j| j.json()).collect();
+    let mac = tokio::task::spawn_blocking(mac_name).await.unwrap_or_default();
     let mut q = state.heavy.queue();
     let running: Vec<Value> = q.live.iter().filter(|l| l.job.state == "running").map(|l| l.job.json()).collect();
     let waiting: Vec<Value> = q.waiting().iter().filter_map(|id| Some(q.at(id)?.job.json())).collect();
-    Ok(Json(json!({ "at_once": state.settings.get().heavy_jobs, "running": running, "waiting": waiting, "finished": ended })))
+    Ok(Json(json!({ "mac": mac, "at_once": state.settings.get().heavy_jobs, "running": running, "waiting": waiting, "finished": ended })))
 }
 
-/// `POST /api/heavy-jobs/{id}/cancel`: the user cancels a job that waits or runs. 409 for one that ended.
+/// `POST /api/heavy-jobs/{id}/cancel`: the user cancels a job that waits or runs, and hears back once it
+/// ended with every process it started. 409 for one that ended before.
 pub async fn cancel_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Value> {
     if !cancel(&state, &id, "the user cancelled it") {
         return Err(ApiError(StatusCode::CONFLICT, "This heavy job isn't waiting or running, so there's nothing to cancel.".into()));
+    }
+    while state.heavy.queue().at(&id).is_some() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     Ok(Json(json!({ "ok": true })))
 }

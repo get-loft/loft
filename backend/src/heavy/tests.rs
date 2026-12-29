@@ -161,7 +161,7 @@ async fn two_run_at_once_the_others_wait_with_their_place_and_the_setting_applie
     let v = list(&st).await;
     assert_eq!((commands(&v["running"]), commands(&v["waiting"])), (vec!["three", "four", "five"], vec!["six"]));
     drop(six);
-    for bad in [json!(0), json!(65), json!(1.5), json!("2")] {
+    for bad in [json!(0), json!(17), json!(1.5), json!("2")] {
         assert_eq!(set_at_once(&st, bad).await, 400);
     }
 }
@@ -188,6 +188,25 @@ async fn another_group_s_job_gets_the_next_place_and_an_agent_with_no_group_is_i
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn clients_are_told_when_a_job_is_asked_for_starts_or_ends_and_when_the_number_changes() {
+    let mut st = crate::tasks::tests::state();
+    serve(&mut st).await;
+    let a = agent(&st, "Ann", "");
+    assert_eq!(json!(crate::state::Event::HeavyJobs), json!({ "type": "heavy_jobs" }));
+    let mut events = st.events.subscribe();
+    let mut told = || std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e, crate::state::Event::HeavyJobs)).count() > 0;
+    set_at_once(&st, json!(1)).await;
+    assert!(told(), "the number changed");
+    let one = Fake::ask(&st, &a, "one").await;
+    assert!(told(), "one started");
+    let _two = Fake::ask(&st, &a, "two").await;
+    assert!(told(), "one waits");
+    one.ends(&st, &a, 0).await;
+    assert!(told(), "one ended");
+    assert!(!told());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_api_lists_what_ended_and_cancels_one_that_waits_or_runs() {
     let mut st = crate::tasks::tests::state();
     serve(&mut st).await;
@@ -199,6 +218,8 @@ async fn the_api_lists_what_ended_and_cancels_one_that_waits_or_runs() {
     let id = runs.id.clone();
     for job in [&mut waits, &mut runs] {
         assert_eq!(cancel(&job.id).await, 200);
+        let v = list(&st).await;
+        assert!(!v["running"].to_string().contains(&job.id) && !v["waiting"].to_string().contains(&job.id), "gone once the cancel is answered: {v}");
         job.hears(|l| l["cancelled"] == "the user cancelled it").await;
     }
     // Told so, the command leaves.
@@ -208,6 +229,7 @@ async fn the_api_lists_what_ended_and_cancels_one_that_waits_or_runs() {
     let done = Fake::ask(&st, &a, "done").await;
     done.ends(&st, &a, 3).await;
     let v = list(&st).await;
+    assert_eq!(v["mac"], mac_name());
     let ended = &v["finished"];
     assert_eq!(commands(ended)[0], "done", "the last one that ended first");
     let j = &ended[0];

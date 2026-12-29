@@ -63,7 +63,7 @@ const FEATURES: [&str; 21] = ["tasks", "voice", "activity", "idempotent_messages
 
 /// The Mac-only features: the web app hides each one the server doesn't list. Voice isn't one: Windows and Linux
 /// transcribe with whisper.cpp (whisper.rs).
-pub const MAC_ONLY: [&str; 4] = ["simulator", "mac_access", "terminal_login", "herdr"];
+pub const MAC_ONLY: [&str; 5] = ["simulator", "mac_access", "terminal_login", "herdr", "heavy_jobs"];
 
 /// Whether Loft runs on a Mac: the Mac-only features and their background work (Mac access's watcher, the Simulator's
 /// tidier) exist only then.

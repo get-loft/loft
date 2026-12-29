@@ -19,6 +19,7 @@ export type ServerEvent =
   | { type: "issues"; project: string }
   | { type: "delivery"; repo: string; spec: number }
   | { type: "loft_ci" }
+  | { type: "heavy_jobs" }
   | { type: "needs_you"; count: number; urgent: number; new: number; new_urgent: number; ids: string[] }
   | { type: "harnesses"; harnesses: Harness[] }
   | { type: "handoffs" };

@@ -8,7 +8,7 @@
  *
  * Voice is gated the same way but isn't Mac-only any more: servers list it on every system (Whisper on Windows and Linux). */
 
-export const MAC_ONLY = ["simulator", "voice", "mac_access", "terminal_login", "herdr"] as const;
+export const MAC_ONLY = ["simulator", "voice", "mac_access", "terminal_login", "herdr", "heavy_jobs"] as const;
 export type MacOnly = (typeof MAC_ONLY)[number];
 export type Offered = Record<MacOnly, boolean>;
 export type PlatformInfo = { platform?: string; features?: string[] } | null;
