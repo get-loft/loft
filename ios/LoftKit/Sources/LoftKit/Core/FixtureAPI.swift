@@ -427,6 +427,11 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             // Its place in the chat: once allowed, the card stays there as Allowed (#1042).
             msgs["be", default: []].append(m(40, "be", "system", "permission", "Probe", 1, meta: ["request_id": "pr1"]))
         }
+        if args.contains("-fixture-rule-request") {
+            // An agent's request_permission: only Always allow, with its rule, and Deny (#903).
+            perms.append(PermissionRequest(id: "r1", agentId: "be", source: "request", toolName: "Bash(npm *)", input: .object([:]),
+                                           reason: "To install and test the web app without asking each time.", rule: "Bash(npm *)", status: "pending", createdAt: ago(1)))
+        }
         if args.contains("-fixture-said-permission") {
             // A group change: Loft's sentence, with the agent's own words quoted under it (#629).
             perms.append(PermissionRequest(id: "g1", agentId: "be", source: "prompt", toolName: "mcp__loft__set_group", input: ["group": "platform", "agents": .array(["Backend Agent"]), "rename": ""],
@@ -1286,6 +1291,17 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             q.command = cmd
             list.items.insert(q, at: 0)
         }
+        // `-fixture-rule-request`: its item, as the server sends it (#903).
+        if ProcessInfo.processInfo.arguments.contains("-fixture-rule-request"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
+            list.items.insert(NeedsYouItem(id: "permission:r1", type: "permission", urgency: 3, agent: .init(id: "be", name: "Backend Agent"), taskId: nil,
+                                           title: "Backend Agent wants to use Bash(npm *)",
+                                           reason: "“To install and test the web app without asking each time.”",
+                                           text: "{}", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
+                                            NeedsYouAction(kind: "approve_always", label: "Always allow Bash(npm *)", method: "POST", path: "/api/permissions/r1", body: ["decision": "allow_always", "rule": "Bash(npm *)"]),
+                                            NeedsYouAction(kind: "deny", label: "Deny", method: "POST", path: "/api/permissions/r1", body: ["decision": "deny"]),
+                                            NeedsYouAction(kind: "open", label: "Open chat", target: .init(screen: "chat", agentId: "be"))],
+                                           project: p.project, pr: nil), at: 0)
+        }
         // The demo (and the App Store shots) read like real work, not the redaction and line-limit tests' text.
         if scripted {
             for n in list.items.indices {
@@ -1548,9 +1564,13 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
 
     public func decidePermission(id: String, decision: String, answers: [String: String]?) async throws {
         try check()
+        // As the server refuses it (#903).
+        if decision == "allow_once", locked({ perms.contains { $0.id == id && !$0.canAllowOnce } }) {
+            throw APIError.server(status: 400, message: "this request can only be always allowed or denied: the agent asked for the rule itself, so allowing it saves the rule")
+        }
         locked {
             guard let i = perms.firstIndex(where: { $0.id == id }) else { return }
-            perms[i].status = decision == "deny" ? "denied" : "allowed_once"
+            perms[i].status = decision == "deny" ? "denied" : (decision == "allow_always" ? "allowed_always" : "allowed_once")
             // An allowed probe or watch command is remembered for the agent, as on the server.
             guard decision != "deny", perms[i].remembersAllow, let cmd = perms[i].input?["command"]?.stringValue,
                   let a = agentList.firstIndex(where: { $0.id == perms[i].agentId }) else { return }

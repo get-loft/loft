@@ -4,7 +4,7 @@ import XCTest
 /// The Needs you widget's Approve opens the request's card in the app; Deny answers from the widget (spec #462, #464).
 final class NeedsYouWidgetLinkTests: XCTestCase {
     /// A permission item as the server sends it, with `text` from backend `permission_text`.
-    private func item(_ text: String) throws -> WidgetSnapshot.Item {
+    private func item(_ text: String, once: Bool = true) throws -> WidgetSnapshot.Item {
         let action = { (kind: String, decision: String) -> [String: Any] in
             ["kind": kind, "label": kind, "method": "POST", "path": "/api/permissions/p9", "body": ["decision": decision]]
         }
@@ -12,7 +12,7 @@ final class NeedsYouWidgetLinkTests: XCTestCase {
             "id": "permission:p9", "type": "permission", "urgency": 3, "title": "Dev wants to use Bash",
             "reason": "Waiting for your approval.", "text": text, "agent": ["id": "dev", "name": "Dev"], "links": [],
             "created_at": "2026-11-13T10:00:00+00:00",
-            "actions": [action("approve", "allow_once"), action("approve_always", "allow_always"), action("deny", "deny")],
+            "actions": (once ? [action("approve", "allow_once")] : []) + [action("approve_always", "allow_always"), action("deny", "deny")],
         ]]]
         let list = try JSONCoding.decoder.decode(NeedsYouList.self, from: JSONSerialization.data(withJSONObject: json))
         return try XCTUnwrap(WidgetSnapshot(needsYou: list, agents: [], weekSpend: nil).items.first)
@@ -36,6 +36,15 @@ final class NeedsYouWidgetLinkTests: XCTestCase {
         }
         XCTAssertEqual(try item("{\n  \"command\": \"pkill -x Loft\"\n}").summary, "Waiting for your approval.", "JSON: the reason")
         XCTAssertEqual(try item("/Users/me/dev/loft/src/main.rs").summary, "/Users/me/dev/loft/src/main.rs")
+    }
+
+    /// A permission an agent asked for itself has no Allow once (#903): no Approve on the widget, its row opens the chat.
+    func testAnAgentsOwnRequestHasNoApproveOnTheWidget() throws {
+        let i = try item("{}", once: false)
+        XCTAssertNil(i.approve)
+        XCTAssertEqual(i.link, .agent("dev"))
+        XCTAssertEqual(i.deny?.body?["decision"], .string("deny"))
+        XCTAssertEqual(i.summary, "Waiting for your approval.")
     }
 
     func testTheApproveLinkRoundTrips() {

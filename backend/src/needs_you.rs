@@ -570,7 +570,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         };
         let exact = command_exact && whole;
         let mut actions = Vec::new();
-        if exact {
+        // An agent's request_permission asks for the rule itself: allowing it saves it, so there's no Allow once.
+        let asks_rule = p.source == "request";
+        if exact && !asks_rule {
             // A probe or watch command allowed is remembered (heartbeat::approve), so it isn't "once".
             let label = if p.tool_name == crate::heartbeat::PROBE_TOOL && p.source == "prompt" { "Allow" } else { "Allow once" };
             actions.push(action("approve", label, "POST", base.clone(), json!({ "decision": "allow_once" })));
@@ -588,6 +590,8 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         let (command, shown) = if exact { (command, shown) } else { (command.map(|(c, d)| (clip(&c, MAX_INEXACT), d.map(|d| clip(&d, MAX_INEXACT)))), clip(&shown, MAX_INEXACT)) };
         if !exact {
             reason.push_str(if command_exact { "\nWhat it asks isn't shown here exactly: open the chat to allow it." } else { "\nThe command isn't shown here exactly: open the chat to allow it." });
+        } else if always && !rule_shown && asks_rule {
+            reason.push_str("\nThe rule it asks for can't be shown here exactly: open the chat to allow it.");
         } else if always && !rule_shown {
             reason.push_str("\nThe rule Always allow would save can't be shown here exactly: open the chat to always allow it.");
         }
@@ -2751,6 +2755,57 @@ mod tests {
         // No rule at all: nothing to save, here or in the chat.
         assert_eq!(kinds("none"), ["approve", "deny", "open"]);
         assert_eq!(item("none").reason, "Dev wants it.");
+    }
+
+    /// #903: `request_permission` asks for the rule itself, so allowing it always saves it: nothing says "once".
+    #[tokio::test]
+    async fn an_agent_s_own_request_is_always_allowed_or_denied_never_once() {
+        let st = state();
+        let save = |id: &str, dev: &crate::db::Agent, source: &str, rule: &str| {
+            let (tool, input) = if source == "request" { (rule, json!({})) } else { ("Bash", json!({ "command": "npm ci" })) };
+            st.db.save_permission(&PermissionRequest {
+                id: id.into(), agent_id: dev.id.clone(), source: source.into(), tool_name: tool.into(), input,
+                reason: "I need npm.".into(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
+            }).unwrap();
+        };
+        let item = |id: &str| collect(&st).unwrap().into_iter().find(|i| i.id == format!("permission:{id}")).unwrap();
+        let labels = |id: &str| item(id).actions.iter().map(|a| a["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let send = |id: &str, body: Value| crate::api::decide_permission(State(st.clone()), Path(id.to_string()), Json(serde_json::from_value(body).unwrap()));
+        let status = |id: &str| st.db.get_permission(id).unwrap().unwrap().status;
+        let gained = |dev: &crate::db::Agent| st.db.get_agent(&dev.id).unwrap().unwrap().allowed_tools.into_iter().filter(|r| !dev.allowed_tools.contains(r)).collect::<Vec<_>>();
+
+        let dev = agent(&st, "Dev");
+        save("yes", &dev, "request", "Bash(npm *)");
+        assert_eq!(labels("yes"), ["Always allow Bash(npm *)", "Deny", "Open chat"]);
+        assert_eq!(item("yes").reason, "“I need npm.”");
+        // An app from before still sends Allow once: refused, nothing saved, still waiting.
+        let e = send("yes", json!({ "decision": "allow_once" })).await.err().unwrap();
+        assert_eq!(e.0, axum::http::StatusCode::BAD_REQUEST);
+        assert!(e.1.contains("can only be always allowed or denied"), "{}", e.1);
+        assert_eq!((status("yes"), gained(&dev)), ("pending".into(), vec![]));
+        // The click, as the clients send it.
+        let always = item("yes").actions[0].clone();
+        assert!(send("yes", always["body"].clone()).await.is_ok());
+        assert_eq!((status("yes"), gained(&dev)), ("allowed_always".into(), vec!["Bash(npm *)".to_string()]));
+
+        let dev = agent(&st, "Dev 2");
+        save("no", &dev, "request", "Bash(npm *)");
+        assert!(send("no", json!({ "decision": "deny" })).await.is_ok());
+        assert_eq!((status("no"), gained(&dev)), ("denied".into(), vec![]));
+
+        // A rule the button can't show whole: only Deny here, and the reason says where to allow it.
+        for (n, rule) in [format!("Bash({} *)", "x".repeat(MAX_TEXT)), "Bash(npm\u{200b} *)".into(), "Bash(TOKEN=ghp_abcdefghijklmnopqrstuvwxyz123456 *)".into()].iter().enumerate() {
+            let id = format!("hidden{n}");
+            save(&id, &dev, "request", rule);
+            assert_eq!(labels(&id), ["Deny", "Open chat"], "{rule:?}");
+            assert_eq!(item(&id).reason, "“I need npm.”\nThe rule it asks for can't be shown here exactly: open the chat to allow it.");
+        }
+
+        // A blocked tool call keeps Allow once, which saves nothing.
+        save("tool", &dev, "prompt", "Bash(npm *)");
+        assert_eq!(labels("tool"), ["Allow once", "Always allow Bash(npm *)", "Deny", "Open chat"]);
+        assert!(send("tool", json!({ "decision": "allow_once" })).await.is_ok());
+        assert_eq!((status("tool"), gained(&dev)), ("allowed_once".into(), vec![]));
     }
 
     #[tokio::test]

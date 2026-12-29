@@ -38,7 +38,11 @@ extension String {
     /// spaces. Set apart from the text around it (U+2066 to U+2069), left to right: a name in a right-to-left script would
     /// otherwise swap "from → into".
     var drawnBranch: String {
-        let words = split(separator: " ", omittingEmptySubsequences: false).map { $0.count > 10 ? String($0).breakable : String($0) }
-        return "\u{2066}\(words.joined(separator: " "))\u{2069}"
+        "\u{2066}\(breakableInLongWords)\u{2069}"
+    }
+
+    /// The text as drawn, when only a long word of it may break inside: `Bash(npm *)` breaks at its space.
+    var breakableInLongWords: String {
+        split(separator: " ", omittingEmptySubsequences: false).map { $0.count > 10 ? String($0).breakable : String($0) }.joined(separator: " ")
     }
 }

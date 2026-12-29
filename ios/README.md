@@ -13,7 +13,7 @@ What was already there, and what the app uses:
 | `GET /api/agents`, `GET /api/agents/{id}` | Agent list, detail, status (`idle`, `running`, `waiting`, `error`) |
 | `GET/POST /api/agents/{id}/messages` | Conversations (one per agent, paged with `before`) |
 | `POST /api/agents/{id}/run`, `/stop` | "Wake up now", "Stop current run" |
-| `GET /api/permissions`, `POST /api/permissions/{id}` | Approvals (allow once / always / deny) |
+| `GET /api/permissions`, `POST /api/permissions/{id}` | Approvals (allow once / always / deny; one an agent asked for with `request_permission`: always / deny) |
 | `GET /api/pull-requests` | PRs on the agent screen |
 | `GET /api/events` (server-sent events) | Live updates |
 | `GET /api/info` | Connection test, version, feature detection |

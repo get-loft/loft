@@ -28,6 +28,19 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertFalse(asked.remembersAllow)
     }
 
+    /// Allowing what an agent asked for itself always saves the rule (#903), so its card has no Allow once and says the rule.
+    func testAnAgentsOwnRequestIsNeverAllowedOnce() {
+        var asked = request("Bash(npm *)", .object([:]), rule: "Bash(npm *)")
+        asked.source = "request"
+        XCTAssertFalse(asked.canAllowOnce)
+        XCTAssertTrue(asked.canAlwaysAllow)
+        XCTAssertEqual(asked.alwaysRule, "Bash(npm *)")
+        XCTAssertEqual(SavedRuleLabel(words: "Always allow", rule: asked.alwaysRule).drawn, "Bash(npm *)", "a short rule breaks only at its space")
+        for tool in ["Bash", "Kill", "Checkout", "Probe", "LoftCiTry"] {
+            XCTAssertTrue(request(tool, ["command": "ls"]).canAllowOnce, "\(tool): a blocked tool call keeps it")
+        }
+    }
+
     /// `said` holds the agent's own words under Loft's sentence (#629); an older server sends none.
     func testSaidDecodesWhenPresentAndIsNilWhenMissing() throws {
         let base = #""id":"p","agent_id":"a","source":"prompt","tool_name":"mcp__loft__set_group","reason":"Dev wants to put Dev in the group ios.","rule":"","status":"pending","created_at":"2026-12-07T20:00:00Z""#

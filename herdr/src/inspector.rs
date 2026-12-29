@@ -9,6 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthChar;
 
 use crate::composer::Composer;
 use crate::transcript::{AGENT, BAD, DIM, WARN, clip, input_summary, wrap};
@@ -195,6 +196,8 @@ pub struct Inspector {
     open_memory: Option<i64>,
     /// On Codex, the last mode the agent had other than Plan only: "Runs without asking" gives it back.
     own_mode: Option<String>,
+    /// The request whose rule the last draw showed whole: `a` saves only that one.
+    rule_seen: Option<String>,
 }
 
 fn strings(agent: &Value, key: &str) -> Vec<String> {
@@ -207,9 +210,24 @@ pub fn pending(perms: &HashMap<String, Value>) -> Vec<&Value> {
     p
 }
 
+/// Whether the agent asked for the rule itself (`request_permission`): allowing it always saves the rule, so there's no
+/// Allow once.
+pub fn asks_rule(p: &Value) -> bool {
+    p.get("source").and_then(|s| s.as_str()) == Some("request")
+}
+
+/// What `a` does on such a request: `words`, then the rule it saves, whole, on as many lines as it takes. A character
+/// that would show as nothing or as a space is written out as its code.
+pub fn rule_lines(p: &Value, words: &str, w: usize) -> Vec<String> {
+    let rule = p.get("rule").and_then(|r| r.as_str()).unwrap_or("");
+    let blank = |c: char| c != ' ' && (c.is_whitespace() || c.width().unwrap_or(0) == 0 || matches!(c, '\u{2800}' | '\u{115f}' | '\u{3164}' | '\u{ffa0}'));
+    let shown: String = rule.chars().map(|c| if blank(c) { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect();
+    wrap(&format!("{words} {shown}"), w)
+}
+
 impl Inspector {
     pub fn new() -> Self {
-        Self { tab: Tab::Actions, sel: 0, editing: None, memories: None, files: None, open_memory: None, own_mode: None }
+        Self { tab: Tab::Actions, sel: 0, editing: None, memories: None, files: None, open_memory: None, own_mode: None, rule_seen: None }
     }
 
     /// Takes in the agent as Loft last sent it. Off Codex there's no mode to give back: the user sees and picks all five.
@@ -373,12 +391,12 @@ impl Inspector {
             }
             code => {
                 let Some(row) = rows.get(self.sel).cloned() else { return Do::Nothing };
-                self.on_row(row, code, agent)
+                self.on_row(row, code, agent, perms)
             }
         }
     }
 
-    fn on_row(&mut self, row: Row, code: KeyCode, agent: &Value) -> Do {
+    fn on_row(&mut self, row: Row, code: KeyCode, agent: &Value, perms: &HashMap<String, Value>) -> Do {
         let activate = matches!(code, KeyCode::Enter | KeyCode::Char(' '));
         let back = matches!(code, KeyCode::Char('-') | KeyCode::Backspace);
         let delete = matches!(code, KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace);
@@ -399,6 +417,11 @@ impl Inspector {
                     _ => Do::Nothing,
                 }
             }
+            Row::Pending(id) if perms.get(&id).is_some_and(asks_rule) => match code {
+                KeyCode::Char('a') if self.rule_seen.as_ref() == Some(&id) => Do::Decide(id, "allow_always"),
+                KeyCode::Char('n') => Do::Decide(id, "deny"),
+                _ => Do::Nothing,
+            },
             Row::Pending(id) => match code {
                 KeyCode::Char('y') | KeyCode::Enter => Do::Decide(id, "allow_once"),
                 KeyCode::Char('a') => Do::Decide(id, "allow_always"),
@@ -437,13 +460,15 @@ impl Inspector {
         }
     }
 
-    pub fn hints(&self) -> &'static str {
+    /// `rule`: the selected row is a request for a rule, which `y` doesn't allow.
+    pub fn hints(&self, rule: bool) -> &'static str {
         if self.editing.is_some() {
             return "enter save · esc cancel";
         }
         match self.tab {
             Tab::Actions => "↑↓ choose · enter run · ←→ tabs · tab back to chat",
             Tab::Config => "enter change · - previous · ←→ tabs · tab back to chat",
+            Tab::Access if rule => "a always allow · n deny · ↑↓ choose · ←→ tabs",
             Tab::Access => "y allow · a always · n deny · enter change · d remove",
             Tab::Memory => "enter open · d forget · r reload · ←→ tabs",
             Tab::Files => "r reload · ←→ tabs · tab back to chat",
@@ -471,6 +496,8 @@ impl Inspector {
         let rows = self.rows(agent, perms);
         self.fix_sel(&rows);
         let mut sel_line = 0;
+        // Where the selected request's rule ends, and whose it is.
+        let mut rule_end: Option<(usize, String)> = None;
         for (i, row) in rows.iter().enumerate() {
             let selected = focused && i == self.sel;
             if i == self.sel {
@@ -529,7 +556,13 @@ impl Inspector {
                         for l in wrap(&input_summary(p.get("input")), w.saturating_sub(4)).into_iter().take(if selected { 8 } else { 2 }) {
                             lines.push(Line::styled(format!("     {l}"), Style::new().fg(DIM)));
                         }
-                        if selected {
+                        if selected && asks_rule(p) {
+                            for l in rule_lines(p, "a always allow", w.saturating_sub(4)) {
+                                lines.push(Line::styled(format!("     {l}"), Style::new().fg(WARN)));
+                            }
+                            lines.push(Line::styled("     n deny", Style::new().fg(WARN)));
+                            rule_end = Some((lines.len(), id.clone()));
+                        } else if selected {
                             lines.push(Line::styled("     y allow once · a always · n deny", Style::new().fg(WARN)));
                         }
                     }
@@ -584,11 +617,23 @@ impl Inspector {
         }
         let hint_h = 2u16;
         let body_h = inner.height.saturating_sub(hint_h) as usize;
-        let skip = sel_line.saturating_sub(body_h.saturating_sub(4));
+        let mut skip = sel_line.saturating_sub(body_h.saturating_sub(4));
+        let on_rule = rule_end.is_some();
+        self.rule_seen = None;
+        if let Some((end, id)) = rule_end {
+            // The rule shows down to its end, or `a` doesn't save it.
+            skip = skip.max(end.saturating_sub(body_h)).min(sel_line);
+            if end - skip <= body_h {
+                self.rule_seen = Some(id);
+            } else if body_h > 0 {
+                lines.truncate(skip + body_h - 1);
+                lines.push(Line::styled(clip("     The rule doesn't fit here: allow it on the web", w), Style::new().fg(WARN)));
+            }
+        }
         let body: Vec<Line> = lines.into_iter().skip(skip).collect();
         f.render_widget(Paragraph::new(body), Rect { height: inner.height.saturating_sub(hint_h), ..inner });
         let hints = Rect { y: inner.y + inner.height.saturating_sub(hint_h), height: hint_h, ..inner };
-        let text: Vec<Line> = wrap(if focused { self.hints() } else { "tab or ctrl+s to use the sidebar" }, w).into_iter().map(|l| Line::styled(format!(" {l}"), Style::new().fg(DIM))).collect();
+        let text: Vec<Line> = wrap(if focused { self.hints(on_rule) } else { "tab or ctrl+s to use the sidebar" }, w).into_iter().map(|l| Line::styled(format!(" {l}"), Style::new().fg(DIM))).collect();
         f.render_widget(Paragraph::new(text), hints);
     }
 }
@@ -645,6 +690,59 @@ mod tests {
         i.key(key(KeyCode::Down), &agent, &perms);
         i.key(key(KeyCode::Down), &agent, &perms);
         assert_eq!(i.key(key(KeyCode::Char('d')), &agent, &perms), Do::Patch(json!({"allowed_tools":["WebFetch"]})));
+    }
+
+    fn screen(i: &mut Inspector, w: u16, h: u16, perms: &HashMap<String, Value>) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| i.draw(f, f.area(), &agent("claude", "default"), perms, true)).unwrap();
+        t.backend().to_string()
+    }
+
+    fn asked(source: &str, rule: &str) -> HashMap<String, Value> {
+        HashMap::from([("p1".to_string(), json!({"id":"p1","status":"pending","source":source,"tool_name":rule,"rule":rule,"input":{}}))])
+    }
+
+    #[test]
+    fn a_request_for_a_rule_is_always_allowed_or_denied_never_once() {
+        let a = agent("claude", "default");
+        let mut i = Inspector::new();
+        i.set_tab(Tab::Access);
+        let perms = asked("request", "Bash(npm *)");
+        let s = screen(&mut i, 50, 30, &perms);
+        assert!(s.contains("a always allow Bash(npm *)") && s.contains("n deny"), "{s}");
+        assert!(!s.contains("once") && !s.contains("y allow"), "{s}");
+        for code in [KeyCode::Char('y'), KeyCode::Enter] {
+            assert_eq!(i.key(key(code), &a, &perms), Do::Nothing, "{code:?}");
+        }
+        assert_eq!(i.key(key(KeyCode::Char('a')), &a, &perms), Do::Decide("p1".into(), "allow_always"));
+        assert_eq!(i.key(key(KeyCode::Char('n')), &a, &perms), Do::Decide("p1".into(), "deny"));
+
+        // A blocked tool call keeps its three answers.
+        let perms = asked("prompt", "Bash");
+        let s = screen(&mut i, 50, 30, &perms);
+        assert!(s.contains("y allow once · a always · n deny"), "{s}");
+        for code in [KeyCode::Char('y'), KeyCode::Enter] {
+            assert_eq!(i.key(key(code), &a, &perms), Do::Decide("p1".into(), "allow_once"));
+        }
+    }
+
+    #[test]
+    fn a_saves_only_a_rule_the_screen_shows_whole() {
+        let a = agent("claude", "default");
+        let mut i = Inspector::new();
+        i.set_tab(Tab::Access);
+        let long = format!("Bash({}END *)", "make-it-long ".repeat(20));
+        let perms = asked("request", &long);
+        let s = screen(&mut i, 50, 30, &perms);
+        assert!(s.contains("END *)"), "wrapped, not cut: {s}");
+        assert_eq!(i.key(key(KeyCode::Char('a')), &a, &perms), Do::Decide("p1".into(), "allow_always"));
+        let s = screen(&mut i, 50, 9, &perms);
+        assert!(!s.contains("END *)") && s.contains("The rule doesn't fit here"), "{s}");
+        assert_eq!(i.key(key(KeyCode::Char('a')), &a, &perms), Do::Nothing);
+        assert_eq!(i.key(key(KeyCode::Char('n')), &a, &perms), Do::Decide("p1".into(), "deny"));
+
+        let hidden = json!({"rule":"Bash(ls\u{200b}\u{202e}\n\u{3164}*)"});
+        assert_eq!(rule_lines(&hidden, "a", 80), ["a Bash(ls\\u{200b}\\u{202e}\\u{a}\\u{3164}*)"]);
     }
 
     #[test]

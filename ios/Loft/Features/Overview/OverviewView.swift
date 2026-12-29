@@ -517,24 +517,33 @@ struct ApprovalCard: View {
                 .controlSize(.small)
             } else {
                 explainer
-                AdaptiveStack {
+                // The rule on its button needs the card's width: Deny goes above it, not beside.
+                AdaptiveStack(stacked: !request.canAllowOnce) {
                     Button(role: .destructive) { decide("deny") } label: { Text("Deny").frame(maxWidth: .infinity) }
                         .buttonStyle(.bordered).failureInkWhenEnabled()
-                    Button { decide("allow_once") } label: { Text(request.remembersAllow ? "Allow" : "Allow once").frame(maxWidth: .infinity) }
-                        .buttonStyle(.accent)
+                    if request.canAllowOnce {
+                        Button { decide("allow_once") } label: { Text(request.remembersAllow ? "Allow" : "Allow once").frame(maxWidth: .infinity) }
+                            .buttonStyle(.accent)
+                    }
                     // A kill with no program to name, a change to the checkout and a probe have no rule to save.
                     if request.canAlwaysAllow {
-                        Menu {
-                            Button("Always allow \(request.rule ?? request.toolName)") { confirmAlways = true }
-                        } label: {
-                            Image(systemName: "ellipsis").frame(height: 20)
-                        }
-                        .buttonStyle(.bordered)
-                        .accessibilityLabel("More options")
-                        .confirmationDialog("Always allow this?", isPresented: $confirmAlways, titleVisibility: .visible) {
-                            Button("Always allow") { decide("allow_always") }
-                        } message: {
-                            Text("\(request.rule ?? request.toolName) is added to the agent's allowed tools, so it won't ask again.")
+                        confirmingAlways {
+                            if request.canAllowOnce {
+                                Menu {
+                                    Button("Always allow \(request.alwaysRule)") { confirmAlways = true }
+                                } label: {
+                                    Image(systemName: "ellipsis").frame(height: 20)
+                                }
+                                .buttonStyle(.bordered)
+                                .accessibilityLabel("More options")
+                            } else {
+                                // The agent asked for the rule itself: the button that allows it says the rule.
+                                Button { confirmAlways = true } label: {
+                                    SavedRuleLabel(words: "Always allow", rule: request.alwaysRule).frame(maxWidth: .infinity)
+                                }
+                                .buttonStyle(.accent).buttonBorderShape(.roundedRectangle(radius: 16))
+                                .accessibilityIdentifier("approvalAlwaysAllow")
+                            }
                         }
                     }
                 }
@@ -551,6 +560,16 @@ struct ApprovalCard: View {
         // (permissionRisks, permissionExplain, permissionExplanation).
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("approvalCard")
+    }
+
+    /// What opens Always allow's confirmation, with the confirmation on it.
+    private func confirmingAlways(@ViewBuilder _ opener: () -> some View) -> some View {
+        opener()
+            .confirmationDialog("Always allow this?", isPresented: $confirmAlways, titleVisibility: .visible) {
+                Button("Always allow") { decide("allow_always") }
+            } message: {
+                Text("\(request.alwaysRule) is added to the agent's allowed tools, so it won't ask again.")
+            }
     }
 
     /// One question: its options as toggles, then "Something else" to type an answer.

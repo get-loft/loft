@@ -41,6 +41,8 @@ pub struct App {
     pub agent: Value,
     pub messages: Vec<Value>,
     pub perms: HashMap<String, Value>,
+    /// The request whose rule the last draw showed whole in the chat: `a` saves only that one.
+    pub rule_seen: Option<String>,
     pub grill: Option<Value>,
     pub grill_sel: usize,
     pub view: View,
@@ -90,6 +92,7 @@ impl App {
             agent: Value::Null,
             messages: vec![],
             perms: HashMap::new(),
+            rule_seen: None,
             grill: None,
             grill_sel: 0,
             view: View::default(),
@@ -491,8 +494,12 @@ impl App {
                 }
             }
             KeyCode::Char(c @ ('y' | 'a' | 'n')) if empty && !ctrl && !alt && self.pending().is_some() => {
-                let id = str_of(self.pending().unwrap(), "id").to_string();
+                let p = self.pending().unwrap();
+                let (id, asks_rule) = (str_of(p, "id").to_string(), inspector::asks_rule(p));
                 let decision = match c {
+                    // Swallowed, not typed: the next Enter would send it to the agent.
+                    'y' if asks_rule => return self.say("Not once: a allows it always and saves the rule, n denies"),
+                    'a' if asks_rule && self.rule_seen.as_ref() != Some(&id) => return self.say("The rule doesn't fit here: make the terminal bigger, or allow it on the web"),
                     'y' => "allow_once",
                     'a' => "allow_always",
                     _ => "deny",
@@ -920,6 +927,44 @@ mod command_tests {
         assert_eq!(asked(&rx).unwrap().0, "sessions");
         a.run_do(Do::Compact);
         assert_eq!(a.composer.text, "/compact ");
+    }
+
+    #[test]
+    fn the_chat_never_allows_a_request_for_a_rule_once() {
+        let screen = |a: &mut App, h: u16| {
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, h)).unwrap();
+            t.draw(|f| crate::ui::draw(f, a)).unwrap();
+            t.backend().to_string()
+        };
+        let ask = |source: &str, rule: &str| json!({ "type": "permission", "request": { "id": "p1", "agent_id": "a1", "status": "pending", "source": source, "tool_name": "Bash", "rule": rule, "input": {}, "reason": "I need it." } });
+        let press = |a: &mut App, c: KeyCode| a.key(KeyEvent::from(c));
+
+        let (mut a, rx) = claude();
+        a.on_event(ask("request", "Bash(npm *)"));
+        let s = screen(&mut a, 30);
+        assert!(s.contains("a always allow Bash(npm *)") && s.contains("n deny") && !s.contains("once"), "{s}");
+        press(&mut a, KeyCode::Char('y'));
+        press(&mut a, KeyCode::Enter);
+        assert!(asked_nothing(&rx), "neither key allows it");
+        assert_eq!(a.composer.text, "", "nor is y left for the next Enter to send");
+        assert!(note(&a).0.contains("a allows it always"));
+        press(&mut a, KeyCode::Char('a'));
+        assert_eq!(asked(&rx).unwrap().0, "decide");
+
+        // A rule the screen can't show whole isn't saved from here; it can still be denied.
+        a.on_event(ask("request", &format!("Bash({}END *)", "make-it-long ".repeat(60))));
+        let s = screen(&mut a, 20);
+        assert!(s.contains("The rule doesn't fit here"), "{s}");
+        press(&mut a, KeyCode::Char('a'));
+        assert!(asked_nothing(&rx));
+        press(&mut a, KeyCode::Char('n'));
+        assert_eq!(asked(&rx).unwrap().0, "decide");
+
+        // A blocked tool call keeps y.
+        a.on_event(ask("prompt", "Bash(npm *)"));
+        assert!(screen(&mut a, 30).contains("y allow once · a always allow · n deny"));
+        press(&mut a, KeyCode::Char('y'));
+        assert_eq!(asked(&rx).unwrap().0, "decide");
     }
 
     #[test]

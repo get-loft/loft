@@ -109,6 +109,15 @@ test("Approve waits while part of what it approves is hidden", () => {
   assert.equal(mustRead(null, true, false), false, "not an approval");
 });
 
+test("a permission an agent asked for itself is never approved from the row: it opens the chat", () => {
+  const always = { ...call("approve_always", "Always allow Bash(npm *)"), body: { decision: "allow_always", rule: "Bash(npm *)" } };
+  const chat = { kind: "open" as const, label: "Open chat", target: { screen: "chat" as const, agent_id: "dev" } };
+  for (const actions of [[always, call("deny", "Deny"), chat], [call("deny", "Deny"), chat]]) {
+    const r = rowActions(item("p", "permission", { text: "{}", actions }), HOST);
+    assert.deepEqual([r.main, r.deny], [{ kind: "open", place: { to: "/agents/dev" }, label: "Open" }, null]);
+  }
+});
+
 test("a text the server cut can't be approved from the row", () => {
   // The server trims the spaces before its cut, so a cut text can be far shorter than 2000 characters.
   const long = `$ echo ok ${"x".repeat(400)}…`;

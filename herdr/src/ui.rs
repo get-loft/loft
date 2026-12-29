@@ -8,6 +8,7 @@ use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use serde_json::Value;
 
 use crate::app::{App, Overlay};
+use crate::inspector;
 use crate::transcript::{self, AGENT, BAD, DIM, MARK, USER, WARN, clip, input_summary, wrap};
 use crate::util;
 
@@ -19,6 +20,7 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
+    app.rule_seen = None;
     let (chat, side) = if app.sidebar {
         if area.width >= 90 {
             let sw = (area.width * 2 / 5).clamp(36, 56);
@@ -52,7 +54,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     let composer_h = (rows.len().clamp(1, 8) + 2) as u16;
     let menu: Vec<crate::commands::Command> = app.menu().into_iter().cloned().collect();
     let menu_h = if menu.is_empty() { 0 } else { (menu.len() * 2).min(10) as u16 + 2 };
-    let perm_lines = permission_lines(app, w);
+    let mut perm_lines = permission_lines(app, w);
     let grill_lines = grill_lines(app, w);
     let max_extra = area.height / 2;
     let perm_h = (perm_lines.len() as u16).min(max_extra);
@@ -94,6 +96,14 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(Paragraph::new(tag).style(Style::new().fg(Color::Black).bg(Color::Gray)), r);
     }
 
+    if let Some(p) = app.pending().filter(|p| inspector::asks_rule(p)) {
+        if perm_lines.len() <= perm.height as usize {
+            app.rule_seen = Some(str_of(p, "id").to_string());
+        } else {
+            perm_lines.truncate((perm.height as usize).saturating_sub(1));
+            perm_lines.push(Line::styled(clip("   The rule doesn't fit here: allow it on the web · n deny", w), Style::new().fg(WARN)));
+        }
+    }
     f.render_widget(Paragraph::new(perm_lines), perm);
     f.render_widget(Paragraph::new(grill_lines), grill);
 
@@ -244,6 +254,13 @@ fn permission_lines(app: &App, w: usize) -> Vec<Line<'static>> {
     }
     let more = app.perms.values().filter(|p| str_of(p, "status") == "pending").count().saturating_sub(1);
     let tail = if more > 0 { format!("  (+{more} more)") } else { String::new() };
+    if inspector::asks_rule(p) {
+        for l in inspector::rule_lines(p, "a always allow", w.saturating_sub(4)) {
+            out.push(Line::styled(format!("   {l}"), Style::new().fg(WARN)));
+        }
+        out.push(Line::styled(format!("   n deny{tail}"), Style::new().fg(WARN)));
+        return out;
+    }
     out.push(Line::styled(format!("   y allow once · a always allow · n deny{tail}"), Style::new().fg(WARN)));
     out
 }

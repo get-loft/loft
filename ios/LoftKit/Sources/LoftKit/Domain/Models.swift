@@ -310,6 +310,13 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
         !["Checkout", "Probe", "LoftCiTry"].contains(toolName) && (toolName != "Kill" || !(rule ?? "").isEmpty)
     }
 
+    /// Whether it can be allowed this once. An agent's own request (`request_permission`) asks for the rule itself:
+    /// allowing it always saves the rule (the backend refuses Allow once), so its card offers only that and Deny.
+    public var canAllowOnce: Bool { source != "request" }
+
+    /// The rule Always allow saves, as the card shows it.
+    public var alwaysRule: String { rule ?? toolName }
+
     /// A new heartbeat probe or watch command: allowing it is remembered for the agent, so its button says Allow, not
     /// Allow once (and it's no saved rule, so not Always allow either).
     public var remembersAllow: Bool { toolName == "Probe" && source == "prompt" }
