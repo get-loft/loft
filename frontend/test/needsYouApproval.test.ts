@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
 import { createServer, type ViteDevServer } from "vite";
 import { act, createElement as h, type ReactNode } from "react";
-import { answerDraft, approvesText, type NeedsYouAction, type NeedsYouItem } from "../src/lib/needsYou.ts";
+import { answerDraft, approvesText, callLook, type NeedsYouAction, type NeedsYouItem } from "../src/lib/needsYou.ts";
 
 const dom = new JSDOM("<!doctype html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
 Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -90,6 +90,10 @@ test("the rule: an item with Allow or Approve shows its text; an answer's draft 
   assert.equal(answerDraft(edit), COMMENT);
   assert.equal(answerDraft({ kind: "answer", label: "Answer", method: "POST", path: "/api/x", body: { agent_id: "a1" } }), "", "a reply has none");
   assert.equal(answerDraft({ kind: "answer", label: "Answer" }), "");
+});
+
+test("a permission's one main action is Allow once: Always allow, wide with its rule, and Deny are secondary", () => {
+  assert.deepEqual(allow.map((a) => callLook(a).variant), ["primary", "secondary", "secondary"]);
 });
 
 for (const [tool, text] of [

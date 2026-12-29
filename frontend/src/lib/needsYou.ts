@@ -139,7 +139,8 @@ export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" 
     case "refuse_recipe":
       return { variant: "secondary", icon: null, pendingLabel: "Refusing…", breathe: true, says: false };
     default:
-      return { variant: a.kind === "deny" ? "secondary" : "primary", icon: null, pendingLabel: "Sending…", breathe: false, says: true };
+      // Allow once is a permission's one main action: Always allow, wide with its rule, is secondary as in the apps.
+      return { variant: a.kind === "deny" || a.kind === "approve_always" ? "secondary" : "primary", icon: null, pendingLabel: "Sending…", breathe: false, says: true };
   }
 }
 
