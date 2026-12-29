@@ -48,6 +48,7 @@ struct NeedsYouScreen: View {
             }
         }
         .overlay(alignment: .top) { NeedsYouNotice().padding(.top, 8) }
+        .confirmsNeedsYouMerge()
         .navigationTitle("Needs you")
         .toolbar {
             // Clear all: every item shown with Done, after a confirm; hidden when there's nothing to clear.
@@ -82,6 +83,7 @@ struct NeedsYouRow: View {
     @Environment(LoftStore.self) private var store
     @Environment(MacNav.self) private var nav
     @Environment(\.openURL) private var openURL
+    @Environment(\.needsYouMerge) private var merge
     let item: NeedsYouItem
     /// The whole text, uncut (the full command, for a permission): the card the Needs you widget's Approve opens.
     var showsText = false
@@ -125,7 +127,8 @@ struct NeedsYouRow: View {
             if let r = item.reasonAboveText(store.permissions) {
                 Text(r).foregroundStyle(WebTheme.fg2).textSelection(.enabled)
             }
-            Text(item.text.isEmpty ? item.reason : item.text)
+            if let b = item.branches { BranchesLine(b).font(.system(size: 11)).foregroundStyle(WebTheme.fg2) }
+            Text(item.text.isEmpty ? item.reason : item.textBesideBranches)
                 .foregroundStyle(WebTheme.fg2)
                 .lineLimit(showsText || item.approvesText ? nil : 4)
                 .font(showsText ? .body.monospaced() : nil)
@@ -228,8 +231,14 @@ struct NeedsYouRow: View {
             Button("\(a.label)…") { pickFix() }
                 .disabled(busy || !store.canWrite)
                 .accessibilityIdentifier("needsYouFollowUpFix")
+        case "merge":
+            // It asks first, naming the branch it goes into.
+            Button(merge.busy == item.id ? "Merging…" : a.label) { merge.ask(item) }
+                .buttonStyle(.accent)
+                .disabled(merge.busy != nil || !store.canWrite)
+                .accessibilityIdentifier("needsYouMerge")
         default:
-            if ["approve", "approve_recipe", "merge"].contains(a.kind) {
+            if ["approve", "approve_recipe"].contains(a.kind) {
                 Button(a.label) { run(a) }.buttonStyle(.accent).disabled(busy || !store.canWrite)
             } else {
                 Button(a.label) { run(a) }.disabled(busy || !store.canWrite)

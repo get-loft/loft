@@ -40,7 +40,7 @@ loft is built for engineers who already code with AI and want to try autonomous 
 - **Agents that work together.** Agents see each other, read each other's chats and send each other messages. A group is a team: its Lead hands out the tickets, its Devs build them, and its QA, Security, Designer and Code reviewer review them.
 - **Memory that lasts.** Each agent keeps long-term memory across conversations: your preferences, past decisions, and what it did and why.
 - **Plan and design by interview.** Type `/grill <idea>` and an agent interviews you in rounds of questions until it can publish a spec and tickets. `/grill-ui` does the same for a UI change, with mockups.
-- **You stay in control.** Approve permissions, review plans and pull requests, and follow every agent from one dashboard on your desktop or phone. **Needs you** lists everything waiting on you.
+- **You stay in control.** Approve permissions, review plans and pull requests, and follow every agent from one dashboard on your desktop or phone. **Needs you** lists everything waiting on you. Merging from it asks first, naming the branch it goes into.
 - **Lean by design.** Every agent works in its own clone of your repos, never your checkout. All of loft's data lives in one folder, `.loft/`.
 
 loft aims to support any and every coding agent: Claude Code, Codex, and whatever comes next.

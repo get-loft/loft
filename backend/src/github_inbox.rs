@@ -24,6 +24,9 @@ pub struct GhPr {
     pub url: String,
     pub author: String,
     pub head_sha: String,
+    /// The branch it merges, and the one it goes into.
+    pub head_ref: String,
+    pub base_ref: String,
     pub created_at: String,
     /// SUCCESS, or "" when the PR has no checks.
     pub checks: String,
@@ -36,7 +39,7 @@ const QUERY: &str = r#"query($mine: String!, $review: String!) {
   review: search(query: $review, type: ISSUE, first: 50) { nodes { ...P } }
 }
 fragment P on PullRequest {
-  number title url isDraft createdAt mergeable headRefOid
+  number title url isDraft createdAt mergeable headRefOid headRefName baseRefName
   author { login }
   repository { nameWithOwner isArchived }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
@@ -68,6 +71,8 @@ pub fn parse(resp: &Value, allowed: &HashSet<String>) -> Vec<GhPr> {
                 url: n["url"].as_str().unwrap_or("").into(),
                 author: n["author"]["login"].as_str().unwrap_or("").into(),
                 head_sha: n["headRefOid"].as_str().unwrap_or("").into(),
+                head_ref: n["headRefName"].as_str().unwrap_or("").into(),
+                base_ref: n["baseRefName"].as_str().unwrap_or("").into(),
                 created_at: n["createdAt"].as_str().unwrap_or("").into(),
                 checks,
                 review_requested: review,
@@ -164,7 +169,7 @@ mod tests {
     fn node(repo: &str, n: i64, draft: bool, checks: Option<&str>, mergeable: &str) -> Value {
         json!({
             "number": n, "title": format!("PR {n}"), "url": format!("https://github.com/{repo}/pull/{n}"), "isDraft": draft,
-            "createdAt": "2026-10-24T09:00:00Z", "mergeable": mergeable, "headRefOid": format!("sha{n}"),
+            "createdAt": "2026-10-24T09:00:00Z", "mergeable": mergeable, "headRefOid": format!("sha{n}"), "headRefName": format!("fix-{n}"), "baseRefName": "main",
             "author": { "login": "someone" }, "repository": { "nameWithOwner": repo, "isArchived": false },
             "commits": { "nodes": [{ "commit": { "statusCheckRollup": checks.map(|c| json!({ "state": c })) } }] },
         })

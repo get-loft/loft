@@ -70,6 +70,8 @@ pub(crate) struct Item {
     /// A change to the CI recipe: the file, and the diff from the base branch's recipe, whole (never clipped), each line
     /// the branch adds as it is.
     diff: Option<(String, String)>,
+    /// Items ready to merge: the branch merged and the one it goes into, as text to show (`branch_text`).
+    branches: Option<(String, String)>,
 }
 
 fn age_secs(ts: &str) -> i64 {
@@ -251,6 +253,42 @@ fn open_delivery(d: &crate::db::Delivery, issue: Option<&Task>) -> Value {
     }
 }
 
+/// A branch's name as an item shows it: whole, a character that shows nothing or passes for a space written out, so a
+/// name can't read as another branch's.
+fn branch_text(name: &str) -> String {
+    let odd = |c: char| c.is_control() || (c.is_whitespace() && c != ' ') || crate::heartbeat::hides_text(c.encode_utf8(&mut [0; 4]));
+    redact(&name.chars().map(|c| if odd(c) { c.escape_unicode().to_string() } else { c.to_string() }).collect::<String>())
+}
+
+/// An item's `branches`; None when either isn't known.
+fn branches(from: &str, into: &str) -> Option<(String, String)> {
+    (!from.is_empty() && !into.is_empty()).then(|| (branch_text(from), branch_text(into)))
+}
+
+/// Merge for a plan kept in Loft. `into`: where the card says it goes, so one that changed since isn't merged.
+fn merge_delivery(d: &crate::db::Delivery) -> Value {
+    action("merge", "Merge", "POST", "/api/deliveries/merge".into(), json!({ "repo": d.repo, "spec": d.spec, "into": crate::delivery::merge_into_names(d) }))
+}
+
+/// The pull requests (slug in lowercase, number) with an open row whose verdicts hold it back, or whose files weren't
+/// read for its head.
+pub(crate) fn held_prs(prs: &[crate::db::PullRequest]) -> HashSet<(String, i64)> {
+    prs.iter().filter(|p| p.state == "open" && (p.kind_sha != p.head_sha || crate::prs::verdicts_hold(p))).map(pr_key).collect()
+}
+
+pub(crate) fn pr_key(p: &crate::db::PullRequest) -> (String, i64) {
+    (p.slug.to_lowercase(), p.number)
+}
+
+/// GitHub's merge states a ready PR can be in.
+pub(crate) const READY_STATES: [&str; 3] = ["clean", "unstable", "has_hooks"];
+
+/// Whether `p` is open, not a draft and has no failing or pending check.
+pub(crate) fn open_and_green(p: &crate::db::PullRequest) -> bool {
+    let n = |k: &str| p.checks[k].as_i64().unwrap_or(0);
+    p.state == "open" && !p.draft && n("failed") == 0 && n("pending") == 0
+}
+
 /// Why a spec branch waits for Merge: "Built by A, B." only when the Delivery has builders.
 pub(crate) fn merge_reason(state: &AppState, d: &crate::db::Delivery) -> String {
     let built = crate::delivery::builders(state, d);
@@ -398,6 +436,7 @@ fn questions_item(p: &PermissionRequest, who: Option<(String, String)>, project:
         tool: None,
         severity: None,
         diff: None,
+        branches: None,
     }
 }
 
@@ -441,6 +480,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -472,6 +512,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -547,6 +588,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: Some(p.tool_name.clone()),
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -590,6 +632,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 tool: None,
                 severity: None,
                 diff: None,
+                branches: None,
                 id,
             });
         }
@@ -652,6 +695,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -683,6 +727,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -726,6 +771,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
         });
     }
 
@@ -771,6 +817,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: Some(severity),
             diff: None,
+            branches: None,
         });
     }
 
@@ -800,6 +847,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -835,6 +883,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 tool: None,
                 severity: None,
                 diff: None,
+                branches: None,
             });
         }
 
@@ -889,6 +938,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     tool: None,
                     severity: None,
                     diff: None,
+                    branches: None,
                     id,
                 });
             }
@@ -935,6 +985,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                     tool: None,
                     severity: None,
                     diff: None,
+                    branches: None,
                     id,
                 });
             }
@@ -1022,6 +1073,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1083,6 +1135,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 tool: None,
                 severity: None,
                 diff: None,
+                branches: None,
                 id,
             });
         }
@@ -1134,6 +1187,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1190,6 +1244,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
                 tool: None,
                 severity: None,
                 diff: Some((crate::loft_ci::RECIPE_FILE.to_string(), diff)),
+                branches: None,
                 id,
             });
         }
@@ -1235,6 +1290,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1260,7 +1316,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             ),
             _ => (
                 format!("Every ticket is done and its reviews passed: merge `{}` into {}.", d.branch, crate::delivery::merge_into(&d)),
-                action("merge", "Merge", "POST", "/api/deliveries/merge".into(), json!({ "repo": d.repo, "spec": d.spec })),
+                merge_delivery(&d),
                 Value::Null,
             ),
         };
@@ -1295,6 +1351,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: if d.local { branches(&d.branch, &crate::delivery::merge_into_names(&d)) } else { None },
             id,
         });
     }
@@ -1333,6 +1390,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1352,7 +1410,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             created_at: spec_task.map_or_else(|| d.created_at.clone(), |t| t.updated_at.clone()),
             links: spec_task.map(|t| vec![json!({ "label": "Spec", "path": format!("/issues/{}", t.id) })]).unwrap_or_default(),
             actions: vec![
-                action("merge", "Merge", "POST", "/api/deliveries/merge".into(), json!({ "repo": d.repo, "spec": d.spec })),
+                merge_delivery(&d),
                 dismiss(&id),
             ],
             push: ("Ready to merge".to_string(), d.title.clone()),
@@ -1363,6 +1421,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: branches(&d.branch, &crate::delivery::merge_into_names(&d)),
             id,
         });
     }
@@ -1373,15 +1432,13 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     // (github_inbox); a tracked PR its verdicts hold isn't listed from there either. Held by PR, not by row: when any
     // agent's open row of it is held, so are the others' shares of it. A row whose files weren't read for its head
     // doesn't know what it needs yet, so it holds the PR too.
-    let pr_key = |p: &crate::db::PullRequest| (p.slug.to_lowercase(), p.number);
-    let held_prs: HashSet<(String, i64)> =
-        prs.iter().filter(|p| p.state == "open" && (p.kind_sha != p.head_sha || crate::prs::verdicts_hold(p))).map(pr_key).collect();
+    let held_prs = held_prs(&prs);
     let mut seen_prs = held_prs.clone();
     for p in &prs {
         let checks = &p.checks;
         let n = |k: &str| checks[k].as_i64().unwrap_or(0);
         let held = held_prs.contains(&pr_key(p));
-        let ready = p.state == "open" && !p.draft && p.mergeable == Some(true) && ["clean", "unstable", "has_hooks"].contains(&p.mergeable_state.as_str()) && n("failed") == 0 && n("pending") == 0 && !held;
+        let ready = open_and_green(p) && p.mergeable == Some(true) && READY_STATES.contains(&p.mergeable_state.as_str()) && !held;
         if !ready {
             continue;
         }
@@ -1404,7 +1461,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             created_at: ready_at,
             links: vec![json!({ "label": "Pull request", "url": p.url })],
             actions: vec![
-                action("merge", "Merge", "POST", format!("/api/pull-requests/{}/merge", p.id), json!({ "method": method, "sha": p.head_sha })),
+                action("merge", "Merge", "POST", format!("/api/pull-requests/{}/merge", p.id), json!({ "method": method, "sha": p.head_sha, "base": p.base_ref, "ready": true })),
                 json!({ "kind": "open", "label": OPEN_PULL_REQUEST, "target": { "url": p.url } }),
                 dismiss(&id),
             ],
@@ -1416,6 +1473,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: branches(&p.head_ref, &p.base_ref),
             id,
         });
     }
@@ -1460,6 +1518,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1498,6 +1557,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1525,6 +1585,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: if g.review_requested { None } else { branches(&g.head_ref, &g.base_ref) },
             id,
         });
     }
@@ -1563,6 +1624,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1603,6 +1665,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1645,6 +1708,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1710,6 +1774,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1753,6 +1818,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1788,6 +1854,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             agent: Some((agent_id, agent_name)),
             id: item_id,
         });
@@ -1820,6 +1887,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id: LOFT_BIG.to_string(),
         });
     }
@@ -1852,6 +1920,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id: "workspaces_not_moved".to_string(),
         });
     }
@@ -1877,6 +1946,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id: "old_workspaces_reappeared".to_string(),
         });
     }
@@ -1910,6 +1980,7 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
             tool: None,
             severity: None,
             diff: None,
+            branches: None,
             id,
         });
     }
@@ -1950,6 +2021,7 @@ fn ssd_wear_item(state: &AppState) -> Option<Item> {
         tool: None,
         severity: None,
         diff: None,
+        branches: None,
         id,
     })
 }
@@ -1994,6 +2066,7 @@ fn disk_writes_item(state: &AppState) -> Option<Item> {
         tool: None,
         severity: None,
         diff: None,
+        branches: None,
         id,
     })
 }
@@ -2032,6 +2105,7 @@ pub(crate) fn to_json(i: &Item) -> Value {
         "tool": i.tool,
         "severity": i.severity,
         "diff": i.diff.as_ref().map(|(file, text)| json!({ "file": file, "text": text })),
+        "branches": i.branches.as_ref().map(|(from, into)| json!({ "from": from, "into": into })),
     })
 }
 
@@ -2885,7 +2959,7 @@ mod tests {
         // GitHub's inbox also sees the waiting one as ready: a tracked PR's verdicts still hold it.
         st.rt.lock().unwrap().github_inbox = vec![crate::github_inbox::GhPr {
             repo: "o/r".into(), number: 1, title: "PR 1".into(), url: "https://github.com/o/r/pull/1".into(), author: "octocat".into(),
-            head_sha: "head1".into(), created_at: now(), checks: "SUCCESS".into(), review_requested: false,
+            head_sha: "head1".into(), created_at: now(), checks: "SUCCESS".into(), head_ref: String::new(), base_ref: String::new(), review_requested: false,
         }];
         let ready = |v: &Value| v["items"].as_array().unwrap().iter().filter(|i| i["type"] == "pr_ready").map(|i| i["pr"]["number"].as_i64().unwrap()).collect::<Vec<_>>();
         let v = snapshot(&st).unwrap();
@@ -2901,6 +2975,19 @@ mod tests {
         let since = st.db.push_seen_at("pr:pr4:head1").unwrap().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(at(&snapshot(&st).unwrap(), 4), since);
+    }
+
+    /// A branch's name shows whole, and never reads as another's: what hides in it is written out (#901).
+    #[test]
+    fn a_branch_name_shows_whole_with_what_hides_in_it_written_out() {
+        let long = format!("spec/893-{}", "antes-da-release-".repeat(12));
+        for plain in ["main", "correção/menu", long.as_str(), "main in api and master in web"] {
+            assert_eq!(branch_text(plain), plain);
+        }
+        assert_eq!(branch_text("main\u{a0}"), "main\\u{a0}");
+        assert_eq!(branch_text("ma\u{200b}in"), "ma\\u{200b}in");
+        assert_eq!(branch_text("\u{202e}niam"), "\\u{202e}niam");
+        assert_eq!(branches("fix", ""), None, "not read yet");
     }
 
     /// A PR is held as a whole (Security on #1170): another agent's share of it isn't listed while the opener's row is
@@ -2957,7 +3044,7 @@ mod tests {
         // A PR ready to merge, and one with failing checks (not ready).
         let pr = |id: &str, failed: i64| PullRequest {
             id: id.into(), agent_id: dev.id.clone(), slug: "o/r".into(), number: 7 + failed, url: "https://github.com/o/r/pull/7".into(), title: "Fix it".into(),
-            state: "open".into(), mergeable: Some(true), mergeable_state: "clean".into(), merge_methods: vec!["squash".into()], head_sha: "abc".into(), kind_sha: "abc".into(),
+            state: "open".into(), mergeable: Some(true), mergeable_state: "clean".into(), merge_methods: vec!["squash".into()], head_ref: "fix-login".into(), base_ref: "main".into(), head_sha: "abc".into(), kind_sha: "abc".into(),
             checks: json!({ "total": 3, "passed": 3 - failed, "failed": failed, "pending": 0 }), created_at: now(), ..Default::default()
         };
         st.db.save_pull_request(&pr("pr1", 0)).unwrap();
@@ -2966,7 +3053,7 @@ mod tests {
         // Ready PRs found on GitHub: one already tracked above (shown once), one of yours, one review request.
         let gh = |repo: &str, n: i64, review: bool| crate::github_inbox::GhPr {
             repo: repo.into(), number: n, title: format!("PR {n}"), url: format!("https://github.com/{repo}/pull/{n}"), author: "octocat".into(),
-            head_sha: format!("sha{n}"), created_at: now(), checks: if n == 41 { String::new() } else { "SUCCESS".into() }, review_requested: review,
+            head_sha: format!("sha{n}"), head_ref: format!("fix-{n}"), base_ref: "main".into(), created_at: now(), checks: if n == 41 { String::new() } else { "SUCCESS".into() }, review_requested: review,
         };
         st.rt.lock().unwrap().github_inbox = vec![gh("o/r", 7, false), gh("acme/shop", 41, false), gh("acme/api", 1800, true)];
         let v = snapshot(&st).unwrap();
@@ -2991,6 +3078,9 @@ mod tests {
             ("acme/shop".into(), "shop".into(), 41, "none".into(), false),
             ("acme/api".into(), "api".into(), 1800, "passing".into(), true),
         ], "o/r#7 is listed once, from the tracked PR with its Merge action");
+        // Ready to merge: from which branch into which. A review to give merges nothing.
+        assert_eq!(prs.iter().map(|i| i["branches"].clone()).collect::<Vec<_>>(), [json!({ "from": "fix-login", "into": "main" }), json!({ "from": "fix-41", "into": "main" }), Value::Null]);
+        assert_eq!(prs[0]["actions"][0]["body"], json!({ "method": "squash", "sha": "abc", "base": "main", "ready": true }), "Merge sends what the card shows");
         assert_eq!((prs[0]["pr"]["draft"].clone(), prs[0]["pr"]["checks_green"].clone()), (json!(false), json!(true)));
         assert_eq!(prs[0]["actions"][0]["kind"], json!("merge"));
         assert_eq!((prs[1]["repo"].clone(), item(&v, "task_blocked")["repo"].clone()), (json!("acme/shop"), Value::Null));
@@ -3377,7 +3467,7 @@ mod tests {
         let st = state();
         let gh = |n: i64, hours_ago: i64| crate::github_inbox::GhPr {
             repo: "o/r".into(), number: n, title: format!("PR {n}"), url: format!("https://github.com/o/r/pull/{n}"), author: "octocat".into(),
-            head_sha: format!("sha{n}"), created_at: (Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339(), checks: "SUCCESS".into(), review_requested: false,
+            head_sha: format!("sha{n}"), created_at: (Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339(), checks: "SUCCESS".into(), head_ref: String::new(), base_ref: String::new(), review_requested: false,
         };
         st.rt.lock().unwrap().github_inbox = vec![gh(1, 5), gh(2, 1), gh(3, 3)];
         let numbers: Vec<i64> = snapshot(&st).unwrap()["items"].as_array().unwrap().iter().map(|i| i["pr"]["number"].as_i64().unwrap()).collect();

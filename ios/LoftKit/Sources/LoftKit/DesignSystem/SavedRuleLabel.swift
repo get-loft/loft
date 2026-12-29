@@ -13,9 +13,8 @@ public struct SavedRuleLabel: View {
         words = action.labelBeforeRule
     }
 
-    /// The rule as drawn: it may break after any character. Left to itself the system breaks a long word with a hyphen
-    /// that isn't in the rule.
-    var drawn: String { rule.map(String.init).joined(separator: "\u{200B}") }
+    /// The rule as drawn: it may break after any character.
+    var drawn: String { rule.breakable }
 
     public var body: some View {
         Text("\(words) \(Text(verbatim: drawn).monospaced())")

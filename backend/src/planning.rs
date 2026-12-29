@@ -10622,6 +10622,12 @@ pub(crate) mod tests {
         let reason = done[0]["reason"].as_str().unwrap();
         assert!(reason.starts_with("Every ticket is done and its reviews passed: merge `spec/1-offline-mode` into `main`. Took ") && reason.ends_with(", 2 Change rounds."), "{reason}");
         assert!(done[0]["text"].as_str().unwrap().contains(", from Start to its spec branch ready to merge. 2 Change rounds: "), "{done:#?}");
+        // Both say from which branch into which, and Merge sends where it goes (#901).
+        for i in [item, &done[0]] {
+            assert_eq!(i["branches"], json!({ "from": "spec/1-offline-mode", "into": "main" }));
+            let merge = i["actions"].as_array().unwrap().iter().find(|a| a["kind"] == "merge").unwrap();
+            assert_eq!(merge["body"]["into"], "main");
+        }
         let acts = done[0]["actions"].as_array().unwrap();
         assert_eq!((&acts[0]["target"], &acts[1]["kind"], &acts[1]["path"]), (&json!({ "screen": "task", "task_id": spec.id }), &json!("merge"), &json!("/api/deliveries/merge")));
         let w: Vec<String> = woken(&st, &a).into_iter().filter(|p| p.contains("is done.")).collect();
@@ -10661,7 +10667,7 @@ pub(crate) mod tests {
         let (a, m, _team, dir) = local_plan(&st, "local-merge", &["dev"]).await;
         press(&st, &a, &m).await.unwrap();
         let d = crate::delivery::local_of(&st, "local-merge", &loft_ticket(&st, "local-merge", "Offline mode").id).unwrap();
-        let merge = || crate::delivery::merge(&st, &d.repo, d.spec);
+        let merge = || crate::delivery::merge(&st, &d.repo, d.spec, None);
         assert!(merge().await.unwrap_err().ends_with("isn't ready to merge yet: its reviews haven't all passed."), "only after the last review");
         crate::delivery::update(&st, &d.repo, d.spec, |d| d.state = "ready".into());
         assert!(merge().await.unwrap_err().starts_with("Nothing was merged: the Dev has no clone of "), "no clone, no merge");
@@ -10703,7 +10709,7 @@ pub(crate) mod tests {
         crate::delivery::update(&st, &d.repo, d.spec, |d| d.state = "ready".into());
         let before = user_copy(&dir);
 
-        crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap();
+        crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap();
         // Git for Windows checks text out with CRLF (core.autocrlf).
         assert_eq!(std::fs::read_to_string(clone.join("store.rs")).unwrap().replace("\r\n", "\n"), "fn store() {}\n", "the Dev's files follow its main");
         assert_eq!(git_in(&clone, &["status", "--porcelain"]), "");
@@ -10724,7 +10730,7 @@ pub(crate) mod tests {
         crate::delivery::update(&st, &d.repo, d.spec, |d| d.state = "ready".into());
         let (main, before) = (git_in(&clone, &["rev-parse", "main"]), user_copy(&dir));
 
-        let err = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap_err();
+        let err = crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap_err();
         assert_eq!(err, "`spec/1-offline-mode` doesn't merge cleanly into `main`, so nothing was merged.");
         assert_eq!(git_in(&clone, &["rev-parse", "main"]), main, "the clone's main didn't move");
         assert_eq!(git_in(&clone, &["status", "--porcelain"]), "");
@@ -10806,7 +10812,7 @@ pub(crate) mod tests {
 
         let d = crate::delivery::local_of(&st, project, &t.id).unwrap();
         let clone = dev_builds(&st, &d, &dir, "dark.css", "body { background: black }\n");
-        let merged = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap();
+        let merged = crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap();
         assert_eq!(merged, format!("Merged `ticket/1-dark-mode` into `main` in the Dev's clone `{}`.", clone.display()));
         assert_eq!(st.db.get_task(&t.id).unwrap().unwrap().status, "done");
         assert!(fake.seen("/").is_empty(), "no GitHub at all");
@@ -10884,7 +10890,7 @@ pub(crate) mod tests {
         assert_eq!(err, "The Delivery didn't start: the project folder of sneaky isn't a git repo of its own in the projects folder, so Loft won't run git there.");
         assert!(git_in(&inside, &["branch", "--list", "spec/*"]).is_empty(), "no branch was made there");
         crate::delivery::update(&st, &d.repo, d.spec, |d| (d.state, d.base) = ("ready".into(), "main".into()));
-        let err = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap_err();
+        let err = crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap_err();
         assert!(err.starts_with("Nothing was merged: the project folder of sneaky isn't a git repo of its own"), "{err}");
     }
 
@@ -10956,7 +10962,7 @@ pub(crate) mod tests {
         assert!(woken(&st, &dev).is_empty());
         let d = crate::delivery::local_of(&st, "gitdir-file", &loft_ticket(&st, "gitdir-file", "Offline mode").id).unwrap();
         crate::delivery::update(&st, &d.repo, d.spec, |d| (d.state, d.base) = ("ready".into(), "main".into()));
-        assert!(crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap_err().starts_with("Nothing was merged: the project folder of gitdir-file isn't a git repo of its own"));
+        assert!(crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap_err().starts_with("Nothing was merged: the project folder of gitdir-file isn't a git repo of its own"));
     }
 
     #[tokio::test]
@@ -11057,17 +11063,22 @@ pub(crate) mod tests {
         git_in(&clones[1], &["add", "."]);
         git_in(&clones[1], &["commit", "-q", "-m", "ui"]);
         let api_main = git_in(&clones[0], &["rev-parse", "main"]);
-        let err = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap_err();
+        let err = crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap_err();
         assert_eq!(err, "`spec/1-menu-sync` doesn't merge cleanly into `master` in web, so nothing was merged.");
         assert_eq!(git_in(&clones[0], &["rev-parse", "main"]), api_main, "api, checked first, wasn't merged either");
         git_in(&clones[1], &["reset", "-q", "--hard", "HEAD~1"]);
 
-        let merged = crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap();
+        // Confirmed in Needs you for somewhere else than it goes by now (#901): nothing is merged.
+        let err = crate::delivery::merge(&st, &d.repo, d.spec, Some("main in api and master in web")).await.unwrap_err();
+        assert!(err.starts_with("Nothing was merged: ") && err.ends_with(" now goes into `main` in api, `master` in web and `main` in pos. Check it again before merging."), "{err}");
+        assert_eq!(git_in(&clones[0], &["rev-parse", "main"]), api_main);
+
+        let merged = crate::delivery::merge(&st, &d.repo, d.spec, Some("main in api, master in web and main in pos")).await.unwrap();
         let shown: Vec<String> = clones.iter().map(|c| c.display().to_string()).collect();
         assert_eq!(merged, format!("Merged `spec/1-menu-sync` into `main` in the Dev's clone `{}`. Merged `spec/1-menu-sync` into `master` in the Dev's clone `{}`. Merged `spec/1-menu-sync` into `main` in the Dev's clone `{}`.", shown[0], shown[1], shown[2]));
         assert_eq!(git_in(&clones[1], &["-c", "core.fsmonitor=false", "show", "master:ui.ts"]), "x");
         assert_eq!(st.db.get_task(&spec.id).unwrap().unwrap().status, "done");
-        assert_eq!(crate::delivery::merge(&st, &d.repo, d.spec).await.unwrap(), "`spec/1-menu-sync` is already merged into `main` in api, `master` in web and `main` in pos.");
+        assert_eq!(crate::delivery::merge(&st, &d.repo, d.spec, None).await.unwrap(), "`spec/1-menu-sync` is already merged into `main` in api, `master` in web and `main` in pos.");
         assert!(fake.seen("/").is_empty(), "no GitHub at all");
     }
 
@@ -22714,7 +22725,7 @@ if [ -f store.rs ]; then exit 1; fi";
         assert_eq!(card(&st).merge_method, "rebase");
         let v = crate::needs_you::snapshot(&st).unwrap();
         let ready = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "pr_ready").unwrap_or_else(|| panic!("{v:#}"));
-        assert_eq!(ready["actions"][0]["body"], json!({ "method": "rebase", "sha": "abc" }), "Needs you's Merge too");
+        assert_eq!(ready["actions"][0]["body"], json!({ "method": "rebase", "sha": "abc", "base": "main", "ready": true }), "Needs you's Merge too");
         merge(Value::Null).await.unwrap();
         assert_eq!(merged_with(), "rebase");
 

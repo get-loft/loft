@@ -49,6 +49,7 @@ with no `approve_recipe` action and its `reason` says to open Loft on the web or
 | `description` | string \| null | With `command`, for `Bash`: the agent's description of it, shown apart from the command. Null for `Probe` (its `reason` says what it is) |
 | `severity` | `"high"` \| `"medium"` \| null | `follow_up` items only: the Follow-up's severity. Show it as a word (High, Medium), never as a colour alone |
 | `diff` | object \| null | `ci_recipe` items only: `{file, text}`, the recipe's file (`loft-ci.toml`) and the diff from the base branch's recipe to the branch's: every line of both, each starting with ` `, `-` or `+`, no header. Never clipped: show it whole, since Approve makes exactly that count. A `+` line is always exactly as the branch has it; what looks like a secret is hidden only in the base branch's own lines |
+| `branches` | object \| null | Items ready to merge (`pr_ready`, `delivery_merge`, and `delivery_done` for a plan kept in Loft): `{from, into}`, the branch merged and the one it goes into. Show both whole on the card, as "from → into", never behind a Details. `into` reads "main in api and master in web" for a plan over several repos. A character that would hide in a name is written out (`\u{200b}`) |
 
 **All text is plain text.** Never render it as HTML. Anything that looks like a credential (known token
 prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[redacted]` before it's sent.
@@ -91,6 +92,15 @@ prefixes, JWTs, `Bearer …`, `password=…`, `token: …`) is replaced with `[r
 // show it with the button (never cut or changed), and don't offer an approve_always whose body has no rule.
 { "kind": "approve_always", "label": "Always allow Bash(git push *)", "method": "POST", "path": "/api/permissions/p1",
   "body": { "decision": "allow_always", "rule": "Bash(git push *)" } }
+
+// Merge can't be undone: ask before sending it, naming the method (`body.method`; a plan kept in Loft has none, it's always a
+// merge commit) and the branch it goes into (`branches.into`). Send the body as it was on screen: a pull request with a new
+// commit (`sha`), another base (`base`) or that isn't ready any more (`ready: true`), or a plan that goes elsewhere (`into`),
+// is refused with a 400 saying so, and nothing is merged.
+{ "kind": "merge", "label": "Merge", "method": "POST", "path": "/api/pull-requests/<id>/merge",
+  "body": { "method": "squash", "sha": "…", "base": "main", "ready": true } }
+{ "kind": "merge", "label": "Merge", "method": "POST", "path": "/api/deliveries/merge",
+  "body": { "repo": "loft:shop", "spec": 1, "into": "main" } }
 
 // "answer" / "retry" carry a body with an empty "text": put the user's words there before sending.
 { "kind": "answer", "label": "Reply", "method": "POST", "path": "/api/agents/<id>/messages", "body": { "text": "" } }

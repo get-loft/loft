@@ -1974,13 +1974,22 @@ fn repos_of(d: &Delivery) -> Vec<(String, String)> {
 
 /// What Merge merges a plan kept in Loft's branch into: "`main`", or "`main` in api and `master` in web".
 pub(crate) fn merge_into(d: &Delivery) -> String {
+    merge_into_as(d, |base| format!("`{base}`"))
+}
+
+/// The same with the branches' names alone: "main", or "main in api and master in web".
+pub(crate) fn merge_into_names(d: &Delivery) -> String {
+    merge_into_as(d, str::to_string)
+}
+
+fn merge_into_as(d: &Delivery, shown: impl Fn(&str) -> String) -> String {
     let repos = repos_of(d);
     if let [(r, base)] = repos.as_slice()
         && r.is_empty()
     {
-        return format!("`{base}`");
+        return shown(base);
     }
-    let each: Vec<String> = repos.iter().map(|(r, base)| format!("`{base}` in {}", if r.is_empty() { d.project.trim() } else { r })).collect();
+    let each: Vec<String> = repos.iter().map(|(r, base)| format!("{} in {}", shown(base), if r.is_empty() { d.project.trim() } else { r })).collect();
     list_of(&each)
 }
 
@@ -10749,9 +10758,17 @@ pub async fn state_route(State(state): State<AppState>, axum::extract::Query(w):
     Ok(Json(json!({ "state": d.state, "local": d.local, "branch": d.branch, "base": d.base })))
 }
 
-/// `POST /api/deliveries/merge` with `{ repo, spec }`: Merge for a plan kept in Loft.
-pub async fn merge_route(State(state): State<AppState>, Json(w): Json<Which>) -> ApiResult<Value> {
-    let message = merge(&state, &w.repo, w.spec).await.map_err(bad)?;
+#[derive(serde::Deserialize)]
+pub struct MergeWhich {
+    repo: String,
+    spec: i64,
+    /// Where the user was told it goes (`merge_into_names`): a plan that goes elsewhere by now isn't merged.
+    into: Option<String>,
+}
+
+/// `POST /api/deliveries/merge` with `{ repo, spec }`, and `into` from Needs you: Merge for a plan kept in Loft.
+pub async fn merge_route(State(state): State<AppState>, Json(w): Json<MergeWhich>) -> ApiResult<Value> {
+    let message = merge(&state, &w.repo, w.spec, w.into.as_deref()).await.map_err(bad)?;
     state.emit(crate::state::Event::Issues { project: w.repo.trim_start_matches("loft:").to_string() });
     Ok(Json(json!({ "ok": true, "message": message })))
 }
@@ -10791,14 +10808,18 @@ fn dev_clone(state: &AppState, d: &Delivery, project: &std::path::Path) -> Optio
 
 /// Merges a plan kept in Loft whose last review passed: its spec branch, as the Dev last pushed it, into
 /// the branch it started from, in the Dev's own clone of each repo it changes. The project's folders are only
-/// read from, never written to. Its spec's Loft issue is then done.
-pub async fn merge(state: &AppState, repo: &str, spec: i64) -> Result<String, String> {
+/// read from, never written to. Its spec's Loft issue is then done. With `into`, what the user confirmed, it's merged
+/// only there.
+pub async fn merge(state: &AppState, repo: &str, spec: i64, into: Option<&str>) -> Result<String, String> {
     let _held = state.publish_locks.of(repo).lock_owned().await;
     let d = state.db.get_delivery(repo, spec).map_err(|e| e.to_string())?.filter(|d| d.local).ok_or("There's no plan kept in Loft with that Delivery.")?;
     match d.state.as_str() {
         "ready" => {}
         "merged" => return Ok(format!("`{}` is already merged into {}.", d.branch, merge_into(&d))),
         _ => return Err(format!("{} isn't ready to merge yet: its reviews haven't all passed.", subject(&d))),
+    }
+    if into.is_some_and(|i| i != merge_into_names(&d)) {
+        return Err(format!("Nothing was merged: {} now goes into {}. Check it again before merging.", subject(&d), merge_into(&d)));
     }
     // Every repo is checked before any is merged: a conflict anywhere merges nothing, so a plan is never half merged.
     let repos = repos_of(&d);

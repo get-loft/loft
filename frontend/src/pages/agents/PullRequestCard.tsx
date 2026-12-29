@@ -1,18 +1,18 @@
 import { useEffect, useState } from "react";
 import {
-  AlertTriangle, ArrowRight, Check, CircleDashed, Clock, ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed,
+  AlertTriangle, Check, CircleDashed, Clock, ExternalLink, GitMerge, GitPullRequest, GitPullRequestClosed,
   GitPullRequestDraft, Loader2, RefreshCw, ShieldAlert, X,
 } from "lucide-react";
 import { api, type PullRequest } from "../../lib/api";
 import { cx } from "../../lib/format";
 import { ActionButton } from "../../components/ActionButton";
+import { Branches } from "../../components/Branches";
 import { Callout } from "../../components/Callout";
 import { relTime } from "../../lib/time";
 import { verdicts } from "../../lib/verdicts";
 import { mergeIsPrimary, mergeability, type MergeIcon, type Tone } from "../../lib/mergeability";
+import { METHOD_LABEL } from "../../lib/needsYou";
 import { useAction } from "../../lib/useAction";
-
-export const METHOD_LABEL: Record<string, string> = { squash: "Squash and merge", merge: "Create merge commit", rebase: "Rebase and merge" };
 
 /** The method a PR's Merge uses: its project's merge method, as Loft last read it, which the server merges with. */
 export function mergeMethod(pr: PullRequest): string {
@@ -102,13 +102,7 @@ export function useCatchUp(pr: PullRequest) {
 export function MetaLine({ pr, wrap, className }: { pr: PullRequest; wrap?: boolean; className?: string }) {
   return (
     <div className={cx("flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-fg-3", className)}>
-      {pr.head_ref && (
-        <span className={cx("flex items-center gap-1", wrap && "min-w-0 flex-wrap")}>
-          <span className={cx("rounded bg-white/[0.05] px-1.5 py-px text-fg-2", wrap && "[overflow-wrap:anywhere]")}>{pr.head_ref}</span>
-          <ArrowRight className="size-3" />
-          <span className={cx("rounded bg-white/[0.05] px-1.5 py-px text-fg-2", wrap && "[overflow-wrap:anywhere]")}>{pr.base_ref}</span>
-        </span>
-      )}
+      {pr.head_ref && <Branches from={pr.head_ref} into={pr.base_ref} wrap={wrap} />}
       {pr.state === "open" && !!pr.behind_by && <span className="text-warn">{pr.behind_by} behind {pr.base_ref}</span>}
       {(pr.additions > 0 || pr.deletions > 0) && (
         <span>

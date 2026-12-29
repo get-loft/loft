@@ -60,6 +60,14 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// On a change to the CI recipe (`ci_recipe`): the recipe's file and the diff from the base branch's recipe to the
     /// branch's, whole. Older servers send none.
     public var diff: RecipeDiff?
+    /// On an item ready to merge: the branch merged and the one it goes into. Older servers send none.
+    public var branches: Branches?
+
+    /// `into` is "main in api and master in web" for a plan kept in Loft over several repos.
+    public struct Branches: Codable, Hashable {
+        public var from: String
+        public var into: String
+    }
 
     /// A change to the CI recipe, as Needs you shows it: every line of both recipes, each starting with ` `, `-` or `+`.
     public struct RecipeDiff: Codable, Hashable {

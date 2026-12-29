@@ -25,6 +25,7 @@ struct NeedsYouCard: View {
                 ForEach(list.items.prefix(3)) { NeedsYouRow(item: $0) }
             }
             .overlay(alignment: .top) { NeedsYouNotice() }
+            .confirmsNeedsYouMerge()
             .accessibilityIdentifier("needsYouCard")
         }
     }
@@ -70,6 +71,7 @@ struct NeedsYouListView: View {
         .background(Theme.background)
         .overlay(alignment: .top) { NeedsYouNotice() }
         .environment(\.needsYouFresh, fresh)
+        .confirmsNeedsYouMerge()
         .navigationTitle("Needs you")
         .toolbar { clearAllButton }
         // The button went (nothing left to clear) while its confirm was up: drop the confirm, or it would open again with
@@ -160,6 +162,7 @@ struct NeedsYouProjectGroup: View {
 struct NeedsYouRow: View {
     @Environment(LoftStore.self) private var store
     @Environment(\.needsYouFresh) private var fresh
+    @Environment(\.needsYouMerge) private var merge
     let item: NeedsYouItem
     /// The whole text too (the full command, for a permission): the card the Needs you widget's Approve opens.
     var showsText = false
@@ -215,6 +218,7 @@ struct NeedsYouRow: View {
                 Text(item.reason).font(.footnote).foregroundStyle(.secondary)
                     .accessibilityIdentifier("needsYouReason")
             }
+            if let b = item.branches { BranchesLine(b).font(.caption).foregroundStyle(.secondary) }
             if item.changesWorkflows { WorkflowWarningLabel(text: item.workflowWarning) }
             // A change to the CI recipe: its diff whole, above Approve, which makes exactly this count.
             if let d = item.shownDiff { RecipeDiffView(d) }
@@ -323,9 +327,15 @@ struct NeedsYouRow: View {
                         .buttonStyle(.bordered).buttonBorderShape(.roundedRectangle(radius: 16)).controlSize(.small)
                         .disabled(busy || !store.canWrite)
                         .accessibilityIdentifier("needsYouAlwaysAllow")
+                case "merge":
+                    // It asks first, naming the branch it goes into.
+                    Button(merge.busy == item.id ? "Merging…" : a.label) { merge.ask(item) }
+                        .buttonStyle(.accent).controlSize(.small)
+                        .disabled(merge.busy != nil || !store.canWrite)
+                        .accessibilityIdentifier("needsYouMerge")
                 default:
                     Button(a.label) { run(a) }
-                        .buttonStyle(["approve", "approve_recipe", "merge", "reopen"].contains(a.kind) ? AnyButtonStyle(.accent) : AnyButtonStyle(.bordered))
+                        .buttonStyle(["approve", "approve_recipe", "reopen"].contains(a.kind) ? AnyButtonStyle(.accent) : AnyButtonStyle(.bordered))
                         .controlSize(.small)
                         .disabled(busy || !store.canWrite)
                 }

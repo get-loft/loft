@@ -268,7 +268,9 @@ public enum FixtureNeedsYou {
    "actions": [
     {
      "body": {
+      "base": "main",
       "method": "squash",
+      "ready": true,
       "sha": "abc"
      },
      "kind": "merge",
@@ -296,6 +298,7 @@ public enum FixtureNeedsYou {
     "id": "be",
     "name": "Backend Agent"
    },
+   "branches": {"from": "settings-endpoints", "into": "main"},
    "created_at": "2026-10-23T14:37:36.765073+00:00",
    "id": "pr:pr1:abc",
    "links": [

@@ -46,6 +46,7 @@
         "id": "5913b354-0104-4bb2-a7bd-390d9b94cc54",
         "name": "Dev"
       },
+      "branches": null,
       "command": "git push https://x:[redacted]@github.com/o/r",
       "created_at": "2026-12-07T17:49:46.720330+00:00",
       "description": "Push the fix",
@@ -78,6 +79,7 @@
         "id": "f9813b98-f8e6-46d7-bf0b-e26d337861de",
         "name": "Orchestrator"
       },
+      "branches": null,
       "command": null,
       "created_at": "2026-12-07T17:49:46.724740+00:00",
       "description": null,
@@ -126,6 +128,7 @@
         "id": "5913b354-0104-4bb2-a7bd-390d9b94cc54",
         "name": "Dev"
       },
+      "branches": null,
       "command": null,
       "created_at": "2026-12-07T17:49:46.723506+00:00",
       "description": null,
@@ -175,6 +178,7 @@
         "id": "40898289-1e95-434a-aad5-e9f2a36299cf",
         "name": "QA"
       },
+      "branches": null,
       "command": null,
       "created_at": "2026-12-07T17:49:46.720531+00:00",
       "description": null,
@@ -215,6 +219,7 @@
       ],
       "age_seconds": 0,
       "agent": null,
+      "branches": null,
       "command": null,
       "created_at": "2026-12-07T17:49:46.725572+00:00",
       "description": null,
@@ -266,6 +271,10 @@
       ],
       "age_seconds": 0,
       "agent": null,
+      "branches": {
+        "from": "fix-41",
+        "into": "main"
+      },
       "command": null,
       "created_at": "2026-12-07T17:49:46.725571+00:00",
       "description": null,
@@ -302,7 +311,9 @@
       "actions": [
         {
           "body": {
+            "base": "main",
             "method": "squash",
+            "ready": true,
             "sha": "abc"
           },
           "kind": "merge",
@@ -329,6 +340,10 @@
       "agent": {
         "id": "5913b354-0104-4bb2-a7bd-390d9b94cc54",
         "name": "Dev"
+      },
+      "branches": {
+        "from": "fix-login",
+        "into": "main"
       },
       "command": null,
       "created_at": "2026-12-07T17:49:46.725260+00:00",
@@ -357,7 +372,7 @@
       "repo": "o/r",
       "seen": false,
       "task_id": null,
-      "text": "→  · +0 −0 in 0 files",
+      "text": "fix-login → main · +0 −0 in 0 files",
       "title": "o/r#7: Fix it",
       "type": "pr_ready",
       "urgency": 1
@@ -406,6 +421,7 @@
         "id": "40898289-1e95-434a-aad5-e9f2a36299cf",
         "name": "QA"
       },
+      "branches": null,
       "command": null,
       "created_at": "2026-12-07T17:49:46.720675+00:00",
       "description": null,
@@ -461,6 +477,7 @@
         "id": "40898289-1e95-434a-aad5-e9f2a36299cf",
         "name": "QA"
       },
+      "branches": null,
       "command": null,
       "created_at": "2026-12-07T17:49:46.720928+00:00",
       "description": null,

@@ -41,6 +41,9 @@ export type NeedsYouItem = {
   severity?: "high" | "medium" | null;
   /** A change to the CI recipe only: the file, and the diff from the base branch's recipe to the branch's, whole. */
   diff?: { file: string; text: string } | null;
+  /** Items ready to merge: the branch merged and the one it goes into ("main in api and master in web" for a plan over
+   *  several repos). */
+  branches?: { from: string; into: string } | null;
   /** Seen on some client (the list was opened there). Seen items stay listed, less prominent. */
   seen?: boolean;
 };
@@ -154,6 +157,35 @@ export function savedRule(a: Pick<NeedsYouAction, "kind" | "label" | "body">): {
   const rule = a.kind === "approve_always" ? a.body?.rule : null;
   if (typeof rule !== "string" || !rule.trim()) return null;
   return { label: a.label.endsWith(rule) ? a.label.slice(0, -rule.length).trim() : a.label, rule };
+}
+
+/** What a merge method does, in words. */
+export const METHOD_LABEL: Record<string, string> = { squash: "Squash and merge", merge: "Create merge commit", rebase: "Rebase and merge" };
+
+/** An item's Merge, which asks before it runs. */
+export function mergeOf(i: Pick<NeedsYouItem, "actions">): NeedsYouAction | null {
+  return i.actions.find((a) => a.kind === "merge" && !!a.path) ?? null;
+}
+
+/** What the confirm of an item's Merge says: where it goes, how, and its button, worded as the pull request card's. A plan
+ *  kept in Loft names no method: it's always a merge commit, in the Dev's clone (delivery.rs `merge`). LoftKit's
+ *  `MergeAsk`. */
+export function mergeWords(i: Pick<NeedsYouItem, "actions" | "branches">): { title: string; what: string; confirm: string } {
+  const named = mergeOf(i)?.body?.method;
+  const method = typeof named === "string" && named ? named : "merge";
+  const how = METHOD_LABEL[method] ?? method;
+  return {
+    title: i.branches ? `Merge into ${i.branches.into}?` : "Merge?",
+    what: named ? `${how}, on GitHub.` : `${how}, in the Dev's clone. Your copy of the project isn't touched.`,
+    confirm: `Confirm ${method}`,
+  };
+}
+
+/** Whether the list still offers the Merge that `asked` had on screen: the same commit, method and branches. */
+export function stillOffered(asked: NeedsYouItem, items: NeedsYouItem[]): boolean {
+  const now = items.find((i) => i.id === asked.id);
+  const key = (i: NeedsYouItem) => JSON.stringify([mergeOf(i)?.path, mergeOf(i)?.body, i.branches?.from, i.branches?.into]);
+  return !!now && key(now) === key(asked);
 }
 
 /** The body an answer sends: the action's own, with the user's words as its `text`. */
