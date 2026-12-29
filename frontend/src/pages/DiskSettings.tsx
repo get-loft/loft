@@ -43,8 +43,8 @@ export type DiskProps = {
   onWritesGb: (v: number | null) => void;
 };
 
-/** A whole number (of days, of MB) typed in a field, NaN when empty, its refusal under it. */
-function DaysInput({ id, days, range, error, onDays }: { id: string; days: number; range: { min: number; max: number }; error: string | null; onDays: (v: number) => void }) {
+/** A whole number (of days, of MB, of agents) typed in a field, NaN when empty, its refusal under it. */
+export function DaysInput({ id, days, range, error, onDays }: { id: string; days: number; range: { min: number; max: number }; error: string | null; onDays: (v: number) => void }) {
   return (
     <div className="space-y-1">
       <input
