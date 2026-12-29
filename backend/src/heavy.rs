@@ -724,7 +724,7 @@ Runs a long, heavy command when a Mac has room for it.
   --needs   a program it needs besides the command's own; may be given again";
 
     /// Takes `loft-heavy`'s own options off the front of `args`: what it asks Loft, or None when they are wrong.
-    fn options(args: &mut Vec<String>) -> Option<Value> {
+    pub(super) fn options(args: &mut Vec<String>) -> Option<Value> {
         let (mut folder, mut bring, mut mac, mut needs) = (None, vec![], None, vec![]);
         while args.first().is_some_and(|a| a.starts_with("--")) {
             let option = args.remove(0);
@@ -745,6 +745,8 @@ Runs a long, heavy command when a Mac has room for it.
             }
         }
         needs.extend(own_programs(args));
+        let mut named = std::collections::HashSet::new();
+        needs.retain(|p| named.insert(p.clone()));
         let lacks_here = needs.iter().any(|p| here(p).is_none());
         Some(json!({ "folder": folder, "bring": bring, "mac": mac, "needs": needs, "lacks_here": lacks_here, "cwd": std::env::current_dir().ok() }))
     }

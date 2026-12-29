@@ -119,6 +119,9 @@ fn a_command_s_own_programs_and_the_line_that_says_a_version() {
     ] {
         assert_eq!(own(command), programs, "{command}");
     }
+    // Each is asked for once, also when --needs names the command's own.
+    let mut args = "--needs blender --needs ffmpeg --needs ffmpeg blender -b x".split(' ').map(String::from).collect();
+    assert_eq!(os::options(&mut args).unwrap()["needs"], json!(["blender", "ffmpeg"]));
     assert_eq!(os::version_in("Blender\n Blender 4.2.0 LTS\nbuilt 1.1").as_deref(), Some("Blender 4.2.0 LTS"));
     assert_eq!(os::version_in("illegal option -- -\nusage: x [-n 5]"), None);
 }
