@@ -477,7 +477,7 @@ mod os {
             eprintln!("usage: {COMMAND} <command> [arguments]\nRuns a long, heavy command when this Mac has room for it.");
             exit(2);
         };
-        let mut command = std::process::Command::new(program);
+        let mut command = crate::sys::command(program);
         command.args(&args[1..]);
         let url = match std::env::var(URL_VAR) {
             Ok(url) if std::env::var_os(MARK).is_none() => url,

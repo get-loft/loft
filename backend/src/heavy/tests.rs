@@ -244,11 +244,12 @@ async fn a_ci_run_takes_no_place_and_waits_for_none() {
 #[cfg(target_os = "macos")]
 mod on_a_mac {
     use std::io::{BufRead, BufReader, Read};
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Child, Stdio};
 
     use super::*;
     use crate::agents::tests::{fake_claude_state, until};
     use crate::agents::{enqueue, is_running, loft_exe, stop, workspace};
+    use crate::sys::command;
 
     fn alive(pid: i32) -> bool {
         // SAFETY: no pointers.
@@ -262,7 +263,7 @@ mod on_a_mac {
         // The test's own process session stands in for the one of the agent's shell.
         // SAFETY: no pointers.
         crate::processes::record(&st.cfg.storage_dir, &a.id, unsafe { libc::getsid(0) } as u32).unwrap();
-        Command::new(loft_exe().unwrap()).args([ARG, "sh", "-c", script]).env(URL_VAR, url(st, &format!("/heavy/{}", a.id))).current_dir(ws).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        command(loft_exe().unwrap()).args([ARG, "sh", "-c", script]).env(URL_VAR, url(st, &format!("/heavy/{}", a.id))).current_dir(ws).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }
 
     fn stderr(c: &mut Child) -> String {
@@ -443,7 +444,7 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         let (mut st, a) = fake_claude_state();
         serve(&mut st).await;
         st.db.update_agent(&a.id, |a| a.disallowed_tools = vec!["Bash(touch *)".into()]).unwrap();
-        let mut other = Command::new("/bin/sleep").arg("45").spawn().unwrap();
+        let mut other = command("/bin/sleep").arg("45").spawn().unwrap();
         bash(&st, &a, &format!("sleep 45 & own=$!\nloft-heavy kill $own; echo \"own $?\"\nloft-heavy kill {}; echo \"other $?\"\nloft-heavy touch made; echo \"denied $?\"\nloft-heavy loft-heavy echo nested\nloft-heavy no-such-program; echo \"missing $?\"\n", other.id()));
         let out = printed(&st, &a).await;
         assert!(out.contains("own 0") && out.contains("Loft didn't stop") && out.contains("other 1"), "{out}");
@@ -488,14 +489,14 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         serve(&mut st).await;
         let a = agent(&st, "Ann", "");
         std::fs::create_dir_all(workspace(&st, &a.id)).unwrap();
-        let mut left = Command::new("sh");
+        let mut left = command("sh");
         let path = workspace(&st, &a.id).join("mark");
         let file = super::super::os::make_mark(&path);
         assert!(file.is_some() && super::super::os::mark(left.args(["-c", FAMILY]).current_dir(workspace(&st, &a.id)), "j1", &path) == file);
         let mut left = left.spawn().unwrap();
         let pids = pids(&st, &a, "pids", 4).await;
         // One whose PID is another process's by now: that one is left alone.
-        let mut other = Command::new("/bin/sleep").arg("45").process_group(0).spawn().unwrap();
+        let mut other = command("/bin/sleep").arg("45").process_group(0).spawn().unwrap();
         let job = |id: &str, state: &str, root: Option<Root>, file: Option<File>| {
             let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), state: state.into(), asked_at: now(), started_at: None, ended_at: None, exit_code: None, why: None, root, file };
             save(&st, &j);
