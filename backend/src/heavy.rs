@@ -4,8 +4,8 @@
 //!
 //! A job that names the folder it needs (`--folder`) goes to a Helper Mac with room first, else it runs here ([`place`]).
 //! There the Helper Mac runs it (helper.rs), and remote.rs is Loft's side of that: files, output, exit code and results.
-//! When that Mac drops off, Loft waits for it, then starts the job again on another. The rest of this page is a job on this
-//! Mac.
+//! When that Mac drops off, Loft waits for it, then starts the job again on another, and at once when it lacks a program
+//! the job needs ([`Ask::needs`]). The rest of this page is a job on this Mac.
 //!
 //! `loft-heavy <command>` is `loft heavy-job <command>` ([`cli`]), in the agent's own shell: it asks Loft for a place
 //! (`POST /heavy/<agent id>`), waits to be told to start, and then runs the command itself. So the folder, the
@@ -48,8 +48,10 @@ pub const COMMAND: &str = "loft-heavy";
 /// Where `loft-heavy` asks Loft: `http://127.0.0.1:<port>/heavy/<agent id>`, in the agent's environment.
 pub const URL_VAR: &str = "LOFT_HEAVY_URL";
 /// `loft-heavy`'s own options, which come before the command and each take a value: the folder the job needs, a file or
-/// folder to bring back, and the one Mac it may run on.
-pub const OPTIONS: [&str; 3] = ["--folder", "--bring", "--mac"];
+/// folder to bring back, the one Mac it may run on, and a program it needs.
+pub const OPTIONS: [&str; 4] = ["--folder", "--bring", "--mac", "--needs"];
+/// The argument most programs say their version for.
+const VERSION: &str = "--version";
 /// Marks what a heavy job runs: the job's id, in its environment.
 const MARK: &str = "LOFT_HEAVY_JOB";
 
@@ -128,6 +130,9 @@ struct Want {
     cwd: String,
     folder: Option<String>,
     bring: Vec<String>,
+    /// The programs it needs, by name or whole path, and whether this Mac lacks one.
+    needs: Vec<String>,
+    lacks_here: bool,
 }
 
 /// A job that waits or runs, and the way to tell its command what happens.
@@ -141,7 +146,8 @@ struct Live {
     ending: bool,
     /// On a Helper Mac, what passed between the two.
     link: remote::Link,
-    /// The Helper Macs that dropped off with it. It never goes back to one: its first copy may still be there.
+    /// The Helper Macs that dropped off with it, or lack a program it needs. It never goes back to one: its first copy
+    /// may still be there.
     left: Vec<String>,
 }
 
@@ -199,15 +205,17 @@ fn order(mut waiting: Vec<(String, String)>, mut served: HashMap<String, u64>, m
 }
 
 /// The Mac with room for the job that waits: a Helper Mac of `macs` first, for one that names its folder or asked for that
-/// Mac, then this one (`None`), which runs `here` at once. Nothing when it has to wait.
+/// Mac, then this one (`None`), which runs `here` at once, unless it lacks a program that another may have. Nothing when it
+/// has to wait.
 fn place(q: &Queue, macs: &[HelperMac], here: usize, l: &Live) -> Option<Option<HelperMac>> {
     let may = |mac: &str| l.job.only.as_deref().is_none_or(|only| only == mac);
     // Two jobs of an agent in one copy of a folder would undo each other's files.
     let shares = |o: &Live| o.job.agent_id == l.job.agent_id && o.want.folder.as_deref().zip(l.want.folder.as_deref()).is_some_and(|(a, b)| files::under(a, b) || files::under(b, a));
-    let helper = macs.iter().filter(|m| may(&m.name) && !l.left.contains(&m.id) && (l.want.folder.is_some() || l.job.only.is_some())).find(|m| q.running(Some(&m.id)).count() < m.at_once as usize && !q.running(Some(&m.id)).any(shares));
+    let mut others = macs.iter().filter(|m| may(&m.name) && !l.left.contains(&m.id) && (l.want.folder.is_some() || l.job.only.is_some()));
+    let helper = others.clone().find(|m| q.running(Some(&m.id)).count() < m.at_once as usize && !q.running(Some(&m.id)).any(shares));
     match helper {
         Some(m) => Some(Some(m.clone())),
-        None => (may(&l.job.mac) && q.running(None).count() < here).then_some(None),
+        None => (may(&l.job.mac) && !(l.want.lacks_here && others.next().is_some()) && q.running(None).count() < here).then_some(None),
     }
 }
 
@@ -454,12 +462,22 @@ pub struct Ask {
     bring: Vec<String>,
     #[serde(default)]
     mac: Option<String>,
+    /// The programs the job needs: the command's own ([`os::own_programs`]) and those it names. `loft-heavy` looks for
+    /// them on this Mac, as only it has the agent's PATH, and says whether one is missing.
+    #[serde(default)]
+    needs: Vec<String>,
+    #[serde(default)]
+    lacks_here: bool,
 }
 
 /// What `ask` wants, with its paths from the agent's workspace `ws`, or why it can't have it: only what is in the
 /// workspace is sent, and only there are results written.
 fn wanted(ws: &Path, ask: &Ask) -> Result<Want, String> {
     let ws = crate::sys::canonical(ws).map_err(|e| format!("your workspace can't be read: {e}"))?;
+    if let Some(p) = ask.needs.iter().find(|p| p.is_empty() || p.starts_with('-') || (p.contains('/') && !p.starts_with('/'))) {
+        return Err(format!("--needs takes a program's name, like ffmpeg, or its whole path, and \"{p}\" is neither"));
+    }
+    let (needs, lacks_here) = (ask.needs.clone(), ask.lacks_here);
     let inside = |p: &Path| p.strip_prefix(&ws).ok().and_then(Path::to_str).map(String::from);
     let at = ask.cwd.as_deref().and_then(|c| crate::sys::canonical(c).ok());
     let cwd = at.as_deref().and_then(inside);
@@ -467,7 +485,7 @@ fn wanted(ws: &Path, ask: &Ask) -> Result<Want, String> {
         if !ask.bring.is_empty() {
             return Err("--bring needs --folder: results come from the folder you send".into());
         }
-        return Ok(Want { command: ask.command.clone(), cwd: cwd.unwrap_or_default(), ..Default::default() });
+        return Ok(Want { command: ask.command.clone(), cwd: cwd.unwrap_or_default(), needs, lacks_here, ..Default::default() });
     };
     let (Some(at), Some(cwd)) = (at, cwd) else { return Err(format!("with --folder, run it from inside your workspace ({})", ws.display())) };
     let sent = crate::sys::canonical(at.join(folder)).ok().filter(|p| p.is_dir()).ok_or_else(|| format!("there is no folder {folder}"))?;
@@ -480,7 +498,7 @@ fn wanted(ws: &Path, ask: &Ask) -> Result<Want, String> {
         let rel = there.as_deref().and_then(inside).filter(|r| files::under(r, &sent) && files::blocked(&ws, r).is_none());
         bring.push(rel.ok_or_else(|| format!("--bring names what is inside the folder you send, and {b} isn't"))?);
     }
-    Ok(Want { command: ask.command.clone(), cwd, folder: Some(sent), bring })
+    Ok(Want { command: ask.command.clone(), cwd, folder: Some(sent), bring, needs, lacks_here })
 }
 
 /// The Mac called `name`, as it is written, or why there is none: this one (`here`) or a Helper Mac.
@@ -510,7 +528,9 @@ impl Drop for Seat {
 pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath<String>, Json(ask): Json<Ask>) -> Result<axum::body::Body, ApiError> {
     use futures::StreamExt;
     let a = state.db.get_agent(&agent_id)?.ok_or_else(not_found)?;
-    if let Some(rule) = denied(&a.disallowed_tools, &ask.command) {
+    // `loft-heavy` may run a program the job needs, to read its version.
+    let versions = ask.needs.iter().map(|p| vec![p.clone(), VERSION.into()]);
+    if let Some(rule) = std::iter::once(ask.command.clone()).chain(versions).find_map(|words| denied(&a.disallowed_tools, &words)) {
         return Ok(line(&json!({ "refused": format!("Loft didn't run this: your permission rules deny it ({rule}).") })).into());
     }
     let ws = crate::agents::workspace(&state, &a.id);
@@ -641,19 +661,19 @@ pub use os::{cli, own_pids};
 #[cfg(unix)]
 mod os {
     use std::collections::HashSet;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    use std::path::Path;
-    use std::process::exit;
+    use std::path::{Path, PathBuf};
+    use std::process::{Stdio, exit};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use serde_json::{Value, json};
 
-    use super::{COMMAND, File, MARK, Root, URL_VAR};
+    use super::{COMMAND, File, MARK, Root, URL_VAR, VERSION};
     use crate::ci_usage::MARK_FD;
     use crate::ci_usage::os::{Proc, environ, open_as, related, table};
 
@@ -663,15 +683,19 @@ mod os {
     /// The exit code of a job that was stopped before its command ran: SIGTERM's.
     const STOPPED: i32 = 128 + libc::SIGTERM;
 
-    const USAGE: &str = "usage: loft-heavy [--folder <folder> [--bring <path>]...] [--mac <name>] <command> [arguments]
+    /// How long a program gets to say its version.
+    const SAYS: Duration = Duration::from_secs(5);
+
+    const USAGE: &str = "usage: loft-heavy [--folder <folder> [--bring <path>]...] [--mac <name>] [--needs <program>]... <command> [arguments]
 Runs a long, heavy command when a Mac has room for it.
   --folder  the folder it needs: with it, the command may run on a Helper Mac, on a copy of the folder
   --bring   a file or folder it makes in there, to bring back; may be given again
-  --mac     the one Mac it may run on, by name";
+  --mac     the one Mac it may run on, by name
+  --needs   a program it needs besides the command's own; may be given again";
 
     /// Takes `loft-heavy`'s own options off the front of `args`: what it asks Loft, or None when they are wrong.
     fn options(args: &mut Vec<String>) -> Option<Value> {
-        let (mut folder, mut bring, mut mac) = (None, vec![], None);
+        let (mut folder, mut bring, mut mac, mut needs) = (None, vec![], None, vec![]);
         while args.first().is_some_and(|a| a.starts_with("--")) {
             let option = args.remove(0);
             if option == "--" {
@@ -686,10 +710,77 @@ Runs a long, heavy command when a Mac has room for it.
                 "--folder" => folder = Some(value),
                 "--bring" => bring.push(value),
                 "--mac" => mac = Some(value),
+                "--needs" => needs.push(value),
                 _ => return None,
             }
         }
-        Some(json!({ "folder": folder, "bring": bring, "mac": mac, "cwd": std::env::current_dir().ok() }))
+        needs.extend(own_programs(args));
+        let lacks_here = needs.iter().any(|p| here(p).is_none());
+        Some(json!({ "folder": folder, "bring": bring, "mac": mac, "needs": needs, "lacks_here": lacks_here, "cwd": std::env::current_dir().ok() }))
+    }
+
+    /// The programs `command` itself names: its first word, and what that runs when it is a wrapper (`env SEED=4 blender`).
+    /// Not one at a path from the folder it runs in, which comes with that folder.
+    pub(super) fn own_programs(command: &[String]) -> Vec<String> {
+        let inner = crate::kill_guard::past_wrappers(command);
+        let mut own: Vec<String> = command.first().into_iter().chain(inner.first().filter(|_| command.ends_with(&inner))).cloned().collect();
+        own.dedup();
+        own.retain(|p| p.starts_with('/') || !(p.is_empty() || p.starts_with('-') || p.contains(['/', '='])));
+        own
+    }
+
+    /// Where `program`, a name or a whole path, is with this `path`, a PATH.
+    pub(super) fn find(program: &str, path: &std::ffi::OsStr) -> Option<PathBuf> {
+        let runs = |f: &PathBuf| f.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        if program.starts_with('/') {
+            return Some(program.into()).filter(runs);
+        }
+        std::env::split_paths(path).map(|dir| dir.join(program)).find(runs)
+    }
+
+    fn here(program: &str) -> Option<PathBuf> {
+        find(program, &std::env::var_os("PATH").unwrap_or_default())
+    }
+
+    /// What to tell the agent about `program`, which Helper Mac `mac` lacks.
+    fn lacking(program: &str, mac: &str) -> String {
+        let (has, same) = match here(program) {
+            None => ("This Mac doesn't have it either.".into(), ""),
+            Some(at) => match version(&at) {
+                Some(v) => (format!("This Mac has: {v}."), ", in the same version as here"),
+                None => ("This Mac has it, but its version couldn't be read.".into(), ", in the same version as here"),
+            },
+        };
+        format!("{mac} has no {program}. {has} To run the next job there, install it{same}: {COMMAND} --mac {} <install command>", crate::processes::shell_line(&[mac.into()]))
+    }
+
+    /// The line in which the program at `at` says its version, if it does.
+    pub(super) fn version(at: &Path) -> Option<String> {
+        let mut c = crate::sys::command(at).arg(VERSION).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).process_group(0).spawn().ok()?;
+        let (out, err) = (c.stdout.take()?, c.stderr.take()?);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for from in [Box::new(out) as Box<dyn Read + Send>, Box::new(err)] {
+                let mut said = vec![];
+                let _ = from.take(16 * 1024).read_to_end(&mut said);
+                if let Some(v) = version_in(&String::from_utf8_lossy(&said)) {
+                    let _ = tx.send(v);
+                    return;
+                }
+            }
+        });
+        let said = rx.recv_timeout(SAYS).ok();
+        // One that did something else than say its version isn't left running.
+        // SAFETY: no pointers.
+        unsafe { libc::killpg(c.id() as i32, libc::SIGKILL) };
+        let _ = c.wait();
+        said
+    }
+
+    /// The first line of `said` with a number like `4.2` in it.
+    pub(super) fn version_in(said: &str) -> Option<String> {
+        let numbered = |l: &&str| l.as_bytes().windows(3).any(|w| w[0].is_ascii_digit() && w[1] == b'.' && w[2].is_ascii_digit());
+        said.lines().find(numbered).map(|l| l.trim().chars().filter(|c| !c.is_control()).take(100).collect())
     }
 
     /// Runs as `loft-heavy`. Outside an agent, or in a heavy job already (which has its place), it only runs the command.
@@ -809,6 +900,9 @@ Runs a long, heavy command when a Mac has room for it.
             if shown.is_err() {
                 // Nobody reads it any more, which ends a command here too. Loft stops the job as this goes.
                 exit(128 + libc::SIGPIPE);
+            }
+            for program in v["lacks"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                eprintln!("{}", lacking(program, mac));
             }
             if let Some(note) = v["note"].as_str() {
                 eprintln!("{note}");

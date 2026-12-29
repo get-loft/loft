@@ -8,6 +8,9 @@
 //! When its calls stop, its jobs go on there and Loft waits ([`lost`]): what it couldn't send comes once it calls again.
 //! After [`WAITS`] a job starts again on another Mac ([`give_up`]), and the one there is stopped if that Mac returns.
 //!
+//! Before anything is sent, the Helper Mac looks for the programs the job needs. When one is missing, the job goes to
+//! another Mac ([`missing`]).
+//!
 //! Its key opens only the jobs it was given: the folder each one named, to read, and what it asked to bring back, to write.
 //! Results wait in a folder of Loft's until they are all there, and are checked before the first one moves.
 
@@ -69,6 +72,8 @@ pub(super) struct Order {
     pub(super) cwd: String,
     pub(super) folder: Option<String>,
     pub(super) bring: Vec<String>,
+    /// The programs it needs there.
+    pub(super) needs: Vec<String>,
     /// All that is in the folder.
     pub(super) entries: Vec<Entry>,
     /// Why the folder can't be sent.
@@ -76,12 +81,14 @@ pub(super) struct Order {
 }
 
 /// How a job ended on the Helper Mac: the command's exit code and what it was to bring back but didn't make, or why it
-/// couldn't be run.
+/// couldn't be run, or the programs it needs that aren't there.
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct End {
     pub(super) code: Option<i32>,
     pub(super) missing: Vec<String>,
     pub(super) error: Option<String>,
+    #[serde(default)]
+    pub(super) lacks: Vec<String>,
 }
 
 /// Where job `id`'s results wait until they are all there: beside the agents' workspaces, on the same disk.
@@ -190,11 +197,7 @@ pub fn give_up(state: &AppState, now: Instant) {
             failed.push((l.job.id.clone(), why));
             continue;
         }
-        l.left.extend(l.job.helper.take());
-        (l.job.state, l.job.mac, l.job.started_at, l.told) = ("waiting".into(), super::mac_name(), None, (0, false));
-        l.link = Link { unread: l.link.unread.clone(), ..Default::default() };
-        super::save(state, &l.job);
-        let _ = l.tell.send(json!({ "note": format!("{mac} wasn't back after {}. The job starts again from the beginning on another Mac.", waits()), "again": true }));
+        elsewhere(state, l, &format!("{mac} wasn't back after {}. The job starts again from the beginning on another Mac.", waits()));
         moved.push(l.job.id.clone());
     }
     for (id, why) in failed {
@@ -206,6 +209,15 @@ pub fn give_up(state: &AppState, now: Instant) {
     if !moved.is_empty() {
         super::admit(state);
     }
+}
+
+/// Has job `l` wait for a place again, on another Mac than the one it was given to, and tells its command `why`.
+fn elsewhere(state: &AppState, l: &mut Live, why: &str) {
+    l.left.extend(l.job.helper.take());
+    (l.job.state, l.job.mac, l.job.started_at, l.told) = ("waiting".into(), super::mac_name(), None, (0, false));
+    l.link = Link { unread: l.link.unread.clone(), ..Default::default() };
+    super::save(state, &l.job);
+    let _ = l.tell.send(json!({ "note": why, "again": true }));
 }
 
 fn interrupt(state: &AppState, id: &str, why: &str) {
@@ -243,7 +255,7 @@ async fn job_route(State(state): State<AppState>, Extension(mac): Extension<Help
         Ok(entries) => (entries, None),
         Err(e) => (vec![], Some(format!("{e:#}"))),
     };
-    Ok(Json(Order { agent, command: want.command, cwd: want.cwd, folder: want.folder, bring: want.bring, entries, error }))
+    Ok(Json(Order { agent, command: want.command, cwd: want.cwd, folder: want.folder, bring: want.bring, needs: want.needs, entries, error }))
 }
 
 /// `POST /helper/jobs/{id}/files [path, ...]`: those files of the job's folder, as [`files::pack`] sends them.
@@ -328,7 +340,7 @@ async fn results(state: AppState, mac: HelperMac, id: String, n: u64, bytes: Byt
 }
 
 /// `POST /helper/jobs/{id}/end/{n}` [`End`]: the results move to their place, and `loft-heavy` gets `{code, note}` or
-/// `{failed}`.
+/// `{failed}`; or `{lacks: [<program>, ...]}` first, when the job couldn't run there without them.
 async fn end_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath((id, n)): UrlPath<(String, u64)>, Json(end): Json<End>) -> ApiResult<Value> {
     whole(finish(state, mac, id, n, end)).await
 }
@@ -336,6 +348,12 @@ async fn end_route(State(state): State<AppState>, Extension(mac): Extension<Help
 async fn finish(state: AppState, mac: HelperMac, id: String, n: u64, end: End) -> ApiResult<Value> {
     let Some(mut inbox) = turn(&state, &mac, &id, n).await? else { return Ok(Json(json!({}))) };
     let (ws, _, want) = wants(&state, &mac, &id)?;
+    // Only what the job asked about: `loft-heavy` runs these here for their version.
+    let lacks: Vec<String> = want.needs.iter().filter(|p| end.lacks.contains(p)).cloned().collect();
+    if !lacks.is_empty() {
+        missing(&state, &mac, &id, &lacks)?;
+        return Ok(Json(json!({})));
+    }
     let Some(mut code) = end.code.filter(|_| end.error.is_none()) else {
         fail(&state, &mac, &id, end.error.as_deref().unwrap_or("it didn't say how it ended"));
         return Ok(Json(json!({})));
@@ -358,6 +376,24 @@ async fn finish(state: AppState, mac: HelperMac, id: String, n: u64, end: End) -
     let _ = live(&state, &mac, &id, |l| l.tell.send(json!({ "code": code, "note": note })));
     ended(&state, &id, "finished", Some(code), note);
     Ok(Json(json!({})))
+}
+
+/// Helper Mac `mac` lacks `programs` that job `id` needs: it goes to another Mac, and fails when it asked for that one.
+fn missing(state: &AppState, mac: &HelperMac, id: &str, programs: &[String]) -> Result<(), ApiError> {
+    let moved = live(state, mac, id, |l| {
+        let _ = l.tell.send(json!({ "lacks": programs }));
+        let moves = l.job.only.is_none();
+        if moves {
+            elsewhere(state, l, "This job goes to another Mac.");
+        }
+        moves
+    })?;
+    if moved {
+        super::admit(state);
+    } else {
+        fail(state, mac, id, &format!("{} has no {}, and this job may run only there", mac.name, programs.join(", ")));
+    }
+    Ok(())
 }
 
 /// Moves the results to their place in the agent's workspace `ws`: only what it asked to `bring` back, and no link that

@@ -77,12 +77,22 @@ async fn setup() -> (AppState, Agent, PathBuf) {
 
 /// `loft-heavy <args>`, as a command of `a`'s in its workspace.
 fn heavy(st: &AppState, a: &Agent, args: &[&str]) -> Child {
-    command(loft_exe().unwrap()).arg(ARG).args(args).env(URL_VAR, url(st, &format!("/heavy/{}", a.id))).env_remove(MARK).current_dir(workspace(st, &a.id)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+    heavy_in(st, a, args, "")
+}
+
+/// The same, with the folders `tools` first on the PATH this Mac's agents have.
+fn heavy_in(st: &AppState, a: &Agent, args: &[&str], tools: &str) -> Child {
+    let path = format!("{tools}:{}", std::env::var("PATH").unwrap());
+    command(loft_exe().unwrap()).arg(ARG).args(args).env("PATH", path.trim_start_matches(':')).env(URL_VAR, url(st, &format!("/heavy/{}", a.id))).env_remove(MARK).current_dir(workspace(st, &a.id)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
 }
 
 /// The same, run to its end: its exit code, output and errors.
 async fn ran(st: &AppState, a: &Agent, args: &[&str]) -> (i32, String, String) {
-    let child = heavy(st, a, args);
+    ran_in(st, a, args, "").await
+}
+
+async fn ran_in(st: &AppState, a: &Agent, args: &[&str], tools: &str) -> (i32, String, String) {
+    let child = heavy_in(st, a, args, tools);
     let done = tokio::time::timeout(Duration::from_secs(60), tokio::task::spawn_blocking(move || child.wait_with_output().unwrap()));
     let Output { status, stdout, stderr } = done.await.expect("the job to end").unwrap();
     (status.code().unwrap(), String::from_utf8_lossy(&stdout).into(), String::from_utf8_lossy(&stderr).into())
@@ -977,4 +987,101 @@ async fn after_a_restart_of_loft_its_jobs_there_are_stopped_and_show_as_interrup
     until("them to be stopped", 30, || started.iter().all(|p| !alive(*p))).await;
     let (code, _, err) = ran(&next, &a, &["--mac", "Attic", "true"]).await;
     assert!(code == 0 && err.contains("Ran on Attic"), "{err}");
+}
+
+/// A program at `path`, with this shell `script`.
+fn tool(path: &Path, script: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// What `loft-heavy` says of `program`, which Attic lacks.
+fn lacking(program: &str, has: &str) -> String {
+    let same = if has.contains("either") { "" } else { ", in the same version as here" };
+    format!("Attic has no {program}. {has} To run the next job there, install it{same}: loft-heavy --mac Attic <install command>\n")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_programs_are_missing_goes_to_a_mac_that_has_them_and_says_which_and_our_version() {
+    let (st, a, _) = setup().await;
+    let mac = attic(&st, "Attic").await;
+    let tools = crate::testdir::TempDir::new("tools");
+    let dir = tools.to_str().unwrap();
+    tool(&tools.join("renderer"), "echo Renderer; echo '  build 4.2.1  '");
+    tool(&tools.join("mute"), "echo no such option >&2; exit 1");
+    let here = |lacks: String| format!("{lacks}This job goes to another Mac.\nRan on {} in ", mac_name());
+    let version = lacking("renderer", "This Mac has: build 4.2.1.");
+    for (args, lacks) in [
+        // The command's own, also behind a wrapper.
+        (&["renderer"][..], version.clone()),
+        (&["env", "SEED=4", "renderer"], version.clone()),
+        // Those it names.
+        (&["--needs", "renderer", "--needs=mute", "sh", "-c", "renderer"], format!("{version}{}", lacking("mute", "This Mac has it, but its version couldn't be read."))),
+    ] {
+        let (code, out, err) = ran_in(&st, &a, &[&["--folder", "game"], args].concat(), dir).await;
+        assert_eq!((code, out.as_str()), (0, "Renderer\n  build 4.2.1  \n"), "{err}");
+        assert!(err.starts_with(&here(lacks)), "{err}");
+    }
+    assert!(!mac.copy(&a).exists(), "nothing was sent for them");
+    let (code, _, err) = ran(&st, &a, &["--folder", "game", "renderer"]).await;
+    assert!(code == 127 && err.starts_with(&lacking("renderer", "This Mac doesn't have it either.")), "no Mac has it: {code} {err}");
+
+    // Another Helper Mac has it, and this one doesn't: the job waits for that one, and doesn't fail here.
+    let cellar = attic(&st, "Cellar").await;
+    tool(&cellar.folder.join("home/bin/renderer"), "echo there");
+    std::fs::write(cellar.folder.join("home/.zshrc"), "export PATH=$HOME/bin:$PATH").unwrap();
+    let mut busy = heavy(&st, &a, &["--mac", "Cellar", "sleep", "45"]);
+    until("it to run", 30, || running_on(&st, &cellar.id) == 1).await;
+    let mut c = heavy(&st, &a, &["--folder", "game", "renderer"]);
+    let said = listen(&mut c);
+    until("it to wait", 30, || said.lock().unwrap().contains("Waiting for room on any Mac")).await;
+    busy.kill().unwrap();
+    busy.wait().unwrap();
+    let out = ends(c).await;
+    until("its last line", 30, || said.lock().unwrap().contains("Ran on Cellar")).await;
+    assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(0), &b"there\n"[..]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_asked_for_the_mac_that_lacks_its_program_fails_and_says_so() {
+    let (st, a, _) = setup().await;
+    let _mac = attic(&st, "Attic").await;
+    let tools = crate::testdir::TempDir::new("tools");
+    tool(&tools.join("renderer"), "echo 4.2; touch ran");
+    let (code, out, err) = ran_in(&st, &a, &["--mac", "Attic", "--needs", "renderer", "echo", "ran"], tools.to_str().unwrap()).await;
+    let first = format!("{}Failed on Attic after ", lacking("renderer", "This Mac has: 4.2."));
+    assert!(code == 1 && out.is_empty() && err.starts_with(&first) && err.ends_with(": Attic has no renderer, and this job may run only there.\n"), "{code} {err}");
+    let job = list(&st).await["finished"][0].clone();
+    assert_eq!((job["mac"].as_str(), job["why"].as_str()), (Some("Attic"), Some("Attic has no renderer, and this job may run only there")));
+    assert_eq!(under_way(&st), 0);
+}
+
+/// The user's Terminal reads `~/.zshrc`, which a shell that isn't interactive doesn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_installs_a_program_where_the_terminal_there_finds_it_and_the_next_one_runs_it() {
+    let (st, a, _) = setup().await;
+    let mac = attic(&st, "Attic").await;
+    let pid = mac.child.id();
+    let install = r#"mkdir -p ~/tools; printf '#!/bin/sh\necho made on Attic\n' > ~/tools/renderer; chmod 755 ~/tools/renderer; printf 'echo Welcome\nsleep 45 &\nexport PATH="$HOME/tools:$PATH"\n' > ~/.zshrc"#;
+    let (code, _, err) = ran(&st, &a, &["--mac", "Attic", "sh", "-c", install]).await;
+    assert_eq!(code, 0, "{err}");
+    let (code, out, err) = ran(&st, &a, &["--folder", "game", "renderer"]).await;
+    assert_eq!((code, out.as_str()), (0, "made on Attic\n"), "{err}");
+    assert!(err.starts_with("Ran on Attic in ") && err.lines().count() == 1, "{err}");
+    assert_eq!(mac.child.id(), pid);
+}
+
+/// A Helper Mac names programs the job didn't ask about: `loft-heavy` would run them here for their version.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_programs_the_job_needs_are_taken_as_missing() {
+    let (st, a, _) = setup().await;
+    add(&st, "Attic");
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    let (child, id) = given(&st, &a, "game/out").await;
+    let end = json!({ "code": null, "missing": [], "lacks": ["/bin/date"] }).to_string();
+    assert_eq!(post(&st, "Attic", &format!("/helper/jobs/{id}/end/0"), end).await.0, 200);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && !err.contains("/bin/date") && err.contains("it didn't say how it ended"), "{err}");
 }

@@ -49,7 +49,7 @@ fn an_allow_rule_covers_the_same_command_as_a_heavy_job_and_nothing_else() {
     assert_eq!(suggest_rule("Bash", &bash("loft-heavy godot --test")), "Bash(godot *)");
     assert_eq!(unwrapped("loft-heavyish x"), "loft-heavyish x");
     // Past its own options, unless they could hide another command.
-    for options in ["--folder game", "--folder=game --bring 'game/my out' --mac \"Attic\"", "--mac Attic --"] {
+    for options in ["--needs ffmpeg --needs=/opt/x/node", "--folder game", "--folder=game --bring 'game/my out' --mac \"Attic\"", "--mac Attic --"] {
         assert_eq!(unwrapped(&format!("loft-heavy {options} blender -b x")), "blender -b x", "{options}");
         assert!(rule_matches("Bash(blender *)", "Bash", &bash(&format!("loft-heavy {options} blender -b x"))), "{options}");
         assert!(!rule_matches("Bash(blender *)", "Bash", &bash(&format!("loft-heavy {options} rm x"))), "{options}");
@@ -69,12 +69,64 @@ fn an_allow_rule_covers_the_same_command_as_a_heavy_job_and_nothing_else() {
 }
 
 #[test]
+fn installing_on_a_helper_mac_follows_the_rules_for_installing_here() {
+    use crate::agents::{rule_matches, suggest_rule};
+    let install = json!({ "command": "loft-heavy --mac 'Mac mini' brew install ffmpeg" });
+    assert!(rule_matches("Bash(brew install *)", "Bash", &install) && !rule_matches("Bash(npm *)", "Bash", &install));
+    assert_eq!(suggest_rule("Bash", &install), suggest_rule("Bash", &json!({ "command": "brew install ffmpeg" })));
+}
+
+#[tokio::test]
+async fn a_program_a_deny_rule_covers_isn_t_run_for_its_version_and_a_path_from_a_folder_is_refused() {
+    let mut st = crate::tasks::tests::state();
+    serve(&mut st).await;
+    let a = agent(&st, "Ann", "");
+    st.db.update_agent(&a.id, |a| a.disallowed_tools = vec!["Bash(brew *)".into()]).unwrap();
+    for (command, needs, why) in [("brew", "brew", "deny it (Bash(brew *))"), ("x", "brew", "deny it (Bash(brew *))"), ("x", "./brew", "\"./brew\" is neither"), ("x", "-n", "\"-n\" is neither")] {
+        let r = st.http.post(url(&st, &format!("/heavy/{}", a.id))).json(&json!({ "command": [command, "install", "y"], "needs": [needs] })).send().await.unwrap();
+        let said: Value = serde_json::from_str(&r.text().await.unwrap()).unwrap();
+        assert!(said["refused"].as_str().is_some_and(|w| w.contains(why)), "{needs}: {said}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_s_own_programs_and_the_line_that_says_a_version() {
+    let own = |c: &str| os::own_programs(&c.split(' ').map(String::from).collect::<Vec<_>>());
+    for (command, programs) in [
+        ("blender -b x", &["blender"][..]),
+        ("env SEED=4 blender", &["env", "blender"]),
+        ("nice -n 5 /opt/x/godot --test", &["nice", "/opt/x/godot"]),
+        ("env ./render.sh", &["env"]),
+        ("game/render.sh x", &[]),
+        ("env -S 'blender x'", &["env"]),
+    ] {
+        assert_eq!(own(command), programs, "{command}");
+    }
+    assert_eq!(os::version_in("Blender\n Blender 4.2.0 LTS\nbuilt 1.1").as_deref(), Some("Blender 4.2.0 LTS"));
+    assert_eq!(os::version_in("illegal option -- -\nusage: x [-n 5]"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_runs_on_instead_of_saying_its_version_is_ended() {
+    let dir = crate::testdir::TempDir::new("tools");
+    let at = dir.join("tool");
+    std::fs::write(&at, format!("#!/bin/sh\necho $$ > {}/pid\nsleep 45\n", dir.display())).unwrap();
+    std::fs::set_permissions(&at, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(os::version(&at), None);
+    let pid = std::fs::read_to_string(dir.join("pid")).unwrap().trim().parse().unwrap();
+    // SAFETY: no pointers.
+    assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+}
+
+#[test]
 fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
     let st = crate::tasks::tests::state();
     let a = crate::tasks::tests::agent(&st, "Worker");
     let mac = crate::agents::system_prompt_on(&st, &a, "macos");
     assert!(mac.contains("Put `loft-heavy` in front of a heavy command") && mac.contains("`run_in_background`") && mac.contains("Ran on Mac mini in 4 min"));
-    for says in ["`--folder <folder>`", "`--bring <path>`", "`--mac '<name>'`", "A job may run twice", "Measurements you compare (times, frame rates) must all ask for one Mac"] {
+    for says in ["`--needs <program>`", "in the same version as on this Mac", "When an install needs the user's password or a click on that Mac, ask the user", "`--folder <folder>`", "`--bring <path>`", "`--mac '<name>'`", "A job may run twice", "Measurements you compare (times, frame rates) must all ask for one Mac"] {
         assert!(mac.contains(says), "{says}");
     }
     for os in ["windows", "linux"] {

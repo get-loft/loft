@@ -3,8 +3,9 @@
 //!
 //! It calls the Loft in charge with the jobs it has, and starts and stops the ones it is told to. A job gets a copy of its
 //! folder in its agent's workspace, `<folder>/workspaces/<agent id>`, laid out as on the main Mac, so the same relative
-//! paths work. Its command runs there as the user, from their login shell's environment, at a low priority. What it
-//! started ends with it.
+//! paths work. Its command runs there as the user, from their login shell's environment and with the PATH of their
+//! Terminal ([`terminal_path`]), at a low priority. What it started ends with it. A job that needs a program this Mac lacks
+//! isn't run, and nothing is copied for it.
 //!
 //! While it has a job, the Mac is kept awake. Without a connection the job runs on, and what it did is sent once there is
 //! one again.
@@ -13,6 +14,8 @@
 //! is replaced only by one that is whole and runs here.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -56,7 +59,13 @@ const TRIED: Duration = Duration::from_secs(60);
 
 /// Runs in the shell that starts a command: Loft's `kill` and `loft-heavy` before what the user's profile put on the PATH.
 /// Through `env`, as zsh's `exec kill` is its own `kill`, not the one on the PATH.
-const START: &str = r#"PATH="$LOFT_SHIMS:$PATH"; unset LOFT_SHIMS; exec /usr/bin/env -- "$@""#;
+const START: &str = r#"PATH="$LOFT_SHIMS:${LOFT_PATH:-$PATH}"; unset LOFT_SHIMS LOFT_PATH; exec /usr/bin/env -- "$@""#;
+
+/// Prints the PATH of the shell it runs in between two NULs, which tell it from what the user's profile prints.
+const SAY_PATH: &str = r#"/usr/bin/printf '\0%s\0' "$PATH""#;
+
+/// How long the user's profile may take to set the PATH.
+const PROFILE: Duration = Duration::from_secs(20);
 
 struct Helper {
     http: reqwest::Client,
@@ -351,6 +360,19 @@ impl Running {
         if uuid::Uuid::parse_str(&order.agent).is_err() {
             return Err(Halt::Failed("its agent's id isn't one".into()));
         }
+        // Read for each job, so it finds what the one before installed.
+        let path = tokio::select! {
+            path = terminal_path() => path,
+            _ = stopped(&mut self.stop) => return Err(Halt::Stopped),
+        };
+        let shims = crate::processes::write_shims(&self.helper.folder, &std::env::current_exe().map_err(anyhow::Error::from)?)?;
+        if let Some(path) = &path {
+            let all = std::env::join_paths(std::iter::once(shims.clone()).chain(std::env::split_paths(path))).map_err(anyhow::Error::from)?;
+            let lacks: Vec<String> = order.needs.iter().filter(|p| os::find(p, &all).is_none()).cloned().collect();
+            if !lacks.is_empty() {
+                return self.send("end", |r| r.json(&End { lacks: lacks.clone(), ..Default::default() })).await;
+            }
+        }
         let ws = self.helper.folder.join("workspaces").join(&order.agent);
         let entries = Arc::new(order.entries);
         if let Some(folder) = order.folder.clone() {
@@ -358,9 +380,9 @@ impl Running {
         }
         let (at, cwd) = (ws.clone(), order.cwd.clone());
         blocking(move || files::folders(&at, &cwd, true)).await?;
-        let code = self.command(&order.command, &ws.join(&order.cwd)).await?;
+        let code = self.command(&order.command, &ws.join(&order.cwd), &shims, path).await?;
         let missing = self.bring(&ws, order.bring, entries).await?;
-        self.send("end", |r| r.json(&End { code: Some(code), missing: missing.clone(), error: None })).await
+        self.send("end", |r| r.json(&End { code: Some(code), missing: missing.clone(), ..Default::default() })).await
     }
 
     /// Makes this Mac's copy of `folder` what it is on the main Mac, with only the files that changed sent.
@@ -395,15 +417,18 @@ impl Running {
         Ok(())
     }
 
-    /// Runs `command` in `cwd`, sending its output as it comes, and ends all it started: its exit code.
-    async fn command(&mut self, command: &[String], cwd: &Path) -> Result<i32, Halt> {
+    /// Runs `command` in `cwd`, with Loft's `shims` before `path`, sending its output as it comes, and ends all it started:
+    /// its exit code.
+    async fn command(&mut self, command: &[String], cwd: &Path, shims: &Path, path: Option<OsString>) -> Result<i32, Halt> {
         let helper = self.helper.clone();
-        let shims = crate::processes::write_shims(&helper.folder, &std::env::current_exe().map_err(anyhow::Error::from)?)?;
-        // The user's own shell, for what their Terminal finds on its PATH. Another kind doesn't read `START`.
+        // The user's own shell, for what their profile sets. Another kind doesn't read `START`.
         let shell = std::env::var("SHELL").ok().filter(|s| matches!(s.rsplit('/').next(), Some("zsh" | "bash" | "sh"))).unwrap_or_else(|| "/bin/zsh".into());
         let mut c = crate::sys::command(shell);
         c.args(["-l", "-c", START, "loft-heavy"]).args(command).current_dir(cwd);
         c.env("LOFT_SHIMS", shims).env(crate::processes::URL_VAR, crate::processes::IN_JOB).env("GIT_CEILING_DIRECTORIES", helper.folder.join("workspaces"));
+        if let Some(path) = path {
+            c.env("LOFT_PATH", path);
+        }
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mark = self.helper.folder.join(format!("{}.mark", self.id));
         os::make_mark(&mark);
@@ -497,6 +522,33 @@ impl Running {
         }
         Ok(packed.await.map_err(anyhow::Error::from)??)
     }
+}
+
+/// The PATH of a Terminal this Mac's user would open now: of their shell, whichever it is, started as Terminal does, since
+/// many set it only for that (`~/.zshrc`). None when it doesn't say.
+async fn terminal_path() -> Option<OsString> {
+    let mut c = crate::sys::command(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into()));
+    c.args(["-l", "-i", "-c", SAY_PATH]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // SAFETY: a system call only. In a session of its own, it has no terminal to take over.
+    unsafe {
+        c.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        })
+    };
+    let mut child = tokio::process::Command::from(c).kill_on_drop(true).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let read = async {
+        let mut said = vec![];
+        // Not to its end: what the profile leaves running may hold it open.
+        while out.read_buf(&mut said).await.ok()? > 0 {
+            if let [_, path, _, ..] = said.split(|b| *b == 0).collect::<Vec<_>>()[..] {
+                return Some(OsString::from_vec(path.to_vec())).filter(|p| !p.is_empty());
+            }
+        }
+        None
+    };
+    tokio::time::timeout(PROFILE, read).await.ok().flatten()
 }
 
 /// What a command wrote to its output (1) or its errors (2), and its share of [`KEPT`].
