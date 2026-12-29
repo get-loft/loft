@@ -6,7 +6,8 @@
 //! paths work. Its command runs there as the user, from their login shell's environment, at a low priority. What it
 //! started ends with it.
 //!
-//! While it has a job, the Mac is kept awake.
+//! While it has a job, the Mac is kept awake. Without a connection the job runs on, and what it did is sent once there is
+//! one again.
 //!
 //! When Loft says so, between jobs, it updates itself ([`Helper::update`]): it goes on calling meanwhile, and its program
 //! is replaced only by one that is whole and runs here.
@@ -24,7 +25,7 @@ use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use super::files::{self, Entry, Kind, Unpack};
 use super::remote::{End, Order, PIECE};
@@ -41,6 +42,11 @@ const FILES: usize = 1000;
 
 /// How much lower than the user's own programs a job's priority is (`nice`).
 const NICE: i32 = 10;
+
+/// How much of a command's output is kept while Loft doesn't take it, in bytes: past it the command waits, as in a full
+/// pipe. And how much of it goes in one call.
+const KEPT: usize = 16 * 1024 * 1024;
+const SAID: usize = 1024 * 1024;
 
 /// How long the output of a command that ended may still come, when something keeps it open.
 const TAIL: Duration = Duration::from_secs(5);
@@ -332,7 +338,13 @@ impl Running {
     }
 
     async fn run(&mut self) -> Result<(), Halt> {
-        let order: Order = self.ask(reqwest::Method::GET, "", |r| r).await?.json().await.map_err(anyhow::Error::from)?;
+        let order: Order = loop {
+            match self.ask(reqwest::Method::GET, "", |r| r).await?.bytes().await {
+                Ok(order) => break serde_json::from_slice(&order).map_err(anyhow::Error::from)?,
+                // The connection broke.
+                Err(_) => tokio::time::sleep(AGAIN).await,
+            }
+        };
         if let Some(why) = order.error {
             return Err(Halt::Failed(why));
         }
@@ -422,9 +434,10 @@ impl Running {
 
     /// Sends the command's output until it ended and its output did.
     async fn output(&mut self, child: &mut tokio::process::Child, root: Option<Root>, file: Option<File>) -> Result<std::process::ExitStatus, Halt> {
-        let (tx, mut rx) = mpsc::channel::<(u8, Vec<u8>)>(16);
-        read(1, child.stdout.take(), tx.clone());
-        read(2, child.stderr.take(), tx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let room = Arc::new(Semaphore::new(KEPT));
+        read(1, child.stdout.take(), tx.clone(), room.clone());
+        read(2, child.stderr.take(), tx, room);
         let mut ended = None;
         let mut open = true;
         let mut stop = self.stop.clone();
@@ -443,7 +456,7 @@ impl Running {
                         open = false;
                         continue;
                     };
-                    let said: Vec<(u8, String)> = batch(first, &mut rx).into_iter().map(|(to, b)| (to, base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b))).collect();
+                    let said = batch(first, &mut rx);
                     self.send("say", |r| r.json(&said)).await?;
                 }
                 _ = tokio::time::sleep(TAIL), if ended.is_some() => open = false,
@@ -486,24 +499,31 @@ impl Running {
     }
 }
 
-/// `first` and what `rx` has after it, at most 16 for one call: the others stay in `rx`.
-pub(super) fn batch<T>(first: T, rx: &mut mpsc::Receiver<T>) -> Vec<T> {
-    let mut all = vec![first];
-    while all.len() < 16
-        && let Ok(more) = rx.try_recv()
-    {
-        all.push(more);
+/// What a command wrote to its output (1) or its errors (2), and its share of [`KEPT`].
+pub(super) type Piece = (u8, Vec<u8>, OwnedSemaphorePermit);
+
+/// `first` and what `rx` has after it, about [`SAID`] at most, as one call sends them: the others stay in `rx`.
+pub(super) fn batch(first: Piece, rx: &mut mpsc::UnboundedReceiver<Piece>) -> Vec<(u8, String)> {
+    let mut all = vec![];
+    let mut size = 0;
+    let mut next = Some(first);
+    while let Some((to, bytes, share)) = next {
+        size += share.num_permits();
+        all.push((to, base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)));
+        next = if size < SAID { rx.try_recv().ok() } else { None };
     }
     all
 }
 
-/// Reads `from` into `tx`, as `to`, until it ends.
-fn read(to: u8, from: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>, tx: mpsc::Sender<(u8, Vec<u8>)>) {
+/// Reads `from` into `tx`, as `to`, until it ends, while there is `room`.
+fn read(to: u8, from: Option<impl tokio::io::AsyncRead + Unpin + Send + 'static>, tx: mpsc::UnboundedSender<Piece>, room: Arc<Semaphore>) {
     let Some(mut from) = from else { return };
     tokio::spawn(async move {
         let mut buf = vec![0; 32 * 1024];
         while let Ok(n @ 1..) = from.read(&mut buf).await {
-            if tx.send((to, buf[..n].to_vec())).await.is_err() {
+            // A short piece takes more than its bytes.
+            let Ok(share) = room.clone().acquire_many_owned(n as u32 + 64).await else { return };
+            if tx.send((to, buf[..n].to_vec(), share)).is_err() {
                 return;
             }
         }

@@ -36,13 +36,18 @@ fn start(folder: &Path) -> Child {
 
 /// Allows a Helper Mac called `name` and starts it, once Loft can give it jobs.
 async fn attic(st: &AppState, name: &str) -> Attic {
+    attic_by(st, name, &url(st, "")).await
+}
+
+/// The same, which reaches Loft at `address`.
+async fn attic_by(st: &AppState, name: &str, address: &str) -> Attic {
     let folder = crate::testdir::TempDir::new("helper");
     let id = uuid::Uuid::new_v4().to_string();
     let key = format!("key-{id}");
     let hash: String = sha2::Sha256::digest(key.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
     st.db.save_helper_mac(&id, name, &hash, &now()).unwrap();
     std::fs::write(folder.join("key"), key).unwrap();
-    std::fs::write(folder.join("url"), url(st, "")).unwrap();
+    std::fs::write(folder.join("url"), address).unwrap();
     let child = start(&folder);
     let attic = Attic { id, folder, child };
     until("the helper to call (the loft program next to these tests must be of the same commit: cargo build)", 30, || crate::helpers::ready(st).iter().any(|m| m.id == attic.id)).await;
@@ -213,13 +218,20 @@ async fn the_output_comes_as_it_is_written_with_the_exit_code_and_the_mac_last()
 
 #[test]
 fn output_that_waits_for_the_next_call_isn_t_lost() {
-    let (tx, mut rx) = tokio::sync::mpsc::channel(40);
-    (0..40).for_each(|i| tx.try_send(i).unwrap());
-    let mut got = vec![];
+    use base64::Engine;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let room = std::sync::Arc::new(tokio::sync::Semaphore::new(1 << 30));
+    let part = |i: u8| (1 + i % 2, vec![i; 100_000]);
+    for (to, bytes) in (0..40).map(part) {
+        tx.send((to, bytes, room.clone().try_acquire_many_owned(100_000).unwrap())).unwrap();
+    }
+    let (mut got, mut calls) = (vec![], 0);
     while let Ok(first) = rx.try_recv() {
         got.extend(super::super::helper::batch(first, &mut rx));
+        calls += 1;
     }
-    assert_eq!(got, (0..40).collect::<Vec<_>>());
+    let got: Vec<_> = got.into_iter().map(|(to, b)| (to, base64::engine::general_purpose::STANDARD.decode(b).unwrap())).collect();
+    assert!(got == (0..40).map(part).collect::<Vec<_>>() && calls == 4, "{} in {calls}", got.len());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -693,4 +705,276 @@ async fn only_a_whole_program_with_its_checksum_and_of_the_version_said_replaces
     assert!(!folder.join("starts").exists());
     shared.lock().unwrap().0 = (200, sum(&good), good);
     until("the good one", 30, || text(folder.join("starts")) == "next\n").await;
+}
+
+/// The connection between a Helper Mac and the Loft in charge, which a test cuts and restores.
+struct Wire {
+    port: u16,
+    /// The port of the Loft at its other end; none while it is cut.
+    to: tokio::sync::watch::Sender<Option<u16>>,
+}
+
+impl Wire {
+    async fn new(st: &AppState) -> Wire {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (to, seen) = tokio::sync::watch::channel(Some(st.cfg.port));
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let mut seen = seen.clone();
+                let Some(port) = *seen.borrow_and_update() else { continue };
+                tokio::spawn(async move {
+                    let mut far = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        _ = seen.changed() => {}
+                    }
+                });
+            }
+        });
+        Wire { port, to }
+    }
+
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn cut(&self) {
+        self.to.send(None).unwrap();
+    }
+
+    fn restore(&self, st: &AppState) {
+        self.to.send(Some(st.cfg.port)).unwrap();
+    }
+}
+
+/// What `loft-heavy` wrote to its errors so far.
+type Said = std::sync::Arc<std::sync::Mutex<String>>;
+
+fn listen(c: &mut Child) -> Said {
+    use std::io::{BufRead, BufReader};
+    let (said, err) = (Said::default(), c.stderr.take().unwrap());
+    let to = said.clone();
+    std::thread::spawn(move || BufReader::new(err).lines().map_while(Result::ok).for_each(|l| *to.lock().unwrap() += &format!("{l}\n")));
+    said
+}
+
+async fn ends(c: Child) -> Output {
+    let done = tokio::time::timeout(Duration::from_secs(60), tokio::task::spawn_blocking(move || c.wait_with_output().unwrap()));
+    done.await.expect("the job to end").unwrap()
+}
+
+/// Long enough for Loft to see that a Mac is gone, and then to give it up.
+const GONE: Duration = Duration::from_secs(31);
+const GIVEN_UP: Duration = Duration::from_secs(31 + 5 * 60 + 1);
+
+const LOST: &str = "Attic lost its connection to Loft. The job goes on there, and Loft waits 5 minutes for that Mac.\n";
+const AGAIN: &str = "Attic wasn't back after 5 minutes. The job starts again from the beginning on another Mac.\n";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn short_drops_change_nothing() {
+    let (st, a, ws) = setup().await;
+    let wire = Wire::new(&st).await;
+    let mac = attic_by(&st, "Attic", &wire.url()).await;
+    let make = "seq -f %.0f 1 2000000; mkdir game/out; for i in 1 2 3 4 5 6; do seq -f %.0f 1 1000000 > game/out/$i; done; exit 5";
+    let mut c = heavy(&st, &a, &["--folder", "game", "--bring", "game/out", "sh", "-c", make]);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let said = listen(&mut c);
+    until("the job to start", 30, || running_on(&st, &mac.id) == 1).await;
+    let ended = done.clone();
+    let out = tokio::spawn(async move {
+        let out = ends(c).await;
+        ended.store(true, std::sync::atomic::Ordering::SeqCst);
+        out
+    });
+    let mut cuts = 0;
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        wire.cut();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        wire.restore(&st);
+        cuts += 1;
+        // Longer each time, so the biggest call gets through in the end on any Mac.
+        tokio::time::sleep(Duration::from_millis(100 * cuts)).await;
+    }
+    let out = out.await.unwrap();
+    let seq = |n: u32| (1..=n).map(|i| format!("{i}\n")).collect::<String>();
+    assert!(cuts > 5, "{cuts}");
+    assert!(out.stdout == seq(2_000_000).as_bytes(), "{} bytes", out.stdout.len());
+    until("its last line", 30, || said.lock().unwrap().contains("Ran on")).await;
+    let said = said.lock().unwrap().clone();
+    assert!(out.status.code() == Some(5) && said.starts_with("Ran on Attic in ") && said.lines().count() == 1, "{said}");
+    let file = seq(1_000_000);
+    assert!((1..=6).all(|i| text(ws.join(format!("game/out/{i}"))) == file));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn while_its_mac_is_away_a_job_runs_on_and_nothing_is_missing_once_it_is_back() {
+    let (st, a, ws) = setup().await;
+    let wire = Wire::new(&st).await;
+    let mac = attic_by(&st, "Attic", &wire.url()).await;
+    // The second one ends while the connection is down.
+    for back_first in [true, false] {
+        let make = "echo $$ > pid; while [ ! -f cut ]; do sleep 0.05; done; seq 1 500000; touch past; while [ ! -f go ]; do sleep 0.05; done; echo made > game/out; exit 3";
+        let mut c = heavy(&st, &a, &["--folder", "game", "--bring", "game/out", "sh", "-c", make]);
+        let said = listen(&mut c);
+        // Read as it comes: a full pipe would hold up what it says next.
+        let out = tokio::spawn(ends(c));
+        let at = |file: &str| mac.copy(&a).join(file);
+        let pid = pids(at("pid"), 1).await[0];
+        wire.cut();
+        crate::helpers::tests::later(&st, GONE);
+        until("the job to say so", 30, || *said.lock().unwrap() == LOST).await;
+        std::fs::write(at("cut"), "").unwrap();
+        // More than its pipe holds.
+        until("the job to go on", 30, || at("past").exists()).await;
+        if back_first {
+            wire.restore(&st);
+            until("the Mac to be back", 30, || said.lock().unwrap().contains("Attic is back.\n")).await;
+            assert!(alive(pid));
+        }
+        std::fs::write(at("go"), "").unwrap();
+        if !back_first {
+            until("the job to end there", 30, || text(at("game/out")) == "made\n").await;
+            assert_eq!(text(ws.join("game/out")), "", "nothing came yet");
+            wire.restore(&st);
+        }
+        let out = out.await.unwrap();
+        until("its last line", 30, || said.lock().unwrap().contains("Ran on")).await;
+        let said = said.lock().unwrap().clone();
+        assert_eq!(out.status.code(), Some(3), "{said}");
+        assert!(out.stdout == (1..=500_000).map(|i| format!("{i}\n")).collect::<String>().as_bytes(), "{} bytes", out.stdout.len());
+        // How the job ended may come before that Mac's next call.
+        let rest = said.strip_prefix(LOST).map(|r| r.strip_prefix("Attic is back.\n").unwrap_or(r));
+        assert!(rest.is_some_and(|r| r.starts_with("Ran on Attic in ") && r.lines().count() == 1), "{said}");
+        assert_eq!(text(ws.join("game/out")), "made\n");
+        std::fs::remove_file(ws.join("game/out")).unwrap();
+        for f in ["pid", "cut", "past", "go"] {
+            std::fs::remove_file(at(f)).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mac_away_too_long_loses_its_job_to_another_and_what_it_did_is_dropped() {
+    let (st, a, ws) = setup().await;
+    let wire = Wire::new(&st).await;
+    let mac = attic_by(&st, "Attic", &wire.url()).await;
+    let there = std::fs::canonicalize(&*mac.folder).unwrap();
+    // The one there still runs when that Mac is back, or ended meanwhile.
+    for ended in [false, true] {
+        let make = format!("echo $$ > pid; pwd -P; pwd -P > game/out; case $PWD in {}/*) while [ ! -f go ]; do sleep 0.05; done;; esac", there.display());
+        let mut c = heavy(&st, &a, &["--folder", "game", "--bring", "game/out", "sh", "-c", &make]);
+        let said = listen(&mut c);
+        let pid = pids(mac.copy(&a).join("pid"), 1).await[0];
+        wire.cut();
+        crate::helpers::tests::later(&st, GONE);
+        crate::helpers::tests::later(&st, GIVEN_UP - Duration::from_secs(3));
+        assert_eq!(running_on(&st, &mac.id), 1, "not yet");
+        crate::helpers::tests::later(&st, GIVEN_UP);
+        let out = ends(c).await;
+        until("its last line", 30, || said.lock().unwrap().contains("Ran on")).await;
+        let said = said.lock().unwrap().clone();
+        assert!(said.starts_with(&format!("{LOST}{AGAIN}Ran on {} in ", mac_name())) && said.lines().count() == 3, "{said}");
+        let here = format!("{}\n", std::fs::canonicalize(&ws).unwrap().display());
+        assert!(out.status.code() == Some(0) && String::from_utf8_lossy(&out.stdout).ends_with(&here), "{out:?}");
+        assert_eq!(list(&st).await["finished"][0]["mac"], mac_name());
+        assert!(alive(pid), "Loft can't reach it yet");
+        if ended {
+            std::fs::write(mac.copy(&a).join("go"), "").unwrap();
+            until("the one there to end", 30, || !alive(pid)).await;
+        }
+        wire.restore(&st);
+        until("the one there to be stopped", 30, || !alive(pid)).await;
+        // It gets another only once that one is gone.
+        let (code, _, err) = ran(&st, &a, &["--mac", "Attic", "true"]).await;
+        assert!(code == 0 && err.contains("Ran on Attic"), "{err}");
+        assert_eq!(text(ws.join("game/out")), here, "one result only");
+        let _ = std::fs::remove_file(mac.copy(&a).join("go"));
+        for f in [ws.join("game/out"), ws.join("pid"), mac.copy(&a).join("pid")] {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_asked_for_the_mac_that_is_away_fails_and_a_cancelled_one_ends_at_once() {
+    let (st, a, _) = setup().await;
+    let wire = Wire::new(&st).await;
+    let mac = attic_by(&st, "Attic", &wire.url()).await;
+    for cancelled in [false, true] {
+        let mut c = heavy(&st, &a, &["--mac", "Attic", "sh", "-c", "echo $$ > pid; sleep 45"]);
+        let said = listen(&mut c);
+        let pid = pids(mac.copy(&a).join("pid"), 1).await[0];
+        wire.cut();
+        crate::helpers::tests::later(&st, GONE);
+        if cancelled {
+            let id = list(&st).await["running"][0]["id"].as_str().unwrap().to_string();
+            assert_eq!(st.http.post(url(&st, &format!("/api/heavy-jobs/{id}/cancel"))).json(&json!({})).timeout(Duration::from_secs(10)).send().await.unwrap().status(), 200);
+        } else {
+            crate::helpers::tests::later(&st, GIVEN_UP);
+        }
+        let out = ends(c).await;
+        let (code, first, last) = if cancelled { (143, "Stopped on Attic after ", ": the user cancelled it.\n") } else { (1, "Failed on Attic after ", ": Attic wasn't back after 5 minutes, and this job may run only there.\n") };
+        until("its last line", 30, || said.lock().unwrap().ends_with(last)).await;
+        let said = said.lock().unwrap().clone();
+        assert!(out.status.code() == Some(code) && said.starts_with(&format!("{LOST}{first}")) && said.lines().count() == 2, "{said}");
+        let job = list(&st).await["finished"][0].clone();
+        assert_eq!((job["state"].as_str(), job["mac"].as_str()), (Some(if cancelled { "cancelled" } else { "finished" }), Some("Attic")), "{job}");
+        assert!(under_way(&st) == 0 && alive(pid));
+        wire.restore(&st);
+        until("the one there to be stopped", 30, || !alive(pid)).await;
+        std::fs::remove_file(mac.copy(&a).join("pid")).unwrap();
+        until("the Mac to be back", 30, || crate::helpers::ready(&st).len() == 1).await;
+    }
+}
+
+/// Loft takes in how a job ended just as it would give its Mac up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_results_are_being_placed_isn_t_started_again() {
+    let (st, a, ws) = setup().await;
+    add(&st, "Attic");
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    let (child, id) = given(&st, &a, "game/out").await;
+    let files: String = (0..5000).map(|i| format!("{}\nbad", json!({ "path": format!("game/out/{i}"), "kind": "file", "size": 3, "mtime": 0, "mode": 420 }))).collect();
+    assert_eq!(post(&st, "Attic", &format!("/helper/jobs/{id}/results/0"), files).await.0, 200);
+    crate::helpers::tests::later(&st, GONE);
+    let end = async { post(&st, "Attic", &format!("/helper/jobs/{id}/end/1"), json!({ "code": 0, "missing": [] }).to_string()).await.0 };
+    let gives_up = async {
+        until("the first result", 30, || ws.join("game/out/0").exists()).await;
+        assert!(!ws.join("game/out/4999").exists(), "too late to test it");
+        crate::helpers::tests::later(&st, GIVEN_UP);
+    };
+    assert_eq!(tokio::join!(end, gives_up).0, 200);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(0) && err.starts_with(&format!("{LOST}Ran on Attic in ")), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_restart_of_loft_its_jobs_there_are_stopped_and_show_as_interrupted() {
+    let (st, a, _) = setup().await;
+    let wire = Wire::new(&st).await;
+    let mac = attic_by(&st, "Attic", &wire.url()).await;
+    // Its shell reaches Loft the same way, so it sees it go too.
+    let job = ["--folder", "game", "sh", "-c", &format!("{FAMILY} wait")];
+    let c = command(loft_exe().unwrap()).arg(ARG).args(job).env(URL_VAR, format!("{}/heavy/{}", wire.url(), a.id)).env_remove(MARK).current_dir(workspace(&st, &a.id)).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let started = pids(mac.copy(&a).join("pids"), 4).await;
+    wire.cut();
+    let out = ends(c).await;
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(143) && err.starts_with("Stopped on Attic after ") && err.ends_with(": Loft stopped or restarted, run it again.\n"), "{err}");
+
+    // The next Loft: the same data, and nothing in its memory.
+    let mut next = st.clone();
+    (next.heavy, next.helpers) = Default::default();
+    interrupted(&next);
+    serve(&mut next).await;
+    let shown = list(&next).await["finished"][0].clone();
+    assert_eq!((shown["state"].as_str(), shown["mac"].as_str(), shown["why"].as_str()), (Some("interrupted"), Some("Attic"), Some("Loft stopped before it ended")));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(started.iter().all(|p| alive(*p)), "it can't reach that Mac yet");
+    wire.restore(&next);
+    until("them to be stopped", 30, || started.iter().all(|p| !alive(*p))).await;
+    let (code, _, err) = ran(&next, &a, &["--mac", "Attic", "true"]).await;
+    assert!(code == 0 && err.contains("Ran on Attic"), "{err}");
 }

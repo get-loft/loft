@@ -343,7 +343,7 @@ pub fn ready(state: &AppState) -> Vec<HelperMac> {
     macs
 }
 
-/// Takes the Helper Macs that stopped calling off the online ones.
+/// Takes the Helper Macs that stopped calling off the online ones, and gives up those gone for too long.
 pub async fn watcher(state: AppState) {
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     loop {
@@ -360,9 +360,10 @@ fn look(state: &AppState, now: Instant) {
         }
     }
     if !gone.is_empty() {
-        crate::heavy::remote::lost(state, &gone.into_iter().map(|(id, _)| id).collect::<Vec<_>>());
+        crate::heavy::remote::lost(state, &gone.into_iter().map(|(id, _)| id).collect::<Vec<_>>(), now);
         crate::heavy::admit(state);
     }
+    crate::heavy::remote::give_up(state, now);
 }
 
 // ---- what the user's apps call --------------------------------------------

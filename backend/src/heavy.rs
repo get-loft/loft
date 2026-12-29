@@ -4,7 +4,8 @@
 //!
 //! A job that names the folder it needs (`--folder`) goes to a Helper Mac with room first, else it runs here ([`place`]).
 //! There the Helper Mac runs it (helper.rs), and remote.rs is Loft's side of that: files, output, exit code and results.
-//! The rest of this page is a job on this Mac.
+//! When that Mac drops off, Loft waits for it, then starts the job again on another. The rest of this page is a job on this
+//! Mac.
 //!
 //! `loft-heavy <command>` is `loft heavy-job <command>` ([`cli`]), in the agent's own shell: it asks Loft for a place
 //! (`POST /heavy/<agent id>`), waits to be told to start, and then runs the command itself. So the folder, the
@@ -140,6 +141,8 @@ struct Live {
     ending: bool,
     /// On a Helper Mac, what passed between the two.
     link: remote::Link,
+    /// The Helper Macs that dropped off with it. It never goes back to one: its first copy may still be there.
+    left: Vec<String>,
 }
 
 #[derive(Default)]
@@ -201,7 +204,7 @@ fn place(q: &Queue, macs: &[HelperMac], here: usize, l: &Live) -> Option<Option<
     let may = |mac: &str| l.job.only.as_deref().is_none_or(|only| only == mac);
     // Two jobs of an agent in one copy of a folder would undo each other's files.
     let shares = |o: &Live| o.job.agent_id == l.job.agent_id && o.want.folder.as_deref().zip(l.want.folder.as_deref()).is_some_and(|(a, b)| files::under(a, b) || files::under(b, a));
-    let helper = macs.iter().filter(|m| may(&m.name) && (l.want.folder.is_some() || l.job.only.is_some())).find(|m| q.running(Some(&m.id)).count() < m.at_once as usize && !q.running(Some(&m.id)).any(shares));
+    let helper = macs.iter().filter(|m| may(&m.name) && !l.left.contains(&m.id) && (l.want.folder.is_some() || l.job.only.is_some())).find(|m| q.running(Some(&m.id)).count() < m.at_once as usize && !q.running(Some(&m.id)).any(shares));
     match helper {
         Some(m) => Some(Some(m.clone())),
         None => (may(&l.job.mac) && q.running(None).count() < here).then_some(None),
@@ -300,8 +303,9 @@ fn cancel(state: &AppState, id: &str, why: &str) -> bool {
         l.job.why = Some(why.into());
         let _ = l.tell.send(json!({ "cancelled": why }));
         if l.job.helper.is_some() {
-            // The Helper Mac ends its processes and says when they are gone (remote.rs), unless it never heard of it.
-            let heard = l.link.sent;
+            // The Helper Mac ends its processes and says when they are gone (remote.rs), unless it never heard of it, or
+            // dropped off: then it ends them once it is back.
+            let heard = l.link.sent && l.link.lost.is_none();
             drop(q);
             if heard { state.heavy.news.notify_waiters() } else { ended(state, id, "cancelled", None, None) }
             return true;
@@ -346,7 +350,7 @@ pub fn interrupted(state: &AppState) {
         if !matches!(job.state.as_str(), "waiting" | "running") {
             continue;
         }
-        if job.state == "running" {
+        if job.state == "running" && job.helper.is_none() {
             left.push((job.root.filter(os::is_there), job.file, job.id.clone()));
         }
         let _ = std::fs::remove_file(mark_path(&job.id));
@@ -547,7 +551,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
     let seat = Seat { state: state.clone(), id: job.id.clone() };
     let link = remote::Link::default();
     let unread = link.unread.clone();
-    state.heavy.queue().live.push(Live { job, want, tell, told: (0, false), ending: false, link });
+    state.heavy.queue().live.push(Live { job, want, tell, told: (0, false), ending: false, link, left: vec![] });
     admit(&state);
     let lines = tokio_stream::wrappers::UnboundedReceiverStream::new(told).map(move |v| {
         let _ = &seat;
@@ -719,6 +723,7 @@ Runs a long, heavy command when a Mac has room for it.
             let mac = v["mac"].as_str().unwrap_or_default().to_string();
             if v["there"] == true {
                 follow(&mut lines, &mac);
+                continue;
             }
             if let Some(id) = v["start"].as_str() {
                 break (id.to_string(), mac, v["file"].as_str().unwrap_or_default().to_string());
@@ -785,8 +790,9 @@ Runs a long, heavy command when a Mac has room for it.
         exit(code)
     }
 
-    /// Shows what a job on Helper Mac `mac` says, as if it ran here, and ends as it does.
-    fn follow(lines: &mut Lines, mac: &str) -> ! {
+    /// Shows what a job on Helper Mac `mac` says, as if it ran here, and ends as it does. Returns when the job is to start
+    /// again on another Mac.
+    fn follow(lines: &mut Lines, mac: &str) {
         let started = Instant::now();
         let took = || took(started.elapsed());
         loop {
@@ -804,6 +810,12 @@ Runs a long, heavy command when a Mac has room for it.
                 // Nobody reads it any more, which ends a command here too. Loft stops the job as this goes.
                 exit(128 + libc::SIGPIPE);
             }
+            if let Some(note) = v["note"].as_str() {
+                eprintln!("{note}");
+            }
+            if v["again"] == true {
+                return;
+            }
             if let Some(why) = v["cancelled"].as_str() {
                 eprintln!("Stopped on {mac} after {}: {why}.", took());
                 exit(STOPPED);
@@ -813,9 +825,6 @@ Runs a long, heavy command when a Mac has room for it.
                 exit(1);
             }
             if let Some(code) = v["code"].as_i64() {
-                if let Some(note) = v["note"].as_str() {
-                    eprintln!("{note}");
-                }
                 eprintln!("Ran on {mac} in {}", took());
                 exit(code as i32);
             }

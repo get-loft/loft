@@ -5,13 +5,16 @@
 //! and sends the output ([`say_route`]), the results ([`results_route`]) and how it ended ([`end_route`]). What it sends is
 //! numbered, so a call it had to make twice counts once.
 //!
+//! When its calls stop, its jobs go on there and Loft waits ([`lost`]): what it couldn't send comes once it calls again.
+//! After [`WAITS`] a job starts again on another Mac ([`give_up`]), and the one there is stopped if that Mac returns.
+//!
 //! Its key opens only the jobs it was given: the folder each one named, to read, and what it asked to bring back, to write.
 //! Results wait in a folder of Loft's until they are all there, and are checked before the first one moves.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Extension, Path as UrlPath, State};
@@ -30,6 +33,9 @@ use crate::state::AppState;
 /// How much output may wait for `loft-heavy` to read it: past it the job's own output waits, as in a full pipe.
 const UNREAD: usize = 1024 * 1024;
 
+/// How long Loft waits for a Helper Mac that dropped off before its jobs start again elsewhere.
+pub const WAITS: Duration = Duration::from_secs(5 * 60);
+
 /// The most a Helper Mac sends in one call.
 pub(super) const PIECE: usize = 4 * 1024 * 1024;
 
@@ -39,6 +45,10 @@ pub(super) struct Link {
     /// That Mac was told to start it, and said it has it.
     pub(super) sent: bool,
     taken: bool,
+    /// Since when that Mac is lost.
+    pub(super) lost: Option<Instant>,
+    /// It ended, and Loft is taking that in: it isn't started again any more.
+    done: bool,
     /// The output `loft-heavy` hasn't read yet, as [`weight`] counts it.
     pub(super) unread: Arc<AtomicUsize>,
     inbox: Arc<tokio::sync::Mutex<Inbox>>,
@@ -127,10 +137,14 @@ fn on(l: &Live, mac: &HelperMac) -> bool {
     l.job.state == "running" && l.job.helper.as_deref() == Some(&mac.id)
 }
 
-/// `mac` says it has `jobs`: a cancelled one it no longer has is over, and one it had but lost can't go on.
+/// `mac` says it has `jobs`: Loft stops waiting for it. A cancelled one it no longer has is over, and one it had but lost
+/// can't go on.
 fn has(state: &AppState, mac: &HelperMac, jobs: &[String]) {
     let mut over = vec![];
-    for l in state.heavy.queue().live.iter_mut().filter(|l| on(l, mac)) {
+    for l in state.heavy.queue().live.iter_mut().filter(|l| on(l, mac) && !l.link.done) {
+        if l.link.lost.take().is_some() {
+            let _ = l.tell.send(json!({ "note": format!("{} is back.", mac.name) }));
+        }
         if jobs.contains(&l.job.id) {
             l.link.taken = true;
         } else if l.ending || l.link.taken {
@@ -142,12 +156,55 @@ fn has(state: &AppState, mac: &HelperMac, jobs: &[String]) {
     }
 }
 
-/// The Helper Macs `macs` stopped calling: Loft can't follow their jobs any more. They are stopped when that Mac calls
-/// again.
-pub fn lost(state: &AppState, macs: &[String]) {
-    let gone: Vec<(String, String, bool)> = state.heavy.queue().live.iter().filter(|l| l.job.state == "running" && l.job.helper.as_ref().is_some_and(|h| macs.contains(h))).map(|l| (l.job.id.clone(), l.job.mac.clone(), l.ending)).collect();
-    for (id, mac, cancelled) in gone {
-        if cancelled { ended(state, &id, "cancelled", None, None) } else { interrupt(state, &id, &format!("{mac} lost its connection to Loft before it ended")) }
+/// The Helper Macs `macs` stopped calling, as seen at `now`: their jobs go on there, and Loft waits. A cancelled one is
+/// over, and is stopped when that Mac calls again.
+pub fn lost(state: &AppState, macs: &[String], now: Instant) {
+    let mut over = vec![];
+    for l in state.heavy.queue().live.iter_mut().filter(|l| l.job.state == "running" && !l.link.done && l.job.helper.as_ref().is_some_and(|h| macs.contains(h))) {
+        if l.ending {
+            over.push(l.job.id.clone());
+        } else {
+            l.link.lost = Some(now);
+            let _ = l.tell.send(json!({ "note": format!("{} lost its connection to Loft. The job goes on there, and Loft waits {} for that Mac.", l.job.mac, waits()) }));
+        }
+    }
+    for id in over {
+        ended(state, &id, "cancelled", None, None);
+    }
+}
+
+fn waits() -> String {
+    format!("{} minutes", WAITS.as_secs() / 60)
+}
+
+/// The jobs whose Helper Mac isn't back [`WAITS`] after it was lost wait for a place again, on another Mac. One that asked
+/// for that Mac fails. When it does come back, it is told to stop them, and nothing it sends about them is taken.
+pub fn give_up(state: &AppState, now: Instant) {
+    let (mut moved, mut failed) = (vec![], vec![]);
+    for l in state.heavy.queue().live.iter_mut().filter(|l| !l.link.done && !l.ending && l.link.lost.is_some_and(|since| now >= since + WAITS)) {
+        let mac = l.job.mac.clone();
+        if l.job.only.is_some() {
+            let why = format!("{mac} wasn't back after {}, and this job may run only there", waits());
+            let _ = l.tell.send(json!({ "failed": why }));
+            l.link.done = true;
+            failed.push((l.job.id.clone(), why));
+            continue;
+        }
+        l.left.extend(l.job.helper.take());
+        (l.job.state, l.job.mac, l.job.started_at, l.told) = ("waiting".into(), super::mac_name(), None, (0, false));
+        l.link = Link { unread: l.link.unread.clone(), ..Default::default() };
+        super::save(state, &l.job);
+        let _ = l.tell.send(json!({ "note": format!("{mac} wasn't back after {}. The job starts again from the beginning on another Mac.", waits()), "again": true }));
+        moved.push(l.job.id.clone());
+    }
+    for (id, why) in failed {
+        ended(state, &id, "finished", Some(1), Some(why));
+    }
+    for id in &moved {
+        let _ = std::fs::remove_dir_all(aside(state, id));
+    }
+    if !moved.is_empty() {
+        super::admit(state);
     }
 }
 
@@ -262,7 +319,7 @@ async fn results(state: AppState, mac: HelperMac, id: String, n: u64, bytes: Byt
     match fed.await? {
         Ok(files) => inbox.files = Some(files),
         Err(e) => {
-            fail(&state, &id, &format!("its results didn't come back: {e:#}"));
+            fail(&state, &mac, &id, &format!("its results didn't come back: {e:#}"));
             return Ok(Json(json!({})));
         }
     }
@@ -280,9 +337,11 @@ async fn finish(state: AppState, mac: HelperMac, id: String, n: u64, end: End) -
     let Some(mut inbox) = turn(&state, &mac, &id, n).await? else { return Ok(Json(json!({}))) };
     let (ws, _, want) = wants(&state, &mac, &id)?;
     let Some(mut code) = end.code.filter(|_| end.error.is_none()) else {
-        fail(&state, &id, end.error.as_deref().unwrap_or("it didn't say how it ended"));
+        fail(&state, &mac, &id, end.error.as_deref().unwrap_or("it didn't say how it ended"));
         return Ok(Json(json!({})));
     };
+    // Loft may have given it up just now: then its results are dropped.
+    live(&state, &mac, &id, |l| l.link.done = true)?;
     let files = inbox.files.take();
     let placed = blocking(move || files.map_or(Ok(vec![]), |f| place(&ws, &want.bring, f))).await?;
     let mut note = (!end.missing.is_empty()).then(|| format!("Not brought back, as it isn't there: {}", end.missing.join(", ")));
@@ -325,9 +384,12 @@ fn place(ws: &std::path::Path, bring: &[String], files: Unpack) -> anyhow::Resul
 }
 
 /// Job `id` couldn't be run, or its results couldn't be taken in.
-fn fail(state: &AppState, id: &str, why: &str) {
-    if let Some(l) = state.heavy.queue().at(id) {
+fn fail(state: &AppState, mac: &HelperMac, id: &str, why: &str) {
+    let told = live(state, mac, id, |l| {
+        l.link.done = true;
         let _ = l.tell.send(json!({ "failed": why }));
+    });
+    if told.is_ok() {
+        ended(state, id, "finished", Some(1), Some(why.into()));
     }
-    ended(state, id, "finished", Some(1), Some(why.into()));
 }
