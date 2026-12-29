@@ -427,6 +427,12 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
             // Its place in the chat: once allowed, the card stays there as Allowed (#1042).
             msgs["be", default: []].append(m(40, "be", "system", "permission", "Probe", 1, meta: ["request_id": "pr1"]))
         }
+        if args.contains("-fixture-rule-request") {
+            // An agent's request_permission: only Always allow, with its rule, and Deny (#903); `-fixture-long-rule` for one
+            // of several lines.
+            perms.append(PermissionRequest(id: "r1", agentId: "be", source: "request", toolName: Self.askedRule, input: .object([:]),
+                                           reason: "To install and test the web app without asking each time.", rule: Self.askedRule, status: "pending", createdAt: ago(1)))
+        }
         if args.contains("-fixture-said-permission") {
             // A group change: Loft's sentence, with the agent's own words quoted under it (#629).
             perms.append(PermissionRequest(id: "g1", agentId: "be", source: "prompt", toolName: "mcp__loft__set_group", input: ["group": "platform", "agents": .array(["Backend Agent"]), "rename": ""],
@@ -1218,6 +1224,15 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         if ProcessInfo.processInfo.arguments.contains("-fixture-follow-ups"), !done.contains("follow_up:f1") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.followUp.utf8)), at: 0)
         }
+        // `-fixture-long-rule`: the permission's Always allow saves a rule too long for one line.
+        if ProcessInfo.processInfo.arguments.contains("-fixture-long-rule"), let i = list.items.firstIndex(where: { $0.id == "permission:p1" }) {
+            let rule = "mcp__acme_workspace_files__write_the_release_notes_and_the_changelog_of_every_package_in_this_folder"
+            list.items[i].actions = list.items[i].actions.map { a in
+                var a = a
+                if a.kind == "approve_always" { (a.label, a.body) = ("Always allow \(rule)", ["decision": "allow_always", "rule": .string(rule)]) }
+                return a
+            }
+        }
         if ProcessInfo.processInfo.arguments.contains("-fixture-ci-recipe"), !done.contains("ci_recipe:octo/loft:412:4f1c2a9e") {
             list.items.insert(try JSONCoding.decoder.decode(NeedsYouItem.self, from: Data(FixtureNeedsYou.ciRecipe.utf8)), at: 0)
         }
@@ -1276,6 +1291,17 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
                                  project: p.project, pr: nil)
             q.command = cmd
             list.items.insert(q, at: 0)
+        }
+        // `-fixture-rule-request`: its item, as the server sends it (#903).
+        if ProcessInfo.processInfo.arguments.contains("-fixture-rule-request"), let p = list.items.first(where: { $0.id == "permission:p1" }) {
+            list.items.insert(NeedsYouItem(id: "permission:r1", type: "permission", urgency: 3, agent: .init(id: "be", name: "Backend Agent"), taskId: nil,
+                                           title: "Backend Agent wants to use \(Self.askedRule)",
+                                           reason: "“To install and test the web app without asking each time.”",
+                                           text: "", createdAt: p.createdAt, ageSeconds: p.ageSeconds, links: [], actions: [
+                                            NeedsYouAction(kind: "approve_always", label: "Always allow \(Self.askedRule)", method: "POST", path: "/api/permissions/r1", body: ["decision": "allow_always", "rule": .string(Self.askedRule)]),
+                                            NeedsYouAction(kind: "deny", label: "Deny", method: "POST", path: "/api/permissions/r1", body: ["decision": "deny"]),
+                                            NeedsYouAction(kind: "open", label: "Open chat", target: .init(screen: "chat", agentId: "be"))],
+                                           project: p.project, pr: nil), at: 0)
         }
         // The demo (and the App Store shots) read like real work, not the redaction and line-limit tests' text.
         if scripted {
@@ -1535,13 +1561,23 @@ public final class FixtureAPI: LoftAPI, @unchecked Sendable {
         agentList[i].waitingSince = nil
         agentList[i].lastOutputAt = Date()
     }
+    /// The rule `-fixture-rule-request`'s agent asks for.
+    private static var askedRule: String {
+        ProcessInfo.processInfo.arguments.contains("-fixture-long-rule")
+            ? "Bash(docker compose --file infrastructure/environments/staging/docker-compose.override.yml exec warehouse_reporting_service *)" : "Bash(npm *)"
+    }
+
     public func permissions() async throws -> [PermissionRequest] { try check(); await slow(); return locked { perms } }
 
     public func decidePermission(id: String, decision: String, answers: [String: String]?) async throws {
         try check()
+        // As the server refuses it (#903).
+        if decision == "allow_once", locked({ perms.contains { $0.id == id && !$0.canAllowOnce } }) {
+            throw APIError.server(status: 400, message: "this request can only be always allowed or denied: the agent asked for the rule itself, so allowing it saves the rule")
+        }
         locked {
             guard let i = perms.firstIndex(where: { $0.id == id }) else { return }
-            perms[i].status = decision == "deny" ? "denied" : "allowed_once"
+            perms[i].status = decision == "deny" ? "denied" : (decision == "allow_always" ? "allowed_always" : "allowed_once")
             // An allowed probe or watch command is remembered for the agent, as on the server.
             guard decision != "deny", perms[i].remembersAllow, let cmd = perms[i].input?["command"]?.stringValue,
                   let a = agentList.firstIndex(where: { $0.id == perms[i].agentId }) else { return }

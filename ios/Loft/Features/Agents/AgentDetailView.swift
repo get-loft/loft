@@ -178,7 +178,7 @@ struct AgentDetailView: View {
                     LabeledContent("Project", value: p)
                 }
                 if let m = agent.model, !m.isEmpty { LabeledContent("Model", value: [m, agent.effort ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")) }
-                if let mode = agent.permissionMode { LabeledContent("Permissions", value: Self.describe(mode: mode)) }
+                if let mode = agent.permissionMode { LabeledContent("Permissions", value: agent.runsWithoutAsking ? "Runs without asking" : Self.describe(mode: mode)) }
                 let interval = agent.intervalMinutes ?? 0
                 if interval > 0, AgentHeader.neverWakes(agent) {
                     LabeledContent("Schedule", value: "Never wakes on its own")

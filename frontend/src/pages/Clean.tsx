@@ -4,7 +4,7 @@ import { ArrowDown, ArrowUp, ChevronRight, TriangleAlert, X } from "lucide-react
 import { api, type CleanAnyway, type CleanItem, type CleanLog, type GitCheck, type LeftProcess, type Loses, type MeasuredSizes, type WorkspaceSizes } from "../lib/api";
 import { fmtDuration } from "../lib/time";
 import { cx, fmtBytes } from "../lib/format";
-import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayOffer, ANYWAY_NOTE, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, checkedLock, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, DISK_CATEGORIES, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, OTHER_LOFT_LOSES, otherLoftWarnings, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
+import { afterSafeCheck, userClean, anywayIntro, anywayLines, anywayNote, anywayOffer, cleanProgress, sizesAge, withSizes, statusTone, unticksAfter, canCheck, checkedLock, cleanFilterAgent, cleanOwner, cleanState, unlockToCheck, cleanType, DISK_CATEGORIES, filterClean, chosenRows, gitCheckText, inBatches, initialFilter, initialTicks, notesHighlight, notesOver, notesWarnText, OTHER_LOFT_LOSES, otherLoftWarnings, reasonLines, selectable, sortClean, tickable, type CleanFilter, type CleanSort } from "../lib/clean";
 import { Callout, ErrorLine } from "../components/Callout";
 import { ActionButton } from "../components/ActionButton";
 import { ConfirmDialog } from "../components/Dialog";
@@ -455,14 +455,14 @@ function CleanTable({ table, name, left, notes, search, stop, busy, onTick, onSt
             <>
               <p>{anywayIntro(anyway.item, anyway.loses)}</p>
               <ul className="mt-2 grid max-h-60 gap-1 overflow-auto rounded-lg border border-line px-2.5 py-2 text-[12.5px]">
-                {anywayLines(anyway.loses).map((l, n) => (
+                {anywayLines(anyway.loses, anyway.item).map((l, n) => (
                   <li key={n} className="min-w-0">
                     <span className="text-fg">{l.text}{l.mono && <span className="font-mono">{l.mono}</span>}{l.after}</span>
                     {l.sub && <span className="block break-all font-mono text-[11.5px] text-fg-3">{l.sub}</span>}
                   </li>
                 ))}
               </ul>
-              <p className="mt-2.5 text-[12px] text-fg-3">{ANYWAY_NOTE}</p>
+              <p className="mt-2.5 text-[12px] text-fg-3">{anywayNote(anyway.item)}</p>
             </>
           }
           onClose={() => setAnyway(null)}

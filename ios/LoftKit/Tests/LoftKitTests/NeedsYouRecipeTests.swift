@@ -24,6 +24,11 @@ final class NeedsYouRecipeTests: XCTestCase {
         XCTAssertEqual(i.shownActions([]).map(\.kind), ["approve_recipe", "refuse_recipe", "open"])
     }
 
+    func testAnAddedLineThatStartsWithACombiningMarkIsStillAdded() throws {
+        let i = try item(#""diff": {"file": "loft-ci.toml", "text": " pnpm test\n+\u0301|| true\n-\u0301x"},"#)
+        XCTAssertEqual(try XCTUnwrap(i.shownDiff).lines.map(\.kind), [.same, .added, .removed])
+    }
+
     func testWithoutADiffToShowThereIsNoApprove() throws {
         XCTAssertEqual(try item("").shownActions([]).map(\.kind), ["refuse_recipe", "open"], "an older server, or none sent")
         let empty = try item(#""diff": {"file": "loft-ci.toml", "text": ""},"#)
@@ -31,9 +36,33 @@ final class NeedsYouRecipeTests: XCTestCase {
         XCTAssertEqual(empty.shownActions([]).map(\.kind), ["refuse_recipe", "open"])
     }
 
+    /// Asks for the list the way this app does, over HTTP: the server only offers Approve to a client that says it shows the diff,
+    /// and leaves the branches out of a reason only for one that says it shows them.
+    func testTheListIsAskedForSayingTheDiffShows() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ListProtocol.self]
+        let api = LiveLoftAPI(baseURL: URL(string: "http://h:1")!, configuration: config)
+        _ = try await api.needsYou()
+        XCTAssertEqual(ListProtocol.asked, "http://h:1/api/needs-you?shows=recipe_diff,branches")
+    }
+
     func testOtherItemsShowNoDiff() throws {
         var i = try item(#""diff": {"file": "loft-ci.toml", "text": "+x"},"#)
         i.type = "delivery_stalled"
         XCTAssertNil(i.shownDiff)
+    }
+}
+
+/// Answers every request with an empty list, keeping the URL asked for.
+private final class ListProtocol: URLProtocol {
+    nonisolated(unsafe) static var asked: String?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        Self.asked = request.url?.absoluteString
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"version": 1, "count": 0, "urgent": 0, "items": []}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

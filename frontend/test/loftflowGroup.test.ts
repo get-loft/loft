@@ -59,7 +59,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
     if (method === "DELETE") return json((shown = group({ default: true, log: [] })));
     return shown ? json(shown) : json({ error: "No group called Nope." }, 404);
   }
-  if (url.endsWith("/needs-you")) return json({ version: 1, count: needs.length, urgent: 0, items: needs });
+  if (url.includes("/api/needs-you")) return json({ version: 1, count: needs.length, urgent: 0, items: needs });
   if (url.endsWith("/api/agents")) return json(AGENTS);
   if (url.endsWith("/info")) return json({ platform: "macos", features: [] });
   if (url.includes("/labels")) return json({ repo: "o/x", labels: ["backend"] });
