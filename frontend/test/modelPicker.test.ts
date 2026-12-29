@@ -87,6 +87,9 @@ const press = (key: string, o: object = {}) => {
   return e;
 };
 const altM = () => press("µ", { code: "KeyM", altKey: true });
+/** The open dialog, asking before a new harness. */
+const dialog = () => document.querySelector('[role="dialog"]');
+const answer = (label: string) => act(() => [...dialog()!.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
 const focused = () => document.activeElement!.textContent;
 const checked = (m: Element) => [...m.querySelectorAll('[aria-checked="true"]')].map((b) => b.querySelector(".block")?.textContent ?? b.textContent);
 
@@ -195,9 +198,50 @@ test("a harness that isn't installed says so and can't be picked; an installed o
   assert.deepEqual(saved, []);
   act(() => stream.onmessage?.({ data: JSON.stringify({ type: "harnesses", harnesses: [claude("Opus 9.2"), codex(true)] }) }));
   act(() => off.click());
-  assert.deepEqual(checked(menu()!), ["Codex", "GPT A", "High"], "its first model");
+  answer("Switch to Codex");
+  assert.deepEqual(checked(menu()!), ["Codex", "GPT A", "High"], "its first model, with the panel open for the next pick");
   await settle();
   assert.deepEqual(saved, [{ harness: "codex" }]);
+});
+
+test("switching to Codex first says it stops asking and starts a new session; Cancel changes nothing", async () => {
+  harnesses = [claude("Opus 9.2"), codex(true)];
+  const { box, button, menu } = await chat();
+  const pick = (label: string) => act(() => [...menu()!.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
+  box.focus();
+  altM();
+  pick("Codex");
+  assert.match(dialog()!.textContent!, /On Codex, Moss never asks for permission: it runs without your approval, writes only in its workspace, and has network access\./);
+  assert.match(dialog()!.textContent!, /starts a new session/);
+  answer("Cancel");
+  await settle();
+  assert.ok(!dialog());
+  assert.deepEqual(saved, []);
+  assert.equal(button.textContent, "Opus 9.2·High");
+  assert.ok(document.activeElement === box, "back in the draft");
+  altM();
+  pick("Codex");
+  press("Escape");
+  await settle();
+  assert.ok(!dialog());
+  assert.deepEqual(saved, [], "Escape cancels too");
+  altM();
+  pick("Codex");
+  answer("Switch to Codex");
+  await settle();
+  assert.deepEqual(saved, [{ harness: "codex" }], "the permission mode isn't touched");
+});
+
+test("switching to Claude Code only says it starts a new session", async () => {
+  harnesses = [claude("Opus 9.2"), codex(true)];
+  const { button, menu } = await chat({ harness: "codex", model: "gpt-a", effort: "" });
+  act(() => button.click());
+  act(() => [...menu()!.querySelectorAll("button")].find((b) => b.textContent === "Claude Code")!.click());
+  assert.match(dialog()!.textContent!, /starts a new session/);
+  assert.doesNotMatch(dialog()!.textContent!, /permission/);
+  answer("Switch to Claude Code");
+  await settle();
+  assert.deepEqual(saved, [{ harness: "claude" }]);
 });
 
 test("a Codex model with no effort shows no effort row", async () => {

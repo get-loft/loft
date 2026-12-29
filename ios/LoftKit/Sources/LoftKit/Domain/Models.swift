@@ -133,6 +133,9 @@ public struct Agent: Codable, Identifiable, Hashable {
     /// A coordinating Lead on Codex: Codex compacts its context on its own, so Loft never does and the setting is hidden (#1259).
     public var compactsOnItsOwn: Bool { compactsBeforeRun && harness == "codex" }
 
+    /// Codex asks for no approvals: on it an agent runs without asking, unless it's in Plan only, whatever its saved mode says.
+    public var runsWithoutAsking: Bool { harness == "codex" && permissionMode != "plan" }
+
     /// The web's hint for that setting (`LEAD_COMPACT_HINT` in `frontend/src/pages/agents/Inspector.tsx`).
     public static let leadCompactHint = "This Lead coordinates, so Loft compacts its context instead of clearing it. Always does it before every run; Above 80k or a higher threshold only once its context reaches that size. Claude Code summarises the session, so the Lead keeps the thread, and long-term memory is saved first."
 
