@@ -367,7 +367,7 @@ pub fn interrupted(state: &AppState) {
 /// Also `command` itself when the options have more in them than plain words, which could hide another command.
 pub fn unwrapped(command: &str) -> &str {
     let command = command.trim();
-    let Some(mut rest) = command.strip_prefix(COMMAND).filter(|r| r.starts_with(char::is_whitespace)).map(str::trim_start) else { return command };
+    let Some(mut rest) = command.strip_prefix(COMMAND).filter(|r| r.starts_with(BLANK)).map(|r| r.trim_start_matches(BLANK)) else { return command };
     while rest.starts_with("--") {
         let Some((option, after)) = word(rest) else { return command };
         rest = after;
@@ -385,23 +385,27 @@ pub fn unwrapped(command: &str) -> &str {
     rest
 }
 
+/// What ends a word for a shell, on one line. Other white space, like a no-break space, is part of the word.
+const BLANK: [char; 2] = [' ', '\t'];
+
 /// The first word of `text` as written, and the rest. None when it isn't a plain one, bare or in quotes.
 fn word(text: &str) -> Option<(&str, &str)> {
     let mut quote = None;
     let mut end = text.len();
     for (i, c) in text.char_indices() {
         match (quote, c) {
-            (_, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '$' | '`' | '\\' | '\n' | '\r' | '#' | '*' | '?' | '[' | '{') => return None,
+            (_, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '$' | '`' | '\\' | '#' | '*' | '?' | '[' | '{') => return None,
+            (_, c) if (c.is_whitespace() || c.is_control()) && !BLANK.contains(&c) => return None,
             (Some(q), c) if c == q => quote = None,
             (None, '"' | '\'') => quote = Some(c),
-            (None, c) if c.is_whitespace() => {
+            (None, c) if BLANK.contains(&c) => {
                 end = i;
                 break;
             }
             _ => {}
         }
     }
-    (quote.is_none() && end > 0).then(|| (&text[..end], text[end..].trim_start()))
+    (quote.is_none() && end > 0).then(|| (&text[..end], text[end..].trim_start_matches(BLANK)))
 }
 
 /// An agent's allow rules, with each one for a Bash command (`Bash(blender *)`) also for the same command as a heavy job.

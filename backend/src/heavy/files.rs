@@ -217,16 +217,54 @@ impl Unpack {
     }
 }
 
-/// Makes the folders of `path` in `root` that aren't there. One that is a link or a file is refused, or with `replace`
-/// taken away first.
+/// Lets this user change what is in the folder at `path`, which a job may have made read-only.
+fn unlock(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = path.symlink_metadata()?.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            fs::set_permissions(path, PermissionsExt::from_mode(mode | 0o700)).with_context(|| format!("can't unlock {}", path.display()))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// [`unlock`]s the folder at `path` and every one in it.
+fn unlock_all(path: &Path) -> Result<()> {
+    let mut left = vec![path.to_path_buf()];
+    while let Some(dir) = left.pop() {
+        unlock(&dir)?;
+        for e in fs::read_dir(&dir)? {
+            let e = e?;
+            if e.file_type()?.is_dir() {
+                left.push(e.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Makes the folders of `path` in `root` that aren't there. One that is a link or a file is refused. With `replace`, for
+/// a Helper Mac's copy, it is taken away first, and those that are there are [`unlock`]ed.
 pub fn folders(root: &Path, path: &str, replace: bool) -> Result<()> {
     ensure!(plain(path), "{path} leads outside the workspace");
     fs::create_dir_all(root)?;
+    if replace {
+        unlock(root)?;
+    }
     let mut at = root.to_path_buf();
     for c in Path::new(path).components() {
         at.push(c);
         match at.symlink_metadata() {
-            Ok(m) if m.is_dir() => continue,
+            Ok(m) if m.is_dir() => {
+                if replace {
+                    unlock(&at)?;
+                }
+                continue;
+            }
             Ok(_) if replace => fs::remove_file(&at)?,
             Ok(_) => bail!("{path} goes through a link or a file"),
             Err(_) => {}
@@ -331,6 +369,7 @@ pub fn link_stays(root: &Path, path: &str, to: &str) -> bool {
 /// those it lacks or has in another version. What the other Mac doesn't have goes.
 pub fn mirror(root: &Path, at: &str, entries: &[Entry]) -> Result<Vec<String>> {
     folders(root, at, true)?;
+    unlock_all(&root.join(at))?;
     let want: HashMap<&str, &Entry> = entries.iter().map(|e| (e.path.as_str(), e)).collect();
     let mut same = HashSet::new();
     for e in walk(root, at)? {

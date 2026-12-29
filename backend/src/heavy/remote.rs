@@ -205,9 +205,17 @@ async fn files_route(State(state): State<AppState>, Extension(mac): Extension<He
     Ok(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
 }
 
+/// Does the `work` of a call to its end, also when the connection closes meanwhile: that call is made again, and must find
+/// all of it done.
+async fn whole(work: impl Future<Output = ApiResult<Value>> + Send + 'static) -> ApiResult<Value> {
+    tokio::spawn(work).await.map_err(anyhow::Error::from)?
+}
+
 /// Job `id`'s inbox, for call `n` about it. None when that call was already taken in.
 async fn turn(state: &AppState, mac: &HelperMac, id: &str, n: u64) -> Result<Option<tokio::sync::OwnedMutexGuard<Inbox>>, ApiError> {
     let inbox = live(state, mac, id, |l| l.link.inbox.clone())?.lock_owned().await;
+    // The call before it may have ended the job.
+    live(state, mac, id, |_| ())?;
     match n.cmp(&inbox.next) {
         std::cmp::Ordering::Less => Ok(None),
         std::cmp::Ordering::Equal => Ok(Some(inbox)),
@@ -239,6 +247,10 @@ async fn say_route(State(state): State<AppState>, Extension(mac): Extension<Help
 
 /// `POST /helper/jobs/{id}/results/{n}`: the next bytes of what [`files::pack`] sent there.
 async fn results_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath((id, n)): UrlPath<(String, u64)>, bytes: Bytes) -> ApiResult<Value> {
+    whole(results(state, mac, id, n, bytes)).await
+}
+
+async fn results(state: AppState, mac: HelperMac, id: String, n: u64, bytes: Bytes) -> ApiResult<Value> {
     let Some(mut inbox) = turn(&state, &mac, &id, n).await? else { return Ok(Json(json!({}))) };
     let dir = aside(&state, &id);
     let files = inbox.files.take();
@@ -261,6 +273,10 @@ async fn results_route(State(state): State<AppState>, Extension(mac): Extension<
 /// `POST /helper/jobs/{id}/end/{n}` [`End`]: the results move to their place, and `loft-heavy` gets `{code, note}` or
 /// `{failed}`.
 async fn end_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath((id, n)): UrlPath<(String, u64)>, Json(end): Json<End>) -> ApiResult<Value> {
+    whole(finish(state, mac, id, n, end)).await
+}
+
+async fn finish(state: AppState, mac: HelperMac, id: String, n: u64, end: End) -> ApiResult<Value> {
     let Some(mut inbox) = turn(&state, &mac, &id, n).await? else { return Ok(Json(json!({}))) };
     let (ws, _, want) = wants(&state, &mac, &id)?;
     let Some(mut code) = end.code.filter(|_| end.error.is_none()) else {
@@ -268,12 +284,17 @@ async fn end_route(State(state): State<AppState>, Extension(mac): Extension<Help
         return Ok(Json(json!({})));
     };
     let files = inbox.files.take();
-    let placed = blocking(move || files.map_or(Ok(()), |f| place(&ws, &want.bring, f))).await?;
+    let placed = blocking(move || files.map_or(Ok(vec![]), |f| place(&ws, &want.bring, f))).await?;
     let mut note = (!end.missing.is_empty()).then(|| format!("Not brought back, as it isn't there: {}", end.missing.join(", ")));
-    if let Err(e) = placed {
+    let lacks = match placed {
+        Ok(out) if out.is_empty() => None,
+        Ok(out) => Some(format!("Not brought back, as it is a link that leads outside your workspace: {}", out.join(", "))),
+        Err(e) => Some(format!("Nothing was brought back: {e:#}.")),
+    };
+    if lacks.is_some() {
         // The command may have done well, but what the agent asked for isn't here.
         code = if code == 0 { 1 } else { code };
-        note = Some(format!("Nothing was brought back: {e:#}."));
+        note = Some(note.into_iter().chain(lacks).collect::<Vec<_>>().join(". "));
     }
     let _ = live(&state, &mac, &id, |l| l.tell.send(json!({ "code": code, "note": note })));
     ended(&state, &id, "finished", Some(code), note);
@@ -281,8 +302,8 @@ async fn end_route(State(state): State<AppState>, Extension(mac): Extension<Help
 }
 
 /// Moves the results to their place in the agent's workspace `ws`: only what it asked to `bring` back, and no link that
-/// leads out of the workspace.
-fn place(ws: &std::path::Path, bring: &[String], files: Unpack) -> anyhow::Result<()> {
+/// leads out of the workspace. Returns the links it took away again, as they lead out through another that came.
+fn place(ws: &std::path::Path, bring: &[String], files: Unpack) -> anyhow::Result<Vec<String>> {
     let got = files.finish()?;
     for (e, _) in &got {
         anyhow::ensure!(bring.iter().any(|b| files::under(&e.path, b)), "{} isn't among what it was to bring back", e.path);
@@ -290,7 +311,17 @@ fn place(ws: &std::path::Path, bring: &[String], files: Unpack) -> anyhow::Resul
             anyhow::ensure!(files::link_stays(ws, &e.path, to), "{} is a link that leads outside your workspace ({to})", e.path);
         }
     }
-    files::place(ws, &got)
+    files::place(ws, &got)?;
+    let mut out = vec![];
+    for (e, _) in &got {
+        if let Kind::Link { to } = &e.kind
+            && !files::link_stays(ws, &e.path, to)
+        {
+            std::fs::remove_file(ws.join(&e.path))?;
+            out.push(e.path.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Job `id` couldn't be run, or its results couldn't be taken in.

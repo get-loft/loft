@@ -153,6 +153,14 @@ async fn each_agent_has_its_own_copy_and_the_next_job_sends_only_what_changed() 
     std::fs::create_dir_all(workspace(&st, &b.id).join("game")).unwrap();
     let (_, out, _) = ran(&st, &b, &["--folder", "game", "sh", "-c", "pwd -P; ls game"]).await;
     assert_eq!(out.trim(), std::fs::canonicalize(mac.copy(&b)).unwrap().to_str().unwrap(), "its own, with nothing of Ann's");
+
+    // Folders a job made read-only, or closed: one to take away, one that stays and gets a new file.
+    let lock = "mkdir -p game/mod/x game/shut; echo 1 > game/mod/x/f; chmod 555 game/mod/x game/mod game/art game; chmod 0 game/shut; chmod 555 .";
+    let (code, _, err) = ran(&st, &a, &["--folder", "game", "sh", "-c", lock]).await;
+    assert_eq!(code, 0, "{err}");
+    std::fs::write(ws.join("game/art/leaf"), "a leaf").unwrap();
+    let (code, out, err) = ran(&st, &a, &["--folder", "game", "sh", "-c", "ls game game/art"]).await;
+    assert_eq!((code, out.as_str()), (0, "game:\nart\nlink\nnew\nscene\n\ngame/art:\nleaf\ntree\n"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -233,30 +241,86 @@ async fn results_come_back_once_all_arrived_also_from_a_job_that_failed() {
     assert_eq!(text(ws.join("game/log")), "new\n");
 }
 
+/// Allows a Helper Mac whose id, name and key are `id`, played by the test.
+fn add(st: &AppState, id: &str) {
+    let hash: String = sha2::Sha256::digest(id.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    st.db.save_helper_mac(id, id, &hash, &now()).unwrap();
+}
+
+async fn post(st: &AppState, key: &str, path: &str, body: String) -> (u16, String) {
+    let r = st.http.post(url(st, path)).bearer_auth(key).header("content-type", "application/json").body(body).send().await.unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+fn hello(jobs: Value) -> String {
+    json!({ "version": crate::updater::BUILT_FROM, "jobs": jobs }).to_string()
+}
+
+/// A job of `a`'s that Loft gave to "Attic", and its id.
+async fn given(st: &AppState, a: &Agent, bring: &str) -> (Child, String) {
+    let child = heavy(st, a, &["--folder", "game", "--bring", bring, "x"]);
+    until("the job to start", 30, || running_on(st, "Attic") == 1).await;
+    let v: Value = serde_json::from_str(&post(st, "Attic", "/helper/hello", hello(json!([]))).await.1).unwrap();
+    (child, v["start"][0].as_str().unwrap().to_string())
+}
+
+/// The connection closes while Loft works on a call, which is then made again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_cut_off_while_loft_works_on_it_loses_no_results_and_hides_no_failure() {
+    const EACH: usize = 5000;
+    let (st, a, ws) = setup().await;
+    add(&st, "Attic");
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    let files = |from: usize| (from..from + EACH).map(|i| format!("{}\nbad", json!({ "path": format!("game/out/{i}"), "kind": "file", "size": 3, "mtime": 0, "mode": 420 }))).collect::<String>();
+    // Makes the call and closes its connection once `begun` is there, then makes it again.
+    let cut = async |path: String, body: String, begun: PathBuf| {
+        tokio::select! {
+            biased;
+            r = post(&st, "Attic", &path, body.clone()) => panic!("answered before it was cut off: {r:?}"),
+            _ = async { while !begun.exists() { tokio::time::sleep(Duration::from_millis(1)).await } } => {}
+        }
+        post(&st, "Attic", &path, body).await.0
+    };
+    let end = json!({ "code": 0, "missing": [] }).to_string();
+
+    let (child, id) = given(&st, &a, "game/out").await;
+    let at = |id: &str, what: &str| format!("/helper/jobs/{id}/{what}");
+    assert_eq!(post(&st, "Attic", &at(&id, "results/0"), files(0)).await.0, 200);
+    assert_eq!(cut(at(&id, "results/1"), files(EACH), remote::aside(&st, &id).join(EACH.to_string())).await, 200);
+    assert_eq!(post(&st, "Attic", &at(&id, "end/2"), end.clone()).await.0, 200);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(std::fs::read_dir(ws.join("game/out")).unwrap().count(), 2 * EACH, "of both calls");
+
+    // The last file can't be written: the job says so, whichever call it was.
+    std::fs::remove_dir_all(ws.join("game/out")).unwrap();
+    let locked = ws.join("game/out/locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    let mode = |m| std::fs::set_permissions(&locked, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+    mode(0o555);
+    let (child, id) = given(&st, &a, "game/out").await;
+    let last = format!("{}\nbad", json!({ "path": "game/out/locked/x", "kind": "file", "size": 3, "mtime": 0, "mode": 420 }));
+    assert_eq!(post(&st, "Attic", &at(&id, "results/0"), files(0) + &last).await.0, 200);
+    cut(at(&id, "end/1"), end, ws.join("game/out/0")).await;
+    let out = child.wait_with_output().unwrap();
+    mode(0o755);
+    assert!(out.status.code() == Some(1) && String::from_utf8_lossy(&out.stderr).contains("can't write game/out/locked/x"), "{out:?}");
+}
+
 /// What a Helper Mac that isn't as it should be may send.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_helper_mac_reads_and_writes_only_what_its_job_named_and_only_while_it_has_it() {
     let (st, a, ws) = setup().await;
     std::fs::write(ws.join("secret"), "s").unwrap();
     std::os::unix::fs::symlink("../secret", ws.join("game/way")).unwrap();
-    let add = |id: &str| {
-        let hash: String = sha2::Sha256::digest(id.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        st.db.save_helper_mac(id, id, &hash, &now()).unwrap();
-    };
-    add("Attic");
-    add("Cellar");
-    let post = async |key: &str, path: &str, body: String| {
-        let r = st.http.post(url(&st, path)).bearer_auth(key).header("content-type", "application/json").body(body).send().await.unwrap();
-        (r.status().as_u16(), r.text().await.unwrap())
-    };
-    let hello = |jobs: Value| json!({ "version": crate::updater::BUILT_FROM, "jobs": jobs }).to_string();
+    let outside = crate::testdir::TempDir::new("outside");
+    std::fs::write(outside.join("pwned"), "o").unwrap();
+    std::os::unix::fs::symlink(&*outside, ws.join("game/ext")).unwrap();
+    add(&st, "Attic");
+    add(&st, "Cellar");
+    let post = async |key: &str, path: &str, body: String| post(&st, key, path, body).await;
     post("Attic", "/helper/hello", hello(json!([]))).await;
-    let job = async |bring: &str| {
-        let child = heavy(&st, &a, &["--folder", "game", "--bring", bring, "x"]);
-        until("the job to start", 30, || running_on(&st, "Attic") == 1).await;
-        let v: Value = serde_json::from_str(&post("Attic", "/helper/hello", hello(json!([]))).await.1).unwrap();
-        (child, v["start"][0].as_str().unwrap().to_string())
-    };
+    let job = async |bring: &str| given(&st, &a, bring).await;
     let (child, id) = job("game/out").await;
     let at = |id: &str, what: &str| format!("/helper/jobs/{id}/{what}");
     for key in ["", "nope", "Cellar"] {
@@ -290,6 +354,9 @@ async fn a_helper_mac_reads_and_writes_only_what_its_job_named_and_only_while_it
         (link("game/out/l", "a/../../../.."), "is a link that leads outside"),
         (link("game/out/l", "../way"), ""),
         (link("game/out", ".") + &file("game/out/x"), "goes through a link"),
+        // One that leads outside through another that came with it, by a link that was there.
+        (link("game/out/a", "sub/ext/pwned") + &link("game/out/sub", ".."), "Not brought back, as it is a link that leads outside your workspace: game/out/a\n"),
+        (link("game/out/sub", "..") + &link("game/out/a", "sub/ext/new"), "Not brought back, as it is a link that leads outside your workspace: game/out/a\n"),
     ] {
         let (child, id) = job("game/out").await;
         assert_eq!(post("Attic", &at(&id, "results/0"), results.clone()).await.0, 200);
@@ -299,7 +366,8 @@ async fn a_helper_mac_reads_and_writes_only_what_its_job_named_and_only_while_it
         let out = child.wait_with_output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(if why.is_empty() { 0 } else { 1 }), "{results}: {err}");
-        assert!(err.contains(why) && err.contains("Nothing was brought back") != why.is_empty(), "{results}: {err}");
+        assert!(err.contains(why) && err.contains("brought back") != why.is_empty(), "{results}: {err}");
+        assert!(ws.join("game/out/a").symlink_metadata().is_err(), "{results}");
         assert_eq!(text(ws.join("game/scene")), "a scene");
         if ws.join("game/out").symlink_metadata().is_ok() {
             std::fs::remove_dir_all(ws.join("game/out")).unwrap();

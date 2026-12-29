@@ -58,6 +58,14 @@ fn an_allow_rule_covers_the_same_command_as_a_heavy_job_and_nothing_else() {
     for hides in ["--folder x; rm y; blender", "--folder $(rm y) blender", "--folder \"`rm y`\" blender", "--folder x\nrm y\nblender", "--folder {x,rm} blender", "--folder'' x blender", "--folder 'x blender", "--other blender"] {
         assert!(!rule_matches("Bash(blender *)", "Bash", &bash(&format!("loft-heavy {hides} -b x"))), "{hides}");
     }
+    // White space that ends no word for a shell: what runs is `rm`.
+    for blank in ['\u{a0}', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2003}', '\u{2028}', '\u{3000}'] {
+        for option in ["--folder . --bring x", "--folder=.", "--mac Attic", "--"] {
+            let command = bash(&format!("loft-heavy {option}{blank}blender rm -v victim"));
+            assert!(!rule_matches("Bash(blender *)", "Bash", &command), "{command}");
+            assert_ne!(suggest_rule("Bash", &command), "Bash(blender *)", "{command}");
+        }
+    }
 }
 
 #[test]
