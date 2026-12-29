@@ -604,6 +604,9 @@ pub fn apply_to_team(state: &AppState, project: &str) -> Result<Vec<Agent>, Stri
                 _ => a.subagent_model = v.clone(),
             }
         }
+        if crate::harness::check(state, a.harness(), &a.model, &a.effort).is_err() {
+            a.effort = String::new();
+        }
         if (a.model.clone(), a.effort.clone(), a.subagent_model.clone()) != before {
             state.db.save_agent(&a).map_err(|e| e.to_string())?;
             crate::agents::emit_agent(state, &a);

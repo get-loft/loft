@@ -29,16 +29,20 @@ export function useHarnesses(): Harness[] {
 
 export const harnessIn = (hs: Harness[], id: HarnessId): Harness => hs.find((h) => h.id === id) ?? hs[0];
 
-/** The model `id` of `h`: one it lists, or a stand-in for one it doesn't (a full Claude model name set by hand), named
+/** The model `id` of `h`: one it lists, an older version included, or a stand-in for one it doesn't (a full Claude model name set by hand), named
  *  as Claude Code names it when it knows it. */
 export function modelIn(h: Harness, id: string): HarnessModel {
   const name = h.names?.[id];
-  return h.models.find((m) => m.id === id) ?? { id, label: name ?? (id || "Default"), description: name ? id : "", efforts: h.id === "claude" ? CLAUDE_EFFORTS : [] };
+  return [...h.models, ...(h.older ?? [])].find((m) => m.id === id) ?? { id, label: name ?? (id || "Default"), description: name ? id : "", efforts: h.id === "claude" ? CLAUDE_EFFORTS : [] };
 }
 
-/** The models to pick from on `h`: the ones it lists, and the current one when it isn't among them. */
+/** The models to pick from on `h`: the newest of each family, and the current one when it isn't among them. */
 export const modelsWith = (h: Harness, current: string): HarnessModel[] =>
   h.models.some((m) => m.id === current) ? h.models : [...h.models, modelIn(h, current)];
+
+/** What becomes of an agent on the model `id` when a newer version comes out; nothing where `h` has no older ones. */
+export const versionNote = (h: Harness, id: string): string =>
+  !h.older?.length || id === "" ? "" : h.models.some((m) => m.id === id) ? "Follows the newest version" : "Stays on this version";
 
 /** An effort as the pickers show it; "" is the model's own. */
 export const effortLabel = (e: string) => (e === "" ? "Default" : e === "xhigh" ? "Extra high" : e[0].toUpperCase() + e.slice(1));

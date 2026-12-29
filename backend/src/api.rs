@@ -362,10 +362,10 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
     if let Some(v) = str_field("model") { a.model = v.trim().to_string(); }
     if let Some(v) = str_field("effort") { a.effort = v.trim().to_lowercase(); }
     if (a.harness().to_string(), a.model.clone(), a.effort.clone()) != was {
-        if p.get("effort").is_none() && crate::harness::check(a.harness(), &a.model, &a.effort).is_err() {
+        if p.get("effort").is_none() && crate::harness::check(state, a.harness(), &a.model, &a.effort).is_err() {
             a.effort = String::new();
         }
-        crate::harness::check(a.harness(), &a.model, &a.effort).map_err(bad)?;
+        crate::harness::check(state, a.harness(), &a.model, &a.effort).map_err(bad)?;
     }
     if a.harness() != was.0 {
         // One harness can't resume the other's session: the next run starts a new one (memory carries over).
@@ -546,6 +546,9 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
                 _ => a.subagent_model = v,
             }
         }
+    }
+    if crate::harness::check(state, a.harness(), &a.model, &a.effort).is_err() {
+        a.effort = String::new();
     }
     std::fs::create_dir_all(workspace(state, &id)).map_err(anyhow::Error::from)?;
     std::fs::write(
@@ -1824,13 +1827,41 @@ pub(crate) mod tests {
         assert_eq!(a.harness(), "codex");
         assert_eq!(a.model, crate::harness::default_model("codex"));
         assert!(a.session_id.is_none(), "Codex can't resume Claude's session");
-        assert!(crate::harness::check("codex", &a.model, &a.effort).is_ok(), "an effort the model doesn't take goes back to its default");
+        assert!(crate::harness::check(&st, "codex", &a.model, &a.effort).is_ok(), "an effort the model doesn't take goes back to its default");
         // A Claude model on Codex, an unknown harness, and an effort Claude doesn't have are refused.
         assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "model": "opus" })).is_err());
         assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "harness": "gemini" })).is_err());
         assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "harness": "claude", "model": "opus", "effort": "ultra" })).is_err());
         apply_patch(&st, &mut a, &serde_json::json!({ "harness": "claude", "model": "opus", "effort": "high" })).unwrap();
         assert_eq!((a.harness(), a.model.as_str(), a.effort.as_str()), ("claude", "opus", "high"));
+    }
+
+    #[test]
+    fn an_older_version_keeps_its_name_and_only_an_effort_it_takes() {
+        let st = crate::tasks::tests::state();
+        crate::harness::tests::said(&st, crate::harness::tests::with_older());
+        let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Dev", "model": "opus", "effort": "max" }), None).unwrap();
+        apply_patch(&st, &mut a, &serde_json::json!({ "model": "claude-opus-9" })).unwrap();
+        assert_eq!((a.model.as_str(), a.effort.as_str()), ("claude-opus-9", "max"));
+        apply_patch(&st, &mut a, &serde_json::json!({ "model": "claude-opus-9-1" })).unwrap();
+        assert_eq!((a.model.as_str(), a.effort.as_str()), ("claude-opus-9-1", ""), "back to the default");
+        assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "effort": "max" })).is_err());
+        apply_patch(&st, &mut a, &serde_json::json!({ "effort": "high", "subagent_model": "claude-sonnet-8" })).unwrap();
+        assert_eq!((a.effort.as_str(), a.subagent_model.as_str()), ("high", "claude-sonnet-8"));
+    }
+
+    #[test]
+    fn a_team_effort_isnt_given_to_a_version_that_doesnt_take_it() {
+        let st = crate::tasks::tests::state();
+        crate::harness::tests::said(&st, crate::harness::tests::with_older());
+        std::fs::create_dir_all(st.settings.boot().projects_dir.join("web")).unwrap();
+        crate::project_settings::set(&st, "web", "team_effort", &serde_json::json!("high"), None).unwrap();
+        let mut new = |model: &str| super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Dev", "project": "web", "model": model }), None).unwrap().0;
+        assert_eq!(new("claude-opus-9-1").effort, "high");
+        assert_eq!(new("claude-haiku-8-20260101").effort, "");
+        crate::project_settings::apply_to_team(&st, "web").unwrap();
+        let efforts: Vec<_> = st.db.list_agents().unwrap().into_iter().filter(|a| a.project == "web").map(|a| (a.model, a.effort)).collect();
+        assert!(efforts.contains(&("claude-haiku-8-20260101".into(), String::new())), "{efforts:?}");
     }
 
     #[test]

@@ -1,19 +1,22 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Check, ChevronDown } from "lucide-react";
-import { api, harnessOf, type Agent, type Harness } from "../../lib/api";
+import { api, harnessOf, type Agent, type Harness, type HarnessModel } from "../../lib/api";
 import { canEditShared, useOrg } from "../../lib/org";
 import { formatCombo, loadCombos } from "../../lib/shortcuts";
 import { errorText } from "../../lib/useAction";
 import { cx } from "../../lib/format";
-import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
+import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses, versionNote } from "../../hooks/useHarnesses";
 import { ElasticPill } from "../../components/ElasticPill";
 import { Tip } from "../../components/HoverTip";
 import { SwitchHarnessDialog } from "./SwitchHarnessDialog";
 
 const LOCKED = "Shared with your org: only whoever shared it, or an owner, changes its model";
 
+const OLDER_NOTE = "The agent stays on the version you pick here. The ones above follow the newest.";
+const ROW = "flex w-full items-center gap-3 rounded-xl px-2.5 py-1.5 text-left hover:bg-white/5 focus-visible:bg-white/[0.08] focus-visible:outline-none max-md:min-h-11";
+
 /** At the right end of the row under the chat box: a button with the agent's model and effort, opening a panel above it with the harness (Claude
- *  Code or Codex), that harness's models and the model's efforts. Each pick is saved at once and applies from the next
+ *  Code or Codex), that harness's models (older versions behind a row) and the model's efforts. Each pick is saved at once and applies from the next
  *  run; a new harness starts a new session, so it asks first. The panel stays open for the next pick; Escape, Tab or a click outside
  *  closes it. ⌥M (Shortcuts.tsx) clicks the button. */
 export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: string | null) => void }) {
@@ -157,26 +160,7 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
             </Segments>
           </Group>
           <Group label="Model">
-            <div data-models>
-              {modelsWith(harness, model.id).map((m) => (
-                <div key={m.id} data-row>
-                  <button
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={m.id === model.id}
-                    tabIndex={-1}
-                    onClick={() => m.id !== model.id && save({ model: m.id })}
-                    className="flex w-full items-center gap-3 rounded-xl px-2.5 py-1.5 text-left hover:bg-white/5 focus-visible:bg-white/[0.08] focus-visible:outline-none max-md:min-h-11"
-                  >
-                    <span className="min-w-0 flex-1">
-                      <span className="block break-words text-[13.5px]">{m.label}</span>
-                      {m.description && <span className="block break-words text-[12px] leading-snug text-fg-3">{m.description}</span>}
-                    </span>
-                    {m.id === model.id && <Check aria-hidden className="size-4 shrink-0 text-accent" />}
-                  </button>
-                </div>
-              ))}
-            </div>
+            <Models harness={harness} current={model} onPick={(id) => save({ model: id })} />
           </Group>
           {model.efforts.length > 0 && (
             <Group label="Effort">
@@ -199,6 +183,51 @@ export function ModelPicker({ agent, onError }: { agent: Agent; onError: (e: str
           onConfirm={() => switchTo(asking)}
           onClose={() => setAsking(null)}
         />
+      )}
+    </div>
+  );
+}
+
+/** The newest model of each family, then the older versions behind a row of their own. An agent on an older one sees it
+ *  picked without opening them. */
+function Models({ harness, current, onPick }: { harness: Harness; current: HarnessModel; onPick: (id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const older = harness.older ?? [];
+  const row = (m: HarnessModel, description: string) => (
+    <div key={m.id} data-row>
+      <button
+        type="button"
+        role="menuitemradio"
+        aria-checked={m.id === current.id}
+        tabIndex={-1}
+        onClick={() => m.id !== current.id && onPick(m.id)}
+        className={ROW}
+      >
+        <span className="min-w-0 flex-1">
+          <span className="block break-words text-[13.5px]">{m.label}</span>
+          {description && <span className="block break-words text-[12px] leading-snug text-fg-3">{description}</span>}
+        </span>
+        {m.id === current.id && <Check aria-hidden className="size-4 shrink-0 text-accent" />}
+      </button>
+    </div>
+  );
+  const isOlder = older.some((m) => m.id === current.id);
+  return (
+    <div data-models>
+      {(open && isOlder ? harness.models : modelsWith(harness, current.id)).map((m) => row(m, isOlder && m.id === current.id ? versionNote(harness, m.id) : m.description))}
+      {older.length > 0 && (
+        <div data-row>
+          <button type="button" role="menuitem" aria-expanded={open} tabIndex={-1} onClick={() => setOpen(!open)} className={cx(ROW, "text-[12.5px] text-fg-2")}>
+            <span className="flex-1">Older versions</span>
+            <ChevronDown aria-hidden className={cx("size-3.5 shrink-0 text-fg-3 transition-transform motion-reduce:transition-none", open && "rotate-180")} />
+          </button>
+        </div>
+      )}
+      {open && older.length > 0 && (
+        <div role="group" aria-label="Older versions" aria-describedby="older-versions-note">
+          <p id="older-versions-note" className="px-2.5 pb-1 text-[12px] leading-snug text-fg-3">{OLDER_NOTE}</p>
+          {older.map((m) => row(m, ""))}
+        </div>
       )}
     </div>
   );
