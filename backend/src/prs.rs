@@ -926,6 +926,14 @@ mod tests {
             runs(502);
             assert_eq!(confirm().await.unwrap_err().1, MERGE_UNREAD, "its check runs, {failed} failed and {pending} pending before");
         }
+        // An ordinary refresh too: what was known of this head stays, and another head's counts don't pass for its own.
+        know(0, 1);
+        runs(502);
+        assert_eq!(refresh(&st, &pr.id).await.unwrap().checks["pending"], 1);
+        let mut old = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        old.checks_sha = "older".into();
+        st.db.save_pull_request(&old).unwrap();
+        assert_eq!(refresh(&st, &pr.id).await.unwrap().checks["pending"], 0);
         // Refused for good (a token that may not read them): what Loft knew of them still holds, a second time too.
         for (failed, pending) in [(1, 0), (0, 1)] {
             know(failed, pending);
