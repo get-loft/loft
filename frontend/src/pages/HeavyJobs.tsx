@@ -172,7 +172,7 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
   const cancel = useAction();
   const live = j.state === "running" || j.state === "waiting";
   // One that never ran has no Mac and no time.
-  const mac = j.state === "waiting" ? (j.only ? `Only ${j.only}` : "Any Mac") : j.started_at && j.mac;
+  const mac = j.state === "waiting" ? (j.only ? `Only ${j.only}` : j.any ? "Any computer" : "Any Mac") : j.started_at && j.mac;
   const ran = j.started_at ? fmtSpan(((j.ended_at ? Date.parse(j.ended_at) : now) - Date.parse(j.started_at)) / 1000) : "";
   const time = j.state === "waiting" ? `waited ${fmtSpan((now - Date.parse(j.asked_at)) / 1000)}` : ran;
   const stop = () =>

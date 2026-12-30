@@ -258,9 +258,9 @@ test("with no job it says what a heavy job is; loading, both cards have skeleton
 
 test("each job shows the Mac it runs on or asked for, and each Mac counts its own", async () => {
   const there = { ...RUNS, id: "r2", agent_name: "Fern", mac: "Attic MacBook", helper: "m1" };
-  serve(queue({ running: [RUNS, there], waiting: [{ ...WAITS[0], only: "Attic MacBook" }, WAITS[1]], finished: [{ ...ENDED[0], mac: "Attic MacBook", helper: "m1" }], helpers: [helper("m1", "Attic MacBook", { running: 1 })] }));
+  serve(queue({ running: [RUNS, there], waiting: [{ ...WAITS[0], only: "Attic MacBook" }, WAITS[1], { ...WAITS[1], id: "w3", any: true }], finished: [{ ...ENDED[0], mac: "Attic MacBook", helper: "m1" }], helpers: [helper("m1", "Attic MacBook", { running: 1 })] }));
   const c = await render();
-  assert.deepEqual(c.rows().map((r) => r[3]), ["Studio", "Attic MacBook", "Only Attic MacBook", "Any Mac", "Attic MacBook, Done"]);
+  assert.deepEqual(c.rows().map((r) => r[3]), ["Studio", "Attic MacBook", "Only Attic MacBook", "Any Mac", "Any computer", "Attic MacBook, Done"]);
   assert.match(c.macs().textContent!, /StudioThis Mac1 running.*Attic MacBookOnline1 running/);
 });
 

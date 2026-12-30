@@ -31,6 +31,7 @@ fn kills_by_name_run_through_loft_without_asking() {
         "loft-heavy timeout 5 pkill x",
         "loft-heavy --folder game --mac Attic kill 12",
         "loft-heavy --needs ffmpeg kill 12",
+        "loft-heavy --any-computer kill 12",
         "nice -n 5 kill 12",
         "exec kill 12",
         "find . -name x -exec kill {} \\;",
@@ -65,6 +66,8 @@ fn kills_that_skip_loft_are_refused() {
         "loft-heavy --folder game --bring game/out sudo kill 12",
         "loft-heavy --folder=game --mac Attic -- /bin/kill 12",
         "loft-heavy --needs ffmpeg --mac Attic /bin/kill 12",
+        "loft-heavy --any-computer /bin/kill 12",
+        "loft-heavy --any-computer --folder game sudo kill 12",
         "loft-heavy sh -c 'kill 12'",
         "loft-heavy timeout 5 bash -c 'kill 12'",
         "PATH=/bin loft-heavy kill 12",
@@ -3301,7 +3304,7 @@ fn a_heavy_job_changes_what_its_command_changes() {
         ("git status", USER),
         ("git commit -m x", CLONE),
     ] {
-        for heavy in ["loft-heavy", "loft-heavy --folder game --bring game/out --mac=Attic"] {
+        for heavy in ["loft-heavy", "loft-heavy --folder game --bring game/out --mac=Attic", "loft-heavy --any-computer --folder game"] {
             assert_eq!(at(&format!("{heavy} {command}"), cwd), at(command, cwd), "{heavy} {command} in {cwd}");
         }
     }

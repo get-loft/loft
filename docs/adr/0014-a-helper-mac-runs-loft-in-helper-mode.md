@@ -13,7 +13,7 @@ Loft listens only on this machine's loopback address and has no token (ADR 0004)
 - **The Helper Mac connects to the Loft in charge, over Tailscale only.** It opens no port of its own. The user approves it once, by comparing a short code, and each Helper Mac has its own key, which stops working as soon as the Helper Mac is removed.
 - **A heavy job has the user's full access on the Helper Mac**, as an agent's commands have on the main Mac, and follows the agent's same permission rules. Agents may install the programs their jobs need there. An agent on Codex doesn't use it: its heavy jobs stay on the main Mac.
 - **The files on the main Mac are the originals.** An agent has a workspace on the Helper Mac with copies of the folders its jobs named, and results come back only when a job ends.
-- **A Linux computer (x86_64) can be a helper too**, in the same way: the same line, code, key, calls and jobs. It runs as a service of the user's own systemd, which lingers so it starts with the computer. A job goes there only when its agent names that computer: programs and results differ from a Mac's.
+- **A Linux computer (x86_64) can be a helper too**, in the same way: the same line, code, key, calls and jobs. It runs as a service of the user's own systemd, which lingers so it starts with the computer. A job goes there only when its agent says it may run on any computer, or names that one: programs and results differ from a Mac's.
 - **The main Mac builds the Linux program itself**, from the exact commit it was built from, the first time a Linux computer is allowed and again when one is there and Loft has another version (`scripts/build-linux-helper.sh`). Rust compiles for Linux on a Mac; what it lacks is a C compiler for it, which is Zig's, one fixed version from its own site, used only when it has the checksum written in the script. The program is one file with no libraries to find, so it runs on any distribution, and like a Mac's it is checked against Loft's checksum before it runs.
 
 Rejected:
@@ -30,7 +30,7 @@ Rejected:
 - A mistake in a heavy job can change or delete the user's own files on the Helper Mac.
 - Whoever controls the Loft in charge can run commands on every Helper Mac. An agent's `curl` can approve a Helper Mac or change its settings, like any other write (ADR 0004).
 - The link has the first key that Loft itself checks on its API. It covers only what a Helper Mac calls; the rest of the API stays as ADR 0004 describes.
-- A job whose Helper Mac is gone for too long starts again from the beginning on another Mac, so a heavy job must be safe to run twice.
+- A job whose Helper Mac is gone for too long starts again from the beginning on another computer it may run on, so a heavy job must be safe to run twice.
 - A Helper Mac must be a Mac with the same kind of processor as the main one, since the main Mac builds the program for its own kind. Other computers must be x86_64 Linux.
 - With a Linux computer, the main Mac needs `rustup`, under 1 GB for the build, which goes with the last such computer, and 1 to 4 minutes of building after each update of Loft. Until it is built, the Linux computer gets no job.
 - Linux may refuse to hold off sleep for a user who isn't at the computer's screen. Loft asks, and the job runs either way.

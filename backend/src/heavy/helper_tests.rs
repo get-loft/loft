@@ -162,12 +162,125 @@ async fn a_job_that_names_its_folder_runs_on_a_free_helper_mac_and_the_others_ru
     }
 }
 
+/// A Linux computer called tower, as far as Loft knows.
+async fn tower(st: &AppState) -> Attic {
+    let tower = attic(st, "tower").await;
+    let key = sha2::Sha256::digest(text(tower.folder.join("key")).as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+    st.db.save_helper_mac(&tower.id, "tower", crate::helpers::LINUX, &key, &now()).unwrap();
+    tower
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_for_any_computer_goes_to_a_linux_one_with_room_and_says_so() {
+    let (st, a, ws) = setup().await;
+    let game = ["--any-computer", "--folder", "game", "--bring", "game/out", "sh", "-c", "pwd -P; cat game/scene; pwd -P > game/out"];
+    let (code, _, err) = ran(&st, &a, &game).await;
+    assert!(code == 0 && err.starts_with(&format!("Ran on {} in ", mac_name())), "with no other computer: {err}");
+    let tower = tower(&st).await;
+    let there = std::fs::canonicalize(&*tower.folder).unwrap().join("workspaces").join(&a.id);
+    let (code, out, err) = ran(&st, &a, &game).await;
+    assert_eq!((code, out), (0, format!("{}\na scene", there.display())), "{err}");
+    assert!(err.starts_with("Ran on tower in ") && err.lines().count() == 1, "{err}");
+    assert_eq!(text(ws.join("game/out")), format!("{}\n", there.display()));
+    assert_eq!(list(&st).await["finished"][0]["any"], true);
+    // It needs no folder.
+    let (_, out, err) = ran(&st, &a, &["--any-computer", "pwd", "-P"]).await;
+    assert_eq!(out.trim(), there.to_str().unwrap(), "{err}");
+
+    // That one is full: this Mac takes it. Both are: it waits for either.
+    let mut busy = vec![heavy(&st, &a, &["--mac", "tower", "sleep", "45"])];
+    until("tower to be full", 30, || running_on(&st, &tower.id) == 1).await;
+    let (_, _, err) = ran(&st, &a, &["--any-computer", "true"]).await;
+    assert!(err.starts_with(&format!("Ran on {} in ", mac_name())), "{err}");
+    assert_eq!(set_at_once(&st, json!(1)).await, 200);
+    busy.push(heavy(&st, &a, &["sleep", "45"]));
+    until("this Mac to be full", 30, || st.heavy.queue().running(None).count() == 1).await;
+    let mut waits = heavy(&st, &a, &["--any-computer", "true"]);
+    let said = listen(&mut waits);
+    until("it to wait", 30, || said.lock().unwrap().contains('\n')).await;
+    assert_eq!(said.lock().unwrap().as_str(), "Waiting for room on any computer: place 1 of 1 in the queue of heavy jobs.\n");
+    for mut c in busy {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+    assert_eq!(ends(waits).await.status.code(), Some(0));
+
+    let (code, _, err) = ran(&st, &a, &["--any-computer", "--mac", "tower", "true"]).await;
+    assert!(code == 126 && err.contains("leave one out"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_for_any_computer_goes_where_its_programs_are_and_ends_when_no_computer_has_them() {
+    let (st, a, _) = setup().await;
+    let job = ["--any-computer", "--folder", "game", "--needs", "renderer", "sh", "-c", "renderer"];
+    let none = format!("Not run: {} has no renderer, and there is no other computer left to try.\n", mac_name());
+    let (code, out, err) = ran(&st, &a, &job).await;
+    assert_eq!((code, out.as_str(), err.as_str()), (1, "", none.as_str()), "with this Mac alone");
+
+    // Neither computer has it: each is tried once.
+    let tower = tower(&st).await;
+    let (code, out, err) = ran(&st, &a, &job).await;
+    assert_eq!((code, out.as_str()), (1, ""), "{err}");
+    assert!(err.starts_with("tower has no renderer. This Mac doesn't have it either.") && err.ends_with(&format!("\nThis job needs another computer.\n{none}")), "{err}");
+    assert_eq!(list(&st).await["finished"][0]["why"], none.trim_start_matches("Not run: ").trim_end_matches(".\n"));
+
+    // Only this Mac has it, then only a third computer.
+    let tools = crate::testdir::TempDir::new("tools");
+    tool(&tools.join("renderer"), "echo here");
+    let (code, out, err) = ran_in(&st, &a, &job, tools.to_str().unwrap()).await;
+    assert!(code == 0 && out == "here\n" && err.contains(&format!("This job needs another computer.\nRan on {} in ", mac_name())), "{err}");
+    let cellar = attic(&st, "Cellar").await;
+    tool(&cellar.folder.join("home/bin/renderer"), "echo there");
+    std::fs::write(cellar.folder.join("home").join(PROFILE), "export PATH=$HOME/bin:$PATH").unwrap();
+    let (code, out, err) = ran(&st, &a, &job).await;
+    assert!(code == 0 && out == "there\n" && err.contains("Ran on Cellar in "), "{err}");
+
+    // The one that may have it is paused: the job waits for it, and ends once it is removed.
+    pause(&st, &cellar.id, true).await;
+    let mut waits = heavy(&st, &a, &job);
+    let said = listen(&mut waits);
+    until("why it waits", 30, || said.lock().unwrap().contains("in the queue")).await;
+    let line = "No computer connected to Loft now has all this heavy job needs. It waits for one that is paused, away or updating: place 1 of 1 in the queue.\n";
+    assert!(said.lock().unwrap().ends_with(line), "{}", said.lock().unwrap());
+    remove(&st, &cellar.id).await;
+    assert_eq!(ends(waits).await.status.code(), Some(1));
+    until("its last line", 30, || said.lock().unwrap().ends_with(&none)).await;
+    assert_eq!((under_way(&st), running_on(&st, &tower.id)), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_for_any_computer_whose_computer_is_away_too_long_starts_again_on_another_that_fits() {
+    let (st, a, _) = setup().await;
+    let wire = Wire::new(&st).await;
+    let attic = attic_by(&st, "Attic", &wire.url()).await;
+    // This Mac has no room, so only the Linux one is left for it.
+    assert_eq!(set_at_once(&st, json!(1)).await, 200);
+    let mut full = heavy(&st, &a, &["sleep", "45"]);
+    until("this Mac to be full", 30, || st.heavy.queue().running(None).count() == 1).await;
+    let script = format!("case $PWD in {}/*) echo $$ > pid; sleep 45;; esac; echo again", std::fs::canonicalize(&*attic.folder).unwrap().display());
+    let mut c = heavy(&st, &a, &["--any-computer", "--folder", "game", "sh", "-c", &script]);
+    let said = listen(&mut c);
+    pids(attic.copy(&a).join("pid"), 1).await;
+    let _tower = tower(&st).await;
+    wire.cut();
+    crate::helpers::tests::later(&st, GONE);
+    // Loft hears of tower again, whose last call that moved into the past too.
+    until("tower to be there", 30, || crate::helpers::ready(&st).iter().any(|m| m.name == "tower")).await;
+    crate::helpers::tests::later(&st, GIVEN_UP);
+    let out = ends(c).await;
+    assert_eq!((out.status.code(), out.stdout.as_slice()), (Some(0), &b"again\n"[..]));
+    until("its last line", 30, || said.lock().unwrap().contains("Ran on tower in ")).await;
+    let said = said.lock().unwrap().clone();
+    assert!(said.contains("Attic wasn't back after 5 minutes. The job starts again from the beginning on another computer.\n"), "{said}");
+    full.kill().unwrap();
+    full.wait().unwrap();
+    wire.restore(&st);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_linux_computer_gets_only_the_jobs_that_ask_for_it() {
     let (st, a, _) = setup().await;
-    let tower = attic(&st, "tower").await;
-    let key = sha2::Sha256::digest(text(tower.folder.join("key")).as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    st.db.save_helper_mac(&tower.id, "tower", crate::helpers::LINUX, &key, &now()).unwrap();
+    let tower = tower(&st).await;
     let (_, _, err) = ran(&st, &a, &["--folder", "game", "true"]).await;
     assert!(err.contains(&format!("Ran on {} in ", mac_name())), "{err}");
     // Nor when this Mac is full, or lacks a program.
@@ -195,7 +308,7 @@ async fn an_agent_on_codex_runs_its_jobs_on_this_mac_only() {
     for name in ["Attic".to_string(), mac_name()] {
         post(&st, &name, "/helper/hello", hello(json!([]))).await;
     }
-    for args in [vec!["--folder", "game", "pwd"], vec!["--mac", "Attic", "pwd"], vec!["--mac", "Cellar", "pwd"], vec!["--folder", "game", "--mac", &mac_name(), "pwd"], vec!["--bring", "game/out", "pwd"]] {
+    for args in [vec!["--folder", "game", "pwd"], vec!["--mac", "Attic", "pwd"], vec!["--mac", "Cellar", "pwd"], vec!["--folder", "game", "--mac", &mac_name(), "pwd"], vec!["--bring", "game/out", "pwd"], vec!["--any-computer", "pwd"]] {
         let (code, out, err) = ran(&st, &a, &args).await;
         assert_eq!((code, out.as_str()), (126, ""), "{args:?}: {err}");
         assert!(err.contains(&format!("an agent on Codex runs its heavy jobs only on this Mac, {}, so leave out --folder", mac_name())), "{args:?}: {err}");

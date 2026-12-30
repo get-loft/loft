@@ -6,7 +6,7 @@
 //! numbered, so a call it had to make twice counts once.
 //!
 //! When its calls stop, its jobs go on there and Loft waits ([`lost`]): what it couldn't send comes once it calls again.
-//! After [`WAITS`] a job starts again on another Mac ([`give_up`]), and the one there is stopped if that Mac returns. When the
+//! After [`WAITS`] a job starts again on another Mac, or any computer that [`super::fits`] it ([`give_up`]), and the one there is stopped if that Mac returns. When the
 //! user removes a Mac, its jobs do so at once ([`removed`]).
 //!
 //! Before anything is sent, the Helper Mac looks for the programs the job needs. When one is missing, the job goes to
@@ -201,7 +201,7 @@ pub fn give_up(state: &AppState, now: Instant) {
             failed.push((l.job.id.clone(), why));
             continue;
         }
-        elsewhere(state, l, &format!("{mac} wasn't back after {}. The job starts again from the beginning on another Mac.", waits()));
+        elsewhere(state, l, &format!("{mac} wasn't back after {}. The job starts again from the beginning on {}.", waits(), another(l)));
         moved = true;
     }
     for (id, why) in failed {
@@ -235,7 +235,7 @@ pub async fn removed(state: &AppState, mac: &HelperMac) {
             let _ = l.tell.send(json!({ "failed": why }));
             over.push((l.job.id.clone(), "finished", Some(1), Some(why)));
         } else {
-            elsewhere(state, l, &format!("{} was removed from Loft. The job starts again from the beginning on another Mac.", mac.name));
+            elsewhere(state, l, &format!("{} was removed from Loft. The job starts again from the beginning on {}.", mac.name, another(l)));
         }
     }
     for (id, how, code, why) in over {
@@ -247,6 +247,11 @@ pub async fn removed(state: &AppState, mac: &HelperMac) {
 /// Why a job that asked for `mac`, which was removed, fails.
 pub(super) fn only_there(mac: &str) -> String {
     format!("{mac} was removed from Loft, and this job may run only there")
+}
+
+/// Where job `l` goes when its Mac can't run it.
+fn another(l: &Live) -> &'static str {
+    if l.job.any { "another computer" } else { "another Mac" }
 }
 
 /// Has job `l` wait for a place again, on another Mac than the one it was given to, and tells its command `why`.
@@ -423,7 +428,7 @@ fn missing(state: &AppState, mac: &HelperMac, id: &str, programs: &[String]) -> 
         let _ = l.tell.send(json!({ "lacks": programs, "asks": l.want.asks }));
         let moves = l.job.only.is_none();
         if moves {
-            elsewhere(state, l, "This job goes to another Mac.");
+            elsewhere(state, l, &format!("This job {} {}.", if l.job.any { "needs" } else { "goes to" }, another(l)));
         }
         moves
     })?;

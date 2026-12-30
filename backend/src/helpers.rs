@@ -12,7 +12,7 @@
 //! for that Mac or one to stop (heavy/remote.rs). [`routes`] puts the key check on every route but the script and the one that asks.
 //!
 //! A Linux computer joins and works the same way, and gets a program built for it (helpers/linux.rs). Names here say Mac for
-//! both; `system` tells them apart. It gets only jobs that ask for it by name (heavy.rs `place`).
+//! both; `system` tells them apart. It gets only jobs that ask for it by name, or that may run on any computer (heavy.rs `fits`).
 //!
 //! A Helper Mac of another version than this Loft's gets no job. Once it has none, Loft's answer names the version it is to
 //! `update` to, and it gets that program from here, checks it, and restarts into it (heavy/helper.rs). An older helper

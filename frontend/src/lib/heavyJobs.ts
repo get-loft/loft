@@ -10,6 +10,8 @@ export type HeavyJob = {
   mac: string;
   /** The Mac it asked for, if it did. */
   only: string | null;
+  /** It may run on any computer, a Linux one too. */
+  any?: boolean;
   /** The Helper Mac it runs on, or ran on: null for this Mac. */
   helper: string | null;
   /** `finished`: its command ended, with `exit_code`. */

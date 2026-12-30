@@ -23,8 +23,9 @@ An x86_64 Linux computer joins the same way: paste the same line in its terminal
 systemd, as Ubuntu, Debian, Fedora and most others have, and `rustup` on the main Mac, which builds the program for it.
 The first time that takes a few minutes, and the terminal waits. The helper starts with the computer, before you log in.
 
-A job goes there only when its agent names that computer. Ask for it: "run the game test on tower". Its programs are
-Linux ones, so what a Mac's program makes may differ there. `~/.local/share/loft-helper/helper.log` is its log.
+A job goes there when its agent says it may run on any computer (`loft-heavy --any-computer`), or names that one. You can
+ask for either: "run the game test on tower". All others stay on your Macs, as the programs there are Linux ones and what
+they make may differ. `~/.local/share/loft-helper/helper.log` is its log.
 
 ## What a job may touch there
 

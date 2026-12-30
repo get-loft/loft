@@ -106,6 +106,9 @@ job 2 --mac "$name" --folder game --needs no-such-program true || code=$?
 job 3 --folder game sh -c 'pwd -P'
 [ "$(cat "$tmp/job3.out")" = "$(cd "$workspace" && pwd -P)" ] || die "a job that doesn't name it ran there"
 ok "a missing program is said, and a job that doesn't name it stays on Loft's own computer"
+job 5 --any-computer --folder game --needs awk sh -c 'pwd -P'
+[ "$(cat "$tmp/job5.out")" = "$helper/workspaces/$agent" ] && grep -q "^Ran on $name in " "$tmp/job5.err" || die "a job for any computer: $(cat "$tmp/job5.err")"
+ok "a job that may run on any computer comes here by itself"
 
 job 4 --mac "$name" --folder game sh -c 'setsid sleep 4567 & sleep 4568' &
 waits=$!
