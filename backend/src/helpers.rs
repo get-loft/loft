@@ -266,7 +266,7 @@ async fn ask_route(State(state): State<AppState>, headers: HeaderMap, Form(askin
         h.asks.retain(|a| a.asked.elapsed() < WINDOW);
         let waiting: Vec<&str> = h.asks.iter().filter(|a| a.state == "waiting").map(|a| a.code.as_str()).collect();
         if h.asks.len() >= ASKS || waiting.len() >= WAITING {
-            return Ok((StatusCode::TOO_MANY_REQUESTS, "refused Too many Macs asked in the last minutes. Try again in 10 minutes.\n").into_response());
+            return Ok((StatusCode::TOO_MANY_REQUESTS, "refused Too many computers asked in the last minutes. Try again in 10 minutes.\n").into_response());
         }
         // Two that wait never show the same code.
         let code = std::iter::repeat_with(random_code).find(|c| !waiting.contains(&c.as_str())).unwrap_or_default();
@@ -469,7 +469,7 @@ pub struct Answer {
 pub async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, Json(answer): Json<Answer>) -> ApiResult<Value> {
     let over = || ApiError(StatusCode::CONFLICT, "This Mac no longer waits for an answer. Paste the line there again for a new code.".into());
     if !answer.allow {
-        return if end(&state, &id, "denied", "refused Loft's user didn't allow this Mac.\n".into()) { Ok(Json(json!({ "ok": true }))) } else { Err(over()) };
+        return if end(&state, &id, "denied", "refused Loft's user didn't allow this computer.\n".into()) { Ok(Json(json!({ "ok": true }))) } else { Err(over()) };
     }
     {
         // Locked until the key is sent, so the request can't expire or be denied halfway.
@@ -483,6 +483,8 @@ pub async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
         if let Some(tell) = a.tell.take() {
             let _ = tell.send(format!("key {key}\n"));
         }
+        // The user may have put right why it wasn't built.
+        h.linux.failed = None;
         h.online.insert(mac, Seen { until: Instant::now() + INSTALLS, at: now(), saved: Instant::now(), version, called: false, failed: None });
     }
     changed(&state);

@@ -73,6 +73,8 @@ fn start(state: &AppState, h: &mut Inner) {
         h.linux.busy = false;
         h.linux.failed = failed.map(|why| (super::one_line(&why.replace('\n', " "), 300), Instant::now()));
         drop(h);
+        // The last one may have been removed meanwhile.
+        sweep(&state);
         super::changed(&state);
     });
 }

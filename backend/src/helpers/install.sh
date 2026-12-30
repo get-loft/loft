@@ -61,6 +61,11 @@ main() {
     waited=1
     sleep 3
   done
+  if [ "$status" = 410 ] && [ ! -e "$dir/loft" ]; then
+    # Removed while it waited: there is no helper yet to clean up after itself.
+    rm -rf "$dir"
+    fail "This computer was removed from Loft meanwhile. Nothing was installed."
+  fi
   if [ "$status" != 200 ]; then
     if [ -n "$status" ]; then say "$(head -c 1000 "$dir/loft.new" | sed 's/^{"error":"\(.*\)"}$/\1/')" >&2; fi
     rm -f "$dir/loft.new" "$dir/head"

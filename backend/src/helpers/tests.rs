@@ -72,7 +72,7 @@ impl Loft {
     /// Until the last request listed is `state`.
     async fn ends(&self, state: &str) {
         for _ in 0..500 {
-            if self.get("/heavy-jobs").await["asks"].as_array().unwrap().last().unwrap()["state"] == state {
+            if self.get("/heavy-jobs").await["asks"].as_array().unwrap().last().is_some_and(|a| a["state"] == state) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -141,7 +141,7 @@ async fn a_denied_an_expired_and_an_abandoned_request_give_no_key_and_leave_need
     let mut open = l.ask("Attic", "").await;
     line(&mut open).await;
     assert_eq!(l.answer("Attic", false).await, 200);
-    assert!(line(&mut open).await.starts_with("refused "));
+    assert_eq!(line(&mut open).await, "refused Loft's user didn't allow this computer.");
     assert!(l.items().await.is_empty());
     // Ctrl-C in its Terminal.
     let mut open = l.ask("Attic", "").await;
@@ -176,7 +176,7 @@ async fn at_most_3_macs_wait_at_once_and_10_ask_in_10_minutes() {
     }
     let r = l.ask("One more", "").await;
     assert_eq!(r.status(), 429);
-    assert!(r.text().await.unwrap().starts_with("refused Too many Macs asked"));
+    assert!(r.text().await.unwrap().starts_with("refused Too many computers asked"));
     for n in 0..3 {
         assert_eq!(l.answer(&format!("Mac {n}"), false).await, 200);
     }
@@ -327,7 +327,7 @@ fn a_mac_s_name_is_one_short_line() {
 }
 
 /// Runs the script on a computer whose `uname` answers `os` and `arch`, and whose user has a systemd when `systemd`, with an
-/// empty home: its exit code, what it says, and whether it left the home empty. No Loft answers at its address.
+/// empty home: its exit code, what it says, and whether it left no file or folder of Loft's in the home.
 #[cfg(unix)]
 fn paste(address: Option<&str>, os: &str, arch: &str, systemd: bool) -> (i32, String, bool) {
     use std::os::unix::fs::PermissionsExt;
@@ -339,7 +339,8 @@ fn paste(address: Option<&str>, os: &str, arch: &str, systemd: bool) -> (i32, St
     }
     let path = format!("{}:/usr/bin:/bin:/usr/sbin", bin.display());
     let out = crate::sys::command("sh").arg("-c").arg(script(address.map(String::from))).env("HOME", &*home).env("PATH", path).output().unwrap();
-    (out.status.code().unwrap(), String::from_utf8_lossy(&out.stderr).trim().to_string(), std::fs::read_dir(&*home).unwrap().next().is_none())
+    let left = crate::sys::command("find").arg(&*home).args(["-mindepth", "1", "!", "-name", ".local", "!", "-name", "share"]).output().unwrap();
+    (out.status.code().unwrap(), String::from_utf8_lossy(&out.stderr).trim().to_string(), left.status.success() && left.stdout.is_empty())
 }
 
 #[cfg(unix)]
@@ -433,4 +434,56 @@ async fn a_linux_computer_gets_a_program_built_for_it_for_each_version_of_loft_u
         l.http.delete(format!("{}/api/helper-macs/{id}", l.base)).send().await.unwrap();
         assert_eq!(built.exists(), stays, "what builds need goes with the last Linux computer");
     }
+}
+
+/// On a Mac, whose own program doesn't run on Linux.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linux_computer_allowed_again_has_its_program_built_again_and_one_removed_during_the_build_leaves_nothing() {
+    let l = loft(LONG).await;
+    let dir = crate::testdir::TempDir::new("helper-linux");
+    let (script, go) = (dir.join("build.sh"), dir.join("go"));
+    becomes(&l.st, "one", &dir.join("loft"), LONG);
+    l.st.helpers.lock().linux.script = Some(script.clone());
+    let join = async || {
+        let url = l.base.clone();
+        let pasted = tokio::task::spawn_blocking(move || paste(Some(&url), "Linux", "x86_64", true));
+        l.ends("waiting").await;
+        assert_eq!(l.answer("x86_64", true).await, 200);
+        pasted
+    };
+    let builds = async |busy: bool| {
+        for _ in 0..500 {
+            if l.st.helpers.lock().linux.busy == busy {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the build isn't as expected: busy {busy}");
+    };
+
+    std::fs::write(&script, "echo 'error: no rustup' >&2; exit 1\n").unwrap();
+    let (code, said, _) = join().await.await.unwrap();
+    assert!(code == 1 && said.contains("\nLoft couldn't build its helper for Linux: error: no rustup\n"), "{said}");
+
+    // Pasted again once that is put right, well before Loft would try again by itself.
+    std::fs::write(&script, format!("mkdir -p \"$1\"; while [ ! -e '{}' ]; do sleep 0.02; done; echo built > \"$1/loft-$2\"\n", go.display())).unwrap();
+    let pasted = join().await;
+    builds(true).await;
+    for mac in l.get("/heavy-jobs").await["helpers"].as_array().unwrap() {
+        l.http.delete(format!("{}/api/helper-macs/{}", l.base, mac["id"].as_str().unwrap())).send().await.unwrap();
+    }
+    let (code, said, empty) = pasted.await.unwrap();
+    assert!(code == 1 && empty && said.ends_with("This computer was removed from Loft meanwhile. Nothing was installed."), "{said}");
+    let built = l.st.cfg.storage_dir.with_file_name("linux-helper");
+    assert!(built.exists(), "the build goes on");
+    std::fs::write(&go, "").unwrap();
+    builds(false).await;
+    for _ in 0..500 {
+        if !built.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the build's folder stays after the last Linux computer");
 }
