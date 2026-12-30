@@ -511,7 +511,8 @@ impl App {
                 let decision = match c {
                     // Swallowed, not typed: the next Enter would send it to the agent.
                     'y' if asks_rule => return self.say_on(id, "Not once: a allows it always and saves the rule, n denies"),
-                    'a' if asks_rule && self.rule_seen.as_ref() != Some(&id) => return self.say_on(id, "Too long to show here: make the terminal bigger, or allow it on the web"),
+                    'a' if !inspector::has_rule(p) => return self.say_on(id, "No rule to save: y allows once, n denies"),
+                    'a' if self.rule_seen.as_ref() != Some(&id) => return self.say_on(id, "Too long to show here: make the terminal bigger, or allow it on the web"),
                     'y' => "allow_once",
                     'a' => "allow_always",
                     _ => "deny",
@@ -989,9 +990,59 @@ mod command_tests {
 
         // A blocked tool call keeps y.
         a.on_event(ask("prompt", "Bash(npm *)"));
-        assert!(screen(&mut a, 30).contains("y allow once · a always allow · n deny"));
+        assert!(screen(&mut a, 30).contains("y allow once · n deny"));
         press(&mut a, KeyCode::Char('y'));
         assert_eq!(asked(&rx).unwrap().0, "decide");
+    }
+
+    #[test]
+    fn the_chat_shows_the_rule_a_blocked_call_saves_or_doesnt_offer_a() {
+        let screen = |a: &mut App, w: u16, h: u16| {
+            let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            t.draw(|f| crate::ui::draw(f, a)).unwrap();
+            t.backend().to_string()
+        };
+        let ask = |rule: &str| json!({ "type": "permission", "request": { "id": "p1", "agent_id": "a1", "status": "pending", "source": "prompt", "tool_name": "Bash", "rule": rule, "input": { "command": "git status" } } });
+        let press = |a: &mut App, c: char| a.key(KeyEvent::from(KeyCode::Char(c)));
+        let long = format!("Bash({}END *)", "make-it-long ".repeat(200));
+
+        for w in [40, 140] {
+            // It fits: a saves it, once it was on screen.
+            let (mut a, rx) = claude();
+            a.on_event(ask("Bash(git *)"));
+            press(&mut a, 'a');
+            assert!(asked_nothing(&rx), "{w}: not drawn yet");
+            let s = screen(&mut a, w, 24);
+            assert!(s.contains("a always allow Bash(git *)") && s.contains("y allow once · n deny"), "{s}");
+            press(&mut a, 'a');
+            assert_eq!(asked(&rx).unwrap().0, "decide");
+
+            // It doesn't fit, or there's none: only y and n, on screen and as keys.
+            for (rule, why) in [(long.as_str(), "Too long to show here"), ("", "No rule to save"), (" ", "No rule to save")] {
+                a.on_event(ask(rule));
+                let s = screen(&mut a, w, 24);
+                assert!(s.contains("git status") && s.contains("y allow once · n deny"), "{s}");
+                assert!(!s.contains("always") && !s.contains("make-it-long"), "{s}");
+                press(&mut a, 'a');
+                assert!(asked_nothing(&rx), "{w} {why}");
+                assert_eq!(a.composer.text, "", "a isn't typed either");
+                assert!(note(&a).0.starts_with(why), "{}", note(&a).0);
+                for c in ['y', 'n'] {
+                    press(&mut a, c);
+                    assert_eq!(asked(&rx).unwrap().0, "decide", "{w} {c}");
+                }
+            }
+        }
+
+        // The command never pushes the keys off a short screen, and a rule cut there isn't saved.
+        let (mut a, rx) = claude();
+        let mut tall = ask("Bash(git *)");
+        tall["request"]["input"]["command"] = json!("git status\n".repeat(6));
+        a.on_event(tall);
+        let s = screen(&mut a, 40, 14);
+        assert!(s.contains("y allow once · n deny") && !s.contains("always"), "{s}");
+        press(&mut a, 'a');
+        assert!(asked_nothing(&rx));
     }
 
     #[test]
