@@ -17,6 +17,15 @@ network, and Loft served there (`tailscale serve --bg 7420` on the main Mac).
 Nothing is installed before you allow it. The helper then runs in the background, starts when you log in, and keeps
 itself on your Loft's version. The number beside each Mac is how many heavy jobs it runs at once.
 
+### A Linux computer
+
+An x86_64 Linux computer joins the same way: paste the same line in its terminal, logged in as yourself. It needs
+systemd, as Ubuntu, Debian, Fedora and most others have, and `rustup` on the main Mac, which builds the program for it.
+The first time that takes a few minutes, and the terminal waits. The helper starts with the computer, before you log in.
+
+A job goes there only when its agent names that computer. Ask for it: "run the game test on tower". Its programs are
+Linux ones, so what a Mac's program makes may differ there. `~/.local/share/loft-helper/helper.log` is its log.
+
 ## What a job may touch there
 
 **A job runs as you, with your full access on that Mac**, as an agent's commands do on the main Mac. It follows the same

@@ -135,6 +135,15 @@ jobs:
         working-directory: backend
         run: cargo test --locked
 
+      # A Linux computer joins a test Loft as the user does it, with the runner's own systemd, runs heavy jobs and is removed.
+      - name: A Linux helper, from joining to removing
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          export XDG_RUNTIME_DIR=/run/user/$(id -u)
+          for _ in $(seq 1 50); do [ -S "$XDG_RUNTIME_DIR/bus" ] && break; sleep 0.2; done
+          scripts/test-linux-helper.sh backend/target/debug/loft
+
       # Voice (whisper.cpp) is an optional feature: the tests above run without it, these with it (the runners have CMake and LLVM).
       - name: Voice tests, with the whisper feature
         working-directory: backend

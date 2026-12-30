@@ -508,8 +508,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     }
 
     // Another Mac asks to be a Helper Mac: the code is the item's text, shown whole on every client beside Allow.
-    for (id, mac, code, at) in crate::helpers::waiting(state) {
-        let title = format!("{mac} asks to be a Helper Mac");
+    for (id, title, code, at) in crate::helpers::waiting(state) {
         let base = format!("/api/helper-macs/asks/{id}");
         let page = "/settings/heavy";
         let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| page.to_string(), |web| format!("{web}{page}"));

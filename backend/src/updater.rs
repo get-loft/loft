@@ -281,7 +281,7 @@ async fn run_file(dir: &Path, program: &str, file: &Path, args: &[&str]) -> Resu
 }
 
 /// What a failed program's output says, for the status: its first error (cargo ends with hints), else its last lines.
-fn said(out: &[u8]) -> String {
+pub fn said(out: &[u8]) -> String {
     let err = String::from_utf8_lossy(out);
     let lines: Vec<&str> = err.lines().collect();
     let start = lines.iter().position(|l| l.starts_with("error")).unwrap_or(lines.len().saturating_sub(6));

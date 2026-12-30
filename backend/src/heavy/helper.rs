@@ -7,6 +7,8 @@
 //! Terminal ([`Running::terminal_path`]), at a low priority. What it started ends with it. A job that needs a program this Mac lacks
 //! isn't run, and nothing is copied for it.
 //!
+//! It may be a Linux computer too, which this page calls a Mac all the same: service.rs is what differs.
+//!
 //! While it has a job, the Mac is kept awake. Without a connection the job runs on, and what it did is sent once there is
 //! one again.
 //!
@@ -36,6 +38,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use super::copies::Copies;
 use super::files::{self, Entry, Kind, Unpack};
 use super::remote::{End, Order, PIECE};
+use super::service::{self, Awake};
 use super::{File, Root, os};
 use crate::db::now;
 use crate::helpers::{ARG, CHECKSUM, EVERY, VERSION};
@@ -71,14 +74,11 @@ const SAY_PATH: &str = r#"/usr/bin/printf '\0%s\0' "$PATH""#;
 /// How often copies nobody uses are looked for.
 const SWEEPS: Duration = Duration::from_secs(60 * 60);
 
-/// What the script (helpers/install.sh) makes in the user's home, and the name of its service.
-const FOLDER: &str = ".local/share/loft-helper";
-const PLIST: &str = "Library/LaunchAgents/dev.loft.helper.plist";
-const LOG: &str = "Library/Logs/loft-helper.log";
-const LABEL: &str = "dev.loft.helper";
-
 /// How long the user's profile may take to set the PATH.
 const PROFILE: Duration = Duration::from_secs(20);
+
+/// This computer, in what its user reads.
+const THIS: &str = if cfg!(target_os = "macos") { "this Mac" } else { "this computer" };
 
 struct Helper {
     http: reqwest::Client,
@@ -150,17 +150,6 @@ pub(super) fn end_left(folder: &Path) {
     }
 }
 
-fn home(at: &str) -> PathBuf {
-    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(at)
-}
-
-/// Whether `launchctl <what>` works on the helper's service. Unloading it (`bootout`) also ends it.
-fn service(what: &str) -> bool {
-    // SAFETY: no arguments.
-    let target = format!("gui/{}/{LABEL}", unsafe { libc::getuid() });
-    crate::sys::command("launchctl").args([what, &target]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
-}
-
 /// Deletes all that Loft put on this Mac: what is in `folder` and the service's files. The key and the program go last, so one
 /// cut short is done again when the service next starts. They stay when the key there isn't `key` any more, as the line was
 /// pasted again. False when something couldn't be deleted, which it says.
@@ -174,13 +163,13 @@ fn clean(folder: &Path, key: Option<&str>) -> bool {
         }
     };
     for e in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        if !["key", "url", "loft"].iter().any(|kept| e.file_name() == *kept) {
+        if !["key", "url", "loft", "linger"].iter().any(|kept| e.file_name() == *kept) {
             wipe(e.path());
         }
     }
     let now = std::fs::read_to_string(folder.join("key"));
     if key.is_none_or(|key| !now.is_ok_and(|now| now.trim() != key)) {
-        for at in [home(PLIST), home(LOG), folder.into()] {
+        for at in service::files().into_iter().chain([folder.into()]) {
             wipe(at);
         }
     }
@@ -189,26 +178,24 @@ fn clean(folder: &Path, key: Option<&str>) -> bool {
 
 /// `loft helper remove`: takes the helper off this Mac, whether Loft can be reached or not.
 pub fn remove() -> ! {
-    let folder = home(FOLDER);
+    let folder = service::home(service::FOLDER);
     if !folder.exists() {
-        println!("Loft's helper isn't on this Mac.");
+        println!("Loft's helper isn't on {THIS}.");
         std::process::exit(0);
     }
     // It ends first, so it makes nothing again.
-    if home(PLIST).exists() {
-        service("bootout");
-        for _ in 0..40 {
-            if !service("print") {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
+    let (installed, lingers) = (service::installed(), service::lingers(&folder));
+    if installed {
+        service::stop();
     }
     if !clean(&folder, None) {
-        println!("The rest of Loft's helper was removed from this Mac. Delete what is named above yourself.");
+        println!("The rest of Loft's helper was removed from {THIS}. Delete what is named above yourself.");
         std::process::exit(1);
     }
-    println!("Loft's helper was removed from this Mac. Programs that agents installed here stay.\nIf Loft still lists this Mac, remove it there too: Settings > Heavy jobs.");
+    println!("Loft's helper was removed from {THIS}. Programs that agents installed here stay.\nIf Loft still lists {THIS}, remove it there too: Settings > Heavy jobs.");
+    if installed {
+        service::last(lingers);
+    }
     std::process::exit(0)
 }
 
@@ -292,12 +279,12 @@ impl Helper {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        let installed = home(PLIST).exists();
+        let (installed, lingers) = (service::installed(), service::lingers(&self.folder));
         let (folder, key) = (self.folder.clone(), self.key.clone());
         let _ = tokio::task::spawn_blocking(move || clean(&folder, Some(&key))).await;
         // Not when the line was pasted again: the service starts again, with the new key.
-        if installed && !home(PLIST).exists() {
-            service("bootout");
+        if installed && !service::installed() {
+            service::last(lingers);
         }
         std::process::exit(0)
     }
@@ -389,25 +376,6 @@ impl Helper {
     }
 }
 
-/// Keeps the Mac awake, also on battery, until dropped or until this helper ends. Its screen may sleep.
-struct Awake(Option<std::process::Child>);
-
-impl Awake {
-    fn new() -> Awake {
-        let pid = std::process::id().to_string();
-        Awake(crate::sys::command("/usr/bin/caffeinate").args(["-i", "-s", "-w", &pid]).stdin(Stdio::null()).spawn().ok())
-    }
-}
-
-impl Drop for Awake {
-    fn drop(&mut self) {
-        if let Some(c) = &mut self.0 {
-            let _ = c.kill();
-            let _ = c.wait();
-        }
-    }
-}
-
 /// A job this Mac has.
 struct Running {
     helper: Arc<Helper>,
@@ -477,7 +445,7 @@ impl Running {
         }
         // Read for each job, so it finds what the one before installed.
         let path = self.terminal_path().await?;
-        let shims = crate::processes::write_shims(&self.helper.folder, &std::env::current_exe().map_err(anyhow::Error::from)?)?;
+        let shims = crate::processes::write_shims(&self.helper.folder, &std::env::current_exe().map_err(anyhow::Error::from)?, true)?;
         if let Some(path) = &path {
             let all = std::env::join_paths(std::iter::once(shims.clone()).chain(std::env::split_paths(path))).map_err(anyhow::Error::from)?;
             let lacks: Vec<String> = order.needs.iter().filter(|p| os::find(p, &all).is_none()).cloned().collect();
@@ -538,7 +506,7 @@ impl Running {
     async fn command(&mut self, command: &[String], cwd: &Path, shims: &Path, path: Option<OsString>) -> Result<i32, Halt> {
         let helper = self.helper.clone();
         // The user's own shell, for what their profile sets. Another kind doesn't read `START`.
-        let shell = std::env::var("SHELL").ok().filter(|s| matches!(s.rsplit('/').next(), Some("zsh" | "bash" | "sh"))).unwrap_or_else(|| "/bin/zsh".into());
+        let shell = std::env::var("SHELL").ok().filter(|s| matches!(s.rsplit('/').next(), Some("zsh" | "bash" | "sh"))).unwrap_or_else(|| service::SHELL.into());
         let mut c = crate::sys::command(shell);
         c.args(["-l", "-c", START, "loft-heavy"]).args(command).current_dir(cwd);
         c.env("LOFT_SHIMS", shims).env(crate::processes::URL_VAR, crate::processes::IN_JOB).env("GIT_CEILING_DIRECTORIES", helper.folder.join("workspaces"));
@@ -585,7 +553,7 @@ impl Running {
     /// The PATH of a Terminal this Mac's user would open now: of their shell, whichever it is, started as Terminal does,
     /// since many set it only for that (`~/.zshrc`). None when it doesn't say. What their profile leaves running is ended.
     async fn terminal_path(&mut self) -> Result<Option<OsString>, Halt> {
-        let mut c = crate::sys::command(std::env::var_os("SHELL").unwrap_or_else(|| "/bin/zsh".into()));
+        let mut c = crate::sys::command(std::env::var_os("SHELL").unwrap_or_else(|| service::SHELL.into()));
         c.args(["-l", "-i", "-c", SAY_PATH]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         // SAFETY: a system call only. In a session of its own, it has no terminal to take over.
         unsafe {

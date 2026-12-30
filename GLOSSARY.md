@@ -216,8 +216,12 @@ _Avoid_: Booted device, shared simulator
 Another Mac of the user's, approved by them, that runs heavy jobs for this Loft. It has Loft in a helper mode: no agents, chat or web page of its own, and one Loft in charge of it.
 _Avoid_: Worker, runner, node, second Loft, remote machine
 
+**Helper computer**:
+Any computer of the user's, approved by them, that runs heavy jobs for this Loft: a Helper Mac, or a Linux computer. Say Helper Mac only for a Mac, and "Linux computer" when it matters that it is one. It gets a job only when the job's agent names it, unless it is a Mac.
+_Avoid_: Worker, runner, node, server, remote machine, helper (alone, in what the user reads: that is Loft's program there)
+
 **Heavy job**:
-A long command an agent gives to Loft, such as a render or a game test, which Loft runs on the Mac that has room: this one or a Helper Mac. Each Mac runs only so many at once and the others wait their turn. A CI run isn't one.
+A long command an agent gives to Loft, such as a render or a game test, which Loft runs on the Mac that has room, this one or a Helper Mac, or on the helper computer its agent named. Each runs only so many at once and the others wait their turn. A CI run isn't one.
 _Avoid_: Task, remote run, job (alone)
 
 **Sticker**:

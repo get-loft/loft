@@ -44,6 +44,8 @@ mod files;
 #[cfg(unix)]
 pub mod helper;
 pub mod remote;
+#[cfg(unix)]
+mod service;
 
 /// The argument that makes this binary run as an agent's `loft-heavy`.
 pub const ARG: &str = "heavy-job";
@@ -212,12 +214,12 @@ fn order(mut waiting: Vec<(String, String)>, mut served: HashMap<String, u64>, m
 
 /// The Mac with room for the job that waits: a Helper Mac of `macs` first, for one that names its folder or asked for that
 /// Mac, then this one (`None`), which runs `here` at once, unless it lacks a program that another may have. Nothing when it
-/// has to wait.
+/// has to wait. A Linux computer takes only a job that asked for it: results may differ there, and a Mac's programs don't run.
 fn place(q: &Queue, macs: &[HelperMac], here: usize, l: &Live) -> Option<Option<HelperMac>> {
     let may = |mac: &str| l.job.only.as_deref().is_none_or(|only| only == mac);
     // Two jobs of an agent in one copy of a folder would undo each other's files.
     let shares = |o: &Live| o.job.agent_id == l.job.agent_id && o.want.folder.as_deref().zip(l.want.folder.as_deref()).is_some_and(|(a, b)| files::under(a, b) || files::under(b, a));
-    let mut others = macs.iter().filter(|m| may(&m.name) && !l.left.contains(&m.id) && (l.want.folder.is_some() || l.job.only.is_some()));
+    let mut others = macs.iter().filter(|m| may(&m.name) && !l.left.contains(&m.id) && (l.job.only.is_some() || (l.want.folder.is_some() && m.system != crate::helpers::LINUX)));
     let helper = others.clone().find(|m| q.running(Some(&m.id)).count() < m.at_once as usize && !q.running(Some(&m.id)).any(shares));
     match helper {
         Some(m) => Some(Some(m.clone())),
@@ -268,7 +270,7 @@ pub fn admit(state: &AppState) {
             }
         }
         // The Mac it waits for: none for one that takes any.
-        let mac = l.job.only.clone().or_else(|| (l.want.folder.is_none() || macs.is_empty()).then(|| l.job.mac.clone()));
+        let mac = l.job.only.clone().or_else(|| (l.want.folder.is_none() || macs.iter().all(|m| m.system == crate::helpers::LINUX)).then(|| l.job.mac.clone()));
         if std::mem::replace(&mut l.told, (i + 1, held)) != (i + 1, held) {
             let _ = l.tell.send(json!({ "place": i + 1, "of": of, "mac": mac, "held": held }));
         }
@@ -550,10 +552,10 @@ fn only_here(here: &str, ask: &Ask) -> Result<(), String> {
     Ok(())
 }
 
-/// The Mac called `name`, as it is written, or why there is none: this one (`here`) or a Helper Mac.
+/// The Mac or other computer called `name`, as it is written, or why there is none: this one (`here`) or a helper.
 fn named(state: &AppState, here: &str, name: &str) -> Result<String, String> {
     let macs: Vec<String> = std::iter::once(here.to_string()).chain(state.db.helper_macs().unwrap_or_default().into_iter().map(|m| m.name)).collect();
-    macs.iter().find(|m| m.to_lowercase() == name.trim().to_lowercase()).cloned().ok_or_else(|| format!("there is no Mac called {name}. There is: {}", macs.join(", ")))
+    macs.iter().find(|m| m.to_lowercase() == name.trim().to_lowercase()).cloned().ok_or_else(|| format!("there is no computer called {name}. There is: {}", macs.join(", ")))
 }
 
 /// A job's place, from when it is asked for until its command is gone: dropped with the answer to `loft-heavy`, whose
@@ -748,7 +750,7 @@ mod os {
 Runs a long, heavy command when a Mac has room for it.
   --folder  the folder it needs: with it, the command may run on a Helper Mac, on a copy of the folder
   --bring   a file or folder it makes in there, to bring back; may be given again
-  --mac     the one Mac it may run on, by name
+  --mac     the one Mac, or Linux computer, it may run on, by name
   --needs   a program it needs besides the command's own; may be given again";
 
     /// Takes `loft-heavy`'s own options off the front of `args`: what it asks Loft, or None when they are wrong.

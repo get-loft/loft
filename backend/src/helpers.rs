@@ -11,6 +11,9 @@
 //! fails and the next one that doesn't. Loft holds each call a few seconds, and answers at once when there is a heavy job
 //! for that Mac or one to stop (heavy/remote.rs). [`routes`] puts the key check on every route but the script and the one that asks.
 //!
+//! A Linux computer joins and works the same way, and gets a program built for it (helpers/linux.rs). Names here say Mac for
+//! both; `system` tells them apart. It gets only jobs that ask for it by name (heavy.rs `place`).
+//!
 //! A Helper Mac of another version than this Loft's gets no job. Once it has none, Loft's answer names the version it is to
 //! `update` to, and it gets that program from here, checks it, and restarts into it (heavy/helper.rs). An older helper
 //! must always find its way: keep `/helper/hello` and `/helper/program` readable to it.
@@ -39,6 +42,9 @@ use crate::api::{ApiError, ApiResult, bad, not_found};
 use crate::db::{HelperMac, now};
 use crate::state::{AppState, Event};
 use crate::updater::BUILT_FROM;
+
+mod linux;
+pub use linux::LINUX;
 
 /// The argument that makes this binary run in helper mode.
 pub const ARG: &str = "helper";
@@ -76,6 +82,8 @@ pub const REMOVE_LINE: &str = "~/.local/share/loft-helper/loft helper remove";
 struct Ask {
     id: String,
     name: String,
+    /// `mac` or `linux`.
+    system: &'static str,
     code: String,
     /// The Helper Mac it already is: the line was pasted there again.
     was: Option<String>,
@@ -107,6 +115,8 @@ struct Inner {
     version: String,
     program: PathBuf,
     retry: Duration,
+    /// The build of the program for Linux.
+    linux: linux::Build,
 }
 
 /// The Macs that ask, and the Helper Macs online.
@@ -119,7 +129,7 @@ pub struct Helpers {
 
 impl Default for Helpers {
     fn default() -> Self {
-        let inner = Inner { asks: vec![], online: HashMap::new(), version: BUILT_FROM.into(), program: std::env::current_exe().unwrap_or_default(), retry: RETRY };
+        let inner = Inner { asks: vec![], online: HashMap::new(), version: BUILT_FROM.into(), program: std::env::current_exe().unwrap_or_default(), retry: RETRY, linux: Default::default() };
         Helpers { inner: Mutex::new(inner), lasts: CODE_LASTS, started: SystemTime::now() }
     }
 }
@@ -163,6 +173,11 @@ fn clean_name(name: &str) -> String {
 
 // ---- what a Helper Mac calls ----------------------------------------------
 
+/// Whether this Loft has helpers: only one on a Mac, not hosted, or a test Loft (`LOFT_HELPER_URL`).
+pub fn on() -> bool {
+    (crate::api::ON_MAC || cfg!(test) || std::env::var_os(URL_VAR).is_some()) && !crate::hosted::on()
+}
+
 /// Everything under `/helper`: the script, the route that asks, and the ones that need a key.
 pub fn routes(state: &AppState) -> Router<AppState> {
     let keyed = Router::new().route("/program", get(program_route)).route("/hello", post(hello_route)).merge(crate::heavy::remote::routes()).route_layer(from_fn_with_state(state.clone(), need_key));
@@ -193,7 +208,7 @@ async fn need_key(State(state): State<AppState>, mut req: Request, next: Next) -
             req.extensions_mut().insert(mac);
             next.run(req).await
         }
-        Ok(None) if key_hash(req.headers()).is_some_and(|h| state.db.helper_mac_removed(&h).unwrap_or(false)) => (StatusCode::GONE, "This Mac was removed from this Loft.\n").into_response(),
+        Ok(None) if key_hash(req.headers()).is_some_and(|h| state.db.helper_mac_removed(&h).unwrap_or(false)) => (StatusCode::GONE, "This computer was removed from this Loft.\n").into_response(),
         Ok(None) => (StatusCode::UNAUTHORIZED, "This needs the key of a Helper Mac of this Loft.\n").into_response(),
         Err(e) => e.into_response(),
     }
@@ -222,6 +237,9 @@ fn script(address: Option<String>) -> String {
 #[derive(Deserialize)]
 struct Asking {
     name: String,
+    /// What it is: `linux`, or a Mac.
+    #[serde(default)]
+    system: String,
 }
 
 /// An open answer to a Mac that asks: dropped with its connection, so a request nobody waits for ends.
@@ -236,7 +254,7 @@ impl Drop for Seat {
     }
 }
 
-/// `POST /helper/ask`, a form with the Mac's `name`: the one route a Mac with no key calls. The answer stays open, a
+/// `POST /helper/ask`, a form with the Mac's `name` and its `system`: the one route a Mac with no key calls. The answer stays open, a
 /// line at a time: `code <code>`, then `key <key>` or `refused <why>`.
 async fn ask_route(State(state): State<AppState>, headers: HeaderMap, Form(asking): Form<Asking>) -> Result<Response, ApiError> {
     use futures::StreamExt;
@@ -253,7 +271,7 @@ async fn ask_route(State(state): State<AppState>, headers: HeaderMap, Form(askin
         // Two that wait never show the same code.
         let code = std::iter::repeat_with(random_code).find(|c| !waiting.contains(&c.as_str())).unwrap_or_default();
         let _ = tell.send(format!("code {code}\n"));
-        h.asks.push(Ask { id: id.clone(), name: clean_name(&asking.name), code, was, asked: Instant::now(), asked_at: now(), state: "waiting", tell: Some(tell) });
+        h.asks.push(Ask { id: id.clone(), name: clean_name(&asking.name), system: if asking.system == LINUX { LINUX } else { "mac" }, code, was, asked: Instant::now(), asked_at: now(), state: "waiting", tell: Some(tell) });
     }
     let seat = Seat { state: state.clone(), id: id.clone() };
     changed(&state);
@@ -289,9 +307,19 @@ fn changed(state: &AppState) {
 }
 
 /// `GET /helper/program`: the program this Loft runs, for a Helper Mac, with its [`CHECKSUM`]. Read whole, so the two are of
-/// the same bytes whatever happens to the file meanwhile.
-async fn program_route(State(state): State<AppState>) -> Result<Response, ApiError> {
-    let exe = state.helpers.lock().program.clone();
+/// the same bytes whatever happens to the file meanwhile. 503 while the one for Linux is being built: to be asked again.
+async fn program_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>) -> Result<Response, ApiError> {
+    let exe = match linux::program(&state, &mac.system) {
+        Ok(exe) => exe,
+        Err(linux::Not::Yet) => {
+            // One just allowed is still there while it waits.
+            if let Some(s) = state.helpers.lock().online.get_mut(&mac.id).filter(|s| !s.called) {
+                s.until = Instant::now() + INSTALLS;
+            }
+            return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "Loft is still building its helper for Linux.".into()));
+        }
+        Err(linux::Not::Failed(why)) => return Err(ApiError(StatusCode::INTERNAL_SERVER_ERROR, format!("Loft couldn't build its helper for Linux: {why}"))),
+    };
     let read = tokio::task::spawn_blocking(move || std::fs::read(exe).map(|program| (sha256(&program), program)));
     let (sum, program) = read.await.map_err(anyhow::Error::from)?.map_err(anyhow::Error::from)?;
     Ok(([("content-type", "application/octet-stream"), (CHECKSUM, sum.as_str())], program).into_response())
@@ -338,19 +366,23 @@ async fn hello_route(State(state): State<AppState>, Extension(mac): Extension<He
         crate::heavy::admit(&state);
     }
     let (start, stop) = crate::heavy::remote::orders(&state, &mac, &hello.jobs, hello.wait).await;
-    let update = if hello.jobs.is_empty() && start.is_empty() && stop.is_empty() { update_to(&state, &mac.id) } else { None };
+    let update = if hello.jobs.is_empty() && start.is_empty() && stop.is_empty() { update_to(&state, &mac) } else { None };
     // Only one Loft surely doesn't have: not when it can't be read.
     let gone: Vec<&String> = hello.agents.iter().filter(|a| matches!(state.db.get_agent(a), Ok(None))).collect();
     Ok(Json(json!({ "start": start, "stop": stop, "update": update, "gone": gone })))
 }
 
 /// The version Helper Mac `id` is to update to now: it has another one, and its last try didn't just fail. None while this
-/// Loft is about to restart into a newer build, which its program's file may already hold.
-fn update_to(state: &AppState, id: &str) -> Option<String> {
-    let h = state.helpers.lock();
-    let s = h.online.get(id)?;
-    let due = s.version != h.version && s.failed.as_ref().is_none_or(|(_, at)| at.elapsed() >= h.retry);
-    (due && !crate::updater::newer_build_on_disk(state.helpers.started)).then(|| h.version.clone())
+/// Loft is about to restart into a newer build, which its program's file may already hold, and while the one for Linux is
+/// being built.
+fn update_to(state: &AppState, mac: &HelperMac) -> Option<String> {
+    let version = {
+        let h = state.helpers.lock();
+        let s = h.online.get(&mac.id)?;
+        let due = s.version != h.version && s.failed.as_ref().is_none_or(|(_, at)| at.elapsed() >= h.retry);
+        (due && !crate::updater::newer_build_on_disk(state.helpers.started)).then(|| h.version.clone())?
+    };
+    linux::program(state, &mac.system).is_ok().then_some(version)
 }
 
 /// The Helper Macs that can take heavy jobs now: online, with this Loft's version, and not paused.
@@ -386,12 +418,13 @@ fn look(state: &AppState, now: Instant) {
 
 // ---- what the user's apps call --------------------------------------------
 
-/// The Macs that wait for an answer, oldest first, for Needs you: id, name, code and since when.
+/// The Macs that wait for an answer, oldest first, for Needs you: id, what it asks, code and since when.
 pub fn waiting(state: &AppState) -> Vec<(String, String, String, String)> {
-    state.helpers.lock().asks.iter().filter(|a| a.state == "waiting").map(|a| (a.id.clone(), a.name.clone(), a.code.clone(), a.asked_at.clone())).collect()
+    let asks = |a: &Ask| if a.system == LINUX { format!("{} (Linux) asks to be a helper computer", a.name) } else { format!("{} asks to be a Helper Mac", a.name) };
+    state.helpers.lock().asks.iter().filter(|a| a.state == "waiting").map(|a| (a.id.clone(), asks(a), a.code.clone(), a.asked_at.clone())).collect()
 }
 
-/// For `GET /api/heavy-jobs`: the Helper Macs (`state` is `online`, `offline` or `updating`: another version than this
+/// For `GET /api/heavy-jobs`: the Helper Macs (`system` is `mac` or `linux`; `state` is `online`, `offline` or `updating`: another version than this
 /// Loft's, with why its last update failed; and whether it is `paused`), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
 pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
     let macs = state.db.helper_macs()?;
@@ -403,7 +436,8 @@ pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
         .map(|(m, running)| {
             let seen = h.online.get(&m.id);
             let is = seen.map_or("offline", |s| if s.version == h.version { "online" } else { "updating" });
-            json!({ "id": m.id, "name": m.name, "state": is, "paused": m.paused, "at_once": m.at_once, "running": running, "update_error": seen.filter(|_| is == "updating").and_then(|s| s.failed.as_ref()).map(|(why, _)| why), "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
+            let failed = seen.filter(|_| is == "updating").and_then(|s| s.failed.as_ref().or(h.linux.failed.as_ref().filter(|_| m.system == LINUX)));
+            json!({ "id": m.id, "name": m.name, "system": m.system, "state": is, "paused": m.paused, "at_once": m.at_once, "running": running, "update_error": failed.map(|(why, _)| why), "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
         })
         .collect();
     let asks = h
@@ -412,7 +446,7 @@ pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
         .filter(|a| a.asked.elapsed() < WINDOW)
         .map(|a| {
             let waits = a.state == "waiting";
-            json!({ "id": a.id, "name": a.name, "state": a.state, "code": waits.then_some(&a.code), "expires_in": waits.then(|| state.helpers.lasts.saturating_sub(a.asked.elapsed()).as_secs()) })
+            json!({ "id": a.id, "name": a.name, "system": a.system, "state": a.state, "code": waits.then_some(&a.code), "expires_in": waits.then(|| state.helpers.lasts.saturating_sub(a.asked.elapsed()).as_secs()) })
         })
         .collect();
     Ok((macs, asks))
@@ -444,7 +478,7 @@ pub async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
         let a = h.asks.iter_mut().find(|a| a.id == id && a.state == "waiting").ok_or_else(over)?;
         let key = random_key();
         let mac = a.was.clone().unwrap_or_else(|| id.clone());
-        state.db.save_helper_mac(&mac, &a.name, &hash(&key), &now())?;
+        state.db.save_helper_mac(&mac, &a.name, a.system, &hash(&key), &now())?;
         a.state = "allowed";
         if let Some(tell) = a.tell.take() {
             let _ = tell.send(format!("key {key}\n"));
@@ -478,6 +512,7 @@ pub async fn put_route(State(state): State<AppState>, UrlPath(id): UrlPath<Strin
 pub async fn remove_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Value> {
     let mac = state.db.remove_helper_mac(&id, &now())?.ok_or_else(not_found)?;
     state.helpers.lock().online.remove(&id);
+    linux::sweep(&state);
     // To its end, also when the page that asked is gone.
     tokio::spawn(async move { crate::heavy::remote::removed(&state, &mac).await }).await.map_err(anyhow::Error::from)?;
     Ok(Json(json!({ "ok": true })))
@@ -513,7 +548,7 @@ pub fn cli() -> ! {
     #[cfg(not(unix))]
     {
         let _ = (url, key);
-        eprintln!("loft {ARG}: a Helper Mac must be a Mac.");
+        eprintln!("loft {ARG}: this needs a Mac or a Linux computer.");
         std::process::exit(1)
     }
 }

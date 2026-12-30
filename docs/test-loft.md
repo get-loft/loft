@@ -75,6 +75,7 @@ Settings › Heavy jobs › Add a Helper Mac gives a line with the test Loft's o
 the Tailscale https one. Don't paste it as it is: it would install the helper as a service of this Mac's user. Nor the
 line in the Remove dialog, which takes this Mac's own helper off. The test
 `a_helper_mac_is_approved_…` in `backend/tests/test_loft_kit.rs` runs both with a `HOME` of its own and a fake `launchctl`.
+On a throwaway Linux computer, `scripts/test-linux-helper.sh <loft program>` does it with the real systemd, as CI does.
 
 ## The fake GitHub
 

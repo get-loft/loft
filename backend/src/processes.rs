@@ -203,12 +203,12 @@ fn shims_dir(storage: &Path) -> PathBuf {
 }
 
 /// Writes the commands that stand in for `kill`, `pkill` and `killall` (and on Windows `taskkill`) where the shell
-/// functions don't reach (`xargs kill`, `find -exec kill`), and on a Mac `loft-heavy` (heavy.rs), and returns their folder.
-pub fn write_shims(storage: &Path, exe: &Path) -> anyhow::Result<PathBuf> {
+/// functions don't reach (`xargs kill`, `find -exec kill`), and with `heavy` `loft-heavy` (heavy.rs), and returns their folder.
+pub fn write_shims(storage: &Path, exe: &Path, heavy: bool) -> anyhow::Result<PathBuf> {
     let dir = shims_dir(storage);
     std::fs::create_dir_all(&dir)?;
     let mut shims: Vec<(&str, String)> = TOOLS.iter().map(|(tool, _)| (*tool, shim(tool, exe, os::GIT_BASH))).collect();
-    if crate::api::ON_MAC {
+    if heavy {
         let loft = quote(&crate::sys::bash_path(exe));
         shims.push((crate::heavy::COMMAND, format!("#!/bin/sh\nexec {loft} {} \"$@\"\n", crate::heavy::ARG)));
     }

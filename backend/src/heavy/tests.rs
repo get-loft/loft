@@ -173,9 +173,10 @@ fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
     for os in ["windows", "linux"] {
         assert!(!crate::agents::system_prompt_on(&st, &a, os).contains(COMMAND), "{os}");
     }
-    let shims = crate::processes::write_shims(&st.cfg.storage_dir, std::path::Path::new("/opt/loft/loft")).unwrap();
-    let shim = std::fs::read_to_string(shims.join(COMMAND)).ok();
-    assert_eq!(shim.as_deref(), crate::api::ON_MAC.then_some("#!/bin/sh\nexec '/opt/loft/loft' heavy-job \"$@\"\n"));
+    let shims = crate::processes::write_shims(&st.cfg.storage_dir, std::path::Path::new("/opt/loft/loft"), false).unwrap();
+    assert!(!shims.join(COMMAND).exists());
+    crate::processes::write_shims(&st.cfg.storage_dir, std::path::Path::new("/opt/loft/loft"), true).unwrap();
+    assert_eq!(std::fs::read_to_string(shims.join(COMMAND)).unwrap(), "#!/bin/sh\nexec '/opt/loft/loft' heavy-job \"$@\"\n");
 }
 
 /// An agent of `group`.
@@ -376,7 +377,7 @@ async fn a_ci_run_takes_no_place_and_waits_for_none() {
     until(&st, &run, "passed", |r| r.state == "passed").await;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[path = "helper_tests.rs"]
 mod on_a_helper_mac;
 

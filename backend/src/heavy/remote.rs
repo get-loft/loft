@@ -175,7 +175,7 @@ pub fn lost(state: &AppState, macs: &[String], now: Instant) {
             over.push(l.job.id.clone());
         } else {
             l.link.lost = Some(now);
-            let _ = l.tell.send(json!({ "note": format!("{} lost its connection to Loft. The job goes on there, and Loft waits {} for that Mac.", l.job.mac, waits()) }));
+            let _ = l.tell.send(json!({ "note": format!("{} lost its connection to Loft. The job goes on there, and Loft waits {} for it.", l.job.mac, waits()) }));
         }
     }
     for id in over {

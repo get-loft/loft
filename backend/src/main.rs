@@ -306,8 +306,7 @@ fn api_routes() -> Router<AppState> {
 
 /// The whole server. `dist` is the built frontend, served when present (production mode).
 fn app(state: &AppState, dist: &std::path::Path) -> Router {
-    // Only a Mac has Helper Macs.
-    let helper = if api::ON_MAC && !hosted::on() { helpers::routes(state) } else { Router::new() };
+    let helper = if helpers::on() { helpers::routes(state) } else { Router::new() };
     Router::new()
         .nest("/api", api_routes())
         // What Helper Macs call, with their own key (helpers.rs).
@@ -465,6 +464,8 @@ async fn serve() -> anyhow::Result<()> {
     // macOS folder access belongs to a Mac, Tailscale's HTTPS name to the user's own machine; a hosted machine has neither.
     if api::ON_MAC && !hosted::on() {
         tokio::spawn(mac_access::watcher(state.clone()));
+    }
+    if helpers::on() {
         tokio::spawn(helpers::watcher(state.clone()));
     }
     if !hosted::on() {
