@@ -183,12 +183,11 @@ jobs:
           python scripts/test-windows-helper.py checks powershell.exe
           python scripts/test-windows-helper.py checks pwsh.exe
 
-      # A Linux in WSL reaches Windows by the runner's address, once its firewalls let it.
+      # A Linux in WSL reaches Windows by the runner's address, once its firewall lets it.
       - name: From joining to removing
         shell: pwsh
         run: |
           New-NetFirewallRule -DisplayName 'Test Loft' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 20118 | Out-Null
-          Set-NetFirewallHyperVVMSetting -Name '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -DefaultInboundAction Allow -ErrorAction Continue
           $ip = (Get-NetIPConfiguration | Where-Object IPv4DefaultGateway | Select-Object -First 1).IPv4Address.IPAddress
           python -u scripts/test-windows-helper.py join $ip
           exit $LASTEXITCODE

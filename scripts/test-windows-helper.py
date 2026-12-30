@@ -210,7 +210,7 @@ def paste(allow):
     with tempfile.TemporaryFile() as log:
         said = lambda: (log.seek(0), log.read().decode("utf-8", "replace"))[1]
         p = subprocess.Popen(["powershell.exe", "-NoProfile", "-Command", f"irm {Loft.url}/helper/windows | iex; exit $LASTEXITCODE"], stdin=subprocess.PIPE, stdout=log, stderr=log)
-        entered, end = False, time.time() + 600
+        entered, end = False, time.time() + 300
         while p.poll() is None:
             if time.time() > end:
                 p.kill()
@@ -241,6 +241,8 @@ def join(host):
         run("wsl.exe", "--import", "Mine", str(pathlib.Path(tmp) / "mine"), str(tar), "--version", "2")
         run("wsl.exe", "-d", "Mine", "--exec", "sh", "-c", "echo kept > /root/file")
         mine = lambda: run("wsl.exe", "-d", "Mine", "--exec", "cat", "/root/file").strip() == "kept" and powershell(f"(Get-ItemProperty ((Get-ItemProperty '{KEY}').DefaultDistribution | ForEach-Object {{ '{KEY}\\' + $_ }})).DistributionName") == "Mine"
+        if "idle" not in run("wsl.exe", "-d", "Mine", "--exec", "wget", "-T", "10", "-qO-", f"{Loft.url}/be", check=False):
+            die("a Linux in WSL doesn't reach this test: Windows' firewall must let its port in")
         try:
             joined(mine)
         finally:
@@ -250,29 +252,29 @@ def join(host):
             run("wsl.exe", "--unregister", "Mine", check=False)
 
 
-def joined(mine):
+def not_allowed():
     code, said = paste(False)
     if code != 1 or "482 913" not in said or "didn't allow this computer" not in said or not nothing_left():
-        die(f"not allowed: exit code {code}, Linuxes {linuxes()}, task {task()}, folder {FOLDER.exists()}")
-    ok("not allowed: it shows the code, and leaves nothing")
+        die(f"exit code {code}, Linuxes {linuxes()}, task {task()}, folder {FOLDER.exists()}")
 
-    code, said = paste(True)
+
+def allowed():
+    code, _ = paste(True)
     if code or "system=windows" not in Loft.asked or f"name={os.environ['COMPUTERNAME']}".lower() not in Loft.asked.lower():
-        die(f"it didn't join: exit code {code}, asked {Loft.asked}")
+        die(f"exit code {code}, asked {Loft.asked}")
     within(60, lambda: Loft.tries, "the helper calls")
-    ok("one line, and it joins as a Windows computer, by the PC's name")
 
+
+def reaches_nothing():
     if Loft.tries != ["user loft loft", "the graphics card's tools", "end"]:
         die(f"what a job can reach: {Loft.tries}")
-    ok("a job has no root, no Windows drive, no Windows program and no VSOCK socket, and finds the graphics card's tools")
-    if not mine():
-        die("the user's Linux changed")
-    ok("the user's Linux is as it was, and still their default")
 
+
+def goes_on():
     trigger = json.loads(powershell(f"(Get-ScheduledTask '{TASK}').Triggers[0] | Select-Object UserId, @{{ n = 'Kind'; e = {{ $_.CimClass.CimClassName }} }} | ConvertTo-Json"))
     if trigger["Kind"] != "MSFT_TaskLogonTrigger" or os.environ["USERNAME"].lower() not in trigger["UserId"].lower():
         die(f"it doesn't start when the user logs in: {trigger}")
-    within(30, lambda: task() == "Running", f"its task runs, which is {task()}")
+    within(30, lambda: task() == "Running", "its task runs")
     # Well past the time after which WSL stops a Linux nothing uses.
     time.sleep(40)
     if time.time() - Loft.last > 10:
@@ -280,29 +282,53 @@ def joined(mine):
     run("wsl.exe", "--terminate", "Loft")
     stopped = time.time()
     within(60, lambda: Loft.last > stopped + 5, "it is back after its Linux was stopped")
-    ok("it starts at login, goes on in the background, and comes back when its Linux is stopped")
 
+
+def awake_during_a_job():
     if awake():
         die("the PC is kept awake with no job")
     Loft.be = "busy"
     within(30, awake, "the PC is kept awake")
     Loft.be = "idle"
     within(30, lambda: not awake(), "the PC may sleep again")
-    ok("the PC is kept awake during a job only")
 
+
+def again():
     code, said = paste(True)
     if code or "Setting up a Linux" in said:
-        die(f"pasted again: exit code {code}")
-    ok("pasted again, it keeps its Linux")
+        die(f"exit code {code}")
 
+
+def removed():
     Loft.be = "removed"
     within(90, nothing_left, "all is removed")
-    if not mine():
-        die("the user's Linux changed")
-    ok("removed: Loft's Linux, its start at login and its folder are gone, and the user's Linux is as it was")
+
+
+def joined(mine):
+    failed = []
+    for what, step in [
+        ("not allowed: it shows the code, and leaves nothing", not_allowed),
+        ("one line, and it joins as a Windows computer, by the PC's name", allowed),
+        ("a job has no root, no Windows drive, no Windows program and no VSOCK socket, and finds the graphics card's tools", reaches_nothing),
+        ("it starts at login, goes on in the background, and comes back when its Linux is stopped", goes_on),
+        ("the PC is kept awake during a job only", awake_during_a_job),
+        ("pasted again, it keeps its Linux", again),
+        ("removed: Loft's Linux, its start at login and its folder are gone", removed),
+        ("the user's Linux is as it was, and still their default", lambda: mine() or die("it changed")),
+    ]:
+        try:
+            step()
+            ok(what)
+        except (SystemExit, Exception) as e:
+            # The next ones say more of what is wrong.
+            failed.append(what)
+            print(f"NOT: {what}\n  {e!r}\n  Linuxes {linuxes()}, task {task()!r}, folder {FOLDER.exists()}", flush=True)
+    if failed:
+        die("; ".join(failed))
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
     if len(sys.argv) != 3 or sys.argv[1] not in ("checks", "join"):
         sys.exit(__doc__)
     {"checks": checks, "join": join}[sys.argv[1]](sys.argv[2])

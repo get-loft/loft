@@ -172,7 +172,10 @@ Unregister-ScheduledTask -TaskName $task -Confirm:$false
       -Principal (New-ScheduledTaskPrincipal -UserId $me -LogonType Interactive -RunLevel Limited) -Description "Loft's helper, which runs heavy jobs in its own Linux" -Force | Out-Null
 
     # The code lasts 2 minutes, and the user may have left during the download.
-    if ($new) { Read-Host "Loft's Linux is ready. Press Enter to ask Loft, which then shows a code to compare" | Out-Null }
+    if ($new) {
+      Write-Host "Loft's Linux is ready. Press Enter to ask Loft, which then shows a code to compare."
+      Read-Host | Out-Null
+    }
     Invoke-Linux loft $join
     if ($LASTEXITCODE -eq 20) { Fail "Windows reaches Loft at $url, but the Linux inside it doesn't: it says why above. Run wsl --update, restart Windows, then paste the line again." }
     if ($LASTEXITCODE -ne 0) { Fail "This PC wasn't added." }
