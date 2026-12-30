@@ -383,6 +383,32 @@ test("an agent on an older version shows it picked with nothing opened, and only
   assert.deepEqual(rows(menu()!), ["Sonnet 9.2", "Opus 9.3", "Opus 9.1"], "and no empty Older versions");
 });
 
+test("a model the pickers don't offer says what a newer version does to it, in the panel and in the settings", async () => {
+  const seen = async (model: string, hs: object[]) => {
+    harnesses = hs;
+    const { button, menu } = await chat({ model, effort: "" });
+    act(() => button.click());
+    const panel = menu()!.querySelector('[data-models] [aria-checked="true"] .block + .block')?.textContent;
+    unmount();
+    const div = await mount(h(mods.Inspector, { agent: { ...agent, model, effort: "" }, groups: [], projects: [], perms: [], lastOfTeam: false, onCleared: () => {} }));
+    const label = [...div.querySelectorAll("label")].find((l) => l.querySelector(".eyebrow")?.textContent === "Model")!;
+    const settings = label.querySelector("select ~ span")?.textContent;
+    unmount();
+    return [panel, settings];
+  };
+  const FOLLOWS = "Follows the newest version", STAYS = "Stays on this version";
+  const base = withOlder();
+  const named = { ...base, names: { ...base.names, "opus[1m]": "Opus 9.2 (1M context)" } };
+  assert.deepEqual(await seen("opus[1m]", [named]), [FOLLOWS, `opus[1m] · ${FOLLOWS}`]);
+  assert.deepEqual(await seen("opus[1m]", [base]), [FOLLOWS, `opus[1m] · ${FOLLOWS}`], "one Claude Code doesn't name");
+  assert.deepEqual(await seen("claude-opus-9-1", [base]), [STAYS, `For complex work · ${STAYS}`], "listed");
+  assert.deepEqual(await seen("claude-opus-4-1", [base]), [STAYS, `claude-opus-4-1 · ${STAYS}`], "not listed");
+  assert.deepEqual(await seen("claude-opus-9-2[1m]", [base]), [STAYS, `claude-opus-9-2[1m] · ${STAYS}`], "a full name with a suffix");
+  // As before: nothing on the default model, nor where there are no older versions.
+  assert.deepEqual(await seen("", [base]), [undefined, undefined]);
+  assert.deepEqual(await seen("claude-opus-9-1", [claude("Opus 9.2")]), ["claude-opus-9-1", "claude-opus-9-1"]);
+});
+
 test("a version with no effort shows no effort row", async () => {
   harnesses = [withOlder()];
   const { button, menu } = await chat({ model: "claude-haiku-8" });
@@ -446,6 +472,8 @@ test("the settings and New agent list the older versions in a group, and say whi
   assert.deepEqual([model().newest, model().older, model().hint], [["Sonnet 9.2", "Opus 9.2"], OLDER, "For complex work · Follows the newest version"]);
   const sub = field(div, "Subagent model");
   assert.deepEqual([sub.newest, sub.older, sub.select.value, sub.hint], [["Default", "Sonnet 9.2", "Opus 9.2"], OLDER, "claude-sonnet-8", "Stays on this version"]);
+  pick(sub.select, "");
+  assert.equal(field(div, "Subagent model").hint, undefined, "nothing on the default");
   pick(model().select, "claude-opus-9-1");
   assert.deepEqual([model().hint, field(div, "Effort").select.value], ["For complex work · Stays on this version", ""], "an effort it doesn't take goes back to Default");
   assert.deepEqual([...field(div, "Effort").select.options].map((o) => o.text), ["Default", "Low", "Medium", "Max"]);

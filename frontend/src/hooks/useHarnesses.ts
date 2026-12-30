@@ -40,9 +40,10 @@ export function modelIn(h: Harness, id: string): HarnessModel {
 export const modelsWith = (h: Harness, current: string): HarnessModel[] =>
   h.models.some((m) => m.id === current) ? h.models : [...h.models, modelIn(h, current)];
 
-/** What becomes of an agent on the model `id` when a newer version comes out; nothing where `h` has no older ones. */
+/** What becomes of an agent on the model `id` when a newer version comes out; nothing where `h` has no older ones. A short name
+ *  ("opus", or "opus[1m]" set by hand) is one word; a full one has its version in it. */
 export const versionNote = (h: Harness, id: string): string =>
-  !h.older?.length || id === "" ? "" : h.models.some((m) => m.id === id) ? "Follows the newest version" : "Stays on this version";
+  !h.older?.length || id === "" ? "" : /^[a-z]+(\[|$)/.test(id) ? "Follows the newest version" : "Stays on this version";
 
 /** An effort as the pickers show it; "" is the model's own. */
 export const effortLabel = (e: string) => (e === "" ? "Default" : e === "xhigh" ? "Extra high" : e[0].toUpperCase() + e.slice(1));

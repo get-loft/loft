@@ -214,7 +214,7 @@ function Models({ harness, current, onPick }: { harness: Harness; current: Harne
   const isOlder = older.some((m) => m.id === current.id);
   return (
     <div data-models>
-      {(open && isOlder ? harness.models : modelsWith(harness, current.id)).map((m) => row(m, isOlder && m.id === current.id ? versionNote(harness, m.id) : m.description))}
+      {(open && isOlder ? harness.models : modelsWith(harness, current.id)).map((m) => row(m, harness.models.includes(m) ? m.description : versionNote(harness, m.id) || m.description))}
       {older.length > 0 && (
         <div data-row>
           <button type="button" role="menuitem" aria-expanded={open} tabIndex={-1} onClick={() => setOpen(!open)} className={cx(ROW, "text-[12.5px] text-fg-2")}>
