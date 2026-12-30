@@ -16,8 +16,13 @@ const SLOW_EVERY: Duration = Duration::from_secs(5 * 60);
 /// PRs with a mergeability retry already waiting, so refreshes don't stack more.
 static RETRYING: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
 
-/// The verdicts a checker can set: (kind, label for a pass, label for a failure).
-pub const VERDICTS: [(&str, &str, &str); 3] = [("tests", "tests:green", "tests:failing"), ("qa", "qa:passed", "qa:failed"), ("security", "security:passed", "security:findings")];
+/// The verdicts a checker can set: (kind, label for a pass, label for a failure). `design` is the Designer's.
+pub const VERDICTS: [(&str, &str, &str); 4] = [
+    ("tests", "tests:green", "tests:failing"),
+    ("qa", "qa:passed", "qa:failed"),
+    ("security", "security:passed", "security:findings"),
+    ("design", "design:passed", "design:changes"),
+];
 
 fn is_pass(label: &str) -> bool {
     VERDICTS.iter().any(|(_, pass, _)| *pass == label)
@@ -66,12 +71,17 @@ pub async fn register(state: &AppState, agent_id: &str, slug: &str, number: i64,
 
 /// Pull fresh state, mergeability and checks from GitHub.
 pub async fn refresh(state: &AppState, id: &str) -> Result<PullRequest> {
-    let pr = refresh_once(state, id).await?;
+    Ok(refresh_read(state, id).await?.0)
+}
+
+/// [`refresh`], and whether GitHub answered with the PR: when it didn't, the row is what Loft knew before.
+async fn refresh_read(state: &AppState, id: &str) -> Result<(PullRequest, bool)> {
+    let (pr, read) = refresh_once(state, id).await?;
     // GitHub computes mergeability lazily; ask again shortly when it's unknown, with one retry
     // waiting per PR at most.
     let first = RETRYING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(pr.id.clone());
     if !first {
-        return Ok(pr);
+        return Ok((pr, read));
     }
     if pr.state != "open" || pr.mergeable.is_some() || pr.error.is_some() {
         RETRYING.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|s| s.remove(&pr.id));
@@ -81,18 +91,19 @@ pub async fn refresh(state: &AppState, id: &str) -> Result<PullRequest> {
             for delay in [3, 8, 20] {
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 match refresh_once(&state, &id).await {
-                    Ok(p) if p.mergeable.is_none() && p.state == "open" => continue,
+                    Ok((p, _)) if p.mergeable.is_none() && p.state == "open" => continue,
                     _ => break,
                 }
             }
             RETRYING.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|s| s.remove(&id));
         }));
     }
-    Ok(pr)
+    Ok((pr, read))
 }
 
-async fn refresh_once(state: &AppState, id: &str) -> Result<PullRequest> {
+async fn refresh_once(state: &AppState, id: &str) -> Result<(PullRequest, bool)> {
     let Some(mut pr) = state.db.get_pull_request(id)? else { bail!("no such pull request") };
+    let mut read = false;
     // With the ETag, an unchanged PR answers 304, which doesn't count against the rate limit.
     match github::get_if_changed(state, &format!("/repos/{}/pulls/{}", pr.slug, pr.number), pr.etag.as_deref()).await {
         Ok(changed) => {
@@ -105,19 +116,23 @@ async fn refresh_once(state: &AppState, id: &str) -> Result<PullRequest> {
             mark_ready_if_due(state, &mut pr).await;
             pr.error = None;
             pr.gone = false;
+            read = true;
             // Checks change without the PR changing, so they're read until they settle on its head.
             let settled = pr.checks_sha == pr.head_sha && pr.checks["pending"].as_i64() == Some(0);
-            if pr.state == "open"
-                && !pr.head_sha.is_empty()
-                && !settled
-                && let Ok(c) = checks(state, &pr.slug, &pr.head_sha).await
-            {
-                pr.checks = c;
-                pr.checks_sha = pr.head_sha.clone();
+            if pr.state == "open" && !pr.head_sha.is_empty() && !settled {
+                match checks(state, &pr).await {
+                    Ok(c) => {
+                        pr.checks = c;
+                        pr.checks_sha = pr.head_sha.clone();
+                    }
+                    // Not read for now: what's known of this head stays, another head's doesn't, and the next refresh asks again.
+                    Err(_) if pr.checks_sha != pr.head_sha => pr.checks = count_checks(&[]),
+                    Err(_) => {}
+                }
             }
         }
         // Paused for the rate limit: nothing went out, so the card keeps what it had.
-        Err(e) if github::is_paused(&e) => return Ok(pr),
+        Err(e) if github::is_paused(&e) => return Ok((pr, false)),
         Err(e) if github::is_gone(&e) => {
             pr.gone = true;
             pr.error = Some("This pull request is gone from GitHub (deleted, or its repo is), so Loft stopped checking it.".into());
@@ -128,7 +143,7 @@ async fn refresh_once(state: &AppState, id: &str) -> Result<PullRequest> {
     pr.checked_at = Some(now());
     state.db.save_pull_request(&pr)?;
     emit(state, &pr);
-    Ok(pr)
+    Ok((pr, read))
 }
 
 fn apply(pr: &mut PullRequest, v: &Value) {
@@ -238,31 +253,55 @@ pub(crate) async fn commit_checks(state: &AppState, slug: &str, sha: &str) -> (R
     (runs.map(|v| list(v, "check_runs")), statuses.map(|v| list(v, "statuses")))
 }
 
-/// Summarise check runs + legacy commit statuses for a commit.
-async fn checks(state: &AppState, slug: &str, sha: &str) -> Result<Value> {
-    let (runs, statuses) = commit_checks(state, slug, sha).await;
-    let (runs, statuses) = (runs.unwrap_or_default(), statuses.unwrap_or_default());
+/// Summarise check runs + legacy commit statuses for a PR's head. An error when GitHub couldn't be read for now: checks
+/// nobody read are never "no checks". A list the token may not read is left out, as asking again won't bring it; then
+/// what was already known of this head stays, unless the other list has something failing or pending.
+async fn checks(state: &AppState, pr: &PullRequest) -> Result<Value> {
+    let (runs, statuses) = commit_checks(state, &pr.slug, &pr.head_sha).await;
+    let mut refused = false;
+    let mut list = |r: Result<Vec<Value>>| match r {
+        Err(e) if github::is_lasting(&e.to_string()) => {
+            refused = true;
+            Ok(vec![])
+        }
+        r => r,
+    };
+    let (runs, statuses) = (list(runs)?, list(statuses)?);
     let all: Vec<Check> = runs.iter().map(Check::of_run).chain(statuses.iter().map(Check::of_status)).collect();
-    let count = |c: Check| all.iter().filter(|x| **x == c).count();
-    let (passed, failed, pending) = (count(Check::Passed), count(Check::Failed), count(Check::Pending));
-    Ok(json!({ "total": passed + failed + pending, "passed": passed, "failed": failed, "pending": pending }))
+    if refused && pr.checks_sha == pr.head_sha && all.iter().all(|c| *c == Check::Passed) {
+        return Ok(pr.checks.clone());
+    }
+    Ok(count_checks(&all))
 }
 
-/// A checker's verdict on a PR: sets the label for `kind` (tests, qa or security) and removes its opposite in one
-/// call, after creating the label if the repo doesn't have it. `sha` is the head commit the checker tested.
-/// Only a QA, Security or Code reviewer agent in the team of the agent that opened the PR may.
+/// The counts a PR's card shows of its checks.
+fn count_checks(all: &[Check]) -> Value {
+    let count = |c: Check| all.iter().filter(|x| **x == c).count();
+    let (passed, failed, pending) = (count(Check::Passed), count(Check::Failed), count(Check::Pending));
+    json!({ "total": passed + failed + pending, "passed": passed, "failed": failed, "pending": pending })
+}
+
+/// A checker's verdict on a PR: sets the label for `kind` (tests, qa, security or design) and removes its opposite in
+/// one call, after creating the label if the repo doesn't have it. `sha` is the head commit the checker tested.
+/// Only a QA, Security or Code reviewer agent in the team of the agent that opened the PR may, and for `design` only
+/// its Designer.
 /// It wakes who acts on it: on a fail the PR's opener, and once every verdict the PR needs has passed on its
 /// head, the Lead of the opener's team. `comment` is the checker's comment on the PR, if it left one.
 pub async fn set_verdict(state: &AppState, me: &crate::db::Agent, url: &str, kind: &str, pass: bool, sha: &str, comment: &str) -> Result<String, String> {
     let (slug, number) = github::extract_pr_links(url).into_iter().next().ok_or("pr must look like https://github.com/<owner>/<repo>/pull/<number>")?;
-    let (_, good, bad) = *VERDICTS.iter().find(|(k, _, _)| *k == kind).ok_or("kind must be tests, qa or security")?;
+    let (_, good, bad) = *VERDICTS.iter().find(|(k, _, _)| *k == kind).ok_or("kind must be tests, qa, security or design")?;
     // The first agent that tracked it is its opener: a later share by another agent doesn't change whose team may.
     let known = state.db.list_pull_requests(None).map_err(|e| e.to_string())?.into_iter().filter(|p| p.slug == slug && p.number == number).min_by(|a, b| a.created_at.cmp(&b.created_at));
     let pr = known.ok_or_else(|| format!("Loft doesn't track {slug}#{number}: its opener shares it with share_pull_request first."))?;
     let opener = state.db.get_agent(&pr.agent_id).ok().flatten();
-    let checker = matches!(me.role.as_str(), "qa" | "security" | "code_reviewer");
+    let design = kind == "design";
+    let checker = if design { me.role == "designer" } else { matches!(me.role.as_str(), "qa" | "security" | "code_reviewer") };
     let Some(opener) = opener.filter(|o| checker && !me.team().is_empty() && o.team() == me.team()) else {
-        return Err("Only a QA, Security or Code reviewer agent of the team that opened this pull request can set its verdict.".into());
+        return Err(if design {
+            "Only a Designer of the team that opened this pull request can set its design verdict.".into()
+        } else {
+            "Only a QA, Security or Code reviewer agent of the team that opened this pull request can set its verdict.".into()
+        });
     };
     // Read it fresh (a 304 when unchanged): a verdict is about the head commit it was tested on.
     let pr = refresh(state, &pr.id).await.map_err(|e| e.to_string())?;
@@ -328,8 +367,8 @@ async fn lead_to_tell(state: &AppState, pr: &mut PullRequest, opener: &crate::db
     if pr.labels.iter().any(|l| VERDICTS.iter().any(|(_, _, bad)| bad == l)) || !kind_known(state, pr).await {
         return None;
     }
-    let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    if !required(&pr.kind).iter().all(|k| have(k)) || opener.team().is_empty() {
+    let needs = needs(state, pr).await;
+    if (needs.is_empty() && pr.kind != "docs") || verdicts_hold(pr) || opener.team().is_empty() {
         return None;
     }
     let lead = state.db.list_agents().ok()?.into_iter().find(|a| a.role == "lead" && a.team() == opener.team())?;
@@ -360,19 +399,55 @@ fn kind_of(files: &[String]) -> &'static str {
     }
 }
 
-/// The verdict kinds a PR of this kind needs passed: backend tests and security; UI and iOS add QA (and the iOS
-/// tests are its `tests` verdict); docs only needs none.
-fn required(kind: &str) -> &'static [&'static str] {
-    match kind {
-        "docs" => &[],
-        "backend" => &["tests", "security"],
-        _ => &["tests", "qa", "security"],
+/// The verdict kinds a PR needs passed on its head (and keeps them in `pr.needs` for its card): the roles of its
+/// project's LoftFlow check steps whose label it has (`ui`: it changes the web, iPhone or Mac app; another label: the
+/// PR carries it) and that its opener's team has an agent for. A docs-only PR needs none. Labels match ignoring
+/// case, as the Delivery's do; a label other than `ui` is read from the PR's own labels, since a standalone PR has no
+/// ticket. The opener is the first agent that tracked the PR, whichever row is being refreshed: another team's
+/// later share doesn't change whose staff it waits for.
+/// Role → verdict: QA → `tests` (plus `qa` on a UI PR), Code reviewer → `tests`, Security → `security`, Designer →
+/// `design`; so the default flow keeps backend at tests + security and UI at tests + qa + security (+ design).
+async fn needs(state: &AppState, pr: &mut PullRequest) -> Vec<&'static str> {
+    let ui = matches!(pr.kind.as_str(), "ui" | "ios");
+    let all = state.db.list_agents().unwrap_or_default();
+    let rows = state.db.list_pull_requests(None).unwrap_or_default();
+    let first = rows.iter().filter(|p| p.slug == pr.slug && p.number == pr.number).min_by(|a, b| a.created_at.cmp(&b.created_at));
+    let opener = all.iter().find(|a| &a.id == first.map_or(&pr.agent_id, |p| &p.agent_id));
+    let team = opener.map(|a| a.team().to_string()).unwrap_or_default();
+    let mut roles: Vec<String> = vec![];
+    if pr.kind != "docs" && !team.is_empty() {
+        let opener_project = opener.map(|a| a.project.clone()).unwrap_or_default();
+        let project = project_of(state, &pr.slug).await.unwrap_or(opener_project);
+        let labelled = |l: &str| if l.eq_ignore_ascii_case("ui") { ui } else { pr.labels.iter().any(|x| x.eq_ignore_ascii_case(l)) };
+        let staffed = |r: &str| all.iter().any(|a| a.role == r && a.team() == team);
+        roles = crate::loftflow::checks(state, &project, &team).into_iter().flatten().filter(|r| r.label.as_deref().is_none_or(labelled) && staffed(&r.role)).map(|r| r.role).collect();
     }
+    let gives = |kind: &str| {
+        roles.iter().any(|r| match r.as_str() {
+            "qa" => kind == "tests" || (kind == "qa" && ui),
+            "code_reviewer" => kind == "tests",
+            "security" => kind == "security",
+            "designer" => kind == "design",
+            _ => false,
+        })
+    };
+    let kinds: Vec<&'static str> = VERDICTS.iter().map(|(k, _, _)| *k).filter(|k| gives(k)).collect();
+    pr.needs = kinds.iter().map(|k| k.to_string()).collect();
+    kinds
+}
+
+/// Whether its verdicts hold a PR back: any failure label, of a kind it needs or not (a leftover one too), or a kind in
+/// `pr.needs` whose pass label isn't on its current head (`passes_sha`). Labels match ignoring case. A PR that needs
+/// none is held only by a failure. The web's `pendingVerdicts` reads the same rule.
+pub(crate) fn verdicts_hold(pr: &PullRequest) -> bool {
+    let has = |label: &str| pr.labels.iter().any(|l| l.eq_ignore_ascii_case(label));
+    let on_head = !pr.head_sha.is_empty() && pr.passes_sha == pr.head_sha;
+    VERDICTS.iter().any(|(_, _, bad)| has(bad)) || pr.needs.iter().any(|k| !(on_head && VERDICTS.iter().any(|(kind, good, _)| kind == k && has(good))))
 }
 
 /// Marks an open draft ready for review once the verdicts its kind of change needs are on its current head,
 /// and none is a failure. One files read per draft head (cached on the PR), one GraphQL call when it flips; done
-/// once per head. Loft never merges.
+/// once per head. The PR of a Delivery that hasn't finished is left alone: the Delivery marks it ready. Loft never merges.
 async fn mark_ready_if_due(state: &AppState, pr: &mut PullRequest) {
     if pr.state != "open" || !pr.draft || pr.gone || pr.node_id.is_empty() || pr.head_sha.is_empty() || pr.ready_sha == pr.head_sha {
         return;
@@ -380,11 +455,15 @@ async fn mark_ready_if_due(state: &AppState, pr: &mut PullRequest) {
     if pr.labels.iter().any(|l| VERDICTS.iter().any(|(_, _, bad)| bad == l)) {
         return;
     }
+    if crate::delivery::holds_draft(state, &pr.slug, pr.number) {
+        return;
+    }
     if !kind_known(state, pr).await {
         return;
     }
-    let have = |kind: &str| VERDICTS.iter().any(|(k, good, _)| *k == kind && pr.labels.iter().any(|l| l == good));
-    if !required(&pr.kind).iter().all(|k| have(k)) || (!required(&pr.kind).is_empty() && pr.passes_sha != pr.head_sha) {
+    // A PR no checker of its team reviews is left as its opener made it; a docs-only one needs none.
+    let needs = needs(state, pr).await;
+    if (needs.is_empty() && pr.kind != "docs") || verdicts_hold(pr) {
         return;
     }
     let query = format!("mutation {{ markPullRequestReadyForReview(input: {{ pullRequestId: {} }}) {{ pullRequest {{ isDraft }} }} }}", json!(pr.node_id));
@@ -415,10 +494,11 @@ pub(crate) fn workflows_key(files: &[Value]) -> Option<String> {
     Some(Sha256::digest(changed.join("\n").as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
-/// Reads an open PR's files once per head, so a ready PR is flagged for changing workflows too, not only a draft.
+/// Reads an open PR's files once per head, so a ready PR is flagged for changing workflows too, not only a draft,
+/// and the verdicts it needs are on its card.
 async fn files_read_if_open(state: &AppState, pr: &mut PullRequest) {
-    if pr.state == "open" && !pr.gone && !pr.head_sha.is_empty() {
-        kind_known(state, pr).await;
+    if pr.state == "open" && !pr.gone && !pr.head_sha.is_empty() && kind_known(state, pr).await {
+        needs(state, pr).await;
     }
 }
 
@@ -481,7 +561,7 @@ async fn remove_label(state: &AppState, pr: &mut PullRequest, label: &str) -> Re
     Ok(())
 }
 
-/// When the head moved on from the commit the pass labels were set for, removes them (at most three, one call
+/// When the head moved on from the commit the pass labels were set for, removes them (at most four, one call
 /// each); failure labels stay until the next verdict. A pass first seen here (set by hand) is taken as for this head.
 async fn clear_stale_passes(state: &AppState, pr: &mut PullRequest) {
     if !pr.labels.iter().any(|l| is_pass(l)) {
@@ -503,24 +583,66 @@ async fn clear_stale_passes(state: &AppState, pr: &mut PullRequest) {
     pr.passes_sha.clear();
 }
 
-/// Merges an open PR with `method`, or with its project's merge method when None.
-pub async fn merge(state: &AppState, id: &str, method: Option<&str>) -> Result<PullRequest> {
-    let pr = refresh(state, id).await?;
-    let method = method.or(Some(pr.merge_method.as_str()).filter(|m| !m.is_empty())).unwrap_or("squash");
+/// What a Merge of a head that moved on says.
+pub const MERGE_CHANGED: &str = "The pull request changed since you saw it. Check it again before merging.";
+
+/// What a Merge confirmed in Needs you says when the PR isn't ready any more.
+pub const MERGE_NOT_READY: &str = "The pull request isn't ready to merge any more, so nothing was merged. Check it again before merging.";
+
+/// What it says when GitHub couldn't be read, so Loft can't tell whether the PR is still what the user saw.
+pub const MERGE_UNREAD: &str = "Loft couldn't read the pull request on GitHub just now, so nothing was merged. Try again in a moment.";
+
+/// What the user saw of a PR as they pressed Merge: one that differs by now isn't merged.
+#[derive(Default)]
+pub struct Seen<'a> {
+    /// Its head commit.
+    pub sha: Option<&'a str>,
+    /// The branch it goes into.
+    pub base: Option<&'a str>,
+    /// It was listed as ready to merge (Needs you), so it must still be. The PR card's Merge doesn't ask for it: it says
+    /// what holds the PR and stays usable.
+    pub ready: bool,
+}
+
+/// Whether a PR just read from GitHub is still ready as Needs you lists it. While GitHub works out whether it merges
+/// cleanly (after any push to its base), that's left to GitHub, which refuses one that doesn't.
+async fn still_ready(state: &AppState, pr: &mut PullRequest) -> Result<bool> {
+    // Read again even when they had settled: a check can run again on the same head.
+    let Ok(read) = checks(state, pr).await else { bail!(MERGE_UNREAD) };
+    pr.checks = read;
+    let known = pr.mergeable.is_some() && !matches!(pr.mergeable_state.as_str(), "" | "unknown");
+    let merges = if known { pr.mergeable == Some(true) && crate::needs_you::READY_STATES.contains(&pr.mergeable_state.as_str()) } else { pr.mergeable != Some(false) };
+    let held = crate::needs_you::held_prs(&state.db.list_pull_requests(None)?);
+    Ok(merges && crate::needs_you::open_and_green(pr) && !held.contains(&crate::needs_you::pr_key(pr)))
+}
+
+/// Merges an open PR with `method`, or with its project's merge method when None. With `seen.sha`, the head the user
+/// saw, only that head is merged: a PR whose head moved on since is refused here, or by GitHub (409) when it moves
+/// meanwhile. The same for `seen.base` and `seen.ready`; with `seen.ready`, a PR GitHub didn't answer with isn't merged.
+pub async fn merge(state: &AppState, id: &str, method: Option<&str>, seen: Seen<'_>) -> Result<PullRequest> {
+    let (mut pr, read) = refresh_read(state, id).await?;
+    if seen.ready && !read {
+        bail!(pr.error.filter(|_| pr.gone).unwrap_or_else(|| MERGE_UNREAD.into()));
+    }
     if pr.state != "open" {
         bail!("pull request is already {}", pr.state);
     }
     if pr.draft {
         bail!("draft pull requests can't be merged");
     }
-    let body = json!({ "merge_method": method, "sha": pr.head_sha });
-    github::request(
-        state,
-        reqwest::Method::PUT,
-        &format!("/repos/{}/pulls/{}/merge", pr.slug, pr.number),
-        Some(body),
-    )
-    .await?;
+    let sha = seen.sha.filter(|s| !s.is_empty());
+    if sha.is_some_and(|s| s != pr.head_sha) || seen.base.is_some_and(|b| !b.is_empty() && b != pr.base_ref) {
+        bail!(MERGE_CHANGED);
+    }
+    if seen.ready && !still_ready(state, &mut pr).await? {
+        bail!(MERGE_NOT_READY);
+    }
+    let method = method.or(Some(pr.merge_method.as_str()).filter(|m| !m.is_empty())).unwrap_or("squash");
+    let body = json!({ "merge_method": method, "sha": sha.unwrap_or(&pr.head_sha) });
+    match github::request(state, reqwest::Method::PUT, &format!("/repos/{}/pulls/{}/merge", pr.slug, pr.number), Some(body)).await {
+        Err(e) if e.to_string().starts_with("GitHub 409") => bail!(MERGE_CHANGED),
+        r => r?,
+    };
     refresh(state, id).await
 }
 
@@ -689,10 +811,163 @@ mod tests {
     use super::*;
     use crate::github::tests::{own_fake, state_with_token};
 
+    /// Any failure label holds a PR, needed or not, and labels match ignoring case: the rule the web card reads (#1170).
+    #[test]
+    fn any_failure_label_holds_a_pr_and_labels_match_ignoring_case() {
+        let pr = |needs: &[&str], labels: &[&str]| PullRequest {
+            head_sha: "head1".into(), passes_sha: "head1".into(),
+            needs: needs.iter().map(|k| k.to_string()).collect(), labels: labels.iter().map(|l| l.to_string()).collect(), ..Default::default()
+        };
+        assert!(!verdicts_hold(&pr(&[], &[])), "needs none, no failure");
+        assert!(verdicts_hold(&pr(&[], &["qa:failed"])), "a leftover failure with no needs");
+        assert!(verdicts_hold(&pr(&["tests"], &["tests:green", "QA:Failed"])), "a failure of a kind it doesn't need, in capitals");
+        assert!(!verdicts_hold(&pr(&["tests", "security"], &["TESTS:GREEN", "Security:Passed"])), "passes in capitals count");
+        assert!(verdicts_hold(&pr(&["tests", "security"], &["tests:green"])), "security still waits");
+    }
+
     fn pull(slug: &str, n: i64, sha: &str) -> Value {
         json!({ "number": n, "title": "Retry cap", "state": "open", "draft": false, "mergeable": true, "mergeable_state": "clean",
                 "head": { "ref": "cap", "sha": sha }, "base": { "ref": "main", "repo": {} }, "user": { "login": "octo" },
                 "html_url": format!("https://github.com/{slug}/pull/{n}") })
+    }
+
+    /// Merge merges only the head the user saw (Security on #1170): a head that moved on is refused before GitHub is
+    /// asked, the sha seen goes to GitHub, and GitHub's 409 (it moved meanwhile) says the same.
+    #[tokio::test]
+    async fn merge_merges_only_the_head_the_user_saw() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let slug = "octo/pr-merge-sha";
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        fake.route("GET", "/repos/octo/pr-merge-sha/pulls/4", 200, pull(slug, 4, "new2222"));
+        fake.route("GET", "/repos/octo/pr-merge-sha/pulls/4/files", 200, json!([{ "filename": "backend/src/a.rs" }]));
+        settled_checks(&fake, slug, "new2222");
+        let pr = register(&st, &a.id, slug, 4, None).await.unwrap();
+        let puts = || fake.seen("/repos/octo/pr-merge-sha/pulls/4/merge");
+
+        let e = merge(&st, &pr.id, None, Seen { sha: Some("old1111"), ..Default::default() }).await.unwrap_err();
+        assert_eq!(e.to_string(), MERGE_CHANGED);
+        assert!(puts().is_empty(), "GitHub isn't asked to merge a head the user didn't see");
+
+        fake.route("PUT", "/repos/octo/pr-merge-sha/pulls/4/merge", 409, json!({ "message": "Head branch was modified. Review and try the merge again." }));
+        let e = merge(&st, &pr.id, None, Seen { sha: Some("new2222"), ..Default::default() }).await.unwrap_err();
+        assert_eq!(e.to_string(), MERGE_CHANGED);
+        assert_eq!(puts()[0].body["sha"], "new2222", "the head seen is what GitHub merges");
+
+        fake.route("PUT", "/repos/octo/pr-merge-sha/pulls/4/merge", 200, json!({ "merged": true }));
+        merge(&st, &pr.id, None, Seen { sha: Some("new2222"), ..Default::default() }).await.unwrap();
+        merge(&st, &pr.id, None, Seen::default()).await.unwrap();
+        assert_eq!(puts().iter().map(|r| r.body["sha"].clone()).collect::<Vec<_>>(), [json!("new2222"), json!("new2222"), json!("new2222")], "no sha: the current head");
+    }
+
+    /// Needs you's Merge, confirmed (#901): what the confirm named must still hold, or GitHub isn't asked to merge.
+    #[tokio::test]
+    async fn needs_yous_merge_merges_only_a_pr_still_ready_and_going_where_the_user_saw() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let slug = "octo/pr-merge-ready";
+        let a = crate::tasks::tests::agent(&st, "Dev");
+        let at = |tail: &str| format!("/repos/{slug}{tail}");
+        let read = |over: Value| {
+            let mut p = pull(slug, 4, "abc");
+            for (k, v) in over.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            fake.route("GET", &at("/pulls/4"), 200, p);
+        };
+        let run = |conclusion: &str| fake.route("GET", &at("/commits/abc/check-runs"), 200, json!({ "check_runs": [{ "status": "completed", "conclusion": conclusion }] }));
+        let ready = json!({ "mergeable": true, "mergeable_state": "clean", "base": { "ref": "main", "repo": {} } });
+        read(ready.clone());
+        fake.route("GET", &at("/pulls/4/files"), 200, json!([{ "filename": "backend/src/a.rs" }]));
+        fake.route("GET", &at("/commits/abc/status"), 200, json!({ "statuses": [] }));
+        run("success");
+        fake.route("PUT", &at("/pulls/4/merge"), 200, json!({ "merged": true }));
+        let pr = register(&st, &a.id, slug, 4, None).await.unwrap();
+        let v = crate::needs_you::snapshot(&st).unwrap();
+        let item = v["items"].as_array().unwrap().iter().find(|i| i["type"] == "pr_ready").unwrap_or_else(|| panic!("{v:#}")).clone();
+        assert_eq!(item["branches"]["into"], "main");
+        // As the clients send it: the action's own body.
+        let confirm = || crate::api::merge_pull_request(axum::extract::State(st.clone()), axum::extract::Path(pr.id.clone()), axum::Json(serde_json::from_value(item["actions"][0]["body"].clone()).unwrap()));
+        let puts = || fake.seen(&at("/pulls/4/merge")).len();
+
+        // Each while the confirm was open: retargeted, back to draft, a conflict, a branch rule, a failed verdict.
+        for (over, says) in [
+            (json!({ "base": { "ref": "release", "repo": {} } }), MERGE_CHANGED),
+            (json!({ "draft": true }), "draft pull requests can't be merged"),
+            (json!({ "mergeable": false, "mergeable_state": "dirty" }), MERGE_NOT_READY),
+            (json!({ "mergeable_state": "blocked" }), MERGE_NOT_READY),
+            (json!({ "labels": [{ "name": "qa:failed" }] }), MERGE_NOT_READY),
+        ] {
+            let mut now = ready.clone();
+            now.as_object_mut().unwrap().extend(over.as_object().unwrap().clone());
+            read(now);
+            assert_eq!(confirm().await.unwrap_err().1, says, "{over}");
+        }
+        // The same commit's check ran again and failed: read again, though it had settled.
+        read(ready.clone());
+        run("failure");
+        assert_eq!(confirm().await.unwrap_err().1, MERGE_NOT_READY);
+        // GitHub can't be read: nothing says the PR is still what the user saw, whatever Loft knew before.
+        let mut stored = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        let mut know = |failed: i64, pending: i64| {
+            stored.checks = json!({ "total": 1, "passed": 1 - failed - pending, "failed": failed, "pending": pending });
+            stored.checks_sha = "abc".into();
+            st.db.save_pull_request(&stored).unwrap();
+        };
+        let runs = |status: u16| fake.route("GET", &at("/commits/abc/check-runs"), status, json!({ "message": "No" }));
+        run("success");
+        for status in [502, 403] {
+            fake.route("GET", &at("/pulls/4"), status, json!({ "message": "No" }));
+            assert_eq!(confirm().await.unwrap_err().1, MERGE_UNREAD, "the pull request, {status}");
+        }
+        read(ready.clone());
+        for (failed, pending) in [(0, 0), (1, 0), (0, 1)] {
+            know(failed, pending);
+            runs(502);
+            assert_eq!(confirm().await.unwrap_err().1, MERGE_UNREAD, "its check runs, {failed} failed and {pending} pending before");
+        }
+        // An ordinary refresh too: what was known of this head stays, and another head's counts don't pass for its own.
+        know(0, 1);
+        runs(502);
+        assert_eq!(refresh(&st, &pr.id).await.unwrap().checks["pending"], 1);
+        let mut old = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        old.checks_sha = "older".into();
+        st.db.save_pull_request(&old).unwrap();
+        assert_eq!(refresh(&st, &pr.id).await.unwrap().checks["pending"], 0);
+        // Refused for good (a token that may not read them): what Loft knew of them still holds, a second time too.
+        for (failed, pending) in [(1, 0), (0, 1)] {
+            know(failed, pending);
+            runs(403);
+            for _ in 0..2 {
+                assert_eq!(confirm().await.unwrap_err().1, MERGE_NOT_READY, "{failed} failed and {pending} pending before");
+            }
+        }
+        // And the list it may read counts.
+        know(0, 0);
+        fake.route("GET", &at("/commits/abc/status"), 200, json!({ "statuses": [{ "state": "failure" }] }));
+        assert_eq!(confirm().await.unwrap_err().1, MERGE_NOT_READY);
+        fake.route("GET", &at("/commits/abc/status"), 200, json!({ "statuses": [] }));
+        assert_eq!(puts(), 0, "GitHub isn't asked to merge any of them");
+
+        // The PR card's Merge asks for none of it: it says what holds the PR, and merges.
+        merge(&st, &pr.id, None, Seen { sha: Some("abc"), ..Default::default() }).await.unwrap();
+        assert_eq!(puts(), 1);
+
+        // Ready again, it merges; so does one GitHub hasn't worked out yet, as right after another merge into its base.
+        run("success");
+        let _ = confirm().await.unwrap();
+        let mut unknown = ready.clone();
+        unknown["mergeable"] = Value::Null;
+        unknown["mergeable_state"] = json!("unknown");
+        read(unknown);
+        let _ = confirm().await.unwrap();
+        assert_eq!(puts(), 3);
+        // A token that may never read the check runs still merges one Loft knows as green.
+        read(ready);
+        know(0, 0);
+        runs(403);
+        let _ = confirm().await.unwrap();
+        assert_eq!(puts(), 4);
     }
 
     #[tokio::test]
@@ -883,7 +1158,18 @@ mod tests {
         (qa.project, qa.group) = (project.into(), project.into());
         qa.role = "qa".into();
         st.db.save_agent(&qa).unwrap();
+        let mut sec = crate::tasks::tests::agent(st, &format!("Security {project}"));
+        (sec.project, sec.group, sec.role) = (project.into(), project.into(), "security".into());
+        st.db.save_agent(&sec).unwrap();
         (dev, qa)
+    }
+
+    /// A Designer in the team `team` makes.
+    fn designer(st: &AppState, project: &str) -> crate::db::Agent {
+        let mut d = crate::tasks::tests::agent(st, &format!("Designer {project}"));
+        (d.project, d.group, d.role) = (project.into(), project.into(), "designer".into());
+        st.db.save_agent(&d).unwrap();
+        d
     }
 
     fn label_objects(names: &[&str]) -> Value {
@@ -1083,6 +1369,156 @@ mod tests {
         assert_eq!(ready_calls(&fake), 1);
     }
 
+    /// #887: a Delivery holds only its own PR, and only until it finishes.
+    #[tokio::test]
+    async fn a_pr_in_the_repo_of_an_unfinished_delivery_but_not_its_own_still_becomes_ready() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let delivery = |project: &str, pr: i64, state: &str| {
+            // The same repo, named in another case than the PR's link.
+            let repo = format!("Octo/{project}");
+            crate::delivery::record_spec(&st, &repo, 40, project, "", "spec/40-x");
+            crate::delivery::update(&st, &repo, 40, |d| (d.pr, d.state) = (Some(pr), state.into())).unwrap();
+        };
+        for (project, pr, state) in [("own-other", 9, "running"), ("own-code", 9, "running"), ("own-done", 1, "ready"), ("own-held", 1, "running")] {
+            delivery(project, pr, state);
+        }
+        let docs = draft_pr(&st, &fake, "own-other", 1, &[], &["docs/a.md"]).await;
+        assert!(!docs.draft, "a grill's Docs PR, say");
+        let code = draft_pr(&st, &fake, "own-code", 1, &["tests:green", "security:passed"], &["backend/src/a.rs"]).await;
+        assert!(!code.draft, "code, with its verdicts");
+        let done = draft_pr(&st, &fake, "own-done", 1, &[], &["docs/a.md"]).await;
+        assert!(!done.draft, "its Delivery is done");
+        assert_eq!(ready_calls(&fake), 3);
+        let held = draft_pr(&st, &fake, "own-held", 1, &[], &["docs/a.md"]).await;
+        assert!(held.draft, "its Delivery is building");
+        assert_eq!(ready_calls(&fake), 3);
+    }
+
+    /// #1153: with a Designer in the team, a web or app PR waits for design:passed; backend, docs and a team
+    /// without a Designer don't.
+    #[tokio::test]
+    async fn a_ui_pr_of_a_team_with_a_designer_waits_for_design_passed() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let all = ["tests:green", "qa:passed", "security:passed"];
+        for p in ["dsn-ui", "dsn-ios", "dsn-back", "dsn-docs", "dsn-ui-ok"] {
+            designer(&st, p);
+        }
+        let ui = draft_pr(&st, &fake, "dsn-ui", 1, &all, &["frontend/src/a.tsx"]).await;
+        assert_eq!((ui.kind.as_str(), ui.draft), ("ui", true), "no design:passed: still a draft");
+        let ios = draft_pr(&st, &fake, "dsn-ios", 2, &all, &["ios/LoftMac/A.swift"]).await;
+        assert_eq!((ios.kind.as_str(), ios.draft), ("ios", true));
+        assert_eq!(ready_calls(&fake), 0);
+        let ui_ok = draft_pr(&st, &fake, "dsn-ui-ok", 3, &["tests:green", "qa:passed", "security:passed", "design:passed"], &["frontend/src/a.tsx"]).await;
+        assert!(!ui_ok.draft, "with design:passed it is ready");
+        let back = draft_pr(&st, &fake, "dsn-back", 4, &["tests:green", "security:passed"], &["backend/src/a.rs"]).await;
+        assert!(!back.draft, "a backend PR doesn't need the Designer");
+        let docs = draft_pr(&st, &fake, "dsn-docs", 5, &[], &["docs/a.md"]).await;
+        assert!(!docs.draft, "nor a docs PR");
+        let alone = draft_pr(&st, &fake, "dsn-none", 6, &all, &["frontend/src/a.tsx"]).await;
+        assert!(!alone.draft, "a team without a Designer works as before");
+        assert_eq!(ready_calls(&fake), 4);
+    }
+
+    /// Saves `project`'s LoftFlow with these check steps (each a list of `(role, label)`).
+    async fn flow_with(st: &AppState, project: &str, checks: &[&[(&str, Option<&str>)]]) {
+        let mut steps = vec![json!({ "kind": "build", "roles": [{ "role": "dev" }] })];
+        for roles in checks {
+            steps.push(json!({ "kind": "check", "roles": roles.iter().map(|(r, l)| json!({ "role": r, "label": l })).collect::<Vec<_>>() }));
+        }
+        steps.push(json!({ "kind": "final_review", "roles": [{ "role": "code_reviewer" }] }));
+        let _ = crate::loftflow::put_route(axum::extract::State(st.clone()), axum::Json(json!({ "project": project, "steps": steps }))).await.ok().unwrap();
+    }
+
+    /// #1153: the verdicts a PR needs are its project's LoftFlow check roles, with their labels, that its team has an
+    /// agent for; they're on the PR for its card. A role taken out of the flow isn't needed any more.
+    #[tokio::test]
+    async fn the_verdicts_a_pr_needs_follow_its_projects_loftflow() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let cr = |p: &str| {
+            let mut a = crate::tasks::tests::agent(&st, &format!("Reviewer {p}"));
+            (a.project, a.group, a.role) = (p.into(), p.into(), "code_reviewer".into());
+            st.db.save_agent(&a).unwrap();
+        };
+        // The Code reviewer and the Designer (on ui) check; QA and Security aren't in the flow.
+        for p in ["flow-back", "flow-ui"] {
+            designer(&st, p);
+            cr(p);
+            flow_with(&st, p, &[&[("code_reviewer", None)], &[("designer", Some("ui"))]]).await;
+        }
+        let back = draft_pr(&st, &fake, "flow-back", 1, &["tests:green"], &["backend/src/a.rs"]).await;
+        assert_eq!((back.needs.clone(), back.draft), (vec!["tests".to_string()], false), "the Code reviewer's tests is all it needs");
+        let ui = draft_pr(&st, &fake, "flow-ui", 2, &["tests:green"], &["frontend/src/a.tsx"]).await;
+        assert_eq!((ui.needs.clone(), ui.draft), (vec!["tests".to_string(), "design".to_string()], true));
+        assert_eq!(serde_json::to_value(&ui).unwrap()["needs"], json!(["tests", "design"]), "the card gets it");
+
+        // A role with another label counts only on a PR carrying it; a role no agent of the team has, never.
+        flow_with(&st, "flow-label", &[&[("qa", None), ("security", Some("risky")), ("code_reviewer", None)]]).await;
+        let plain = draft_pr(&st, &fake, "flow-label", 3, &["tests:green"], &["backend/src/a.rs"]).await;
+        assert_eq!((plain.needs.clone(), plain.draft), (vec!["tests".to_string()], false), "no Code reviewer in the team, no `risky`");
+        flow_with(&st, "flow-label2", &[&[("qa", None), ("security", Some("risky"))]]).await;
+        let risky = draft_pr(&st, &fake, "flow-label2", 4, &["tests:green", "risky"], &["backend/src/a.rs"]).await;
+        assert_eq!((risky.needs.clone(), risky.draft), (vec!["tests".to_string(), "security".to_string()], true));
+
+        // The Designer taken out of the flow: the UI PR no longer waits for it.
+        flow_with(&st, "flow-ui", &[&[("code_reviewer", None)]]).await;
+        let ui = refresh(&st, &ui.id).await.unwrap();
+        assert_eq!((ui.needs.clone(), ui.draft), (vec!["tests".to_string()], false));
+        // A role added to the flow is needed from the next read.
+        flow_with(&st, "flow-back", &[&[("code_reviewer", None), ("security", None)], &[("designer", Some("ui"))]]).await;
+        let back = refresh(&st, &back.id).await.unwrap();
+        assert_eq!(back.needs, ["tests", "security"], "Security added; the ui Designer still skips a backend PR");
+    }
+
+    /// #1153: flow labels match ignoring case, as the Delivery's do: a Designer on `UI` still checks a UI PR, and a
+    /// Security on `Risky` a PR labelled `risky`.
+    #[tokio::test]
+    async fn flow_labels_match_ignoring_case() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        designer(&st, "case-ui");
+        flow_with(&st, "case-ui", &[&[("qa", None), ("security", None)], &[("designer", Some("UI"))]]).await;
+        let ui = draft_pr(&st, &fake, "case-ui", 1, &["tests:green", "qa:passed", "security:passed"], &["frontend/src/a.tsx"]).await;
+        assert_eq!((ui.needs.clone(), ui.draft), (vec!["tests".to_string(), "qa".to_string(), "security".to_string(), "design".to_string()], true));
+        flow_with(&st, "case-risky", &[&[("qa", None), ("security", Some("Risky"))]]).await;
+        let risky = draft_pr(&st, &fake, "case-risky", 2, &["tests:green", "risky"], &["backend/src/a.rs"]).await;
+        assert_eq!((risky.needs.clone(), risky.draft), (vec!["tests".to_string(), "security".to_string()], true));
+        assert_eq!(ready_calls(&fake), 0);
+    }
+
+    /// A non-docs PR no checker of its team reviews is left a draft: nothing it needs is a pass.
+    #[tokio::test]
+    async fn a_pr_no_checker_of_its_team_reviews_stays_a_draft() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        // Only the Code reviewer checks, and the team has none.
+        flow_with(&st, "unreviewed", &[&[("code_reviewer", None)]]).await;
+        let pr = draft_pr(&st, &fake, "unreviewed", 1, &["tests:green", "security:passed"], &["backend/src/a.rs"]).await;
+        assert!(pr.needs.is_empty(), "{:?}", pr.needs);
+        assert!(pr.draft);
+        assert_eq!(ready_calls(&fake), 0);
+    }
+
+    /// #1153: what a PR needs follows its opener's team, whichever agent's row is refreshed: another team sharing the
+    /// PR, with no Designer of its own, can't make a UI PR ready without design:passed.
+    #[tokio::test]
+    async fn another_teams_share_cant_make_the_pr_ready() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        designer(&st, "share-a");
+        let first = draft_pr(&st, &fake, "share-a", 1, &["tests:green", "qa:passed", "security:passed"], &["frontend/src/a.tsx"]).await;
+        assert!(first.draft, "no design:passed");
+        let (other, _) = team(&st, "share-b");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let theirs = register(&st, &other.id, "octo/share-a", 1, None).await.unwrap();
+        assert_ne!(theirs.id, first.id);
+        assert!(theirs.needs.contains(&"design".to_string()), "{:?}", theirs.needs);
+        assert!(theirs.draft);
+        assert_eq!(ready_calls(&fake), 0);
+    }
+
     #[test]
     fn the_kind_of_a_change_comes_from_its_files() {
         let k = |f: &[&str]| kind_of(&f.iter().map(|s| s.to_string()).collect::<Vec<_>>());
@@ -1259,6 +1695,62 @@ mod tests {
         assert!(reasons.iter().any(|r| r.starts_with("Loft marked it ready")), "{reasons:?}");
     }
 
+
+    /// #1153: the Designer's design:passed is the last verdict a UI PR needs: it marks it ready and wakes the Lead.
+    /// Only the team's Designer may set it, and it may set no other kind.
+    #[tokio::test]
+    async fn the_designers_pass_marks_a_ui_pr_ready_and_only_the_designer_may_set_it() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let iris = designer(&st, "dsn-last");
+        let boss = lead(&st, "dsn-last");
+        let (_, far_designer) = (team(&st, "dsn-far"), designer(&st, "dsn-far"));
+        let pr = draft_pr(&st, &fake, "dsn-last", 9, &["tests:green", "qa:passed", "security:passed"], &["frontend/src/a.tsx"]).await;
+        assert!(pr.draft);
+        let qa = st.db.list_agents().unwrap().into_iter().find(|a| a.name == "Tester dsn-last").unwrap();
+        let url = "https://github.com/octo/dsn-last/pull/9";
+        for who in [&qa, &far_designer] {
+            let err = set_verdict(&st, who, url, "design", true, "abcdef1", "").await.unwrap_err();
+            assert!(err.starts_with("Only a Designer of the team"), "{err}");
+        }
+        assert!(set_verdict(&st, &iris, url, "qa", true, "abcdef1", "").await.unwrap_err().starts_with("Only a QA"), "a Designer sets only design");
+        assert_eq!(ready_calls(&fake), 0);
+
+        fake.route("POST", "/repos/octo/dsn-last/labels", 201, json!({}));
+        fake.route("POST", "/repos/octo/dsn-last/issues/9/labels", 200, label_objects(&["tests:green", "qa:passed", "security:passed", "design:passed"]));
+        fake.route("DELETE", "/repos/octo/dsn-last/issues/9/labels/design%3Achanges", 404, json!({ "message": "Label does not exist" }));
+        set_verdict(&st, &iris, url, "design", true, "abcdef1", "").await.unwrap();
+        let pr = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        assert!(!pr.draft && pr.ready_sha == "abcdef1234", "{pr:?}");
+        assert_eq!(ready_calls(&fake), 1);
+        let w = wakes(&st, &boss);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].2.contains("ready to merge") && w[0].2.contains("design:passed"), "{}", w[0].2);
+    }
+
+    /// #1153: design:changes keeps a UI PR a draft, tells the Lead nothing, and sends the opener the Designer's comment.
+    #[tokio::test]
+    async fn design_changes_keeps_the_pr_a_draft_and_wakes_the_opener() {
+        let st = state_with_token();
+        let fake = own_fake(&st);
+        let iris = designer(&st, "dsn-fail");
+        let boss = lead(&st, "dsn-fail");
+        let pr = draft_pr(&st, &fake, "dsn-fail", 10, &["tests:green", "qa:passed", "security:passed"], &["frontend/src/a.tsx"]).await;
+        let dev = st.db.get_agent(&pr.agent_id).unwrap().unwrap();
+        fake.route("POST", "/repos/octo/dsn-fail/labels", 201, json!({}));
+        fake.route("POST", "/repos/octo/dsn-fail/issues/10/labels", 200, label_objects(&["tests:green", "qa:passed", "security:passed", "design:changes"]));
+        fake.route("DELETE", "/repos/octo/dsn-fail/issues/10/labels/design%3Apassed", 404, json!({}));
+        let link = "https://github.com/octo/dsn-fail/pull/10#issuecomment-2";
+        set_verdict(&st, &iris, "https://github.com/octo/dsn-fail/pull/10", "design", false, "abcdef1", link).await.unwrap();
+
+        let pr = st.db.get_pull_request(&pr.id).unwrap().unwrap();
+        assert!(pr.draft);
+        assert_eq!(ready_calls(&fake), 0);
+        assert!(wakes(&st, &boss).is_empty(), "not ready: the Lead isn't told");
+        let w = wakes(&st, &dev);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].0 == "Designer dsn-fail" && w[0].2.contains("design:changes") && w[0].2.contains(link), "{w:?}");
+    }
 
     /// The messages agents sent `to` (their wakes), with their ticket, and no real Claude started for them.
     fn wakes(st: &AppState, to: &crate::db::Agent) -> Vec<(String, Option<String>, String)> {

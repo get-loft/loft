@@ -50,13 +50,17 @@ test("/grill-ui takes the text after it as the topic, and waits for one without 
   assert.equal(UI_GRILL_HINT, "Add what to design, like the PR card, or #N for a spec or ticket not started yet, then press Enter.");
 });
 
-test("/grill and /grill-ui with images start their grill; any other command with images goes as a message", () => {
-  const names = ["/grill", "/grill-ui", "/compact"];
-  const route = (text: string, images: boolean) => sendRoute(splitCommand(text, names, null)?.command, images);
+test("/grill and /grill-ui with images start their grill; another of Loft's runs without them, and the CLI's goes as a message", () => {
+  const names = ["/grill", "/grill-ui", "/compact", "/review"];
+  const route = (text: string, images: boolean) => {
+    const command = splitCommand(text, names, null)?.command;
+    return sendRoute(command, images, { loft: !!command && command !== "/review" });
+  };
   assert.equal(route("/grill-ui the PR card, like these", true), "grill-ui");
   assert.equal(route("/grill pricing", true), "grill");
   assert.equal(route("/grill-ui", true), "grill-ui", "no topic: the hint shows, and the images stay attached");
-  assert.equal(route("/compact keep the plan", true), "message", "/compact with images goes as a message with them");
+  assert.equal(route("/compact keep the plan", true), "command", "one of Loft's runs, and the images stay in the composer");
+  assert.equal(route("/review 12", true), "message", "one of the CLI's goes as a message with them");
   assert.equal(route("look at these", true), "message");
   // Without images, nothing changes.
   assert.equal(route("/grill-ui the PR card", false), "grill-ui");

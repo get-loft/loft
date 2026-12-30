@@ -167,8 +167,9 @@ export function chipsByRole(tickets: LiveTicket[], roleOf: RoleOf): Map<string, 
   return m;
 }
 
-/** A log line in words, for the thread and the nodes: "Built it", "Passed", "Asked for changes"; the CI's "Failed". */
+/** A log line in words, for the thread and the nodes: "Built it", "Passed", "Asked for changes"; the CI's (on GitHub,
+ *  or Loft CI's: "loft_ci") "Failed". */
 export function eventWords(by: string, what: string): string {
-  if (by === "ci") return what === "pass" ? "Passed" : "Failed";
+  if (by === "ci" || by === "loft_ci") return what === "pass" ? "Passed" : "Failed";
   return { built: "Built it", fixed: "Fixed it", pass: "Passed", changes: "Asked for changes", working: "Working", skipped: "Skipped" }[what] ?? what;
 }

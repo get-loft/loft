@@ -1,17 +1,22 @@
 import { useEffect, useRef, useState } from "react";
-import { FileUp, X } from "lucide-react";
+import { FileUp, TriangleAlert, X } from "lucide-react";
 import { api, roleLabel, type Agent } from "../../lib/api";
 import { applyPick, createPayload, currentPick, EMPTY_FORM, refillTemplate, rolePicks, withTeam, type AgentTemplate } from "../../lib/newAgent";
 import { RoleField } from "./RolePicker";
-import { INTERVALS, MODELS, PROJECTS_SUB, roleHint } from "./Inspector";
+import { INTERVALS, PROJECTS_SUB, roleHint } from "./Inspector";
+import { useFreshRepos } from "../../hooks/lists";
+import { harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
+import type { HarnessId } from "../../lib/api";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { teamOf, withTyped } from "../../lib/team";
+import { codexWarning } from "../../lib/permissionModes";
 import { Dialog } from "../../components/Dialog";
 import { ActionButton } from "../../components/ActionButton";
-import { ErrorLine } from "../../components/Callout";
+import { Callout, ErrorLine } from "../../components/Callout";
 import { useAction } from "../../lib/useAction";
 
 export function NewAgentDialog({ groups, projects, onClose, onImport, onCreated }: { groups: string[]; projects: string[]; onClose: () => void; onImport: () => void; onCreated: (a: Agent) => void }) {
+  useFreshRepos();
   const [form, setForm] = useState(EMPTY_FORM);
   const [typed, setTyped] = useState("");
   const creating = useAction();
@@ -56,13 +61,19 @@ export function NewAgentDialog({ groups, projects, onClose, onImport, onCreated 
   }, [main]);
   const { team: teamPicks, solo } = rolePicks(templates, roleLabel);
   const current = currentPick(form, [...teamPicks, ...solo]);
-  const model = !modelPicked && teamModel ? teamModel : form.model;
+  // Harness first, then one of its models. The team model is a Claude one: an agent on Codex starts on its own.
+  const harnesses = useHarnesses();
+  const harness = harnessIn(harnesses, form.harness ?? "claude");
+  const model =
+    harness.id === "claude" ? (!modelPicked && teamModel ? teamModel : form.model)
+    : harness.models.some((m) => m.id === form.model) ? form.model
+    : (harness.models[0]?.id ?? "");
   const customInterval = !INTERVALS.some((i) => i.value === form.interval_minutes);
   const close = () => (moved ? onCreated(moved.agent) : onClose());
 
   const create = () =>
     creating.run(async () => {
-      const { notice, ...a } = await api.createAgent(createPayload(withTyped({ ...form, model }, typed)));
+      const { notice, ...a } = await api.createAgent(createPayload(withTyped({ ...form, harness: harness.id, model }, typed)));
       if (notice) setMoved({ agent: a, notice });
       else onCreated(a);
     });
@@ -113,16 +124,33 @@ export function NewAgentDialog({ groups, projects, onClose, onImport, onCreated 
           <span className="eyebrow">Standing instructions</span>
           <textarea className="input min-h-[96px] resize-none" placeholder="What does this agent own? What should it do when it wakes up?" value={form.prompt} onChange={(e) => set("prompt", e.target.value)} />
         </label>
-        <div className="grid grid-cols-2 gap-3">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <label className="space-y-1.5">
+            <span className="eyebrow">Harness</span>
+            <select className="input" value={harness.id} onChange={(e) => {
+              const h = harnessIn(harnesses, e.target.value as HarnessId);
+              setForm((f) => ({ ...f, harness: h.id, model: h.id === "claude" ? EMPTY_FORM.model : (h.models[0]?.id ?? "") }));
+              setModelPicked(false);
+            }}>
+              {harnesses.map((h) => (
+                <option key={h.id} value={h.id} disabled={!h.installed && h.id !== harness.id}>{h.label}{h.installed ? "" : " (not installed)"}</option>
+              ))}
+            </select>
+          </label>
           <label className="space-y-1.5">
             <span className="eyebrow">Model</span>
-            <select className="input" value={model} title={model === teamModel && !modelPicked ? `${main}'s team model` : undefined} onChange={(e) => {
+            <select className="input" value={model} title={harness.id === "claude" && model === teamModel && !modelPicked ? `${main}'s team model` : undefined} onChange={(e) => {
               setModelPicked(true);
               set("model", e.target.value);
             }}>
-              {MODELS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
+              {modelsWith(harness, model).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
             </select>
+            <span className="block text-[11.5px] text-fg-3">{modelIn(harness, model).description}</span>
           </label>
+        </div>
+        {/* A new agent starts on Auto, which on Codex runs without asking. */}
+        {harness.id === "codex" && <Callout tone="warn" icon={<TriangleAlert />}>{codexWarning(form.name.trim() || "this agent", "auto")}</Callout>}
+        <div className="grid grid-cols-2 gap-3">
           <label className="space-y-1.5">
             <span className="eyebrow">Autonomy</span>
             {/* A template's schedule (every 3 hours, weekly) is a Custom one, in minutes, as in the agent's settings. */}

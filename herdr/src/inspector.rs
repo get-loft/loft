@@ -9,6 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthChar;
 
 use crate::composer::Composer;
 use crate::transcript::{AGENT, BAD, DIM, WARN, clip, input_summary, wrap};
@@ -95,6 +96,8 @@ enum Kind {
     Choice(Choices),
     /// A choice stored as a number.
     Number(Choices),
+    /// The permission mode, whose choices depend on the harness.
+    Mode,
 }
 
 const FIELDS: &[(&str, &str, Kind)] = &[
@@ -104,7 +107,7 @@ const FIELDS: &[(&str, &str, Kind)] = &[
     ("role", "Role", Kind::Choice(ROLES)),
     ("model", "Model", Kind::Choice(MODELS)),
     ("effort", "Effort", Kind::Choice(EFFORTS)),
-    ("permission_mode", "Permissions", Kind::Choice(MODES)),
+    ("permission_mode", "Permissions", Kind::Mode),
     ("interval_minutes", "Schedule", Kind::Number(INTERVALS)),
     ("subagent_model", "Subagent model", Kind::Choice(SUB_MODELS)),
     ("prompt", "Instructions", Kind::Long),
@@ -122,6 +125,17 @@ fn field_value(agent: &Value, key: &str) -> String {
 
 fn label_of(choices: Choices, value: &str) -> String {
     choices.iter().find(|(v, _)| *v == value).map(|(_, l)| l.to_string()).unwrap_or_else(|| if value.is_empty() { "Default".into() } else { value.to_string() })
+}
+
+/// Codex runs with no approvals inside its sandbox (backend/src/codex.rs), so an agent on it has two modes: Plan only,
+/// and running without asking, which is every other mode it can have saved.
+fn on_codex(agent: &Value) -> bool {
+    field_value(agent, "harness") == "codex"
+}
+
+fn mode_label(agent: &Value) -> String {
+    let mode = field_value(agent, "permission_mode");
+    if on_codex(agent) && mode != "plan" { "Runs without asking".into() } else { label_of(MODES, &mode) }
 }
 
 /// A schedule the list doesn't name, such as one set by an agent: "Every 7 days".
@@ -180,6 +194,10 @@ pub struct Inspector {
     pub memories: Option<Vec<Value>>,
     pub files: Option<Vec<Value>>,
     open_memory: Option<i64>,
+    /// On Codex, the last mode the agent had other than Plan only: "Runs without asking" gives it back.
+    own_mode: Option<String>,
+    /// The request whose rule the last draw showed whole: `a` saves only that one.
+    rule_seen: Option<String>,
 }
 
 fn strings(agent: &Value, key: &str) -> Vec<String> {
@@ -192,9 +210,45 @@ pub fn pending(perms: &HashMap<String, Value>) -> Vec<&Value> {
     p
 }
 
+/// Whether the agent asked for the rule itself (`request_permission`): allowing it always saves the rule, so there's no
+/// Allow once.
+pub fn asks_rule(p: &Value) -> bool {
+    p.get("source").and_then(|s| s.as_str()) == Some("request")
+}
+
+/// What `a` does on such a request: `words`, then the rule it saves, whole, on as many lines as it takes. A character
+/// that would show as nothing or as a space is written out as its code.
+pub fn rule_lines(p: &Value, words: &str, w: usize) -> Vec<String> {
+    let rule = p.get("rule").and_then(|r| r.as_str()).unwrap_or("");
+    let blank = |c: char| c != ' ' && (c.is_whitespace() || c.width().unwrap_or(0) == 0 || matches!(c, '\u{2800}' | '\u{115f}' | '\u{3164}' | '\u{ffa0}'));
+    let shown: String = rule.chars().map(|c| if blank(c) { format!("\\u{{{:x}}}", c as u32) } else { c.to_string() }).collect();
+    wrap(&format!("{words} {shown}"), w)
+}
+
 impl Inspector {
     pub fn new() -> Self {
-        Self { tab: Tab::Actions, sel: 0, editing: None, memories: None, files: None, open_memory: None }
+        Self { tab: Tab::Actions, sel: 0, editing: None, memories: None, files: None, open_memory: None, own_mode: None, rule_seen: None }
+    }
+
+    /// Takes in the agent as Loft last sent it. Off Codex there's no mode to give back: the user sees and picks all five.
+    pub fn see(&mut self, agent: &Value) {
+        let mode = field_value(agent, "permission_mode");
+        if !on_codex(agent) {
+            self.own_mode = None;
+        } else if !mode.is_empty() && mode != "plan" {
+            self.own_mode = Some(mode);
+        }
+    }
+
+    /// The next (or previous) permission mode: one of five, or on Codex the other of its two.
+    fn cycle_mode(&self, agent: &Value, back: bool) -> Do {
+        let mode = field_value(agent, "permission_mode");
+        let next = match on_codex(agent) {
+            false => cycle(MODES, &mode, back),
+            true if mode == "plan" => self.own_mode.as_deref().unwrap_or("auto"),
+            true => "plan",
+        };
+        Do::Patch(json!({ "permission_mode": next }))
     }
 
     fn rows(&self, agent: &Value, perms: &HashMap<String, Value>) -> Vec<Row> {
@@ -337,12 +391,12 @@ impl Inspector {
             }
             code => {
                 let Some(row) = rows.get(self.sel).cloned() else { return Do::Nothing };
-                self.on_row(row, code, agent)
+                self.on_row(row, code, agent, perms)
             }
         }
     }
 
-    fn on_row(&mut self, row: Row, code: KeyCode, agent: &Value) -> Do {
+    fn on_row(&mut self, row: Row, code: KeyCode, agent: &Value, perms: &HashMap<String, Value>) -> Do {
         let activate = matches!(code, KeyCode::Enter | KeyCode::Char(' '));
         let back = matches!(code, KeyCode::Char('-') | KeyCode::Backspace);
         let delete = matches!(code, KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace);
@@ -354,6 +408,7 @@ impl Inspector {
                 match kind {
                     Kind::Choice(c) if activate || back => Do::Patch(json!({ key: cycle(c, &value, back) })),
                     Kind::Number(c) if activate || back => Do::Patch(json!({ key: cycle(c, &value, back).parse::<i64>().unwrap_or(0) })),
+                    Kind::Mode if activate || back => self.cycle_mode(agent, back),
                     Kind::Text if activate => {
                         self.editing = Some((Editing::Field(key), Composer::with(&value)));
                         Do::Nothing
@@ -362,13 +417,18 @@ impl Inspector {
                     _ => Do::Nothing,
                 }
             }
+            Row::Pending(id) if perms.get(&id).is_some_and(asks_rule) => match code {
+                KeyCode::Char('a') if self.rule_seen.as_ref() == Some(&id) => Do::Decide(id, "allow_always"),
+                KeyCode::Char('n') => Do::Decide(id, "deny"),
+                _ => Do::Nothing,
+            },
             Row::Pending(id) => match code {
                 KeyCode::Char('y') | KeyCode::Enter => Do::Decide(id, "allow_once"),
                 KeyCode::Char('a') => Do::Decide(id, "allow_always"),
                 KeyCode::Char('n') => Do::Decide(id, "deny"),
                 _ => Do::Nothing,
             },
-            Row::Mode if activate || back => Do::Patch(json!({ "permission_mode": cycle(MODES, &field_value(agent, "permission_mode"), back) })),
+            Row::Mode if activate || back => self.cycle_mode(agent, back),
             Row::Tool(key, i) if delete => {
                 let mut list = strings(agent, key);
                 if i < list.len() {
@@ -400,13 +460,16 @@ impl Inspector {
         }
     }
 
-    pub fn hints(&self) -> &'static str {
+    /// `rule`: the selected row is a request for a rule, which `y` doesn't allow; and neither does `a` unless it shows whole.
+    pub fn hints(&self, rule: bool) -> &'static str {
         if self.editing.is_some() {
             return "enter save · esc cancel";
         }
         match self.tab {
             Tab::Actions => "↑↓ choose · enter run · ←→ tabs · tab back to chat",
             Tab::Config => "enter change · - previous · ←→ tabs · tab back to chat",
+            Tab::Access if rule && self.rule_seen.is_none() => "n deny · ↑↓ choose · ←→ tabs",
+            Tab::Access if rule => "a always allow · n deny · ↑↓ choose · ←→ tabs",
             Tab::Access => "y allow · a always · n deny · enter change · d remove",
             Tab::Memory => "enter open · d forget · r reload · ←→ tabs",
             Tab::Files => "r reload · ←→ tabs · tab back to chat",
@@ -434,6 +497,8 @@ impl Inspector {
         let rows = self.rows(agent, perms);
         self.fix_sel(&rows);
         let mut sel_line = 0;
+        // Where the selected request's rule ends, and whose it is.
+        let mut rule_end: Option<(usize, String)> = None;
         for (i, row) in rows.iter().enumerate() {
             let selected = focused && i == self.sel;
             if i == self.sel {
@@ -459,6 +524,7 @@ impl Inspector {
                             Some((_, l)) => l.to_string(),
                             None => every(value.parse().unwrap_or(0)),
                         },
+                        Kind::Mode => mode_label(agent),
                         Kind::Text | Kind::Long => {
                             let first = value.lines().next().unwrap_or("").to_string();
                             if first.is_empty() { "—".into() } else { first }
@@ -491,14 +557,20 @@ impl Inspector {
                         for l in wrap(&input_summary(p.get("input")), w.saturating_sub(4)).into_iter().take(if selected { 8 } else { 2 }) {
                             lines.push(Line::styled(format!("     {l}"), Style::new().fg(DIM)));
                         }
-                        if selected {
+                        if selected && asks_rule(p) {
+                            for l in rule_lines(p, "a always allow", w.saturating_sub(4)) {
+                                lines.push(Line::styled(format!("     {l}"), Style::new().fg(WARN)));
+                            }
+                            lines.push(Line::styled("     n deny", Style::new().fg(WARN)));
+                            rule_end = Some((lines.len(), id.clone()));
+                        } else if selected {
                             lines.push(Line::styled("     y allow once · a always · n deny", Style::new().fg(WARN)));
                         }
                     }
                 }
                 Row::Mode => {
                     lines.push(Line::styled(format!(" {mark}Permission mode"), Style::new().fg(DIM)));
-                    lines.push(Line::styled(format!("     {}", label_of(MODES, &field_value(agent, "permission_mode"))), hi(Style::new())));
+                    lines.push(Line::styled(format!("     {}", mode_label(agent)), hi(Style::new())));
                 }
                 Row::Tool(key, ti) => {
                     let t = strings(agent, key).get(*ti).cloned().unwrap_or_default();
@@ -546,11 +618,24 @@ impl Inspector {
         }
         let hint_h = 2u16;
         let body_h = inner.height.saturating_sub(hint_h) as usize;
-        let skip = sel_line.saturating_sub(body_h.saturating_sub(4));
+        let mut skip = sel_line.saturating_sub(body_h.saturating_sub(4));
+        let on_rule = rule_end.is_some();
+        self.rule_seen = None;
+        if let Some((end, id)) = rule_end {
+            // The rule shows down to its end, or `a` doesn't save it.
+            skip = skip.max(end.saturating_sub(body_h)).min(sel_line);
+            if end - skip <= body_h {
+                self.rule_seen = Some(id);
+            } else if body_h > 0 {
+                let why = wrap("Too long to show here: allow it on the web", w.saturating_sub(4));
+                lines.truncate(skip + body_h.saturating_sub(why.len()));
+                lines.extend(why.into_iter().map(|l| Line::styled(format!("     {l}"), Style::new().fg(WARN))));
+            }
+        }
         let body: Vec<Line> = lines.into_iter().skip(skip).collect();
         f.render_widget(Paragraph::new(body), Rect { height: inner.height.saturating_sub(hint_h), ..inner });
         let hints = Rect { y: inner.y + inner.height.saturating_sub(hint_h), height: hint_h, ..inner };
-        let text: Vec<Line> = wrap(if focused { self.hints() } else { "tab or ctrl+s to use the sidebar" }, w).into_iter().map(|l| Line::styled(format!(" {l}"), Style::new().fg(DIM))).collect();
+        let text: Vec<Line> = wrap(if focused { self.hints(on_rule) } else { "tab or ctrl+s to use the sidebar" }, w).into_iter().map(|l| Line::styled(format!(" {l}"), Style::new().fg(DIM))).collect();
         f.render_widget(Paragraph::new(text), hints);
     }
 }
@@ -609,11 +694,179 @@ mod tests {
         assert_eq!(i.key(key(KeyCode::Char('d')), &agent, &perms), Do::Patch(json!({"allowed_tools":["WebFetch"]})));
     }
 
+    fn screen(i: &mut Inspector, w: u16, h: u16, perms: &HashMap<String, Value>) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        t.draw(|f| i.draw(f, f.area(), &agent("claude", "default"), perms, true)).unwrap();
+        t.backend().to_string()
+    }
+
+    fn asked(source: &str, rule: &str) -> HashMap<String, Value> {
+        HashMap::from([("p1".to_string(), json!({"id":"p1","status":"pending","source":source,"tool_name":rule,"rule":rule,"input":{}}))])
+    }
+
+    #[test]
+    fn a_request_for_a_rule_is_always_allowed_or_denied_never_once() {
+        let a = agent("claude", "default");
+        let mut i = Inspector::new();
+        i.set_tab(Tab::Access);
+        let perms = asked("request", "Bash(npm *)");
+        let s = screen(&mut i, 50, 30, &perms);
+        assert!(s.contains("a always allow Bash(npm *)") && s.contains("n deny"), "{s}");
+        assert!(!s.contains("once") && !s.contains("y allow"), "{s}");
+        for code in [KeyCode::Char('y'), KeyCode::Enter] {
+            assert_eq!(i.key(key(code), &a, &perms), Do::Nothing, "{code:?}");
+        }
+        assert_eq!(i.key(key(KeyCode::Char('a')), &a, &perms), Do::Decide("p1".into(), "allow_always"));
+        assert_eq!(i.key(key(KeyCode::Char('n')), &a, &perms), Do::Decide("p1".into(), "deny"));
+
+        // A blocked tool call keeps its three answers.
+        let perms = asked("prompt", "Bash");
+        let s = screen(&mut i, 50, 30, &perms);
+        assert!(s.contains("y allow once · a always · n deny"), "{s}");
+        for code in [KeyCode::Char('y'), KeyCode::Enter] {
+            assert_eq!(i.key(key(code), &a, &perms), Do::Decide("p1".into(), "allow_once"));
+        }
+    }
+
+    #[test]
+    fn a_saves_only_a_rule_the_screen_shows_whole() {
+        let a = agent("claude", "default");
+        let mut i = Inspector::new();
+        i.set_tab(Tab::Access);
+        let long = format!("Bash({}END *)", "make-it-long ".repeat(20));
+        let perms = asked("request", &long);
+        let s = screen(&mut i, 50, 30, &perms);
+        assert!(s.contains("END *)"), "wrapped, not cut: {s}");
+        assert_eq!(i.key(key(KeyCode::Char('a')), &a, &perms), Do::Decide("p1".into(), "allow_always"));
+        let s = screen(&mut i, 50, 9, &perms);
+        assert!(!s.contains("END *)") && s.contains("Too long to show here: allow it on the web"), "{s}");
+        assert!(!s.contains("a always allow · n deny") && s.contains("n deny · ↑↓ choose"), "the keys don't offer a: {s}");
+        // Narrow, the sentence wraps: where to allow it is never cut.
+        let s = screen(&mut i, 34, 9, &perms);
+        assert!(s.contains("Too long to show here") && s.contains("on the web"), "{s}");
+        assert_eq!(i.key(key(KeyCode::Char('a')), &a, &perms), Do::Nothing);
+        assert_eq!(i.key(key(KeyCode::Char('n')), &a, &perms), Do::Decide("p1".into(), "deny"));
+
+        let hidden = json!({"rule":"Bash(ls\u{200b}\u{202e}\n\u{3164}*)"});
+        assert_eq!(rule_lines(&hidden, "a", 80), ["a Bash(ls\\u{200b}\\u{202e}\\u{a}\\u{3164}*)"]);
+    }
+
     #[test]
     fn opening_memory_asks_to_load_it_once() {
         let mut i = Inspector::new();
         assert_eq!(i.set_tab(Tab::Memory), Do::LoadMemories);
         i.memories = Some(vec![]);
         assert_eq!(i.set_tab(Tab::Memory), Do::Nothing);
+    }
+
+    /// The two places that show and change the permission mode: Access's line and Config's Permissions field.
+    const PLACES: [(Tab, usize); 2] = [(Tab::Access, 0), (Tab::Config, 6)];
+
+    fn agent(harness: &str, mode: &str) -> Value {
+        json!({"harness":harness,"permission_mode":mode,"model":"opus","allowed_tools":[],"disallowed_tools":[]})
+    }
+
+    /// An inspector on that place's row, with the agent already seen.
+    fn at((tab, row): (Tab, usize), agent: &Value) -> Inspector {
+        let mut i = Inspector::new();
+        i.see(agent);
+        i.set_tab(tab);
+        for _ in 0..row {
+            i.key(key(KeyCode::Down), agent, &HashMap::new());
+        }
+        i
+    }
+
+    /// The mode a key asks Loft to save.
+    fn picks(i: &mut Inspector, code: KeyCode, agent: &Value) -> String {
+        match i.key(key(code), agent, &HashMap::new()) {
+            Do::Patch(p) if p.as_object().is_some_and(|o| o.len() == 1) => field_value(&p, "permission_mode"),
+            d => panic!("{d:?}"),
+        }
+    }
+
+    /// The mode on screen: the line under the place's label, in the narrowest sidebar.
+    fn shown(i: &mut Inspector, agent: &Value) -> String {
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(36, 40)).unwrap();
+        t.draw(|f| i.draw(f, f.area(), agent, &HashMap::new(), true)).unwrap();
+        let cells = t.backend().buffer().content();
+        let lines: Vec<String> = cells.chunks(36).map(|l| l.iter().map(|c| c.symbol()).collect::<String>().trim_matches(['│', '▸', ' ']).to_string()).collect();
+        let label = if i.tab == Tab::Access { "Permission mode" } else { "Permissions" };
+        lines[lines.iter().position(|l| l == label).unwrap() + 1].clone()
+    }
+
+    #[test]
+    fn codex_shows_and_offers_only_its_two_modes() {
+        for place in PLACES {
+            for mode in ["auto", "default", "acceptEdits", "bypassPermissions"] {
+                let (runs, plan) = (agent("codex", mode), agent("codex", "plan"));
+                let mut i = at(place, &runs);
+                assert_eq!(shown(&mut i, &runs), "Runs without asking", "{mode}");
+                // Both ways it goes to Plan only, and from there back to the agent's own mode.
+                for code in [KeyCode::Enter, KeyCode::Char('-')] {
+                    assert_eq!(picks(&mut i, code, &runs), "plan", "{mode}");
+                    i.see(&plan);
+                    assert_eq!(shown(&mut i, &plan), "Plan only");
+                    assert_eq!(picks(&mut i, code, &plan), mode);
+                    i.see(&runs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_runs_as_auto_when_only_plan_is_known() {
+        let plan = agent("codex", "plan");
+        for place in PLACES {
+            for code in [KeyCode::Enter, KeyCode::Char('-')] {
+                assert_eq!(picks(&mut at(place, &plan), code, &plan), "auto");
+            }
+        }
+        // A mode the agent left while on Claude Code isn't one to give back.
+        let mut i = at(PLACES[0], &agent("claude", "bypassPermissions"));
+        i.see(&agent("claude", "plan"));
+        i.see(&plan);
+        assert_eq!(picks(&mut i, KeyCode::Enter, &plan), "auto");
+    }
+
+    #[test]
+    fn codex_gives_back_the_last_mode_it_had_there() {
+        let on = |modes: &[(&str, &str)]| {
+            let mut i = at(PLACES[0], &agent("codex", "bypassPermissions"));
+            for (harness, mode) in modes {
+                i.see(&agent(harness, mode));
+            }
+            picks(&mut i, KeyCode::Enter, &agent("codex", "plan"))
+        };
+        assert_eq!(on(&[("codex", "default"), ("codex", "plan")]), "default", "changed on the web");
+        assert_eq!(on(&[("claude", "default"), ("claude", "plan"), ("codex", "plan")]), "auto", "left Codex");
+    }
+
+    #[test]
+    fn another_field_leaves_the_mode_saved_on_codex_alone() {
+        let a = agent("codex", "default");
+        for tab in [Tab::Access, Tab::Config] {
+            assert_eq!(at(PLACES[0], &a).set_tab(tab), Do::Nothing);
+        }
+        // Effort, the field above Permissions.
+        let mut i = at((Tab::Config, 5), &a);
+        assert_eq!(i.key(key(KeyCode::Enter), &a, &HashMap::new()), Do::Patch(json!({"effort":"low"})));
+    }
+
+    #[test]
+    fn claude_code_and_an_unnamed_harness_keep_the_five_modes() {
+        let unnamed = json!({"allowed_tools":[],"disallowed_tools":[]});
+        for place in PLACES {
+            for base in [agent("claude", ""), unnamed.clone()] {
+                for (n, (mode, label)) in MODES.iter().enumerate() {
+                    let mut a = base.clone();
+                    a["permission_mode"] = json!(mode);
+                    let mut i = at(place, &a);
+                    assert_eq!(shown(&mut i, &a), *label);
+                    assert_eq!(picks(&mut i, KeyCode::Enter, &a), MODES[(n + 1) % 5].0);
+                    assert_eq!(picks(&mut i, KeyCode::Char('-'), &a), MODES[(n + 4) % 5].0);
+                }
+            }
+        }
     }
 }

@@ -16,5 +16,5 @@ Rejected: a separate workflow engine beside the Delivery (two engines would drif
 ## Consequences
 - Code that assumed the fixed flow (picking reviewers, the final review) now reads the project's LoftFlow.
 - A project with no LoftFlow row runs the default flow, as before.
-- A team without an agent for a step's role skips that step, as it skips a missing reviewer today.
+- A team without an agent for a step's role skips that step, as it skips a missing reviewer today. Amended 2026-12-10: the Design step isn't skipped with no Designer; a ticket that Needs design waits until the user skips the design (Skip design) or a Designer runs its UI grill. Only tickets marked Needs design wait for the Design step, not every UI ticket.
 - Non-code flows (marketing, sales) are not covered: LoftFlow steps act on tickets, PRs and CI.

@@ -1,19 +1,21 @@
 import Foundation
 import Network
 import Observation
+import UniformTypeIdentifiers
 import UserNotifications
 import WidgetKit
 
 public enum ConnectionState: Equatable {
     case notConfigured
     case connecting
-    /// Live: the event stream is open and a fresh snapshot was loaded.
+    /// Live: the event stream is open (a fresh snapshot loads behind it, like the web's EventSource).
     case connected
     /// Requests work but the event stream doesn't; data refreshes periodically.
     case polling
     case reconnecting(attempt: Int, error: APIError)
 
     public var isUsable: Bool { self == .connected || self == .polling }
+    public var isReconnecting: Bool { if case .reconnecting = self { true } else { false } }
 
     public var label: String {
         switch self {
@@ -34,7 +36,14 @@ public enum ConnectionState: Equatable {
 @Observable
 public final class LoftStore {
     public private(set) var api: LoftAPI?
-    public private(set) var connection: ConnectionState = .notConfigured
+    public private(set) var connection: ConnectionState = .notConfigured {
+        didSet { if connection != oldValue { startConnectingTimer() } }
+    }
+    /// The Connecting… wait has lasted `connectingGrace`: only then does the banner show it, so a stream that opens
+    /// quickly (as on most returns to the app) shows nothing, like the web (#1310).
+    public private(set) var connectingIsSlow = false
+    var connectingGrace: Duration = .seconds(1)
+    private var connectingTimer: Task<Void, Never>?
     public private(set) var info: ServerInfo?
     public private(set) var lastSync: Date?
 
@@ -120,7 +129,12 @@ public final class LoftStore {
     // MARK: - Derived state
 
     public var isLive: Bool { connection == .connected }
-    public var canWrite: Bool { connection.isUsable }
+    /// Writes go out unless Loft has really been out of reach (#1310): a dropped stream that is still reconnecting
+    /// (`.connecting` after Loft answered in this session) doesn't block them; a write that fails says so itself.
+    public var canWrite: Bool { connection.isUsable || (connection == .connecting && answered) }
+    /// Loft answered (the stream opened or a refresh worked) since this server was configured. Not `lastSync`, which
+    /// the disk cache sets: a cold launch with Loft unreachable must not look writable.
+    private var answered = false
     public var supportsTasks: Bool { info?.supports(.tasks) ?? false }
     public var supportsGrill: Bool { info?.supports(.grill) ?? false }
     public var supportsActivity: Bool { info?.supports(.activity) ?? false }
@@ -305,15 +319,20 @@ public final class LoftStore {
     /// The app came to the foreground.
     public func activate() {
         isActive = true
+        // The grace counts from now, not from when the app left.
+        startConnectingTimer()
         if api != nil && connectionTask == nil { startConnection() }
         sendOverdueVoiceSend()
     }
 
     /// The app went to the background: drop the stream (iOS would suspend it anyway) and save.
+    /// Not live any more: coming back shows connecting until the stream is open again (#1310).
     public func deactivate() {
         isActive = false
         connectionTask?.cancel()
         connectionTask = nil
+        // Retry stays: Loft was out of reach, and leaving the app doesn't change that.
+        if api != nil, !connection.isReconnecting { connection = .connecting }
         saveNow()
     }
 
@@ -336,18 +355,24 @@ public final class LoftStore {
     private func startConnection() {
         guard let api else { return }
         connectionTask = Task { [weak self] in
-            var backoff = Backoff()
+            var backoff = self?.connectBackoff ?? Backoff()
             var failures = 0
+            var firstFailure: ContinuousClock.Instant?
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
-                    let lines = try await api.eventLines()
+                    let lines = try await self.openStream(api)
+                    self.answered = true
                     // The stream is open, so nothing after this point is missed. There is no replay of
                     // what happened while disconnected, so load a fresh snapshot rather than trust the cache.
-                    try await self.refresh()
+                    // Live from here (#1310): events wait in the stream until the snapshot is in. A slow or failed
+                    // snapshot keeps the stream and the cached data, and tries again.
                     self.connection = .connected
                     backoff.reset()
                     failures = 0
+                    firstFailure = nil
+                    let catchUp: Task<Void, Never>? = (try? await self.refresh()) == nil ? self.refreshUntilDone() : nil
+                    defer { catchUp?.cancel() }
                     var parser = SSEParser()
                     for try await line in lines {
                         if let data = parser.feed(line) { self.apply(eventData: data) }
@@ -358,12 +383,35 @@ public final class LoftStore {
                     let e = APIError.from(error)
                     if e == .cancelled { return }
                     failures += 1
+                    let since = firstFailure ?? .now
+                    firstFailure = since
                     Log.sync.error("connection attempt \(failures) failed: \(e.diagnostic, privacy: .public)")
-                    // Requests may still work when only the stream is blocked (e.g. a proxy buffering SSE).
-                    if failures >= 2, (try? await self.refresh()) != nil {
-                        self.connection = .polling
+                    // A short drop isn't "can't reach Loft" (#1310): it shows connecting, with no Retry and writes still
+                    // allowed, until attempts have failed for a while. Two quick failures against a refused connection
+                    // come under a second apart, so it takes time as well as count. Requests may still work when only
+                    // the stream is blocked (e.g. a proxy buffering SSE).
+                    // Already out of reach (a Retry tap, a return to the app): Retry stays until Loft answers.
+                    let outOfReach = failures >= Self.failuresBeforeOffline && ContinuousClock.now - since >= self.offlineAfter
+                    if !outOfReach, !self.connection.isReconnecting {
+                        self.connection = .connecting
                     } else {
-                        self.connection = .reconnecting(attempt: failures, error: e)
+                        // A plain request answering means polling, with no Retry. On a dead link it can hang for its
+                        // whole timeout, so Retry shows if it hasn't answered within `probeGrace`, and it carries on.
+                        let grace = self.probeGrace, attempt = failures
+                        let slow = Task { [weak self] in
+                            try? await Task.sleep(for: grace)
+                            guard !Task.isCancelled, let self, self.connection != .polling else { return }
+                            self.connection = .reconnecting(attempt: attempt, error: e)
+                        }
+                        defer { slow.cancel() }
+                        let ok = (try? await api.info()) != nil
+                        if Task.isCancelled { return }
+                        if ok {
+                            self.connection = .polling
+                            try? await self.refresh()
+                        } else {
+                            self.connection = .reconnecting(attempt: failures, error: e)
+                        }
                     }
                     try? await Task.sleep(for: .seconds(backoff.next()))
                 }
@@ -371,38 +419,113 @@ public final class LoftStore {
         }
     }
 
+    private func startConnectingTimer() {
+        connectingTimer?.cancel()
+        connectingIsSlow = false
+        // Not in the background: the snapshot iOS shows on the way back would carry the banner.
+        guard isActive, connection == .connecting else { return }
+        let grace = connectingGrace
+        connectingTimer = Task { [weak self] in
+            try? await Task.sleep(for: grace)
+            guard !Task.isCancelled else { return }
+            self?.connectingIsSlow = true
+        }
+    }
+
+    /// How long opening the event stream may take: on a link that swallows packets the request would otherwise wait
+    /// out the stream's idle timeout, and Retry would take two of them to show (#1310). Tests shorten it.
+    var streamOpenTimeout: Duration = .seconds(10)
+
+    /// The wait between connection attempts; tests shorten it.
+    var connectBackoff = Backoff()
+
+    /// How long the polling check (one plain request) may take before Retry shows (#1310). Tests shorten it.
+    var probeGrace: Duration = .seconds(5)
+
+    private func openStream(_ api: LoftAPI) async throws -> AsyncThrowingStream<String, Error> {
+        let limit = streamOpenTimeout
+        return try await withThrowingTaskGroup(of: AsyncThrowingStream<String, Error>?.self) { g in
+            g.addTask { try await api.eventLines() }
+            g.addTask { try await Task.sleep(for: limit); return nil }
+            defer { g.cancelAll() }
+            guard let first = try await g.next(), let lines = first else {
+                throw APIError.unreachable("Loft didn't open the event stream in time")
+            }
+            return lines
+        }
+    }
+
+    /// Failed connection attempts in a row, and how long since the first of them, before Retry and the Offline
+    /// composer show (#1310). Tests shorten the time.
+    static let failuresBeforeOffline = 2
+    var offlineAfter: Duration = .seconds(5)
+    /// How long a failed snapshot on an open stream waits before trying again; tests shorten it.
+    var refreshRetryBackoff = Backoff(base: 2, cap: 30)
+
+    /// Refreshes until one works, on an open stream whose first snapshot failed.
+    private func refreshUntilDone() -> Task<Void, Never> {
+        var backoff = refreshRetryBackoff
+        return Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(backoff.next()))
+                guard !Task.isCancelled, let self else { return }
+                if (try? await self.refresh()) != nil { return }
+            }
+        }
+    }
+
     // MARK: - Sync
 
-    /// Load authoritative state from the server.
+    /// Load authoritative state from the server. The independent requests go out together (#1310).
     public func refresh() async throws {
         guard let api else { throw APIError.notConfigured }
-        let info = try await api.info()
+        async let info = api.info()
         async let agents = api.agents()
         async let permissions = api.permissions()
         async let prs = api.pullRequests()
-        let tasks: [HBTask]? = info.supports(.tasks) ? try await api.tasks() : nil
-        let activity: [ActivityItem]? = info.supports(.activity) ? try await api.activity(limit: 50, before: nil) : nil
-        self.info = info
+        // Asked before knowing whether the server has them; an older server's 404 is ignored below.
+        async let tasks = api.tasks()
+        async let activity = api.activity(limit: 50, before: nil)
+        let i = try await info
+        let t: [HBTask]? = i.supports(.tasks) ? try await tasks : nil
+        let a: [ActivityItem]? = i.supports(.activity) ? try await activity : nil
+        self.info = i
         self.agents = try await agents
         self.permissions = try await permissions
         self.pullRequests = (try? await prs) ?? self.pullRequests
-        self.tasks = tasks ?? []
-        if let activity {
-            self.activity = activity
-            self.activityHasMore = activity.count >= 50
+        self.tasks = t ?? []
+        if let a {
+            self.activity = a
+            self.activityHasMore = a.count >= 50
         }
         lastSync = Date()
+        answered = true
         refreshStatsSoon()
         if orchestratorId == nil || agent(orchestratorId) == nil {
             orchestratorId = Self.suggestOrchestrator(self.agents)?.id ?? orchestratorId
         }
         // Interviews are started from the Orchestrator chat; restore its state after a reconnect.
-        if let o = orchestratorId { await refreshGrill(o) }
-        if info.supports(.grill) { await loadGrillPhrases() }
-        if info.supports(.needsYou) { await refreshNeedsYou() }
-        // A reconnect may have missed `delivery` events: open cards catch up.
-        for id in deliveryCards.keys { try? await loadDelivery(id) }
+        let orchestrator = orchestratorId, cards = Array(deliveryCards.keys), chats = Array(openChats.keys)
+        await withTaskGroup(of: Void.self) { g in
+            if let o = orchestrator { g.addTask { @MainActor in await self.refreshGrill(o) } }
+            if i.supports(.grill) { g.addTask { @MainActor in await self.loadGrillPhrases() } }
+            if i.supports(.needsYou) { g.addTask { @MainActor in await self.refreshNeedsYou() } }
+            // A reconnect (or the app coming back) may have missed events: open Delivery cards and chats catch up.
+            for id in cards { g.addTask { @MainActor in try? await self.loadDelivery(id) } }
+            for id in chats { g.addTask { @MainActor in try? await self.loadConversation(id) } }
+        }
         scheduleSave()
+    }
+
+    /// Chats on screen, with how many copies: each refresh (a reconnect, the app coming back, a polling round)
+    /// reloads them, so messages sent meanwhile show up (#1310).
+    private var openChats: [String: Int] = [:]
+
+    public func showChat(_ agentId: String) { openChats[agentId, default: 0] += 1 }
+
+    public func hideChat(_ agentId: String) {
+        guard let n = openChats[agentId] else { return }
+        openChats[agentId] = n > 1 ? n - 1 : nil
     }
 
     /// An agent whose name says it coordinates the others. None when nothing fits: the user picks one.
@@ -547,8 +670,9 @@ public final class LoftStore {
                                           target: ["screen": "task", "task_id": t.id])
                 case .failed: notifier.post(.taskOutcome, title: "Issue failed", body: t.title, whenActive: isActive,
                                             itemId: NeedsYouKey.task(t.id, "failed"), target: ["screen": "task", "task_id": t.id])
-                case .blocked: notifier.post(.taskOutcome, title: "Issue blocked", body: t.title, whenActive: isActive,
-                                             itemId: NeedsYouKey.task(t.id, "blocked"), target: ["screen": "task", "task_id": t.id])
+                // An agent's question to you has a Needs you item of its own, named as the push names it.
+                case .blocked: notifier.post(.taskOutcome, title: t.asked.map { "\(agent($0.by)?.name ?? "An agent") asks you something" } ?? "Issue blocked", body: t.title, whenActive: isActive,
+                                             itemId: t.asked?.item ?? NeedsYouKey.task(t.id, "blocked"), target: ["screen": "task", "task_id": t.id])
                 default: break
                 }
             }
@@ -689,10 +813,10 @@ public final class LoftStore {
         voiceAutoSend = nil
     }
 
-    /// `images`: uploads to send with the text (a video); with them the text may be empty.
+    /// `images`: uploads to send with the text (a video); with them, or files in `meta`, the text may be empty.
     public func send(_ text: String, to agentId: String, meta: JSONValue? = nil, images: [String] = []) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !images.isEmpty else { return }
+        guard !text.isEmpty || !images.isEmpty || !FileAttachment.files(in: meta).isEmpty else { return }
         let p = PendingMessage(id: UUID().uuidString, agentId: agentId, text: text, createdAt: Date(), meta: meta,
                                images: images.isEmpty ? nil : images)
         pending.append(p)
@@ -775,10 +899,27 @@ public final class LoftStore {
     }
 
     /// Uploads a file to the agent's chat uploads; the server's name for it, to send with a message.
-    public func upload(_ file: URL, to agentId: String, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
+    /// `name`: an attached file's name where it was picked (#1260); nil for a photo or video.
+    public func upload(_ file: URL, name: String? = nil, to agentId: String, progress: @escaping @Sendable (Double) -> Void) async throws -> String {
         guard canWrite else { throw APIError.offline }
         guard let api else { throw APIError.notConfigured }
-        return try await api.upload(agentId: agentId, file: file, progress: progress)
+        return try await api.upload(agentId: agentId, file: file, name: name, progress: progress)
+    }
+
+    /// The file types the chat attaches besides images and videos (Settings' `upload_types`); the defaults when
+    /// they can't be read.
+    public func uploadTypes() async -> [String] {
+        FileAttachment.types(try? await api?.serverSettings())
+    }
+
+    /// What the file picker offers, by the types Settings allows now: asked each time it opens (#1263).
+    public func filePickerTypes() async -> [UTType] { FileAttachment.pickerTypes(await uploadTypes()) }
+
+    /// How each picked or dropped file goes up, by the types Settings allows now (#1263): asked on every pick and
+    /// drop, never kept, so a type added while a chat is open attaches.
+    public func sortPicked(_ urls: [URL]) async -> [(url: URL, kind: FileAttachment.Kind)] {
+        let types = await uploadTypes()
+        return urls.map { ($0, FileAttachment.kind($0, types: types)) }
     }
 
     /// Where an upload plays from.
@@ -1270,6 +1411,42 @@ public final class LoftStore {
         }
     }
 
+    /// Skip design on issue `taskId`'s Delivery card (a standalone ticket's own, or every ticket of a spec that waits):
+    /// the card shows the Delivery as it stands after, and the cards reading the Deliveries list follow.
+    public func skipIssueDesign(_ taskId: String) async throws {
+        let api = try requireTasks()
+        do {
+            let r = try await api.skipIssueDesign(taskId: taskId)
+            _ = bumpDeliveryGen(taskId)
+            deliveries[taskId] = r.delivery
+        } catch {
+            // Refused (it's being built, or doesn't wait any more): show where it stands now.
+            try? await loadDelivery(taskId)
+            await reloadDeliveries(api)
+            throw error
+        }
+        await reloadDeliveries(api)
+    }
+
+    /// Skip design on an end-of-planning card (`ticket` nil: a standalone ticket's own, or every ticket of the spec that
+    /// waits) or a spec's ticket page (that ticket only). Answers once the Deliveries list has the new state, refused too.
+    public func skipDesign(repo: String, spec: Int, ticket: Int? = nil) async throws {
+        let api = try requireTasks()
+        do {
+            _ = try await api.skipDesign(repo: repo, spec: spec, ticket: ticket)
+        } catch {
+            // Refused (the card read a state that moved on): show where it stands now beside why.
+            await reloadDeliveries(api)
+            throw error
+        }
+        await reloadDeliveries(api)
+    }
+
+    private func reloadDeliveries(_ api: LoftAPI) async {
+        deliveriesRefresh?.cancel()
+        if let fresh = try? await api.deliverySummaries() { deliverySummaries = SpecViews.index(fresh) }
+    }
+
     @discardableResult
     public func createTask(_ fields: [String: JSONValue]) async throws -> HBTask {
         let t = try await requireTasks().createTask(fields)
@@ -1286,8 +1463,8 @@ public final class LoftStore {
 
     public func taskComments(_ id: String) async throws -> [TaskComment] { try await requireTasks().taskComments(id: id) }
 
-    public func addTaskComment(_ id: String, text: String, github: Bool? = nil) async throws {
-        try await requireTasks().addTaskComment(id: id, text: text, clientId: UUID().uuidString, github: github)
+    public func addTaskComment(_ id: String, text: String, github: Bool? = nil, question: String? = nil) async throws {
+        try await requireTasks().addTaskComment(id: id, text: text, clientId: UUID().uuidString, github: github, question: question)
     }
 
     /// Settings › GitHub issues, or nil when this server has none.
@@ -1402,6 +1579,25 @@ public final class LoftStore {
         return t
     }
 
+    /// A Follow-up's severity, Dismiss and Reopen from its page (#744): the issue comes back as it is now.
+    @discardableResult
+    public func followUp(_ id: String, _ action: FollowUpEdit) async throws -> HBTask {
+        let t = try await requireTasks().followUp(id: id, action)
+        upsert(&tasks, t)
+        return t
+    }
+
+    /// Start delivery or Fix in this Delivery on a Follow-up: the project's Lead has it, and its page says so at once.
+    @discardableResult
+    public func startFollowUp(_ id: String, _ action: FollowUpStart) async throws -> FollowUpReply {
+        let r = try await requireTasks().startFollowUp(id: id, action)
+        upsert(&tasks, r.task)
+        return r
+    }
+
+    /// The specs Fix in this Delivery offers for a Follow-up; none when no spec of its project has its PR open.
+    public func fixChoices(_ id: String) async throws -> [FixChoice] { try await requireTasks().fixChoices(id: id) }
+
     /// The user opened a finished issue: its result to look at leaves Needs you (an older server ignores it).
     public func issueOpened(_ id: String) async {
         guard let api = try? requireTasks() else { return }
@@ -1439,7 +1635,7 @@ public final class LoftStore {
     // MARK: - Persistence
 
     private func resetData() {
-        info = nil; lastSync = nil
+        info = nil; lastSync = nil; answered = false
         agents = []; tasks = []; deliverySummaries = [:]; permissions = []; activity = []; pullRequests = []; deliveries = [:]; deliveryCards = [:]
         usage = nil; usageLoadedAt = nil; summaries = [:]; system = nil
         messages = [:]; historyHasMore = [:]; pending = []

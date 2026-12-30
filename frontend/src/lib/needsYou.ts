@@ -37,6 +37,13 @@ export type NeedsYouItem = {
   description?: string | null;
   /** Permission items: the tool asked about (the title may be clipped). */
   tool?: string | null;
+  /** Follow-up items: its severity (only medium and high ones are items). */
+  severity?: "high" | "medium" | null;
+  /** A change to the CI recipe only: the file, and the diff from the base branch's recipe to the branch's, whole. */
+  diff?: { file: string; text: string } | null;
+  /** Items ready to merge: the branch merged and the one it goes into ("main in api and master in web" for a plan over
+   *  several repos). */
+  branches?: { from: string; into: string } | null;
   /** Seen on some client (the list was opened there). Seen items stay listed, less prominent. */
   seen?: boolean;
 };
@@ -80,6 +87,10 @@ type ItemView = {
   calls: NeedsYouAction[];
   answer: NeedsYouAction | null;
   dismiss: NeedsYouAction | null;
+  /** A Follow-up's Dismiss: it asks why first, as on its page. */
+  dismissFollowUp: NeedsYouAction | null;
+  /** A Follow-up's Fix in this Delivery (#741): it asks which spec first, as on its page. */
+  fixFollowUp: NeedsYouAction | null;
 };
 
 export function itemView(i: NeedsYouItem, host: string): ItemView {
@@ -98,15 +109,102 @@ export function itemView(i: NeedsYouItem, host: string): ItemView {
   return {
     command: i.type === "permission" ? (i.command ?? null) : null,
     open,
-    calls: i.actions.filter((a) => http(a) && a.kind !== "answer" && a.kind !== "dismiss"),
+    calls: i.actions.filter((a) => http(a) && !["answer", "dismiss", "dismiss_follow_up", "fix_follow_up"].includes(a.kind) && (a.kind !== "approve_always" || !!savedRule(a))),
     answer: i.actions.find((a) => http(a) && a.kind === "answer") ?? null,
     dismiss: i.actions.find((a) => http(a) && a.kind === "dismiss") ?? null,
+    dismissFollowUp: i.actions.find((a) => http(a) && a.kind === "dismiss_follow_up") ?? null,
+    fixFollowUp: i.actions.find((a) => http(a) && a.kind === "fix_follow_up") ?? null,
   };
+}
+
+/** How a request button of an item looks: a Delivery waiting for the design (#683) gives UI grill and Ask for a Designer
+ *  the primary look with the Palette icon, and Skip design the secondary one, which breathes while it waits; elsewhere a
+ *  request is primary, and Deny secondary. */
+/** `says`: whether the card says "<label>: sent." once it answers; UI grill and Skip design don't, as the item changes in
+ *  place (its Designer's chat to open) or leaves. */
+export function callLook(a: Pick<NeedsYouAction, "kind">): { variant: "primary" | "secondary"; icon: "palette" | "skip" | "play" | null; pendingLabel: string; breathe: boolean; says: boolean } {
+  switch (a.kind) {
+    // A Follow-up's Start delivery (#740): the Lead rewrites it as a ticket, and the item leaves.
+    case "start_follow_up":
+      return { variant: "primary", icon: "play", pendingLabel: "Starting…", breathe: true, says: false };
+    case "ui_grill":
+      return { variant: "primary", icon: "palette", pendingLabel: "Starting…", breathe: false, says: false };
+    case "team_setup":
+      return { variant: "primary", icon: "palette", pendingLabel: "Sending…", breathe: false, says: true };
+    case "skip":
+      return { variant: "secondary", icon: "skip", pendingLabel: "Skipping…", breathe: true, says: false };
+    // A change to the CI recipe (#710): the item leaves once decided, and the spec's thread says so.
+    case "approve_recipe":
+      return { variant: "primary", icon: null, pendingLabel: "Approving…", breathe: true, says: false };
+    case "refuse_recipe":
+      return { variant: "secondary", icon: null, pendingLabel: "Refusing…", breathe: true, says: false };
+    default:
+      // Allow once is a permission's one main action: Always allow, wide with its rule, is secondary as in the apps.
+      return { variant: a.kind === "deny" || a.kind === "approve_always" ? "secondary" : "primary", icon: null, pendingLabel: "Sending…", breathe: false, says: true };
+  }
+}
+
+/** Whether an item's places to go look like its main action (`button-primary`): Open Clean on Loft's total past the
+ * warning, and Open breakdown on disk writes and Open SSD wear on a drive wearing out, which have nothing else to do; elsewhere they are ghost links beside the
+ * item's requests. */
+export function opensPrimary(type: string): boolean {
+  return type === "loft_big" || type === "disk_writes" || type === "ssd_wear";
+}
+
+/** What Always allow saves: the permission rule its request sends, shown on the button as it is, so what's read is what's
+ *  saved (LoftKit's `savedRule`). `label` is the button's words without it. Null for any other request, and for an Always
+ *  allow with no rule to show, which isn't offered. */
+export function savedRule(a: Pick<NeedsYouAction, "kind" | "label" | "body">): { label: string; rule: string } | null {
+  const rule = a.kind === "approve_always" ? a.body?.rule : null;
+  if (typeof rule !== "string" || !rule.trim()) return null;
+  return { label: a.label.endsWith(rule) ? a.label.slice(0, -rule.length).trim() : a.label, rule };
+}
+
+/** What a merge method does, in words. */
+export const METHOD_LABEL: Record<string, string> = { squash: "Squash and merge", merge: "Create merge commit", rebase: "Rebase and merge" };
+
+/** An item's Merge, which asks before it runs. */
+export function mergeOf(i: Pick<NeedsYouItem, "actions">): NeedsYouAction | null {
+  return i.actions.find((a) => a.kind === "merge" && !!a.path) ?? null;
+}
+
+/** What the confirm of an item's Merge says: where it goes, how, and its button, worded as the pull request card's. A plan
+ *  kept in Loft names no method: it's always a merge commit, in the Dev's clone (delivery.rs `merge`). LoftKit's
+ *  `MergeAsk`. */
+export function mergeWords(i: Pick<NeedsYouItem, "actions" | "branches">): { title: string; what: string; confirm: string } {
+  const named = mergeOf(i)?.body?.method;
+  const method = typeof named === "string" && named ? named : "merge";
+  const how = METHOD_LABEL[method] ?? method;
+  return {
+    title: i.branches ? `Merge into ${i.branches.into}?` : "Merge?",
+    what: named ? `${how}, on GitHub.` : `${how}, in the Dev's clone. Your copy of the project isn't touched.`,
+    confirm: `Confirm ${method}`,
+  };
+}
+
+/** Whether the list still offers the Merge that `asked` had on screen: the same commit, method and branches. */
+export function stillOffered(asked: NeedsYouItem, items: NeedsYouItem[]): boolean {
+  const now = items.find((i) => i.id === asked.id);
+  const key = (i: NeedsYouItem) => JSON.stringify([mergeOf(i)?.path, mergeOf(i)?.body, i.branches?.from, i.branches?.into]);
+  return !!now && key(now) === key(asked);
 }
 
 /** The body an answer sends: the action's own, with the user's words as its `text`. */
 export function answerBody(a: NeedsYouAction, text: string): Record<string, unknown> {
   return { ...(a.body ?? {}), text };
+}
+
+/** Whether an item offers an approval of its text (a permission's Allow, a comment's Approve, a hand-off's Run it): its
+ *  card then shows the text whole above the buttons, never behind Details (LoftKit's `approvesText`). */
+export function approvesText(i: Pick<NeedsYouItem, "actions">): boolean {
+  return i.actions.some((a) => a.kind === "approve" || a.kind === "approve_always");
+}
+
+/** The text an answer's box starts with: a comment's "Edit and approve" carries the comment (`body.text`), and what is
+ *  sent is posted in its place; a reply carries none. */
+export function answerDraft(a: NeedsYouAction): string {
+  const text = a.body?.text;
+  return typeof text === "string" ? text : "";
 }
 
 /** How urgent an item is, in words and colour. */
@@ -196,6 +294,18 @@ export function kindTag(type: string): KindTag {
       return { label: "Review", tone: "info" };
     case "loftflow":
       return { label: "LoftFlow", tone: "warn" };
+    case "delivery_design":
+      return { label: "Design", tone: "warn" };
+    case "delivery_checks":
+      return { label: "Checks", tone: "warn" };
+    case "ci_recipe":
+      return { label: "Loft CI", tone: "warn" };
+    case "follow_up":
+      return { label: "Follow-up", tone: "warn" };
+    case "loft_big":
+    case "disk_writes":
+    case "ssd_wear":
+      return { label: "Disk", tone: "warn" };
     case "pr_ready":
     case "task_done":
     case "delivery_done":
@@ -218,10 +328,11 @@ export function idsChanged(shown: string[], ids: string[]): boolean {
   return shown.length !== ids.length || shown.some((id, n) => id !== ids[n]);
 }
 
-/** Whether the page reloads on a `needs_you` event: its ids differ, or a LoftFlow proposal shows, which changes in place
- *  (its Now, out of date) with the same id. */
+/** Whether the page reloads on a `needs_you` event: its ids differ, or an item that changes in place with the same id
+ *  shows: a LoftFlow proposal (its Now, out of date), a design wait (its UI grill starts, its Designer leaves), skipped
+ *  checks (a role gets an agent) or a Follow-up (its severity changes). */
 export function reloadsOn(shown: string[], ids: string[]): boolean {
-  return shown.some((id) => id.startsWith("loftflow:")) || idsChanged(shown, ids);
+  return shown.some((id) => id.startsWith("loftflow:") || id.startsWith("design:") || id.startsWith("checks:") || id.startsWith("follow_up:")) || idsChanged(shown, ids);
 }
 
 /** Where closing Needs you leads: back to the page it was opened from, or home when this tab started on it (opened

@@ -52,6 +52,57 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     public var command: String?
     /// With `command`, on a Bash permission: the agent's description of it, shown apart from the command.
     public var description: String?
+    /// On a LoftFlow proposal: the group it's for and how many projects follow it (a group's), else none. The steps
+    /// stay on the web card.
+    public var loftflow: LoftFlowRef?
+    /// On a Follow-up (`follow_up`): its severity, "medium" or "high" (a low one doesn't interrupt). Else none.
+    public var severity: String?
+    /// On a change to the CI recipe (`ci_recipe`): the recipe's file and the diff from the base branch's recipe to the
+    /// branch's, whole. Older servers send none.
+    public var diff: RecipeDiff?
+    /// On an item ready to merge: the branch merged and the one it goes into. Older servers send none.
+    public var branches: Branches?
+
+    /// `into` is "main in api and master in web" for a plan kept in Loft over several repos.
+    public struct Branches: Codable, Hashable {
+        public var from: String
+        public var into: String
+    }
+
+    /// A change to the CI recipe, as Needs you shows it: every line of both recipes, each starting with ` `, `-` or `+`.
+    public struct RecipeDiff: Codable, Hashable {
+        public var file: String
+        public var text: String
+
+        public enum Kind: Hashable { case same, removed, added }
+        public struct Line: Hashable {
+            public var kind: Kind
+            public var text: String
+        }
+
+        /// Its lines, each with whether the branch removed it, added it, or both recipes have it. Told by the line's first
+        /// scalar: a combining mark after the `+` makes one character of the two, which `hasPrefix("+")` doesn't match.
+        public var lines: [Line] {
+            text.split(separator: "\n", omittingEmptySubsequences: false).map { l in
+                let sign = l.unicodeScalars.first
+                return Line(kind: sign == "-" ? .removed : sign == "+" ? .added : .same, text: String(l))
+            }
+        }
+    }
+
+    /// The diff a change to the CI recipe shows above Approve, whole; nil on other items or when there's none to show.
+    public var shownDiff: RecipeDiff? {
+        guard type == "ci_recipe", let d = diff, !d.text.isEmpty else { return nil }
+        return d
+    }
+
+    /// The severity chip that leads a Follow-up's title (DESIGN.md `severity-chip`); nil on other items.
+    public var followUpSeverity: FollowUps.Severity? { severity.flatMap(FollowUps.Severity.init(rawValue:)) }
+
+    public struct LoftFlowRef: Codable, Hashable {
+        public var group: String?
+        public var projects: Int?
+    }
 
     public struct PullRequestRef: Codable, Hashable {
         /// "owner/name"
@@ -68,10 +119,15 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// The warning's words: a push has no PR.
     public var workflowWarning: String { type == "push_workflows" ? WorkflowWarning.pushText : WorkflowWarning.text }
 
-    /// A Lead's proposed LoftFlow: "Proposed by Loft Lead for loft", as the web card names both; nil on other items.
+    /// A Lead's proposed LoftFlow: "Proposed by Loft Lead for loft", as the web card names both, or for a group with
+    /// its reach, "Proposed by Kiln Lead for Kiln · 6 projects"; nil on other items.
     public var proposedBy: String? {
         guard type == "loftflow" else { return nil }
         let by = "Proposed by \(agent?.name ?? "the Lead")"
+        if let g = loftflow?.group, !g.isEmpty {
+            let n = loftflow?.projects ?? 0
+            return "\(by) for \(g) · \(n) \(n == 1 ? "project" : "projects")"
+        }
         guard let p = project, !p.isEmpty else { return by }
         return "\(by) for \(p)"
     }
@@ -89,10 +145,12 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
         permissions.contains { "permission:\($0.id)" == id && $0.isQuestions }
     }
 
-    /// A permission's reason, shown above its command where a row shows the command in its place (the Mac list): what
-    /// Loft says it asks, and for a probe or watch that Allow remembers it. Nil when there's no command, or none to say.
+    /// The reason of an item whose approval is of its text, shown above that text where a row shows the text in the
+    /// reason's place (the Mac list). A permission: what Loft says it asks, and for a probe or watch that Allow remembers
+    /// it. A comment: where Approve posts it. A comment or a hand-off: why it offers no approval when the server couldn't
+    /// show it whole. Nil when there's no text, or nothing to say.
     public func reasonAboveText(_ permissions: [PermissionRequest]) -> String? {
-        guard type == "permission", !text.isEmpty, !reason.isEmpty, !asksQuestions(permissions) else { return nil }
+        guard ["permission", "comment_approval", "handoff"].contains(type), !text.isEmpty, !reason.isEmpty, !asksQuestions(permissions) else { return nil }
         return reason
     }
 
@@ -110,8 +168,17 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
         return command != nil || permissions.contains { "permission:\($0.id)" == id && $0.toolName == "Probe" }
     }
 
-    /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen.
+    /// A row that offers an approval shows the item's `text` whole, focused or not: what Allow or Approve takes is what
+    /// the row shows (the URL, the file, a tool's input, the comment to post). The server sends no approval for a text
+    /// it had to cut or hide a part of (needs_you.rs `shown_whole`), so such a row stays short.
+    public var approvesText: Bool { actions.contains { $0.kind == "approve" || $0.kind == "approve_always" } }
+
+    /// The actions offered: no Allow for a command that can't be shown, so nothing runs unseen, no Always allow with no
+    /// rule to show, so none is saved unseen, and no Approve for a change to the CI recipe whose diff can't be shown, so
+    /// no recipe counts unseen.
     public func shownActions(_ permissions: [PermissionRequest]) -> [NeedsYouAction] {
+        let actions = actions.filter { $0.kind != "approve_always" || $0.savedRule != nil }
+        if type == "ci_recipe", shownDiff == nil { return actions.filter { $0.kind != "approve_recipe" } }
         guard runsCommand(permissions), shownCommand(permissions) == nil else { return actions }
         return actions.filter { $0.kind != "approve" && $0.kind != "approve_always" }
     }
@@ -167,8 +234,35 @@ public struct NeedsYouAction: Codable, Hashable {
     /// The text an answer starts from: what the server put in its body ("Edit and approve" on a comment), or nothing.
     public var draft: String { body?["text"]?.stringValue ?? "" }
 
+    /// What Always allow saves: the permission rule its request sends, shown on the button as it is, so what's read is
+    /// what's saved (the web's `savedRule`). Nil for any other action, and for an Always allow with no rule to show, which
+    /// isn't offered.
+    public var savedRule: String? {
+        guard kind == "approve_always", let r = body?["rule"]?.stringValue,
+              !r.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return r
+    }
+
+    /// The button's words without the rule the server ends them with, which is drawn apart, in mono.
+    public var labelBeforeRule: String {
+        guard let r = savedRule, label.hasSuffix(r) else { return label }
+        return label.dropLast(r.count).trimmingCharacters(in: .whitespaces)
+    }
+
     /// An HTTP action (anything but `open`).
     public var isRequest: Bool { method != nil && path != nil }
+
+    /// What a Follow-up's action asks before it runs, as on its page and the web: Dismiss asks why (maybe nothing), Fix
+    /// in this Delivery which spec (its body only names the server's first choice). Nil for an action that just runs.
+    public var followUpAsk: FollowUpAsk? {
+        switch kind {
+        case "dismiss_follow_up": .dismiss
+        case "fix_follow_up": .fix
+        default: nil
+        }
+    }
+
+    public enum FollowUpAsk: Equatable { case dismiss, fix }
 
     /// Answers an issue: the server delivers it to the issue's agent, or to `agentId` when nobody is on it.
     public var isIssueReply: Bool { kind == "answer" && path?.hasSuffix("/comments") == true }

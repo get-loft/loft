@@ -3,8 +3,9 @@ import SwiftUI
 
 /// The Delivery card on a spec's or standalone ticket's issue page, like the web's: Start delivery until it
 /// started, then who has which ticket on which PR, where it stands (running, stalled and why, paused, needs you,
-/// final review or done), the tickets it skips, and Pause or Resume when they apply. It stays live from the
-/// server's `delivery` events.
+/// final review or done), the tickets it skips, and Pause or Resume when they apply. While its tickets wait for the
+/// design it says who waits, with UI grill and Skip design: as "Needs you" when the wait is all that holds it. It stays
+/// live from the server's `delivery` events.
 struct DeliveryCardSection: View {
     @Environment(LoftStore.self) private var store
     @Environment(Router.self) private var router
@@ -19,6 +20,11 @@ struct DeliveryCardSection: View {
         let number = task.github?.number ?? 0
         Section {
             VStack(alignment: .leading, spacing: 4) {
+                if let wait = d?.designHolds {
+                    // Only the design holds it: "Needs you" and who waits, in place of its state line, with the buttons under it.
+                    DesignNeedsYou(wait: wait) { waitRow(wait, text: nil) }
+                        .padding(.bottom, 6)
+                }
                 Text(intro(d, number)).font(.subheadline).foregroundStyle(.secondary)
                 ForEach(d?.runningLines ?? [], id: \.self) { line in
                     Text(line).font(.subheadline).accessibilityIdentifier("deliveryRunning")
@@ -29,35 +35,47 @@ struct DeliveryCardSection: View {
                 if let waiting = SpecViews.waitingLine(d?.waitingForLead) {
                     Text(waiting).font(.subheadline).foregroundStyle(Theme.attentionInk).accessibilityIdentifier("deliveryWaiting")
                 }
-                if let d, d.line != nil {
-                    // Waiting for CI counts its minutes, and opens the Checks tab on GitHub.
+                if let d, (d.line != nil && d.designHolds == nil) || d.measuresLine() != nil {
+                    // Waiting for CI counts its minutes, and opens the Checks tab on GitHub. Its measures go under it, their
+                    // time moving with the same clock while it runs.
                     TimelineView(.periodic(from: .now, by: 30)) { tl in
-                        if let line = d.line(now: tl.date) {
-                            if let url = d.lineLink {
-                                Link(destination: url) {
-                                    HStack(spacing: 4) { Text(line.text); Image(systemName: "arrow.up.right.square").imageScale(.small) }
-                                }
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(color(line.tone))
-                                .buttonStyle(.borderless)
-                                .accessibilityHint("Opens the CI checks on GitHub")
-                                .accessibilityIdentifier("deliveryState")
-                            } else {
-                                Text(line.text)
+                        VStack(alignment: .leading, spacing: 2) {
+                            if d.designHolds == nil, let line = d.line(now: tl.date) {
+                                if let url = d.lineLink {
+                                    Link(destination: url) {
+                                        HStack(spacing: 4) { Text(line.text); Image(systemName: "arrow.up.right.square").imageScale(.small) }
+                                    }
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(color(line.tone))
+                                    .buttonStyle(.borderless)
+                                    .accessibilityHint("Opens the CI checks on GitHub")
                                     .accessibilityIdentifier("deliveryState")
+                                } else {
+                                    Text(line.text)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(color(line.tone))
+                                        .accessibilityIdentifier("deliveryState")
+                                }
+                            }
+                            if let measures = d.measuresLine(now: tl.date) {
+                                // Wraps at the larger text sizes rather than cutting.
+                                Text(measures)
+                                    .font(.footnote).foregroundStyle(.secondary).monospacedDigit()
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityIdentifier("deliveryMeasures")
                             }
                         }
                     }
                 }
-                // Its UI tickets wait for the design: say so, under a bare "Running." once it started, a little apart so
-                // it doesn't read as part of the paragraph above.
-                if let line = d?.designWaitLine {
-                    Text(line).font(.subheadline).foregroundStyle(.secondary).padding(.top, 4).accessibilityIdentifier("deliveryDesignWait")
+                // Its tickets wait for the design: say so, with UI grill and Skip design, above Start delivery or under the state
+                // line once it started, a little apart so it doesn't read as part of the paragraph above.
+                if let d, let wait = d.designWait, d.designHolds == nil {
+                    waitRow(wait, text: d.designWaitLine).padding(.top, 4)
                 }
             }
             .padding(.vertical, 2)
+            // The separator under it starts at the card's text, not at a button's label inside the design wait.
+            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
             if let skipped = d?.skippedTickets, !skipped.isEmpty {
                 ForEach(skipped, id: \.number) { x in
                     Text("Skipped #\(x.number) \(x.title): it \(x.skipped), so it's being built elsewhere. It counts as done when it closes.")
@@ -106,6 +124,14 @@ struct DeliveryCardSection: View {
         }
     }
 
+    /// The design wait's buttons (with who waits, unless the card says it already): Skip design frees a standalone ticket,
+    /// or every ticket of a spec that waits.
+    private func waitRow(_ wait: IssueDelivery.DesignWait, text: String?) -> some View {
+        DesignWaitRow(wait: wait, text: text, spec: task.github?.number, openChat: { router.open(.chat(agentId: $0)) },
+                      onSkip: { try await store.skipIssueDesign(task.id) })
+            .font(.subheadline)
+    }
+
     /// What it does before it starts; who has it once it did.
     private func intro(_ d: IssueDelivery?, _ n: Int) -> String {
         if let d, d.started { return d.progressLine(issue: n) }
@@ -150,6 +176,53 @@ struct DeliveryCardSection: View {
                 said = (false, APIError.from(error).localizedDescription)
             }
             busy = nil
+        }
+    }
+}
+
+/// A started Delivery held only by the design, like the mockup and the web's StartedCard: "Needs you" in the warn tone,
+/// who waits, then the wait's buttons (`buttons`).
+struct DesignNeedsYou<Buttons: View>: View {
+    let wait: IssueDelivery.DesignWait
+    @ViewBuilder let buttons: Buttons
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "person")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Theme.attentionInk)
+                .frame(width: 32, height: 32)
+                .background(Theme.attention.opacity(0.18), in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Needs you").font(.headline)
+                Text(wait.reason(started: true))
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.attentionInk)
+                    // All its lines, beside the buttons' one-line labels.
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("deliveryState")
+                buttons.padding(.top, 8)
+            }
+        }
+    }
+}
+
+/// On a spec's ticket's own page, while it waits for the design (and for nothing else): the wait line, with the spec's UI
+/// grill and a Skip design that frees only this ticket (the spec's page frees them all), like the web's SpecTicketWait.
+struct SpecTicketWaitSection: View {
+    @Environment(LoftStore.self) private var store
+    @Environment(Router.self) private var router
+    let found: SpecViews.TicketDesignWait
+
+    var body: some View {
+        Section("Delivery") {
+            DesignWaitRow(wait: found.wait, text: found.wait.text(started: false, standalone: true), spec: found.delivery.local ? nil : found.delivery.spec,
+                          openChat: { router.open(.chat(agentId: $0)) },
+                          onSkip: { try await store.skipDesign(repo: found.delivery.repo, spec: found.delivery.spec, ticket: found.number) })
+                .font(.subheadline)
+                .padding(.vertical, 2)
+                .accessibilityIdentifier("ticketDesignWait")
         }
     }
 }

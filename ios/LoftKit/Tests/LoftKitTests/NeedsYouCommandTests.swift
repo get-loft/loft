@@ -43,6 +43,40 @@ final class NeedsYouCommandTests: XCTestCase {
         XCTAssertEqual(empty.shownActions([]).map(\.kind), ["deny", "open"], "an empty `command`, request not loaded")
     }
 
+    func testARowThatOffersAnApprovalShowsItsTextWhole() throws {
+        XCTAssertTrue(try item("").approvesText, "Allow once: the URL, the file or the tool's input is what it allows")
+        var cut = try item("")
+        cut.actions.removeAll { $0.kind == "approve" }
+        XCTAssertFalse(cut.approvesText, "only Deny and the chat, as for a text the server cut: the row stays short")
+    }
+
+    /// #900: Always allow's button says the rule, and it's the one its request sends (the server's own test checks that
+    /// what it sends is what is saved).
+    func testAlwaysAllowSaysTheRuleItSends() throws {
+        let long = "mcp__files__" + String(repeating: "write_a_note_", count: 30)
+        for (rule, label) in [("Bash(git push *)", "Always allow Bash(git push *)"), (long, "Always allow " + long), ("Bash(git push *)", "Always allow")] {
+            var i = try item(#""command": "git push","#)
+            i.actions.insert(NeedsYouAction(kind: "approve_always", label: label, method: "POST", path: "/api/permissions/p9",
+                                            body: ["decision": "allow_always", "rule": .string(rule)], target: nil), at: 1)
+            let always = try XCTUnwrap(i.shownActions([]).first { $0.kind == "approve_always" })
+            XCTAssertEqual(always.savedRule, rule, "whole")
+            XCTAssertEqual(always.labelBeforeRule, "Always allow", "an older server's label has no rule: it's still drawn")
+            XCTAssertEqual(always.body(text: nil, clientId: "c")?["rule"]?.stringValue, always.savedRule)
+            let shown = try XCTUnwrap(SavedRuleLabel(always))
+            XCTAssertEqual(shown.rule, rule)
+            XCTAssertEqual(shown.drawn.unicodeScalars.filter { $0 != "\u{200B}" }.map(String.init).joined(), rule, "only places to break are added")
+        }
+    }
+
+    func testAnAlwaysAllowWithNoRuleToShowIsntOffered() throws {
+        for body: JSONValue in [["decision": "allow_always"], ["decision": "allow_always", "rule": ""]] {
+            var i = try item(#""command": "ls","#)
+            i.actions.insert(NeedsYouAction(kind: "approve_always", label: "Always allow", method: "POST", path: "/api/permissions/p9", body: body, target: nil), at: 1)
+            XCTAssertEqual(i.shownActions([]).map(\.kind), ["approve", "deny", "open"], "Allow once and Deny stay")
+        }
+        XCTAssertNil(try item("").actions[0].savedRule, "Allow once saves none")
+    }
+
     func testTheTitleNeverDecides() throws {
         var i = try item(#""command": "","#)
         i.title = "Backend Agent asks to run a heartbeat check"

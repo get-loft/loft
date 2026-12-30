@@ -7,13 +7,18 @@
 //! bookmark is `none`. Clients that aren't browsers (the iOS app, curl, agents' MCP calls) don't send it.
 
 use axum::extract::Request;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 pub fn allowed(method: &Method, headers: &HeaderMap) -> bool {
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return true;
+    }
+    // An opaque origin: a sandboxed frame (an agent's html Component, ADR 0010), a file or data URL. Browsers send
+    // `Origin` on every write, also where they send no `Sec-Fetch-Site` (plain http to anything but localhost).
+    if headers.get("origin").is_some_and(|o| o.as_bytes().eq_ignore_ascii_case(b"null")) {
+        return false;
     }
     match headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         None => true,
@@ -88,6 +93,19 @@ fn tailnet_name() -> Option<String> {
     h
 }
 
+/// Forbids every response from being drawn in a frame: a page on another site could load Loft in an invisible one and
+/// have the user click Merge or Approve unseen, and what the framed Loft sends is `same-origin`, so
+/// `same_origin_writes` lets it pass. A policy the response already has (an upload's `sandbox`) is kept. The Vite dev
+/// server serves the page itself, with the same two headers (frontend/vite.config.ts).
+pub async fn never_framed(req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    let h = res.headers_mut();
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    // Appended, never inserted: a browser enforces every policy a response carries.
+    h.append(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
+    res
+}
+
 /// Refuses a request whose `Host` isn't this Mac's. A request with no `Host` (not a browser) passes.
 /// A browser that still holds the `__Host-loft` cookie of the removed pairing is told to drop it.
 pub async fn local_host(req: Request, next: Next) -> Response {
@@ -143,6 +161,16 @@ mod tests {
                 assert!(!allowed(&m, &h(Some(site))), "{m} from {site}");
             }
         }
+        // A sandboxed frame (an agent's html Component) over plain http to a LAN name: no Sec-Fetch-Site, Origin null.
+        for site in [None, Some("same-origin"), Some("none"), Some("cross-site")] {
+            let mut headers = h(site);
+            headers.insert("origin", "null".parse().unwrap());
+            assert!(!allowed(&Method::POST, &headers), "Origin: null with {site:?}");
+            assert!(allowed(&Method::GET, &headers), "reads are left to CORS");
+        }
+        let mut ours = h(None);
+        ours.insert("origin", "http://192.168.1.20:7420".parse().unwrap());
+        assert!(allowed(&Method::POST, &ours), "our own page over plain http still writes");
     }
 
     #[test]

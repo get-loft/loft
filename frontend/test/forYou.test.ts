@@ -109,6 +109,15 @@ test("Approve waits while part of what it approves is hidden", () => {
   assert.equal(mustRead(null, true, false), false, "not an approval");
 });
 
+test("a permission an agent asked for itself is never approved from the row: it opens the chat", () => {
+  const always = { ...call("approve_always", "Always allow Bash(npm *)"), body: { decision: "allow_always", rule: "Bash(npm *)" } };
+  const chat = { kind: "open" as const, label: "Open chat", target: { screen: "chat" as const, agent_id: "dev" } };
+  for (const actions of [[always, call("deny", "Deny"), chat], [call("deny", "Deny"), chat]]) {
+    const r = rowActions(item("p", "permission", { text: "", actions }), HOST);
+    assert.deepEqual([r.main, r.deny], [{ kind: "open", place: { to: "/agents/dev" }, label: "Open" }, null]);
+  }
+});
+
 test("a text the server cut can't be approved from the row", () => {
   // The server trims the spaces before its cut, so a cut text can be far shorter than 2000 characters.
   const long = `$ echo ok ${"x".repeat(400)}…`;
@@ -121,16 +130,27 @@ test("a text the server cut can't be approved from the row", () => {
   assert.equal(rowActions({ ...perm, text: "$ ls" }, HOST).main?.label, "Approve");
 });
 
+test("a comment the server won't approve from a card opens its issue, not a reply field", () => {
+  const issue = { kind: "open" as const, label: "Open issue", target: { screen: "task" as const, task_id: "t1" } };
+  const edit = { ...call("answer", "Edit and approve"), body: { text: "All of the comment, however long it is." } };
+  const comment = item("c", "comment_approval", { text: "All of the comment, howev…", actions: [edit, call("deny", "Keep in Loft"), issue] });
+  // The row's reply field starts empty: what is typed there would be posted in the comment's place.
+  assert.deepEqual(rowActions(comment, HOST).main, { kind: "open", place: { to: "/issues/t1" }, label: "Open to approve" });
+  // A plain reply (an empty `text` to fill) still opens the field.
+  const question = item("q", "question", { actions: [{ ...call("answer", "Reply"), body: { text: "" } }] });
+  assert.equal(rowActions(question, HOST).main?.kind, "answer");
+});
+
 test("with nothing to send, the main button goes where the item is handled", () => {
   const grill = item("g", "grill_round", { actions: [{ kind: "open", label: "Open chat", target: { screen: "chat", agent_id: "lead" } }] });
   assert.deepEqual(rowActions(grill, HOST).main, { kind: "open", place: { to: "/agents/lead" }, label: "Answer" });
 
   const done = item("d", "delivery_done", {
     links: [{ label: "Issue", path: "/issues/spec" }],
-    actions: [{ kind: "open", label: "Open issue", target: { screen: "task", task_id: "spec" } }, { kind: "open", label: "Open PR", target: { url: "https://github.com/o/r/pull/9" } }],
+    actions: [{ kind: "open", label: "Open issue", target: { screen: "task", task_id: "spec" } }, { kind: "open", label: "Open pull request", target: { url: "https://github.com/o/r/pull/9" } }],
   });
   const r = rowActions(done, HOST);
-  assert.deepEqual(r.main, { kind: "open", place: { href: "https://github.com/o/r/pull/9" }, label: "Open PR" });
+  assert.deepEqual(r.main, { kind: "open", place: { href: "https://github.com/o/r/pull/9" }, label: "Open pull request" });
   assert.deepEqual(r.open, { to: "/issues/spec" });
 
   assert.equal(rowActions(item("x", "stuck"), HOST).main, null);

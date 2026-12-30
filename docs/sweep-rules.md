@@ -48,12 +48,30 @@ a clone. Its folder may sit inside another row's (`.next/cache` in `.next`): the
 The Sweep at the end of a ticket runs once the Delivery ends a ticket (its reviewers passed it, or it closed), in the
 workspace of each agent that worked on it: its Dev and the reviewers whose verdict it has. It waits for each agent's
 run to end, and tickets that end before it runs share one sweep per agent ("Sweep at ticket end #5, #6" in the log).
+The Sweeps at the end of the same ticket share one log, with every agent's lines and their totals: a Sweep goes on with
+the last sweep's log when that one was for one of its tickets too, also when its agent's run held it back. Any other
+sweep (the daily one, one for other tickets) starts a new log. Settings → Disk shows the last log.
 What the type changes is that Sweep for reviewers (Code reviewer, QA and Security,
 `drops_build_cache` in `sweep.rs`): their Build cache goes whatever its age, since they build each PR only a few
 times. The rest of their build output (`deps`, `node_modules`, `.next/server`) keeps the age rule, and a Dev keeps
-its Build cache under the usual caps. Where the tool has a switch Loft can write in the workspace, a reviewer's cache
+its Build cache under the caps below. Where the tool has a switch Loft can write in the workspace, a reviewer's cache
 isn't even made: the `.cargo/config.toml` Loft writes in every workspace before each run has `incremental = false`
 for a reviewer, and a role change takes effect from the agent's next run.
+
+An agent that works often never leaves its `.cargo-build/` old enough for the age rule, so every Sweep, the daily one
+and the one at the end of a ticket, also holds it to two caps:
+
+| In `.cargo-build/` | Cap | Past it |
+| --- | --- | --- |
+| Build cache: the profiles' `incremental` folders together | 6 GB (`INCREMENTAL_CAP`) | all of them go |
+| The rest, not counting the Build cache | 8 GB (`DEPS_CAP`) | the profiles' `deps` files no build wrote for a day go, oldest first, until it's under |
+
+A build with `--target` puts its profiles a folder deeper, so both caps, and the Sweep at a ticket's end for reviewers,
+take the profiles right in `.cargo-build/` (`debug`) and those in a target's folder (`x86_64-pc-windows-msvc/debug`)
+alike. A folder is a profile when it has `incremental`, `deps` or `build` in it.
+
+The first is sized for a Dev's cache to outlive its ticket: on Loft's own repo it takes 4.5 GB, and without it the next
+ticket's first build compiles the whole backend again.
 
 A new stack's cache is one more `cache(…)` row and its case in `CASES`;
 `at_the_end_of_a_ticket_a_reviewer_s_build_cache_goes_whatever_its_age_and_a_dev_s_stays` checks every cache row.
@@ -88,29 +106,63 @@ and as the entry itself at the top or in `scratch/`.
 A new tool's signature is one more row in `SIGNED`; add its case to
 `outside_clones_build_output_goes_by_its_signature_and_its_age_and_the_same_name_without_one_stays`.
 
-## A closed ticket's scratch folder
+## Scratch is Disposable
 
-An agent's `scratch/<n>/` is throwaway output for ticket `n`, and it sometimes holds clones: benchmarks, a throwaway
-Loft. Once `n` is closed or merged:
+An agent's `scratch/` holds throwaway output: debug logs, benchmarks, a test Loft with its fake repos. Each entry is
+Disposable ([ADR 0013](adr/0013-disposable-is-decided-by-place.md)): Loft decides by where it is, never by what is in it, so
+neither Clean nor the Sweep runs the git Check on it (no `git status`, no `git ls-remote`), whatever its repos hold:
+commits not pushed, no remote, a remote that doesn't answer, a bare repo.
 
-- build output in it goes after "Delete build output untouched for", by `SIGNED` above, as anywhere else;
-- the whole folder goes after a day untouched when the git check finds nothing to lose in its clones, as any closed
-  ticket's folder;
-- otherwise it goes once untouched for "Delete clones untouched for", with no git check: a clone on a detached HEAD,
-  with commits not pushed, or whose origin is another clone in the workspace doesn't keep it past that. It keeps the
-  git check when a repo in it has a worktree outside the folder (removing it would cut that worktree off from its
-  commits), or when `#n` is open, or can't be read, in any other project of the agent (the folder may be that ticket's).
+An entry belongs to ticket `n` when its name starts with `n`: `412`, `412r2`, `412b`. Any other name (`foo`,
+`r2-412`) is debug output.
 
-A bare repo (`seed.git`) counts as a repo: the git check can't clear its branches, so it locks the folder, and its
-worktrees count as above. So does any folder with `HEAD`, `objects` and `refs`, symlinked or not, with or without a
-`config`: a wrong guess only locks it. A git folder whose config doesn't say `bare = true` serves a work tree
-somewhere (`git init --separate-git-dir`): unless its `core.worktree` is inside the folder, that counts as a worktree
-outside. Clean's row for a locked folder says which of these the sweep will do.
+- **Sweep at a ticket's end**: when the Delivery closes ticket `n`, its entries go from the workspace of its Dev and
+  of each reviewer whose verdict it has, each once that agent is out of its run, whatever their age and without
+  asking GitHub: the Delivery is what says the ticket is done. A Change round removes nothing. The log lists each entry
+  with its size.
+- **Sweep**: an entry of a ticket no Delivery closed goes once untouched for a day after `n` (an issue or PR of the
+  agent's main project) is closed or merged, and stays while it is open. An entry with no number, one for a number GitHub doesn't know, and
+  any while GitHub can't say, goes after 7 days untouched. Just before removing it, the Sweep reads `#n` again
+  (reopened: kept), its age, and whether the agent started working.
+- **Clean**: every entry of an agent not in a run can be ticked. It starts ticked when its ticket is closed or merged,
+  or has no ticket, and unticked while its ticket is open. Deleting it runs no check.
+- An agent in a run keeps everything: its rows say "Working", and the Sweep skips it.
+- A symlink in `scratch/` (or `scratch/` itself as one) is never followed nor removed.
+- Only what deleting it would break outside it keeps an entry: a worktree outside it of a repo in it, or a repo
+  elsewhere in agent storage that borrows its git objects (alternates). The Sweep keeps such an entry and says why;
+  Clean lists it unticked with that warning, and the user may still tick it. Loft reads these from files, with no git.
 
-While `n` is open, or GitHub can't say, nothing changes: a `scratch/<n>` with repos in it goes only when the git
-check finds nothing to lose. A working agent's folder is never touched. Just before removing it, the sweep reads
-`#n` again (reopened: kept; GitHub can't say: kept as "couldn't confirm #n is closed"), its age, and whether the
-agent started working. Clean still checks git before deleting it by hand; its row says when the sweep will take it.
+Build output in an entry goes on the build output days by `SIGNED` above, as anywhere else; when the entry itself goes,
+its build output goes in the same line.
+
+A folder at the top of a workspace that isn't a clone, `notes/`, `uploads/` or `scratch/` and holds repos is still an
+agent's work: it goes only when the Check finds nothing to lose in each repo.
+
+## Git cleanup in clones
+
+Clones keep objects nothing uses any more (branches deleted after a merge, old fetches): one measured 451 MB, 84 MB
+after `git gc`. The daily Sweep runs `git gc` (`backend/src/git_gc.rs`) in every clone left at the top of the
+workspace of an agent out of a run, after removing idle clones. A worktree isn't cleaned apart: its clone's cleanup
+counts its HEAD and index. `notes/`, `uploads/` and `scratch/` hold no clone. A Sweep at a ticket's end doesn't clean.
+
+- **Nothing reachable is lost**: reflogs never expire (the stash is one), worktree records stay, and only objects
+  nothing reaches that are over two weeks old (git's own default) go. Every commit a branch, tag, stash or reflog
+  reaches stays.
+- **A stopped merge or rebase**: a clone with `MERGE_HEAD`, `MERGE_AUTOSTASH`, `rebase-merge` or `rebase-apply` in its
+  git folder or in any of its worktrees' folders is kept as it is: its autostash is reached only by a file there,
+  which `git gc` doesn't read. So is a clone whose worktrees folder, or one worktree's record in it, can't be read. The log says why ("no git cleanup:
+  a merge or rebase stopped partway").
+- **The Check's guards**: git runs only when the clone's config files hold no key outside the Check's allowlist,
+  on exactly the git folder Loft found, with neither the user's global nor the system config, and with hooks and
+  fsmonitor off. A clone another repo borrows objects from (alternates) is left alone. Either one is a skip in the log
+  with why ("no git cleanup: unusual git config").
+- **Time limit**: 5 minutes per clone. Past it git is stopped with everything it started (its process group, SIGTERM
+  first, on Unix; its own job on Windows), and a lock or temporary file it left is removed. Git writes each new pack
+  and ref file whole before removing the old one, so the repo stays readable. The log line says it was stopped.
+- An agent that starts a run waits for the cleanup of the clone in progress, as for a removal.
+
+The log has a line per clone with what it freed ("Cleaned up git in loft (367 MB)"); it counts in the freed total,
+not as a removal.
 
 ## Xcode DerivedData
 
@@ -149,8 +201,8 @@ that isn't unmistakably a build tool's (`node_modules`, `.gradle`, `DerivedData`
 ## Clean's Check uses the same table
 
 Clean's Check (`backend/src/git_check.rs`) keeps a clone that holds ignored files, except build output by this table
-(and `.DS_Store`): a `dist/` or `*.tsbuildinfo` it matches doesn't lock a clone. A clone kept only by other ignored
-files (`.env`, local media, a test instance's `.loft/`) offers Delete anyway, which lists them first.
+(and `.DS_Store`): a `dist/` or `*.tsbuildinfo` it matches doesn't lock a clone. Other ignored files (`.env`, local
+media, a test instance's `.loft/`) do, and Delete anyway lists them by name, beside whatever else the Check found.
 
 ## Never a folder git tracks
 

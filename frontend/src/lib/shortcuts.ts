@@ -1,4 +1,4 @@
-/** The web app's keyboard shortcuts: which key does what, the two rebindable combinations, the agents opened most recently
+/** The web app's keyboard shortcuts: which key does what, the rebindable combinations, the agents opened most recently
  * and the quick switcher's search. All kept per browser.
  * `storage` defaults to localStorage, read inside the try since it can throw when site data is blocked. */
 
@@ -11,6 +11,7 @@ type Keyed = Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "altKey" | "shiftK
 export const REBINDABLE = [
   { id: "switcher", label: "Search agents, specs, issues and PRs", default: "Mod+K" },
   { id: "next", label: "Next agent that needs you", default: "Mod+J" },
+  { id: "model", label: "Choose the model in a chat", default: "Alt+M" },
 ] as const;
 export type Rebindable = (typeof REBINDABLE)[number]["id"];
 export type Combos = Record<Rebindable, string>;
@@ -117,8 +118,16 @@ export function loadCombo(id: Rebindable, storage?: Store): string {
   }
 }
 
+/** Every combination; the model's is "" (no keys) when another shortcut has it: it came last, so someone may have had ⌥M on
+ * one of the others before, which keeps it. */
 export function loadCombos(storage?: Store): Combos {
-  return { switcher: loadCombo("switcher", storage), next: loadCombo("next", storage) };
+  const combos: Combos = { switcher: loadCombo("switcher", storage), next: loadCombo("next", storage), model: loadCombo("model", storage) };
+  return comboTaken("model", combos.model, combos) ? { ...combos, model: "" } : combos;
+}
+
+/** The other shortcut that already uses `combo`, if any. */
+export function comboTaken(id: Rebindable, combo: string, combos: Combos, mac = isMac()) {
+  return REBINDABLE.find((r) => r.id !== id && resolve(combos[r.id], mac) === resolve(combo, mac));
 }
 
 export function saveCombo(id: Rebindable, combo: string, storage?: Store) {
@@ -140,13 +149,15 @@ export function isTyping(target: unknown): boolean {
 export type Action =
   | { type: "switcher" }
   | { type: "next" }
+  | { type: "model" }
   | { type: "go"; path: string }
   | { type: "g" }
   | { type: "focus-chat" }
   | { type: "sheet" }
   | { type: "talk" };
 
-/** What a key press does. The rebindable combinations work everywhere, even while typing; the plain keys only outside a text field
+/** What a key press does. The rebindable combinations work everywhere, even while typing (the model's not behind an open
+ * dialog, which covers the chat); the plain keys only outside a text field
  * and any open dialog (`dialog`), and not again while held down. `afterG` is true when the previous key was a lone `g`: the next
  * letter picks the page, any other key cancels it. `simulator` and `voice` are whether the server offers the Simulator and Talk
  * (default: it does). */
@@ -154,6 +165,7 @@ export function shortcutAction(e: Keyed, o: { combos: Combos; typing: boolean; a
   const mac = o.mac ?? isMac();
   if (matchesCombo(e, o.combos.switcher, mac)) return { type: "switcher" };
   if (matchesCombo(e, o.combos.next, mac)) return { type: "next" };
+  if (matchesCombo(e, o.combos.model, mac)) return o.dialog ? null : { type: "model" };
   if (e.ctrlKey || e.metaKey || e.altKey || o.typing || o.dialog || e.repeat) return null;
   if (o.afterG) {
     const go = goPages(o.simulator ?? true)[e.key.toLowerCase()];

@@ -121,7 +121,7 @@ struct TaskMessageRow: View {
             Spacer(minLength: 0)
             if let t = task {
                 NavigationLink(value: TaskRoute(id: t.id)) {
-                    Text("Open issue").fontWeight(.semibold).foregroundStyle(Theme.accent)
+                    Text(OpenLabel.issue).fontWeight(.semibold).foregroundStyle(Theme.accent)
                 }
                 .accessibilityIdentifier("openTask")
             }

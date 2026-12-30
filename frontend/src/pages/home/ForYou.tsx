@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { Link } from "react-router";
-import { Check, Send } from "lucide-react";
+import { ArrowUpRight, Check, Send } from "lucide-react";
 import { api } from "../../lib/api";
 import { useLiveConnection, useServerEvents, type ServerEvent } from "../../lib/events";
 import { cx } from "../../lib/format";
@@ -8,8 +8,10 @@ import { relTimeShort } from "../../lib/time";
 import { useAction } from "../../lib/useAction";
 import { answerBody, idsChanged, type NeedsYouAction, type NeedsYouItem, type NeedsYouList, type Place } from "../../lib/needsYou";
 import { doneText, forYou, loadError, mustRead, rowActions, rowText, type Tone } from "../../lib/forYou";
+import { Branches } from "../../components/Branches";
 import { ErrorLine } from "../../components/Callout";
 import { toast } from "../../components/FloatingBar";
+import { useMergeConfirm } from "../../components/MergeConfirm";
 
 const DOT: Record<Tone, string> = { good: "bg-good", warn: "bg-warn", bad: "bg-bad", info: "bg-info" };
 const LABEL: Record<Tone, string> = { good: "text-good/85", warn: "text-warn/85", bad: "text-bad/85", info: "text-info/85" };
@@ -63,6 +65,8 @@ export function ForYou({ className, style }: { className?: string; style?: CSSPr
     }, OUT_MS);
   };
 
+  const merge = useMergeConfirm(list?.items, (i) => resolved(i.id, doneText("merge")), load);
+
   const groups = list ? forYou(list.items, undefined, gone) : [];
   const total = list ? list.items.filter((i) => !gone.has(i.id)).length : 0;
   return (
@@ -75,6 +79,7 @@ export function ForYou({ className, style }: { className?: string; style?: CSSPr
           </Link>
         )}
       </div>
+      {merge.dialog}
       {!list && !err && (
         <div className="space-y-3 p-5" aria-busy="true" aria-label="Loading For you">
           {[0, 1, 2].map((i) => <div key={i} className="skeleton h-14 rounded-lg" />)}
@@ -101,7 +106,7 @@ export function ForYou({ className, style }: { className?: string; style?: CSSPr
           </div>
           <ul>
             {g.items.map((i) => (
-              <Row key={i.id} item={i} tone={g.tone} leaving={leaving.has(i.id)} onResolved={(note) => resolved(i.id, note)} />
+              <Row key={i.id} item={i} tone={g.tone} leaving={leaving.has(i.id)} onResolved={(note) => resolved(i.id, note)} onMerge={merge.ask} />
             ))}
           </ul>
         </div>
@@ -151,8 +156,8 @@ function Approving({ text, all, onClamped }: { text: string; all: boolean; onCla
 }
 
 /** One item: a dot in its group's colour, its title (which opens it), a mono line, and its main action. Answer opens
- *  the reply field in the row; an approval shows what it approves above its buttons. */
-function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: Tone; leaving: boolean; onResolved: (note: string) => void }) {
+ *  the reply field in the row; an approval shows what it approves above its buttons; Merge asks first (`onMerge`). */
+function Row({ item, tone, leaving, onResolved, onMerge }: { item: NeedsYouItem; tone: Tone; leaving: boolean; onResolved: (note: string) => void; onMerge: (item: NeedsYouItem) => void }) {
   const { main, deny, open, what } = rowActions(item, window.location.hostname);
   const text = rowText(item);
   const act = useAction();
@@ -182,7 +187,7 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
       aria-busy={pending(a)}
       title={wait ? "Show all and read it first" : a.label !== label ? a.label : undefined}
       aria-describedby={wait ? toggleId : undefined}
-      onClick={() => send(a)}
+      onClick={() => (a.kind === "merge" ? onMerge(item) : send(a))}
     >
       {label}
     </button>
@@ -200,6 +205,7 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
             <div className="mt-0.5 truncate font-mono text-[11px] text-fg-3">
               {[...text.meta, relTimeShort(item.created_at)].join(" · ")}
             </div>
+            {item.branches && <Branches from={item.branches.from} into={item.branches.into} wrap className="mt-1.5 font-mono text-[11px] text-fg-3" />}
             {what && <Approving text={what} all={all} onClamped={setClamped} />}
           </div>
           <div className={cx("flex shrink-0 items-center gap-2", what && "w-full flex-wrap justify-end pl-5")}>
@@ -219,6 +225,7 @@ function Row({ item, tone, leaving, onResolved }: { item: NeedsYouItem; tone: To
             {main?.kind === "open" && (
               <Go place={main.place} className="btn-primary">
                 {main.label}
+                {main.place && "href" in main.place && <ArrowUpRight className="size-3.5" aria-hidden />}
               </Go>
             )}
           </div>

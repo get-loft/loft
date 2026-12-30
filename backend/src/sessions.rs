@@ -1,8 +1,14 @@
 //! An agent's past Sessions, read from Claude Code's own transcripts (`~/.claude/projects/<workspace>/<id>.jsonl`)
 //! for `/resume`. Sessions cleared before Loft kept any record of them are there too.
+//!
+//! The daily Sweep deletes the sessions of each agent's workspace untouched for Settings → Disk's transcript days, and
+//! Clean lists them in a row per agent ([`crate::sweep`]). Neither ever touches an agent's current session (the one its
+//! next message resumes), anything in the folder that isn't a session (`memory/`), or a folder that isn't the
+//! workspace of one of this Loft's agents: the user's own sessions in their projects stay.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -37,14 +43,9 @@ fn config_dir_of(v: Option<String>) -> Option<PathBuf> {
     v.filter(|d| !d.trim().is_empty()).map(Into::into)
 }
 
-/// Where Claude Code keeps the transcripts of sessions run in `cwd`: the real path with every UTF-16 unit that
-/// isn't an ASCII letter or digit turned into `-`, as its JavaScript regex does, so an emoji becomes `--`.
-/// Very long names are cut and given a hash suffix, so those are found by their first 200 characters.
-pub fn transcripts_dir(cwd: &Path) -> PathBuf {
-    transcripts_dir_in(&claude_dir().join("projects"), cwd)
-}
-
-/// [`transcripts_dir`] in Claude Code's `projects` folder.
+/// Where Claude Code keeps, in its `projects` folder, the transcripts of sessions run in `cwd`: the real path with
+/// every UTF-16 unit that isn't an ASCII letter or digit turned into `-`, as its JavaScript regex does, so an emoji
+/// becomes `--`. Very long names are cut and given a hash suffix, so those are found by their first 200 characters.
 pub fn transcripts_dir_in(projects: &Path, cwd: &Path) -> PathBuf {
     let real = cwd.canonical().unwrap_or_else(|_| cwd.to_path_buf());
     let name: String = real
@@ -59,6 +60,82 @@ pub fn transcripts_dir_in(projects: &Path, cwd: &Path) -> PathBuf {
         .ok()
         .and_then(|d| d.flatten().map(|e| e.path()).find(|p| p.file_name().is_some_and(|f| f.to_string_lossy().starts_with(&name[..200]))))
         .unwrap_or_else(|| projects.join(&name[..200]))
+}
+
+/// The transcripts folder of agent `id`'s workspace, in this Loft's Claude Code `projects` folder.
+pub fn of_agent(state: &crate::state::AppState, id: &str) -> PathBuf {
+    transcripts_dir_in(&state.cfg.transcripts, &crate::agents::workspace(state, id))
+}
+
+/// A session as it is stored in a transcripts folder: `<id>.jsonl`, and the `<id>/` folder of its subagents and tool
+/// output when it has one.
+#[derive(Debug)]
+pub struct Stored {
+    pub id: String,
+    pub bytes: u64,
+    /// Its newest file's change.
+    pub changed: SystemTime,
+}
+
+/// A Session id is a uuid: anything else, like `memory`, is no session, and could walk out of the folder.
+fn is_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// The sessions stored in transcripts folder `dir` but `keep` (an agent's current one), oldest first. None in a
+/// `dir` that is a symlink. Blocking.
+pub fn stored(dir: &Path, keep: Option<&str>) -> Vec<Stored> {
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return vec![];
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
+    let mut ids: Vec<String> = entries.flatten().filter_map(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let id = name.strip_suffix(".jsonl").unwrap_or(&name);
+        is_id(id).then(|| id.to_string())
+    }).collect();
+    ids.sort();
+    ids.dedup();
+    let mut out: Vec<Stored> = ids
+        .into_iter()
+        .filter(|id| keep != Some(id.as_str()))
+        .map(|id| {
+            let (bytes, changed) = files(dir, &id).iter().map(|p| walk(p)).fold((0, SystemTime::UNIX_EPOCH), |(b, c), (n, t)| (b + n, c.max(t)));
+            Stored { id, bytes, changed }
+        })
+        .collect();
+    out.sort_by_key(|s| s.changed);
+    out
+}
+
+/// The files and folders session `id` has in `dir`.
+pub fn files(dir: &Path, id: &str) -> Vec<PathBuf> {
+    [dir.join(format!("{id}.jsonl")), dir.join(id)].into_iter().filter(|p| p.symlink_metadata().is_ok()).collect()
+}
+
+/// Bytes in `path` and its newest change, without following a symlink.
+fn walk(path: &Path) -> (u64, SystemTime) {
+    let Ok(m) = path.symlink_metadata() else { return (0, SystemTime::UNIX_EPOCH) };
+    let own = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    if !m.is_dir() {
+        return (m.len(), own);
+    }
+    std::fs::read_dir(path).into_iter().flatten().flatten().map(|e| walk(&e.path())).fold((0, own), |(b, c), (n, t)| (b + n, c.max(t)))
+}
+
+/// Deletes session `id` from transcripts folder `dir`: its transcript and its folder. A symlink goes, not what it
+/// points at. Blocking.
+pub fn delete(dir: &Path, id: &str) -> Result<(), String> {
+    if !is_id(id) {
+        return Err(format!("{id} isn't a session"));
+    }
+    for p in files(dir, id) {
+        let dir = p.symlink_metadata().is_ok_and(|m| m.is_dir());
+        // remove_dir_all removes a symlink inside, not what it points at.
+        let r = if dir { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+        r.map_err(|e| format!("can't delete {}: {e}", p.display()))?;
+    }
+    Ok(())
 }
 
 /// The Sessions in a transcripts folder, newest first. Files without a first message (a session that never
@@ -77,8 +154,7 @@ pub fn list(dir: &Path) -> Vec<PastSession> {
 
 /// One Session, if `id` is a transcript in `dir`.
 pub fn find(dir: &Path, id: &str) -> Option<PastSession> {
-    // A Session id is a uuid; anything else could walk out of the folder.
-    if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+    if !is_id(id) {
         return None;
     }
     read(&dir.join(format!("{id}.jsonl")))
@@ -247,7 +323,7 @@ pub mod tests {
         let dir = tmp();
         let ws = dir.join("agent.local_1");
         std::fs::create_dir_all(&ws).unwrap();
-        let name = transcripts_dir(&ws).file_name().unwrap().to_string_lossy().into_owned();
+        let name = transcripts_dir_in(Path::new("/p"), &ws).file_name().unwrap().to_string_lossy().into_owned();
         let real = ws.canonical().unwrap().to_string_lossy().replace(|c: char| !c.is_ascii_alphanumeric(), "-");
         assert_eq!(name, real);
         assert!(name.ends_with("-agent-local-1"));
@@ -257,7 +333,7 @@ pub mod tests {
     fn an_emoji_in_the_path_counts_as_two_characters() {
         let ws = tmp().join("rocket 🚀 café");
         std::fs::create_dir_all(&ws).unwrap();
-        let name = transcripts_dir(&ws).file_name().unwrap().to_string_lossy().into_owned();
+        let name = transcripts_dir_in(Path::new("/p"), &ws).file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.ends_with("-rocket----caf-"), "{name}");
     }
 }

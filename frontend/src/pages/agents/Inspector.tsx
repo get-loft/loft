@@ -2,33 +2,30 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import { canEditShared, memberLabel, refreshOrg, useOrg } from "../../lib/org";
 import {
-  Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, X,
+  Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, TriangleAlert, X,
 } from "lucide-react";
-import { api, ROLES, type Agent, type FileEntry, type PermissionRequest } from "../../lib/api";
+import { api, harnessOf, ROLES, roleLabel, type Agent, type FileEntry, type HarnessId, type HarnessModel, type PermissionRequest } from "../../lib/api";
+import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
 import { pendingClick, redrawBusy, redrawClick, type RedrawClick } from "../../lib/redraw";
 import { cx, fmtBytes } from "../../lib/format";
 import { Sticker } from "../../components/Sticker";
 import { PermissionCard } from "./PermissionCard";
+import { rescanRepos } from "../../hooks/lists";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { projectsOf, withTyped } from "../../lib/team";
-import { FRESH_CONTEXT } from "../../lib/newAgent";
+import { CAN_FIX_HINT, FRESH_CONTEXT, canFixOptions, isReviewer, ownFix, shownFix } from "../../lib/newAgent";
 import { agentFile, agentFileName } from "../../lib/agentFile";
+import { codexWarning, permissionModes } from "../../lib/permissionModes";
 import { AutonomyTab } from "./AutonomyTab";
 import { MemoryTab } from "./MemoryTab";
 import { CommandsPanel } from "./CommandsPanel";
+import { SwitchHarnessDialog } from "./SwitchHarnessDialog";
 import { ActionButton, DANGER } from "../../components/ActionButton";
-import { ErrorLine } from "../../components/Callout";
+import { Callout, ErrorLine } from "../../components/Callout";
 import { Tip } from "../../components/HoverTip";
 import { errorText, useAction } from "../../lib/useAction";
 
 type Tab = "config" | "autonomy" | "permissions" | "memory" | "commands" | "workspace";
-
-export const MODELS = [
-  { value: "sonnet", label: "Sonnet · balanced" },
-  { value: "opus", label: "Opus · most capable" },
-  { value: "fable", label: "Fable" },
-  { value: "haiku", label: "Haiku · fastest" },
-];
 
 export const INTERVALS = [
   { value: 0, label: "Manual only" },
@@ -36,14 +33,6 @@ export const INTERVALS = [
   { value: 60, label: "Hourly" },
   { value: 360, label: "Every 6 hours" },
   { value: 1440, label: "Daily" },
-];
-
-const PERMISSION_MODES = [
-  { value: "auto", label: "Auto", hint: "Recommended. A safety classifier approves routine actions; risky ones are blocked or asked in chat." },
-  { value: "default", label: "Ask", hint: "Anything outside the allowed list prompts you in chat." },
-  { value: "acceptEdits", label: "Accept edits", hint: "File edits in the workspace are auto-approved." },
-  { value: "plan", label: "Plan only", hint: "Read-only: the agent can explore and plan, not change anything." },
-  { value: "bypassPermissions", label: "Bypass", hint: "Everything is allowed. Only for agents you fully trust." },
 ];
 
 const TOOL_PRESETS = [
@@ -113,10 +102,13 @@ function Field({ label, sub, hint, children }: { label: string; sub?: string; hi
       <span className="eyebrow">{label}</span>
       {sub && <span className="block text-[11.5px] text-fg-3">{sub}</span>}
       {children}
-      {hint && <span className="block text-[11.5px] text-fg-3">{hint}</span>}
+      {hint && <span className="block break-words text-[11.5px] text-fg-3">{hint}</span>}
     </label>
   );
 }
+
+/** The full name of a model Loft doesn't know, for under its field: a select cuts a long one off. */
+const unknownName = (m: HarnessModel) => (m.label === m.id ? m.id : undefined);
 
 /** What a project is, under the Projects label of the agent's settings and the New agent dialog. */
 export const PROJECTS_SUB = "Folders or git repositories from your projects folder";
@@ -127,31 +119,60 @@ export const roleHint = (team: string) =>
     ? `What it does in ${team.trim()}'s team. One Lead per group, with the captain hat: making it Lead takes the role from any other.`
     : "What it does in its group's team. Only an agent with a group can be Lead: set one first.";
 
+export const LEAD_COMPACT_HINT =
+  "This Lead coordinates, so Loft compacts its context instead of clearing it. Always does it before every run; Above 80k or a higher threshold only once its context reaches that size. Claude Code summarises the session, so the Lead keeps the thread, and long-term memory is saved first.";
+
 export const FRESH_CONTEXT_HINT =
   "Before Delivery starts it on a new ticket, Loft clears its context like Clear context does: always, or with Above 80k (the smart zone) or a higher threshold only once its context reaches it. Long-term memory carries over, /resume brings the old session back, and review rounds of the same ticket keep their context.";
 
 
-type Draft = { group: string; projects: string[] } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode">;
+type Draft = { group: string; projects: string[]; harness: HarnessId } & Pick<Agent, "name" | "personality" | "prompt" | "model" | "effort" | "subagent_model" | "max_subagents" | "role" | "fresh_context" | "permission_mode"> & {
+  /** What the reviewer can fix, its own value: "" follows its role's default, through role changes too. */
+  can_fix: string;
+};
 
 function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: Agent; groups: string[]; projects: string[]; lastOfTeam: boolean; onCleared: () => void }) {
   const initial = useMemo<Draft>(
     () => ({
       name: agent.name, group: agent.group ?? "", projects: projectsOf(agent), personality: agent.personality, prompt: agent.prompt,
-      model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", permission_mode: agent.permission_mode,
+      harness: harnessOf(agent), model: agent.model, effort: agent.effort, subagent_model: agent.subagent_model ?? "", max_subagents: agent.max_subagents ?? null, role: agent.role || "custom", fresh_context: agent.fresh_context ?? "above_80k", permission_mode: agent.permission_mode,
+      can_fix: ownFix(agent.can_fix ?? "", agent.role),
     }),
     [agent],
   );
   const [typed, setTyped] = useState("");
   const [shown, setDraft] = useState<Draft>(initial);
   const draft = withTyped(shown, typed);
-  // /model and /effort in the chat change the agent under an open panel: follow them unless the user edited that field.
-  const seen = useRef({ model: agent.model, effort: agent.effort });
+  // The chat's picker, /model and /effort change the agent under an open panel: follow them unless the user edited that field.
+  const seen = useRef({ harness: harnessOf(agent), model: agent.model, effort: agent.effort });
   useEffect(() => {
     const prev = seen.current;
-    seen.current = { model: agent.model, effort: agent.effort };
-    setDraft((d) => ({ ...d, model: d.model === prev.model ? agent.model : d.model, effort: d.effort === prev.effort ? agent.effort : d.effort }));
-  }, [agent.model, agent.effort]);
+    const now = { harness: harnessOf(agent), model: agent.model, effort: agent.effort };
+    seen.current = now;
+    setDraft((d) => ({
+      ...d,
+      harness: d.harness === prev.harness ? now.harness : d.harness,
+      model: d.model === prev.model ? now.model : d.model,
+      effort: d.effort === prev.effort ? now.effort : d.effort,
+    }));
+  }, [agent.harness, agent.model, agent.effort]);
+  const harnesses = useHarnesses();
+  const harness = harnessIn(harnesses, draft.harness);
+  const model = modelIn(harness, draft.model);
+  // A new harness starts on its first model; an effort the new model doesn't take goes back to its default.
+  const pickHarness = (id: HarnessId) => {
+    const h = harnessIn(harnesses, id);
+    const m = h.models[0];
+    setDraft((d) => ({ ...d, harness: id, model: m?.id ?? "", effort: m?.efforts.includes(d.effort) ? d.effort : "" }));
+  };
+  const pickModel = (id: string) => {
+    const m = modelIn(harness, id);
+    setDraft((d) => ({ ...d, model: id, effort: m.efforts.includes(d.effort) ? d.effort : "" }));
+  };
   const saving = useAction();
+  // Saving another harness asks first.
+  const switches = draft.harness !== harnessOf(agent);
+  const [asking, setAsking] = useState(false);
   const [redrawErr, setRedrawErr] = useState<string | null>(null);
   // Redraw: busy from the click until the agent's `redrawing` flag says it's done (it survives a reload and shows in other tabs).
   const [click, setClick] = useState<RedrawClick>(null);
@@ -164,12 +185,17 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
   const set = <K extends keyof Draft>(k: K, v: Draft[K]) => setDraft((d) => ({ ...d, [k]: v }));
   const discard = () => (setDraft(initial), setTyped(""));
   const team = draft.group.trim();
+  const coordinates = draft.role === "lead" && agent.role === "lead" && agent.fresh_context_applies === false;
+  // Codex compacts its context on its own, so Loft never compacts a coordinating Codex Lead: nothing to set (#1259).
+  const compactsOnItsOwn = coordinates && harnessOf(agent) === "codex";
 
   const save = () => {
     setRedrawErr(null);
     setNotice(null);
     return saving.run(async () => {
-      const saved = await api.updateAgent(agent.id, draft);
+      // What a reviewer can fix goes only with a reviewer's role.
+      const { can_fix, ...rest } = draft;
+      const saved = await api.updateAgent(agent.id, isReviewer(draft.role) ? { ...rest, can_fix: shownFix(can_fix, draft.role) } : rest);
       setTyped("");
       setNotice(saved.notice ?? null);
     });
@@ -213,7 +239,8 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
       </Field>
 
       <Field label="Projects" sub={PROJECTS_SUB} hint="The repos it works in. The starred one is its main project: its issues go there by default.">
-        <ProjectsField value={shown.projects} projects={projects} adding={typed} onAdding={setTyped} onChange={(v) => set("projects", v)} />
+        {/* On focus, not on open: a scan runs git in every repo, and this panel opens with each agent. */}
+        <ProjectsField onFocus={rescanRepos} value={shown.projects} projects={projects} adding={typed} onAdding={setTyped} onChange={(v) => set("projects", v)} />
         {agent.project_problems?.map((f) => <div key={f.project} className={cx("mt-2 text-[12px]", f.hint ? "text-fg-3" : "text-warn")}>{f.problem}</div>)}
       </Field>
 
@@ -225,40 +252,55 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
         <textarea className="input min-h-[120px] resize-y" value={draft.prompt} onChange={(e) => set("prompt", e.target.value)} />
       </Field>
 
-      <div className="grid grid-cols-2 gap-3">
-        <Field label="Model">
-          <select className="input" value={draft.model} onChange={(e) => set("model", e.target.value)}>
-            {MODELS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-            {!MODELS.some((m) => m.value === draft.model) && <option value={draft.model}>{draft.model}</option>}
-          </select>
-        </Field>
-        <Field label="Effort">
-          <select className="input" value={draft.effort} onChange={(e) => set("effort", e.target.value)}>
-            <option value="">Default</option>
-            {["low", "medium", "high", "xhigh", "max"].map((e) => <option key={e} value={e}>{e}</option>)}
-          </select>
-        </Field>
-      </div>
+      <Field label="Harness" hint={switches ? "Saving starts a new session: one harness can't resume the other's. Memory carries over." : "The CLI its runs go through. Then pick one of its models."}>
+        <select className="input" value={draft.harness} onChange={(e) => pickHarness(e.target.value as HarnessId)}>
+          {harnesses.map((h) => (
+            <option key={h.id} value={h.id} disabled={!h.installed && h.id !== draft.harness}>
+              {h.label}{h.installed ? "" : " (not installed)"}
+            </option>
+          ))}
+        </select>
+      </Field>
+      {switches && draft.harness === "codex" && <Callout tone="warn" icon={<TriangleAlert />}>{codexWarning(agent.name, draft.permission_mode)}</Callout>}
 
-      <div className="grid grid-cols-2 gap-3">
-        <Field label="Subagent model" hint="Every subagent it spawns, Explore included. A cheaper model here keeps searches and side jobs cheap.">
-          <select className="input" value={draft.subagent_model} onChange={(e) => set("subagent_model", e.target.value)}>
-            <option value="">Claude Code default</option>
-            {MODELS.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
-          </select>
-        </Field>
-        <Field label="Subagents at once" hint="How many can run in parallel. Off removes the Agent tool.">
-          <select
-            className="input"
-            value={draft.max_subagents ?? ""}
-            onChange={(e) => set("max_subagents", e.target.value === "" ? null : Number(e.target.value))}
+      {/* A field per row: half of the panel cuts a full model name off. */}
+      <Field label="Model" hint={model.description || unknownName(model)}>
+        <select className="input" value={model.id} onChange={(e) => pickModel(e.target.value)}>
+          {modelsWith(harness, model.id).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+        </select>
+      </Field>
+
+      <Field label="Effort">
+        <select className="input" value={draft.effort} disabled={model.efforts.length === 0} onChange={(e) => set("effort", e.target.value)}>
+          {["", ...model.efforts].map((e) => <option key={e} value={e}>{effortLabel(e)}</option>)}
+        </select>
+      </Field>
+
+      {draft.harness === "claude" && (
+        <>
+          <Field
+            label="Subagent model"
+            sub="Every subagent it spawns, Explore included. A cheaper model here keeps searches and side jobs cheap."
+            hint={unknownName(modelIn(harness, draft.subagent_model))}
           >
-            <option value="">Default (20)</option>
-            <option value={0}>Off</option>
-            {[1, 2, 3, 5, 10].map((n) => <option key={n} value={n}>{n}</option>)}
-          </select>
-        </Field>
-      </div>
+            <select className="input" value={draft.subagent_model} onChange={(e) => set("subagent_model", e.target.value)}>
+              <option value="">Default</option>
+              {(draft.subagent_model ? modelsWith(harness, draft.subagent_model) : harness.models).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+            </select>
+          </Field>
+          <Field label="Subagents at once" hint="How many can run in parallel. Off removes the Agent tool.">
+            <select
+              className="input"
+              value={draft.max_subagents ?? ""}
+              onChange={(e) => set("max_subagents", e.target.value === "" ? null : Number(e.target.value))}
+            >
+              <option value="">Default (20)</option>
+              <option value={0}>Off</option>
+              {[1, 2, 3, 5, 10].map((n) => <option key={n} value={n}>{n}</option>)}
+            </select>
+          </Field>
+        </>
+      )}
 
       <Field label="Role" hint={roleHint(team)}>
         <select className="input" value={draft.role} onChange={(e) => set("role", e.target.value)}>
@@ -270,25 +312,38 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
         </select>
       </Field>
 
-      {/* A Lead only follows it while it builds the tickets itself; one that coordinates is never cleared by Delivery. */}
-      {(draft.role !== "lead" || (agent.role === "lead" && agent.fresh_context_applies !== false)) && (
-        <Field label="Fresh context for each Delivery ticket" hint={FRESH_CONTEXT_HINT}>
+      {/* A Lead that coordinates (its team has a Dev) is never cleared: the setting compacts it before a run instead.
+          Whether one being made Lead will coordinate is only known once it's saved, so the field waits until then. */}
+      {(draft.role !== "lead" || agent.role === "lead") && !compactsOnItsOwn && (
+        <Field
+          label={coordinates ? "Compact context before a run" : "Fresh context for each Delivery ticket"}
+          hint={coordinates ? LEAD_COMPACT_HINT : FRESH_CONTEXT_HINT}
+        >
           <select className="input" value={draft.fresh_context} onChange={(e) => set("fresh_context", e.target.value)}>
             {FRESH_CONTEXT.map((f) => <option key={f.value} value={f.value}>{f.label}</option>)}
           </select>
         </Field>
       )}
 
+      {isReviewer(draft.role) && (
+        <Field label="What this reviewer can fix" hint={CAN_FIX_HINT}>
+          <select className="input" value={shownFix(draft.can_fix, draft.role)} onChange={(e) => set("can_fix", ownFix(e.target.value, draft.role))}>
+            {canFixOptions(draft.role, roleLabel(draft.role)).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+          </select>
+        </Field>
+      )}
+
       <Field label="Permission mode">
         <div className="grid grid-cols-2 gap-2">
-          {PERMISSION_MODES.map((m) => (
+          {permissionModes(draft.harness, draft.permission_mode, agent.permission_mode).map((m) => (
             <button
               key={m.value}
               type="button"
+              aria-pressed={draft.permission_mode === m.value}
               onClick={() => set("permission_mode", m.value)}
               className={cx(
                 "rounded-xl border px-3 py-2 text-left transition",
-                m.value === "auto" && "col-span-2",
+                (m.value === "auto" || draft.harness === "codex") && "col-span-2",
                 draft.permission_mode === m.value ? "border-accent/50 bg-accent/[0.06]" : "border-line hover:border-line-strong",
               )}
             >
@@ -313,13 +368,26 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
 
       {/* Last, so it is the panel's footer: sticky on the panel's bottom edge at any scroll position. */}
       <div className="sticky bottom-0 -mx-5 -mb-5 flex flex-wrap items-center gap-2 border-t border-line bg-ink-900/95 px-5 py-3 backdrop-blur">
-        <ActionButton icon={<Save className="size-3.5" />} pending={saving.busy} pendingLabel="Saving…" disabled={!dirty} onClick={save}>
+        <ActionButton icon={<Save className="size-3.5" />} pending={saving.busy} pendingLabel="Saving…" disabled={!dirty} onClick={() => (switches ? setAsking(true) : save())}>
           Save changes
         </ActionButton>
         {dirty && <button className="btn-ghost" onClick={discard}>Discard</button>}
         <ErrorLine error={saving.error} className="min-w-0 basis-full break-words" />
         {notice && !saving.error && <span className="text-[12px] text-fg-2">{notice}</span>}
       </div>
+      {asking && (
+        <SwitchHarnessDialog
+          name={agent.name}
+          mode={draft.permission_mode}
+          to={harness}
+          confirmLabel="Switch and save"
+          onConfirm={() => {
+            setAsking(false);
+            save();
+          }}
+          onClose={() => setAsking(false)}
+        />
+      )}
     </div>
   );
 }
@@ -447,7 +515,7 @@ function ToolList({ title, hint, items, onChange, saving, error, presets, tone }
   );
 }
 
-function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] }) {
+export function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] }) {
   const save = (patch: Partial<Agent>) => api.updateAgent(agent.id, patch);
   const allow = useAction();
   const deny = useAction();
@@ -479,6 +547,10 @@ function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] 
     }
   };
   const servers = Object.keys(agent.mcp_servers ?? {});
+  const onCodex = harnessOf(agent) === "codex";
+  // On Codex a server without a rule is refused, not asked about; an agent saved with Bypass has them all (codex.rs).
+  const allMcp = onCodex && agent.permission_mode === "bypassPermissions";
+  const mcpAllowed = (s: string) => allMcp || agent.allowed_tools.some((t) => t === `mcp__${s}` || t.startsWith(`mcp__${s}__`));
   const pending = perms.filter((p) => p.status === "pending");
   const history = perms.filter((p) => p.status !== "pending").slice(0, 20);
 
@@ -493,17 +565,17 @@ function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] 
 
       <ToolList
         title="Allowed tools"
-        hint="Used without asking. Anything else is asked in chat, and “Always allow” adds it here."
+        hint={allMcp ? "Codex doesn't need these rules here: this agent runs every tool without asking, its MCP servers' included." : onCodex ? "On Codex, only a rule for an MCP server (mcp__name) counts here: Codex runs its own tools without asking, and refuses a server with no rule." : "Used without asking. Anything else is asked in chat, and “Always allow” adds it here. The checkout guard’s requests (Checkout) and a Loft CI recipe are “Allow once” only, and an allowed Probe is kept in the Autonomy tab, so none of them show here."}
         items={agent.allowed_tools}
         onChange={(v) => allow.run(() => save({ allowed_tools: v }))}
         saving={allow.busy}
         error={allow.error}
-        presets={TOOL_PRESETS}
+        presets={onCodex ? undefined : TOOL_PRESETS}
         tone="good"
       />
       <ToolList
         title="Denied tools"
-        hint="Always blocked, even when bypassing permissions."
+        hint={onCodex ? "Codex doesn't read this list: it applies only on Claude Code." : "Always blocked, even when bypassing permissions."}
         items={agent.disallowed_tools}
         onChange={(v) => deny.run(() => save({ disallowed_tools: v }))}
         saving={deny.busy}
@@ -521,8 +593,8 @@ function AccessTab({ agent, perms }: { agent: Agent; perms: PermissionRequest[] 
         <div className="flex flex-wrap gap-1.5">
           <span className="chip border-accent/25 text-accent">loft · built-in</span>
           {servers.map((s) => (
-            <span key={s} className={cx("chip", agent.allowed_tools.some((t) => t === `mcp__${s}` || t.startsWith(`mcp__${s}__`)) ? "text-good" : "text-fg-3")}>
-              {s} {agent.allowed_tools.some((t) => t === `mcp__${s}` || t.startsWith(`mcp__${s}__`)) ? "· allowed" : "· asks"}
+            <span key={s} className={cx("chip", mcpAllowed(s) ? "text-good" : "text-fg-3")}>
+              {s} {mcpAllowed(s) ? "· allowed" : onCodex ? "· refused" : "· asks"}
             </span>
           ))}
         </div>

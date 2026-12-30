@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { actionsMinutes, barSegments, ciWait, codeParts, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, ticketRows } from "../src/lib/deliveryState.ts";
+import { actionsMinutes, barSegments, cardAction, ciWait, issueCardAction, codeParts, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, lineTick, stateDot, ticketRows } from "../src/lib/deliveryState.ts";
+import { placeText } from "../src/lib/loftCi.ts";
 
 const at = (state: string, more: { stall_reason?: string | null; needs_human?: boolean; started?: boolean } = {}) =>
   deliveryStateLine({ state, started: more.started ?? true, stall_reason: more.stall_reason ?? null, needs_human: more.needs_human ?? false });
@@ -143,6 +144,8 @@ test("one bar segment per ticket", () => {
   assert.deepEqual(barSegments(d), ["done", "active", "ci", "you", "todo", "todo"]);
   assert.deepEqual(barSegments({ tickets: [ticket(1, "started")], waiting_on_you: [1] }), ["you"]);
   assert.deepEqual(barSegments(null), []);
+  // #682: a ticket waiting for the user's design approval needs them too.
+  assert.deepEqual(barSegments({ tickets: [ticket(1, "closed"), ticket(2, "open"), ticket(3, "open")], design_wait: { tickets: ["#2"], numbers: [2], designer: null } }), ["done", "you", "todo"]);
 });
 
 test("a row per ticket in play, with who has it", () => {
@@ -164,4 +167,78 @@ test("a warning's YAML is a block of its own; short code stays inline", () => {
     { kind: "text", text: ". Add " },
     { kind: "block", text: "concurrency: { group: x, cancel-in-progress: true }" },
   ]);
+});
+
+test("the grill's end card shows the button its spec's page would, from the live summary, never Pause", () => {
+  const live = (state: string, more: { can_pause?: boolean; can_resume?: boolean; can_reopen?: boolean } = {}) => ({ state, started: state !== "planned", ...more });
+  assert.equal(cardAction(live("planned"), false), "start", "not started");
+  assert.equal(cardAction(live("running", { can_pause: true }), false), null, "running: only the state line");
+  assert.equal(cardAction(live("final_review", { can_pause: true }), true), null);
+  for (const s of ["stalled", "paused", "needs_human"]) assert.equal(cardAction(live(s, { can_resume: true }), true), "resume", s);
+  assert.equal(cardAction(live("ready", { can_reopen: true }), true), "reopen", "done with tickets published since");
+  assert.equal(cardAction(live("ready"), true), null, "done with nothing new");
+  assert.equal(cardAction(live("settled"), true), null, "its spec PR merged");
+  // Started somewhere else: the summary wins over the card's frozen word.
+  assert.equal(cardAction(live("ready", { can_reopen: true }), false), "reopen");
+  // Before the summary is read (or with no record of it), the card's word.
+  assert.equal(cardAction(undefined, false), "start");
+  assert.equal(cardAction(undefined, true), null);
+  assert.equal(cardAction(null, true), null);
+});
+
+test("a spec's issue card in the chat shows the same button as the grill's end card, from the Delivery it read", () => {
+  const d = (state: string, more: { can_pause?: boolean; can_resume?: boolean; can_reopen?: boolean } = {}) => ({ state, started: state !== "planned", ...more });
+  assert.equal(issueCardAction(d("ready", { can_reopen: true }), false), "reopen", "done with tickets published since");
+  for (const s of ["stalled", "paused", "needs_human"]) assert.equal(issueCardAction(d(s, { can_resume: true }), false), "resume", s);
+  assert.equal(issueCardAction(d("planned"), false), "start", "not started");
+  assert.equal(issueCardAction(null, false), "start", "no Delivery yet: Start makes it");
+  assert.equal(issueCardAction(d("running", { can_pause: true }), false), null, "running: only the state line");
+  assert.equal(issueCardAction(d("ready"), false), null, "done with nothing new");
+  assert.equal(issueCardAction(d("merged"), false), null, "its spec PR merged");
+  // Not read yet: no button at all.
+  assert.equal(issueCardAction(undefined, false), null);
+  // Someone else owns the spec: no Start, as on its page; a started one still offers what carries it on.
+  assert.equal(issueCardAction(d("planned"), true), null);
+  assert.equal(issueCardAction(d("ready", { can_reopen: true }), true), "reopen");
+  // The same decision as the end card's for every Delivery it read.
+  for (const x of [d("planned"), d("running", { can_pause: true }), d("stalled", { can_resume: true }), d("ready", { can_reopen: true }), d("ready"), d("settled")]) assert.equal(issueCardAction(x, false), cardAction(x, false), x.state);
+});
+
+test("the card's state dot: the tone's colour, amber when Reopen delivery waits on you, violet once merged", () => {
+  assert.equal(stateDot({ state: "running" }, "running"), "accent");
+  assert.equal(stateDot({ state: "stalled" }, "stalled"), "bad");
+  assert.equal(stateDot({ state: "paused" }, "paused"), "muted");
+  assert.equal(stateDot({ state: "ready", can_reopen: true }, "done"), "warn");
+  assert.equal(stateDot({ state: "ready" }, "done"), "good");
+  assert.equal(stateDot({ state: "settled", pr_merged: true }, "done"), "merged");
+  assert.equal(stateDot({ state: "settled", pr_merged: false }, "done"), "good", "the server's wording doesn't decide it");
+  assert.equal(stateDot({ state: "merged" }, "done"), "merged");
+});
+
+test("a ticket that waits only for its CI run is Loft CI's: the card says Waiting for Loft CI (#706)", () => {
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #41 · 1m 12s" }), { title: "Waiting for Loft CI", reason: "" });
+  // Its CI run waits in Loft CI's queue (#834): the place and when it should start, under the title.
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #501, 2nd in line, starts in about 9 min · 1m 12s" }), { title: "Waiting for Loft CI", reason: "on #501, 2nd in line, starts in about 9 min" });
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #501, next in line" }), { title: "Waiting for Loft CI", reason: "on #501, next in line" });
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #418, #419: #419 2nd in line, starts in about 9 min · 1m 12s" }), { title: "Waiting for Loft CI", reason: "on #418, #419: #419 2nd in line, starts in about 9 min" });
+  assert.deepEqual(deliveryHeader({ tone: "ci", text: "Waiting for Loft CI on #41, #42" }), { title: "Waiting for Loft CI", reason: "" });
+  const line = deliveryStateLine({ state: "running", started: true, stall_reason: null, needs_human: false, state_line: { tone: "ci", text: "Waiting for Loft CI on #41" }, checks_url: "https://github.com/o/r/pull/1/checks", ci_since: null, billing_url: null });
+  assert.equal(line?.href, undefined, "Loft CI isn't GitHub's checks");
+  const rows = ticketRows({ tickets: [ticket(41, "review", { waiting_for_ci: true, waiting_for_loft_ci: true }), ticket(42, "review", { waiting_for_ci: true, waiting_for_loft_ci: false })] });
+  assert.deepEqual(rows.map((r) => r.who), [{ kind: "ci", loft: true }, { kind: "ci" }]);
+});
+
+test("the state line counts down to its CI run's start as the open run does, with no word from the server (#834)", () => {
+  const starts_at = "2026-12-22T10:09:00Z";
+  const d = { state: "running", started: true, state_line: { tone: "ci", text: "Waiting for Loft CI on #4, 2nd in line, starts in about 9 min", starts_at }, checks_url: null, ci_since: "2026-12-22T10:00:00Z" };
+  const queue = { position: 2, in_line: "2nd in line", wait: "slot", text: "", starts_at };
+  const at = (time: string) => Date.parse(`2026-12-22T${time}Z`);
+  assert.equal(deliveryStateLine(d, at("10:00:00"))?.text, "Waiting for Loft CI on #4, 2nd in line, starts in about 9 min · 0s");
+  assert.equal(deliveryStateLine(d, at("10:05:00"))?.text, "Waiting for Loft CI on #4, 2nd in line, starts in about 4 min · 5m 0s");
+  assert.equal(placeText(queue, at("10:05:00")), "2nd in line · starts in about 4 min", "the open run just below says the same");
+  assert.equal(deliveryStateLine(d, at("10:09:30"))?.text, "Waiting for Loft CI on #4, 2nd in line · 9m 30s", "gone by: only the place");
+  // An older server sends no time: its words as they are.
+  assert.equal(deliveryStateLine({ ...d, ci_since: null, state_line: { tone: "ci", text: d.state_line.text } }, at("10:05:00"))?.text, d.state_line.text);
+  assert.equal(lineTick(d), 1000);
+  assert.equal(lineTick({ state_line: { tone: "ci", text: "Waiting for CI on #4" } }), 30_000);
 });

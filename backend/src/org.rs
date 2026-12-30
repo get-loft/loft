@@ -182,6 +182,9 @@ pub struct Definition {
     pub name: String,
     pub personality: String,
     pub prompt: String,
+    /// Empty from a Loft before harnesses: Claude Code.
+    #[serde(default)]
+    pub harness: String,
     pub model: String,
     pub effort: String,
     pub role: String,
@@ -203,6 +206,7 @@ impl Definition {
             name: a.name.clone(),
             personality: a.personality.clone(),
             prompt: a.prompt.clone(),
+            harness: a.harness().to_string(),
             model: a.model.clone(),
             effort: a.effort.clone(),
             // A shared agent has no team here, so it takes no Delivery step.
@@ -218,14 +222,36 @@ impl Definition {
         }
     }
 
+    /// What a new copy is made with before [`Self::apply`] puts the rest on it. No model: `apply` sets it when this
+    /// Loft can run it, and a Codex model on the new copy's Claude Code would fail every run.
+    fn new_copy(&self) -> Value {
+        json!({ "name": self.name, "personality": self.personality, "prompt": self.prompt })
+    }
+
     /// Puts the shared parts on a member's copy. True when anything changed.
     fn apply(&self, a: &mut Agent) -> bool {
         let before = serde_json::to_value(&*a).ok();
         a.name = self.name.clone();
         a.personality = self.personality.clone();
         a.prompt = self.prompt.clone();
-        a.model = self.model.clone();
-        a.effort = self.effort.clone();
+        // Harness, model and effort as the API takes them (`api::apply_patch`): an effort the model doesn't take goes
+        // back to its default, and a harness or model this Loft can't run leaves the copy on its own.
+        let harness = match self.harness.trim().to_lowercase() {
+            h if h.is_empty() => crate::harness::CLAUDE.to_string(),
+            h => h,
+        };
+        let model = self.model.trim().to_string();
+        let mut effort = self.effort.trim().to_lowercase();
+        if crate::harness::check(&harness, &model, &effort).is_err() {
+            effort.clear();
+        }
+        if crate::harness::check(&harness, &model, &effort).is_ok() {
+            if harness != a.harness() {
+                // One harness can't resume the other's session.
+                crate::agents::reset_session_fields(a);
+            }
+            (a.harness, a.model, a.effort) = (harness, model, effort);
+        }
         a.role = self.role.clone();
         a.allowed_tools = self.allowed_tools.clone();
         a.disallowed_tools = self.disallowed_tools.clone();
@@ -372,8 +398,7 @@ pub fn sync(state: &AppState) {
                 }
             }
             None => {
-                let patch = json!({ "name": d.name, "personality": d.personality, "prompt": d.prompt, "model": d.model });
-                match crate::api::new_agent(state, d.id.clone(), &patch, None) {
+                match crate::api::new_agent(state, d.id.clone(), &d.new_copy(), None) {
                     Ok(_) => {
                         if let Ok(Some(a)) = state.db.update_agent(&d.id, |x| {
                             d.apply(x);
@@ -389,11 +414,17 @@ pub fn sync(state: &AppState) {
     }
     // A copy whose agent is no longer shared: someone stopped sharing it, or deleted it.
     for a in local.iter().filter(|a| a.shared_by.is_some() && !shared.iter().any(|d| d.id == a.id)) {
-        crate::agents::stop(state, &a.id);
-        let _ = state.db.delete_agent(&a.id);
-        crate::grill::agent_deleted(state, &a.id);
-        state.emit(Event::AgentDeleted { agent_id: a.id.clone() });
+        remove_copy(state, &a.id);
     }
+}
+
+/// Deletes a copy whose agent is no longer shared, with the files its runs were started with (their MCP secrets).
+pub(crate) fn remove_copy(state: &AppState, id: &str) {
+    crate::agents::stop(state, id);
+    let _ = state.db.delete_agent(id);
+    crate::grill::agent_deleted(state, id);
+    crate::agents::remove_agent_files(state, id);
+    state.emit(Event::AgentDeleted { agent_id: id.to_string() });
 }
 
 pub async fn syncer(state: AppState) {
@@ -901,6 +932,46 @@ mod tests {
         assert!(!admits(true, Some(token), "0123456789abcdef0124") && !admits(true, Some(token), ""));
         // Self-hosted has no token and needs none.
         assert!(admits(false, None, ""));
+    }
+
+    #[test]
+    fn a_shared_agent_brings_only_a_harness_model_and_effort_this_loft_can_run() {
+        let st = crate::tasks::tests::state();
+        let mut a = crate::tasks::tests::agent(&st, "Copy");
+        a.session_id = Some("claude-session".into());
+        let def = |harness: &str, model: &str, effort: &str| Definition { harness: harness.into(), model: model.into(), effort: effort.into(), ..Definition::of(&a, "pedro") };
+        let fields = |a: &Agent| (a.harness().to_string(), a.model.clone(), a.effort.clone());
+
+        // An unknown harness, or a Claude model on Codex, leaves the copy's own.
+        let mut copy = a.clone();
+        def("gemini", "gemini-pro", "high").apply(&mut copy);
+        assert_eq!(fields(&copy), ("claude".into(), "haiku".into(), "".into()));
+        assert_eq!(copy.harness, a.harness, "an unknown harness isn't stored");
+        def("codex", "opus", "").apply(&mut copy);
+        assert_eq!(fields(&copy), ("claude".into(), "haiku".into(), "".into()));
+        assert!(copy.session_id.is_some(), "nothing switched: the session stays");
+        // An effort the model doesn't take goes back to its default; a good one is taken.
+        def("claude", "opus", "ultra").apply(&mut copy);
+        assert_eq!(fields(&copy), ("claude".into(), "opus".into(), "".into()));
+        def(" Claude ", "opus", "max").apply(&mut copy);
+        assert_eq!(fields(&copy), ("claude".into(), "opus".into(), "max".into()));
+        // A Codex model Codex lists here: the copy switches, and starts a new session.
+        let codex = crate::harness::default_model("codex");
+        def("codex", &codex, "").apply(&mut copy);
+        assert_eq!(fields(&copy), ("codex".into(), codex, "".into()));
+        assert!(copy.session_id.is_none(), "Codex can't resume Claude's session");
+    }
+
+    #[test]
+    fn a_new_copy_of_a_codex_agent_this_loft_cant_run_stays_on_a_claude_model() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Shared");
+        let d = Definition { harness: "codex".into(), model: "gpt-unlisted".into(), ..Definition::of(&a, "pedro") };
+        let id = uuid::Uuid::new_v4().to_string();
+        let (mut copy, _) = crate::api::new_agent(&st, id, &d.new_copy(), None).unwrap();
+        d.apply(&mut copy);
+        assert_eq!(copy.harness(), "claude");
+        assert!(crate::harness::models("claude").iter().any(|m| m.id == copy.model), "{} isn't a Claude Code model", copy.model);
     }
 
     fn handoff(member: &str, direction: &str, minutes_ago: i64) -> Handoff {

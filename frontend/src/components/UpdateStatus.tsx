@@ -1,9 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { api, type UpdateStatus as Status } from "../lib/api";
 import { useServerEvents, type ServerEvent } from "../lib/events";
 import { cx } from "../lib/format";
 import { Link } from "react-router";
-import { endsSent, heldRuns, restartDisabled, restartHeld } from "../lib/restartButton";
+import { endsSent, heldRuns, restartDisabled, restartHeld, restartOffered } from "../lib/restartButton";
 import { updateStep, updateView } from "../lib/updateFrom";
 import { usePoll } from "../hooks/usePoll";
 import { useAction } from "../lib/useAction";
@@ -18,7 +18,7 @@ export function useUpdateStatus(live: boolean): Status | null {
   const [s, setS] = useState<Status | null>(null);
   const read = useCallback(() => {
     const at = Date.now();
-    api.update().then((got) => (readAt.set(got, at), setS(got))).catch(() => {});
+    api.update().then((got) => (readAt.set(got, at), settleUpdate(got), setS(got))).catch(() => {});
   }, []);
   useEffect(() => {
     if (live) read();
@@ -27,7 +27,7 @@ export function useUpdateStatus(live: boolean): Status | null {
   usePoll(s?.phase === "restart" ? read : null, 3000);
   useServerEvents(
     useCallback((e: ServerEvent) => {
-      if (e.type === "update") setS((readAt.set(e.status, Date.now()), e.status));
+      if (e.type === "update") setS((readAt.set(e.status, Date.now()), settleUpdate(e.status), e.status));
     }, []),
   );
   return s;
@@ -47,8 +47,8 @@ export const restartNote = (s: Status) =>
   (s.phase === "restart" && !restartHeld(s) && s.why && s.why.charAt(0).toUpperCase() + s.why.slice(1) + heldRuns(s.held_runs)) || null;
 
 /** The status menu's Update row: its state, the commit's subject when it waits for Update to, and the branch it follows;
- *  Restart when a build waits, and while a sweep, a clean or runs hold the restart, the run indicator with a link to the
- *  sweep's or clean's log, or the step an update is on. Nothing when it's off. */
+ *  Restart when a build waits, and while a sweep, a clean, runs or CI runs hold the restart, the run indicator with a link
+ *  to the sweep's or clean's log (beside CI runs, Restart too), or the step an update is on. Nothing when it's off. */
 export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
   const ask = useAction();
   // Asked, until a later status says how it went: the request returns before the restart happens.
@@ -58,6 +58,7 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
   useEffect(() => {
     if (sent && endsSent(s, sent.previous, sent.at, readAt.get(s) ?? 0)) setSent(null);
   }, [s, sent]);
+  useEffect(() => settleUpdate(s), [s]);
   // Hidden when disabled, and for anything unexpected (e.g. an older backend without /api/update).
   const view = updateView(s);
   if (!view) return null;
@@ -74,6 +75,11 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
     setSent({ at: Date.now(), previous });
   });
   const working = ask.busy || !!sent;
+  const restartButton = (title?: string) => (
+    <ActionButton type="button" variant="link" className="hit-44" title={title} pending={working} pendingLabel="Restarting…" disabled={restartDisabled(s, working)} onClick={restart}>
+      Restart
+    </ActionButton>
+  );
   return (
     // The state gets the whole width and wraps rather than being cut (the timer, Restart and Update to stay whole, on a
     // line of their own when they don't fit beside it), and the branch goes on its own line under it: the menu is where
@@ -95,13 +101,11 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
           <span className={cx("size-1.5 shrink-0 rounded-full", view.dot)} />
           <span data-update-label className="min-w-0 whitespace-normal">{view.state}</span>
           {s.phase === "available" && <UpdateToButton s={s} bar />}
-          {restarting && (
-            <ActionButton type="button" variant="link" className="hit-44" pending={working} pendingLabel="Restarting…" disabled={restartDisabled(s, working)} onClick={restart}>
-              Restart
-            </ActionButton>
-          )}
+          {restarting && restartButton()}
         </span>
       )}
+      {/* Under the text, never beside it: there it would squeeze the sentence into a narrow column. */}
+      {restartOffered(s) && <span className="col-start-2">{restartButton("Restart now: it ends the CI runs running")}</span>}
       {/* Why a waiting build hasn't restarted, as the Mac's Settings says it: a failed restart in failure ink, the agents
           it waits for in the usual one. A held restart says what it waits for above. break-words: an unbroken token (a
           path, a hash) wraps too, so the clamp ends in "…". */}
@@ -116,18 +120,60 @@ export function UpdateRow({ s, live }: { s: Status; live: boolean }) {
   );
 }
 
+/** How long the status may keep offering a clicked commit before Update to turns back on and says the update hasn't
+ *  started: the loop answers a click at its next check, and a check's fetch gives up after 30 seconds. */
+export const UPDATE_START_MS = 90_000;
+export const UPDATE_NOT_STARTED = "Loft hasn't started this update yet. Try again in a moment.";
+
+/** The Update to click sent (the full sha), until the status stops offering that commit; `late` once it kept offering it
+ *  past UPDATE_START_MS. One for every Update to button, Settings' and the status menu's, kept here rather than in the
+ *  button, which unmounts when the menu closes or the page changes (as Restart's `sentRestart`). */
+type SentUpdate = { sha: string; bar: boolean; late: boolean };
+let sentUpdate: SentUpdate | null = null;
+let lateTimer: ReturnType<typeof setTimeout> | undefined;
+const sentListeners = new Set<() => void>();
+const subscribeSent = (l: () => void) => (sentListeners.add(l), () => void sentListeners.delete(l));
+function setSentUpdate(v: SentUpdate | null) {
+  clearTimeout(lateTimer);
+  sentUpdate = v;
+  sentListeners.forEach((l) => l());
+  if (v && !v.late) {
+    lateTimer = setTimeout(() => {
+      if (sentUpdate !== v) return;
+      setSentUpdate({ ...v, late: true });
+      // The status menu may have closed meanwhile: a toast says so wherever the page is. Settings says so under its button.
+      if (v.bar) toast(UPDATE_NOT_STARTED);
+    }, UPDATE_START_MS);
+  }
+}
+
+/** Ends a sent Update to once `s` no longer offers its commit: the update started (waiting, updating, restart), failed
+ *  (error, blocked) or the branch moved on. */
+export function settleUpdate(s: Status) {
+  if (sentUpdate && !(s.phase === "available" && s.latest_sha === sentUpdate.sha)) setSentUpdate(null);
+}
+
 /** "Update to <sha>": an update from a branch other than the default one waits for this click, and installs the commit it
- * names. Busy until the status moves on; if the branch moved since, it says so and the status offers the new commit.
- * In the top `bar` it's a link and its error a toast; in Settings a secondary button with its error under it. */
+ * names. Busy, in every Update to button at once, until the status stops offering that commit, or until UPDATE_START_MS
+ * passed with no answer from the loop: then it's on again and says the update hasn't started. If the branch moved since,
+ * it says so and the status offers the new commit. In the top `bar` it's a link and its messages toasts; in Settings a
+ * secondary button with its messages under it. */
 export function UpdateToButton({ s, bar = false }: { s: Status; bar?: boolean }) {
   const ask = useAction();
-  const [sent, setSent] = useState<string | null>(null);
+  const sent = useSyncExternalStore(subscribeSent, () => sentUpdate);
   const sha = s.latest ?? "";
   // The server installs only the exact commit it offers: the full sha, never a 7-character prefix.
   const full = s.latest_sha ?? "";
+  const mine = sent?.sha === full ? sent : null;
   const update = () => ask.run(async () => {
-    await api.installUpdate(full);
-    setSent(full);
+    const v = { sha: full, bar, late: false };
+    setSentUpdate(v);
+    try {
+      await api.installUpdate(full);
+    } catch (e) {
+      if (sentUpdate === v) setSentUpdate(null);
+      throw e;
+    }
   });
   // The server's refusals are whole sentences ("Not installed: develop moved on. …").
   useEffect(() => {
@@ -143,13 +189,14 @@ export function UpdateToButton({ s, bar = false }: { s: Status; bar?: boolean })
         variant={bar ? "link" : "secondary"}
         className={bar ? "hit-44" : "hit-44 shrink-0 text-[12px]"}
         title={title}
-        pending={ask.busy || sent === full}
+        pending={ask.busy || (!!mine && !mine.late)}
         pendingLabel="Updating…"
         onClick={update}
       >
         {/* One child, so the button's gap doesn't add to the space before the sha. */}
         <span>Update to <span className="font-mono">{sha}</span></span>
       </ActionButton>
+      {!bar && mine?.late && !ask.busy && <p data-not-started className="basis-full text-[12px] text-fg-2">{UPDATE_NOT_STARTED}</p>}
       {!bar && <ErrorLine error={ask.error} className="basis-full text-[12px]" />}
     </>
   );

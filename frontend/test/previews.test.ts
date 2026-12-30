@@ -1,7 +1,7 @@
 // Run with `npm test` (Node's own test runner; Node strips the types).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { optionPreview, previewItems, stepPreview } from "../src/lib/previews.ts";
+import { isHtml, optionPreview, previewItems, previewWidth, questionPreview, stepPreview } from "../src/lib/previews.ts";
 
 test("the viewer shows the question's preview first, then each option's that has one", () => {
   const q = { preview: "home.png", options: ["A", "B", "C"], option_previews: ["a.jpg", null, "c.webp"] };
@@ -19,6 +19,19 @@ test("text options and questions from older Loft versions have no previews", () 
   assert.deepEqual(previewItems(q), []);
   assert.deepEqual(previewItems({ preview: null }), []);
   assert.equal(optionPreview({ options: ["A", "B"], option_previews: ["a.png"] }, 1), null, "a shorter list leaves the rest without");
+});
+
+test("HTML previews, sent apart from the images, take their place in order with their design width", () => {
+  const q = { html_preview: "home.html", options: ["A", "B", "C"], option_previews: [null, "b.png", null], option_html_previews: ["a.html", null, null], preview_width: 390 };
+  assert.equal(questionPreview(q), "home.html");
+  assert.deepEqual(previewItems(q), [
+    { file: "home.html", option: null },
+    { file: "a.html", option: "A" },
+    { file: "b.png", option: "B" },
+  ]);
+  assert.deepEqual([isHtml("a.html"), isHtml("b.png")], [true, false]);
+  assert.equal(previewWidth(q), 390);
+  assert.equal(previewWidth({ html_preview: "home.html" }), 1440, "a desktop page unless given");
 });
 
 test("flipping through previews wraps around both ways", () => {

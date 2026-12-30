@@ -39,12 +39,13 @@ export function uiGrillCommand(rest: string): { topic: string } | { hint: string
 }
 
 /** Where the composer sends a message whose one command is `command` (none: a plain message): /grill and /grill-ui
- *  start their grill, taking any images with them; any other command with images goes as a message with them, and
- *  without images runs as a command. */
-export function sendRoute(command: string | undefined, hasImages: boolean): "grill" | "grill-ui" | "message" | "command" {
+ *  start their grill, taking any images with them. Another of Loft's own (`loft`) runs, and any images stay in the
+ *  composer. The CLI's own goes with its images as a message, and without images runs as a command. On Codex (`codex`)
+ *  it runs as a command either way: sent as typed, one picked mid-message would reach Codex as plain text. */
+export function sendRoute(command: string | undefined, hasImages: boolean, { loft = false, codex = false } = {}): "grill" | "grill-ui" | "message" | "command" {
   if (command === "/grill") return "grill";
   if (command === "/grill-ui") return "grill-ui";
-  return command && !hasImages ? "command" : "message";
+  return command && (!hasImages || loft || codex) ? "command" : "message";
 }
 
 /** The line `/grill-ui` adds to the chat it was typed in (`ui_grill_route` on a notice): started on the team's Designer,

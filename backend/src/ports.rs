@@ -66,7 +66,7 @@ mod tests {
 
     #[test]
     fn each_agent_keeps_its_own_range_and_a_deleted_agent_s_goes_to_the_next() {
-        let st = crate::tasks::tests::state();
+        let st = crate::tasks::tests::state_on_file();
         let a = range(&st, "a").unwrap();
         let b = range(&st, "b").unwrap();
         assert_eq!(a, 20000..=20009);
@@ -86,7 +86,7 @@ mod tests {
         let mut st = crate::tasks::tests::state();
         let a = range(&st, "a").unwrap();
         // Loft now serves inside a's range (and its web app one port up, in the next): both move on.
-        st.cfg = Arc::new(crate::state::Config { port: 20009, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone() });
+        st.cfg = Arc::new(crate::state::Config { port: 20009, storage_dir: st.cfg.storage_dir.clone(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator, transcripts: st.cfg.transcripts.clone(), lofts: st.cfg.lofts.clone() });
         let moved = range(&st, "a").unwrap();
         assert!(!moved.contains(&20009) && !moved.contains(&20010), "{moved:?}");
         assert_ne!(moved, a);

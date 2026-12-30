@@ -101,4 +101,25 @@ final class LoftUITests: XCTestCase {
         allow.tap()
         XCTAssertTrue(allow.disappears(timeout: 5), "and goes once approved")
     }
+
+    /// A permission an agent asked for itself (#903): its card offers no Allow once, says the rule on the button, and asks
+    /// before saving it.
+    func testAnAgentsOwnRequestIsOnlyAlwaysAllowed() {
+        let app = launch(["-fixture-rule-request"])
+        app.tabBars.buttons["Agents"].tap()
+        openAgent("Backend Agent", app)
+        app.buttons["chatWithAgent"].tap()
+        let card = app.otherElements.matching(identifier: "approvalCard").firstMatch
+        XCTAssertTrue(card.appears(timeout: 5))
+        XCTAssertFalse(card.buttons["Allow once"].exists)
+        XCTAssertTrue(card.buttons["Deny"].exists)
+        let always = card.buttons["approvalAlwaysAllow"]
+        XCTAssertEqual(always.label, "Always allow Bash(npm *)")
+        always.tap()
+        let confirm = app.buttons["Always allow"].firstMatch
+        XCTAssertTrue(confirm.appears(timeout: 5), "it asks first")
+        XCTAssertTrue(card.exists, "nothing is saved yet")
+        confirm.tap()
+        XCTAssertTrue(card.disappears(timeout: 5), "and goes once allowed")
+    }
 }

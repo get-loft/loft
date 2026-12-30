@@ -76,6 +76,35 @@ test("the item shows the Lead, the reason, and the steps Now and Proposed; the D
   await unmount();
 });
 
+test("a group's proposal names the group in its chip and how many projects it reaches under the title (#1189)", async () => {
+  const group = (projects: number): NeedsYouItem => {
+    const i = item();
+    return { ...i, project: null, loftflow: { ...i.loftflow!, project: "", group: "Kiln", projects } };
+  };
+  let r = await render(h(LoftFlowProposal, { item: group(6), onDone: () => {} }));
+  assert.equal(text(r.div.querySelector(".chip")!), "LoftFlow change · Kiln");
+  assert.match(r.div.querySelector(".chip")!.className, /text-warn/);
+  const reach = r.div.querySelector("[data-loftflow-reach]")!;
+  assert.equal(text(reach), "For Kiln's 6 projects");
+  assert.match(reach.className, /text-fg-3/);
+  assert.match(text(r.div), /Run Security before QANewLead · just nowFor Kiln's 6 projects/, "under the title, with no project");
+  await r.unmount();
+  r = await render(h(LoftFlowProposal, { item: group(1), onDone: () => {} }));
+  assert.equal(text(r.div.querySelector("[data-loftflow-reach]")!), "For Kiln's 1 project");
+  await r.unmount();
+});
+
+test("a proposal for a project that follows its group says approving gives it its own flow; one that doesn't says nothing", async () => {
+  const i = item();
+  let r = await render(h(LoftFlowProposal, { item: { ...i, loftflow: { ...i.loftflow!, follows: "Kiln" } }, onDone: () => {} }));
+  assert.equal(text(r.div.querySelector("[data-loftflow-reach]")!), "Approving gives loft its own flow.");
+  assert.equal(text(r.div.querySelector(".chip")!), "LoftFlow", "a project's keeps its tag");
+  await r.unmount();
+  r = await render(h(LoftFlowProposal, { item: item(), onDone: () => {} }));
+  assert.equal(r.div.querySelector("[data-loftflow-reach]"), null);
+  await r.unmount();
+});
+
 test("a flow the user changed since the proposal says so above the columns", async () => {
   const { div, unmount } = await render(h(LoftFlowProposal, { item: item(true), onDone: () => {} }));
   assert.equal(text(div.querySelector("[data-loftflow-stale]")!), "You changed the LoftFlow after the Lead proposed this. Approving replaces your change with the Proposed flow.");

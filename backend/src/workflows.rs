@@ -8,7 +8,7 @@ use crate::db::Delivery;
 use crate::state::AppState;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Pushes to the spec branch per ticket, as measured on Deliveries (spec #453).
 pub const PUSHES_PER_TICKET: f64 = 1.8;
@@ -32,11 +32,28 @@ pub struct Check {
     /// The Actions minutes each ticket will spend, rounded up: every workflow that runs on a push to the spec
     /// branch, as many times as it runs for one, times [`PUSHES_PER_TICKET`].
     pub minutes_per_ticket: u32,
+    /// The Actions minutes one push to the spec branch spends: what the ready PR's one run spends with [`Check::marks`].
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub minutes_per_push: u32,
     /// The minutes come from the repo's recent runs; false when none of its jobs had one, so they're a guess.
     pub measured: bool,
     /// The estimate's line, as the cards show it.
     pub text: String,
     pub checked_at: String,
+    /// The project has Loft CI (a CI recipe on its base branch), so its tickets close on CI runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub loft_ci: bool,
+    /// No ticket waits for its CI on GitHub (the CI mode Loft CI, or At the end), so the Delivery's commits carry
+    /// `skip-checks: true` ([`crate::skip_checks::skips_github`]): the draft spends no Actions minutes, and the line says
+    /// so instead of `text`. Otherwise (GitHub per ticket, or Loft CI and GitHub), with heavy jobs on the draft, the cards
+    /// offer to ask the Lead for the PR that has them skip it ([`json`]). As it was when Loft checked; the cards go by
+    /// the Delivery's CI mode.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub marks: bool,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One workflow's problem.
@@ -57,13 +74,24 @@ pub async fn record(state: &AppState, repo: &str, spec: i64) -> Option<Check> {
     if d.local || d.branch.is_empty() {
         return None;
     }
-    let found = match check(state, &d).await {
+    let mut found = match check(state, &d).await {
         Ok(found) => found,
         Err(e) => {
             tracing::warn!("delivery {repo}#{spec}: couldn't check the workflows: {e}");
             return d.workflows;
         }
     };
+    if let Some(c) = found.as_mut() {
+        // When Loft can't tell, it keeps what it knew.
+        c.loft_ci = match crate::delivery::loft_ci_on(state, &d).await {
+            Ok(on) => on,
+            Err(e) => {
+                tracing::warn!("delivery {repo}#{spec}: couldn't tell whether it has Loft CI: {e}");
+                d.workflows.as_ref().is_some_and(|w| w.loft_ci)
+            }
+        };
+        c.marks = crate::skip_checks::skips_github(state, &d, c.loft_ci);
+    }
     if d.workflows != found {
         let keep = found.clone();
         crate::delivery::update(state, repo, spec, |d| d.workflows = keep);
@@ -71,8 +99,61 @@ pub async fn record(state: &AppState, repo: &str, spec: i64) -> Option<Check> {
     found
 }
 
+/// A warning's kind: heavy jobs run on the draft spec PR.
+const HEAVY_IN_DRAFT: &str = "heavy_in_draft";
+
+/// `d`'s workflow check as the cards show it: `marks` when its commits carry the mark ([`Check::marks`], by its CI mode
+/// as it started), and `text` then says the draft spends no minutes. Otherwise, with
+/// heavy jobs on the draft, `ask_lead` is the team's Lead and the message that asks it for the PR making them skip the
+/// draft (null without a Lead): Loft never edits the workflows itself, and the user merges that PR (ADR 0012).
+pub(crate) fn json(state: &AppState, d: &Delivery) -> Option<Value> {
+    let mut c = d.workflows.clone()?;
+    c.marks = crate::skip_checks::skips_github(state, d, c.loft_ci);
+    let mut v = serde_json::json!(c);
+    if c.marks {
+        v["text"] = Value::String(marked_text(&c));
+    }
+    if let Some(m) = draft_pr_message(d, &c) {
+        v["ask_lead"] = crate::delivery::team_role(state, d, "lead").map_or(Value::Null, |a| serde_json::json!({ "agent_id": a.id, "agent_name": a.name, "message": m }));
+    }
+    Some(v)
+}
+
+/// `c`'s line when the Delivery's commits carry the mark: the draft spends nothing, and the workflows run once. The same
+/// with Loft CI and at the end (#802). A check recorded before Loft kept the minutes of one push leaves them out.
+fn marked_text(c: &Check) -> String {
+    let minutes = match (c.minutes_per_push, c.measured) {
+        (0, _) => String::new(),
+        (m, true) => format!(" (about {m} min)"),
+        (m, false) => format!(" (about {m} min, a guess)"),
+    };
+    format!(
+        "Every commit the Delivery pushes ends with `{}`, so GitHub runs no workflow on the draft. The workflows run once, on the ready PR{minutes}.",
+        crate::skip_checks::MARK,
+    )
+}
+
+/// What the user sends the Lead to ask for the PR that has `c`'s heavy jobs skip the draft PR, where each ticket waits
+/// for GitHub's CI (GitHub per ticket, or Loft CI and GitHub, #804): the rest still checks each ticket, and the heavy
+/// jobs run once, on the ready PR. None without heavy jobs on the draft, or when the Delivery's commits carry the mark,
+/// which skips them all already.
+fn draft_pr_message(d: &Delivery, c: &Check) -> Option<String> {
+    let heavy: Vec<String> = c.warnings.iter().filter(|w| w.kind == HEAVY_IN_DRAFT).map(|w| format!("`{}`", w.workflow)).collect();
+    if c.marks || heavy.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Propose a PR to {}'s workflows that has their heavy jobs skip the draft PR, so they run once on the ready PR: {}. Change only when those jobs run, never what they check, and leave the merge to me.",
+        d.repo,
+        heavy.join(", ")
+    ))
+}
+
 /// The reply's lines about `c`, for the agent that published the spec.
 pub fn reply_lines(c: &Check) -> String {
+    if c.marks {
+        return format!("\nThe repo is private, and its workflows would run on every push to the draft spec PR. {}", marked_text(c));
+    }
     let list: String = c.warnings.iter().map(|w| format!("\n- {}", w.text)).collect();
     format!("\nThe repo is private and its workflows spend more Actions minutes than they need to on the draft spec PR. Loft warns on the end-of-planning card and the Delivery card, and changes nothing:{list}\n{}", c.text)
 }
@@ -85,10 +166,23 @@ async fn check(state: &AppState, d: &Delivery) -> anyhow::Result<Option<Check>> 
         return Ok(None);
     }
     let base = crate::delivery::pr_base(state, d).or_else(|| meta["default_branch"].as_str().map(String::from)).unwrap_or_else(|| "main".into());
-    let at = format!("ref={}", encode(&d.branch));
+    let files = files(state, repo, &d.branch).await?;
+    let flows: Vec<Flow> = files.iter().filter_map(|(path, doc)| Flow::of(path, doc, &d.branch, &base)).collect();
+    if flows.is_empty() {
+        return Ok(None);
+    }
+    let paths: Vec<&str> = flows.iter().map(|f| f.path.as_str()).collect();
+    let measured = history(state, repo, &paths).await;
+    Ok(judge(&flows, &measured))
+}
+
+/// The workflow files of `repo` at the tip of `branch`, parsed, by their path: [`MAX_FILES`] at most. Empty when the
+/// repo has no `.github/workflows`.
+async fn files(state: &AppState, repo: &str, branch: &str) -> anyhow::Result<Vec<(String, Value)>> {
+    let at = format!("ref={}", encode(branch));
     let listed = match crate::github::get(state, &format!("/repos/{repo}/contents/.github/workflows?{at}")).await {
         Ok(v) => v,
-        Err(e) if crate::github::is_gone(&e) => return Ok(None),
+        Err(e) if crate::github::is_gone(&e) => return Ok(vec![]),
         Err(e) => return Err(e),
     };
     let mut files = vec![];
@@ -100,13 +194,39 @@ async fn check(state: &AppState, d: &Delivery) -> anyhow::Result<Option<Check>> 
             files.push((path.to_string(), doc));
         }
     }
-    let flows: Vec<Flow> = files.iter().filter_map(|(path, doc)| Flow::of(path, doc, &d.branch, &base)).collect();
-    if flows.is_empty() {
-        return Ok(None);
+    Ok(files)
+}
+
+/// The workflows of `repo`, read at the tip of `branch` (public or private repo alike), that marking the PR of `branch`
+/// into `base` ready starts: their `pull_request` lists `ready_for_review` in its `types`. By path, each with the
+/// `pull_request` runs it has on a commit pushed on the draft once the PR is marked ready: 2 when the push starts one
+/// too (`synchronize`), else 1. Empty when none does, when GitHub can't say, or when another workflow the push starts
+/// has a job that skips drafts and doesn't list `ready_for_review`: marking the PR ready would never run that job. For
+/// the order of the ready PR's empty commit ([`crate::skip_checks`], #809): pushed first only when there's one.
+pub(crate) async fn ready_runs(state: &AppState, repo: &str, branch: &str, base: &str) -> BTreeMap<String, usize> {
+    let files = match files(state, repo, branch).await {
+        Ok(files) => files,
+        Err(e) => {
+            tracing::info!("couldn't read the workflows of {repo} on {branch}: {e}");
+            return BTreeMap::new();
+        }
+    };
+    let mut listen = BTreeMap::new();
+    for (path, doc) in &files {
+        match events(&doc["on"]).get("pull_request") {
+            Some(f) if on_ready(f) && runs_for(f, base, false) => {
+                listen.insert(path.clone(), 1 + usize::from(syncs(f)));
+            }
+            _ if Flow::of(path, doc, branch, base).is_some_and(|f| f.pull_request && f.jobs.iter().any(|j| j.skips_draft)) => return BTreeMap::new(),
+            _ => {}
+        }
     }
-    let paths: Vec<&str> = flows.iter().map(|f| f.path.as_str()).collect();
-    let measured = history(state, repo, &paths).await;
-    Ok(judge(&flows, &measured))
+    listen
+}
+
+/// A `pull_request` with these filters runs when its PR is marked ready for review.
+fn on_ready(filters: &Value) -> bool {
+    filters.get("types").is_some_and(|t| strings(t).iter().any(|t| t == "ready_for_review"))
 }
 
 /// The text of a file GitHub's contents API gave.
@@ -263,7 +383,7 @@ fn judge(flows: &[Flow], measured: &Measured) -> Option<Check> {
                 (true, true) => format!("Limit `push` to the base branch and {SKIP}: a draft filter doesn't skip a `push` run."),
                 (true, false) => format!("Run it on `pull_request` instead of `push` and {SKIP}: a draft filter doesn't skip a `push` run."),
             };
-            warnings.push(Warning { kind: "heavy_in_draft".into(), workflow: f.path.clone(), text: format!("`{name}` runs heavy jobs on the draft PR, where every ticket pushes: {}. {fix}", heavy.join(", ")) });
+            warnings.push(Warning { kind: HEAVY_IN_DRAFT.into(), workflow: f.path.clone(), text: format!("`{name}` runs heavy jobs on the draft PR, where every ticket pushes: {}. {fix}", heavy.join(", ")) });
         }
     }
     if warnings.is_empty() {
@@ -274,9 +394,12 @@ fn judge(flows: &[Flow], measured: &Measured) -> Option<Check> {
     Some(Check {
         warnings,
         minutes_per_ticket,
+        minutes_per_push: per_push,
         measured: any_measured,
         text: format!("Estimate: about {minutes_per_ticket} min of GitHub Actions per ticket ({PUSHES_PER_TICKET} pushes per ticket, {how})."),
         checked_at: crate::db::now(),
+        loft_ci: false,
+        marks: false,
     })
 }
 

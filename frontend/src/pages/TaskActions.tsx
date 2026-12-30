@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router";
 import { ArrowUp, Check, Clock, CloudUpload, ExternalLink, Eye, Link2, Pause, Pencil, Play, RotateCcw, Trash2, TriangleAlert, UserRound, UserRoundPlus, X } from "lucide-react";
-import { api, roleLabel, type Agent, type IssueDelivery, type Task } from "../lib/api";
+import { api, roleLabel, type Agent, type IssueDelivery, type Task, type TaskComment } from "../lib/api";
 import { cx } from "../lib/format";
+import { LoftCiMark, LoftCiRunPanel, LoftCiSlowLine, LoftCiWaitLine } from "../components/LoftCiRun";
 import { ConfirmDialog, Dialog } from "../components/Dialog";
 import { isSpec } from "../lib/issueOrder";
 import { useAutoGrow } from "../lib/autoGrow";
@@ -14,16 +15,18 @@ import { ActionButton } from "../components/ActionButton";
 import { useCopied } from "../lib/useCopied";
 import { Disclosure, WorkflowLine } from "../components/WorkflowWarnings";
 import { Callout, ErrorLine, ResultLine } from "../components/Callout";
-import { actionsMinutes, ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, type DeliveryTone } from "../lib/deliveryState";
+import { ciWait, deliveryButtons, deliveryHeader, deliveryStateLine, firstSentence, lineTick, type DeliveryTone } from "../lib/deliveryState";
 import { Sticker } from "../components/Sticker";
 import { useNow } from "../lib/useNow";
-import { useServerEvents, type ServerEvent } from "../lib/events";
+import { MeasuresLine } from "../components/MeasuresLine";
+import { announce, useServerEvents, type ServerEvent } from "../lib/events";
+import { ticketDesignWait, type DeliverySummary } from "../lib/specViews";
 import { latestOnly } from "../lib/latest";
 import { startDeliveryLabel, startGroups } from "../lib/startDelivery";
 import { GroupChoice } from "../components/GroupChoice";
 import { useAction } from "../lib/useAction";
 import { uiGrillHold } from "../lib/uiGrill";
-import { DesignWait } from "../components/DesignWait";
+import { DesignWait, DesignWaitButtons, useDesignWait } from "../components/DesignWait";
 
 const ACTIVE = ["in_progress", "blocked", "waiting_approval"];
 const FINISHED = ["done", "failed", "cancelled"];
@@ -140,21 +143,25 @@ export function HandOffCard({ task: t, agents }: { task: Task; agents: Agent[] }
 
 /** The issue's Delivery, loaded once and again whenever the server says it changed (here, on another device,
  *  or from Loft moving it on), so the card stays live. Only the newest load or action answer is shown, and
- *  nothing after unmount: one Resume saves the Delivery several times, and an older answer mustn't land last.
- *  A burst of events makes one reload, 150 ms after the last. */
+ *  nothing after unmount: one Resume saves the Delivery several times, and an older answer mustn't land last. */
 function useIssueDelivery(t: Task) {
   const [d, setD] = useState<IssueDelivery | null>(null);
   const [latest] = useState(() => latestOnly<IssueDelivery | null>(setD));
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const reload = useCallback(() => latest.load(api.issueDelivery(t.id)), [t.id, latest]);
   useEffect(() => {
     latest.start();
     reload();
-    return () => {
-      clearTimeout(timer.current);
-      latest.stop();
-    };
+    return () => latest.stop();
   }, [latest, reload]);
+  useIssueDeliveryEvents(t, reload);
+  return [d, latest.set, reload] as const;
+}
+
+/** Calls `reload` whenever the server says issue `t`'s Delivery changed (`on`: only while it applies). A burst of
+ *  events makes one call, 150 ms after the last. */
+export function useIssueDeliveryEvents(t: Task, reload: () => void, on = true) {
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
   const repo = t.github?.repo.toLowerCase();
   const number = t.github?.number;
   // A Loft issue's Delivery is numbered in its project (`loft:<project>`): any of the project's reloads it.
@@ -162,14 +169,42 @@ function useIssueDelivery(t: Task) {
   useServerEvents(
     useCallback(
       (e: ServerEvent) => {
-        if (e.type !== "delivery" || (local ? e.repo !== local : e.repo.toLowerCase() !== repo || e.spec !== number)) return;
+        if (!on || e.type !== "delivery" || (local ? e.repo !== local : e.repo.toLowerCase() !== repo || e.spec !== number)) return;
         clearTimeout(timer.current);
         timer.current = setTimeout(reload, 150);
       },
-      [repo, number, local, reload],
+      [on, repo, number, local, reload],
     ),
   );
-  return [d, latest.set, reload] as const;
+}
+
+/** Tells the page's other cards that issue `t`'s Delivery changed (as `useIssueDeliveryEvents` hears it), so they read it
+ *  again at once, the event stream open or not. */
+export function announceIssueDelivery(t: Task) {
+  announce({ type: "delivery", repo: t.github ? t.github.repo : `loft:${t.project.trim()}`, spec: t.github?.number ?? 0 });
+}
+
+/** On a spec's ticket's own page, while it waits for the design (and for nothing else): the wait line, with the spec's UI
+ *  grill and a Skip design that frees only this ticket (the spec's page frees them all). */
+export function SpecTicketWait({ task: t, deliveries, reload }: { task: Task; deliveries: DeliverySummary[]; reload: () => unknown }) {
+  const found = ticketDesignWait(t, deliveries);
+  if (!found?.d.design_wait) return null;
+  const { d, number } = found;
+  const wait = d.design_wait!;
+  const tag = wait.tickets[wait.numbers?.indexOf(number) ?? -1] ?? `#${number}`;
+  // It breathes until the page has read the new state; a refusal (a state that moved on) says why under the line.
+  const skip = async () => {
+    await api.skipDesign(d.repo, d.spec, number).finally(async () => {
+      announce({ type: "delivery", repo: d.repo, spec: d.spec });
+      await reload();
+    });
+  };
+  return (
+    <section className="panel p-4" aria-label="Delivery" data-ticket-design-wait>
+      <div className="eyebrow">Delivery</div>
+      <DesignWait wait={{ ...wait, tickets: [tag] }} spec={d.local ? null : d.spec} started={false} standalone onSkip={skip} className="mt-2" />
+    </section>
+  );
 }
 
 const TONE_CARD: Record<DeliveryTone, string> = {
@@ -198,10 +233,11 @@ function ToneIcon({ tone }: { tone: DeliveryTone }) {
 }
 
 /** A started Delivery card's frame: its title is the state (Waiting for CI adds how long, linked to the checks), the
- *  reason under it, the button the server allows on the right, then the last action's result and the rest. */
-function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; children?: ReactNode }) {
-  const line = deliveryStateLine(d);
-  const now = useNow(30_000, line?.tone === "ci");
+ *  reason under it, the button the server allows on the right (or `buttons` in its place; `below` puts them under the
+ *  reason at every width, at the text's start from `sm` up), then the last action's result and the rest. */
+function StartedCard({ d, a, buttons, below, children }: { d: IssueDelivery; a: ReturnType<typeof useDeliveryActions>; buttons?: ReactNode; below?: boolean; children?: ReactNode }) {
+  const now = useNow(lineTick(d), d.state_line?.tone === "ci");
+  const line = deliveryStateLine(d, now);
   if (!line) return null;
   const { title, reason } = deliveryHeader(line);
   const since = line.tone === "ci" ? ciWait(d, now) : null;
@@ -228,8 +264,8 @@ function StartedCard({ d, a, children }: { d: IssueDelivery; a: ReturnType<typeo
           )}
         </div>
         {/* On a phone the buttons get their own row, so the reason isn't squeezed beside them. */}
-        <div className="flex items-center gap-2.5 empty:hidden max-sm:basis-full">
-          <DeliveryButtons d={d} a={a} />
+        <div className={cx("flex items-center gap-2.5 empty:hidden", below ? "basis-full sm:pl-9" : "max-sm:basis-full")}>
+          {buttons ?? <DeliveryButtons d={d} a={a} />}
         </div>
       </div>
       <SaidLine said={a.said} />
@@ -317,24 +353,30 @@ export function useDeliveryActions(t: Task, setD: (d: IssueDelivery) => void) {
   };
 }
 
-/** `secondary`: Resume and Reopen as secondary buttons, where the row's own action isn't the section's main one (the Home's Live work). */
-export function DeliveryButtons({ d, a, secondary = false }: { d: Parameters<typeof deliveryButtons>[0]; a: ReturnType<typeof useDeliveryActions>; secondary?: boolean }) {
+/** What the Delivery buttons call and whether each is pending: [`useDeliveryActions`] on an issue's page, the
+ *  card's own calls by repo and spec on the grill's end card. */
+export type DeliveryActions = Pick<ReturnType<typeof useDeliveryActions>, "pause" | "resume" | "reopen" | "pending" | "busy">;
+
+/** `secondary`: Resume and Reopen as secondary buttons, where the row's own action isn't the section's main one (the Home's Live work).
+ *  `pause={false}`: no Pause, as on the grill's end card, which leaves it to the spec's page. */
+export function DeliveryButtons({ d, a, secondary = false, pause = true, className }: { d: Parameters<typeof deliveryButtons>[0]; a: DeliveryActions; secondary?: boolean; pause?: boolean; className?: string }) {
   const show = deliveryButtons(d);
+  if (!pause) show.pause = false;
   const variant = secondary ? "secondary" : "primary";
   return (
     <>
       {show.pause && (
-        <ActionButton variant="ghost" icon={<Pause className="size-3.5" />} pending={a.pending.pause} pendingLabel="Pausing…" disabled={a.busy} onClick={a.pause}>
+        <ActionButton variant="ghost" className={className} icon={<Pause className="size-3.5" />} pending={a.pending.pause} pendingLabel="Pausing…" disabled={a.busy} onClick={a.pause}>
           Pause
         </ActionButton>
       )}
       {show.resume && (
-        <ActionButton variant={variant} icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
+        <ActionButton variant={variant} className={className} icon={<Play className="size-3.5" />} pending={a.pending.resume} pendingLabel="Resuming…" disabled={a.busy} onClick={a.resume}>
           Resume
         </ActionButton>
       )}
       {show.reopen && (
-        <ActionButton variant={variant} icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
+        <ActionButton variant={variant} className={className} icon={<RotateCcw className="size-3.5" />} pending={a.pending.reopen} pendingLabel="Reopening…" disabled={a.busy} onClick={a.reopen} title="Build the tickets published since; the spec PR goes back to draft">
           Reopen delivery
         </ActionButton>
       )}
@@ -342,13 +384,21 @@ export function DeliveryButtons({ d, a, secondary = false }: { d: Parameters<typ
   );
 }
 
+/** Its agent got it by message (a Lead's hand-over), not from Loft: who handed it. The newest status line that gave
+ *  it to an agent decides, as on the server: once sent from Loft, it's an ordinary running issue. */
+export function handedBy(t: Task, thread: TaskComment[] | null, agentById: Map<string, Agent>): { by: string } | undefined {
+  const hand = thread ? [...thread].reverse().find((c) => c.kind === "status" && c.meta.to_agent) : undefined;
+  return hand?.meta.handed_by && t.status === "in_progress" && hand.meta.to_agent === t.agent_id ? { by: agentById.get(hand.meta.handed_by!)?.name ?? hand.meta.author_name ?? "an agent" } : undefined;
+}
 
 /** On a standalone ticket: Start delivery, which makes its branch (and on GitHub its draft PR) and hands it to the
  *  team's Dev, after asking which group delivers it when agents of more than one group work in its project and nobody
- *  planned it. Once started, the card says where it stands, who has it, its PR and the Actions minutes. */
-export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: Map<string, Agent> }) {
+ *  planned it. Once started, the card says where it stands, who has it, its PR and the Actions minutes. `handed`: an
+ *  agent already has it by message (`by` handed it), so the card says so and Start asks first. */
+export function DeliveryCard({ task: t, agentById, handed }: { task: Task; agentById?: Map<string, Agent>; handed?: { by: string } }) {
   const start = useAction();
   const [asking, setAsking] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [picked, setPicked] = useState<string | null>(null);
   const startRef = useRef<HTMLButtonElement>(null);
   const [refocus, setRefocus] = useState(0);
@@ -357,24 +407,51 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
   }, [refocus]);
   // Started before (here, on another device or from the end-of-planning card): say who has it.
   const [d, setD] = useIssueDelivery(t);
+  // Its CI run, opened inside the card from its loft-ci mark.
+  const [ciOpen, setCiOpen] = useState(false);
   const r = useDeliveryActions(t, setD);
+  const wait = useDesignWait();
   const n = t.github?.number;
+  // Skip design: the Delivery as it stands after, so the wait goes.
+  const skipDesign = async () => {
+    setD(await api.skipIssueDesign(t.id));
+    announceIssueDelivery(t);
+  };
   if (d?.started) {
-    const minutes = actionsMinutes(d);
     const parts = [
       !d.agent_id && !d.design_wait && <span key="gone">The agent building it is gone</span>,
       d.agent_id && <span key="who" className="inline-flex items-center gap-1.5">with <AgentLink id={d.agent_id} name={d.agent_name ?? "An agent"} agentById={agentById} /></span>,
       d.pr && <PrLink key="pr" repo={t.github?.repo} pr={d.pr}>PR #{d.pr}</PrLink>,
-      minutes && <span key="min" title={minutes.title} data-delivery-minutes>{minutes.text}</span>,
+      (d.loft_ci_run || d.loft_ci_error) && (
+        <span key="ci" className="font-mono text-[11px]">
+          <LoftCiMark run={d.loft_ci_run} error={d.loft_ci_error} open={ciOpen && !!d.loft_ci_run} onToggle={() => setCiOpen((o) => !o)} />
+        </span>
+      ),
     ].filter(Boolean);
+    const ci = ciOpen ? d.loft_ci_run : null;
+    // Only the design holds it: the header says who waits (Needs you), and its buttons take the card's. With no
+    // Designer the reason is long, so its buttons go under it.
+    const holds = d.design_wait?.holds ? d.design_wait : null;
     return (
-      <StartedCard d={d} a={r}>
+      <StartedCard d={d} a={r} buttons={holds ? <DesignWaitButtons acts={wait} wait={holds} spec={n} onSkip={skipDesign} /> : undefined} below={!!holds?.no_designer}>
+        {holds && <ErrorLine error={wait.error} />}
         {parts.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-fg-3">
-            {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
+          <div className="grid gap-1 pl-9">
+            <div className="flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-fg-3">
+              {parts.flatMap((x, i) => (i ? [<span key={`dot${i}`}>·</span>, x] : [x]))}
+            </div>
+            {/* Why its CI run waits in line, and who is ahead: inside the run once it's open. */}
+            {!ci && <LoftCiWaitLine run={d.loft_ci_run} />}
+            {!ci && <LoftCiSlowLine run={d.loft_ci_run} className="mt-0.5" />}
           </div>
         )}
-        {d.design_wait && <DesignWait wait={d.design_wait} spec={n} started />}
+        {ci && (
+          <div className="min-w-0 rounded-xl border border-line bg-ink-900 p-2.5 sm:ml-9 sm:px-3.5 sm:py-3" aria-label={`CI run of #${n ?? ""}`}>
+            <LoftCiRunPanel key={ci.id} id={ci.id} brief={ci} />
+          </div>
+        )}
+        <MeasuresLine d={d} className="pl-9" />
+        {d.design_wait && !holds && <DesignWait wait={d.design_wait} spec={n} started onSkip={skipDesign} />}
         {!n && <div className="text-[12.5px] text-fg-3">Done when you merge it from Loft.</div>}
       </StartedCard>
     );
@@ -389,8 +466,15 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
       setAsking(false);
     });
   };
+  const holder = handed && t.agent_id ? agentById?.get(t.agent_id)?.name ?? "An agent" : null;
+  const begin = () => (groups ? setAsking(true) : run());
   return (
     <section className="rounded-2xl border border-accent/25 bg-accent/[0.05] p-4">
+      {holder && t.agent_id && (
+        <div className="mb-3 flex flex-wrap items-center gap-1.5 text-[12.5px] text-fg-3" data-handed>
+          With <AgentLink id={t.agent_id} name={holder} agentById={agentById} /> · handed by {handed!.by}
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-3">
         {/* On a phone the text gets its own row and the button goes under it, not a squeezed column. */}
         <div className="min-w-0 flex-1 max-sm:basis-full">
@@ -402,12 +486,12 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
           </div>
         </div>
         {!d?.cannot_start && !asking && (
-          <ActionButton ref={startRef} icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => (groups ? setAsking(true) : run())}>
+          <ActionButton ref={startRef} variant={holder ? "secondary" : "primary"} icon={<Play className="size-3.5" />} pending={start.busy} pendingLabel={startDeliveryLabel(true)} disabled={!!hold} title={hold?.title} onClick={() => (holder ? setConfirming(true) : begin())}>
             {startDeliveryLabel(false)}
           </ActionButton>
         )}
       </div>
-      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} standalone className="mt-2" />}
+      {d?.design_wait && <DesignWait wait={d.design_wait} spec={n} started={false} standalone onSkip={skipDesign} className="mt-2" />}
       {asking && groups && (
         <div className="mt-3">
           <GroupChoice
@@ -430,6 +514,22 @@ export function DeliveryCard({ task: t, agentById }: { task: Task; agentById?: M
         </Link>
       )}
       <ErrorLine error={start.error} className="mt-2" />
+      {confirming && holder && (
+        <ConfirmDialog
+          title="Start a Delivery anyway?"
+          body={`${holder} already has this ticket (handed by ${handed!.by}). The Delivery picks its own Dev.`}
+          confirmLabel={startDeliveryLabel(false)}
+          cancelLabel="Leave it"
+          onConfirm={() => {
+            setConfirming(false);
+            begin();
+          }}
+          onClose={() => {
+            setConfirming(false);
+            setRefocus((n) => n + 1);
+          }}
+        />
+      )}
     </section>
   );
 }
@@ -472,8 +572,9 @@ export function PublishCard({ task: t, repo, onEdit }: { task: Task; repo?: stri
   );
 }
 
-/** Buttons on a task's page: run, reassign, done, reopen, cancel, edit, copy link, delete. */
-export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task: Task; agents: Agent[]; projects?: string[]; edit?: number }) {
+/** Buttons on a task's page: run, reassign, done, reopen, cancel, edit, copy link, delete. A Follow-up's (`followUp`) are only
+ *  edit, copy link and delete: its panel has the rest. */
+export function TaskActions({ task: t, agents, projects = [], edit = 0, followUp = false, handed = false }: { task: Task; agents: Agent[]; projects?: string[]; edit?: number; followUp?: boolean; handed?: boolean }) {
   const navigate = useNavigate();
   const [dialog, setDialog] = useState<"run" | "cancel" | "delete" | "edit" | null>(null);
   // The Publish card's "Pick a project" opens Edit here.
@@ -493,6 +594,8 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
   const [copied, copy] = useCopied();
   const active = ACTIVE.includes(t.status);
   const spec = isSpec(t);
+  // A Follow-up is run, done, reopened and dismissed from its panel, never as a task.
+  const tasky = !followUp;
   const finished = FINISHED.includes(t.status);
   const stuck = STUCK.includes(t.status);
   const agent = agents.find((a) => a.id === t.agent_id);
@@ -520,28 +623,29 @@ export function TaskActions({ task: t, agents, projects = [], edit = 0 }: { task
       <div className="flex flex-wrap gap-2">
         {/* A spec is split into tickets; each ticket goes to an agent, never the spec as one task. */}
         {spec && <span className="font-mono text-[11px] text-fg-3">A spec: its tickets go to agents.</span>}
-        {!spec && !active && !finished && agent && (
+        {tasky && !spec && !active && !finished && agent && (
           <ActionButton icon={<Play className="size-3 fill-current" />} pending={runNow.busy} pendingLabel="Starting…" disabled={busy} onClick={() => act(runNow, () => api.runTask(t.id))}>
             Run with {agent.name}
           </ActionButton>
         )}
         {/* Blocked or failed: the card with the reason has Send to…. */}
-        {!spec && !active && !stuck && (
+        {/* An issue an agent got by message can still go to another one. */}
+        {tasky && !spec && (!active || handed) && !stuck && (
           <button className="btn" disabled={busy} onClick={() => setDialog("run")}>
             <UserRoundPlus className="size-3.5" /> {agent ? (finished ? "Run again with…" : "Run with another agent…") : "Run with an agent…"}
           </button>
         )}
-        {!active && t.status !== "done" && t.status !== "cancelled" && (
+        {tasky && !active && t.status !== "done" && t.status !== "cancelled" && (
           <ActionButton variant="secondary" icon={<Check className="size-3.5" />} pending={markDone.busy} pendingLabel="Marking done…" disabled={busy} onClick={() => act(markDone, () => api.updateTask(t.id, { status: "done" }))}>
             Mark done
           </ActionButton>
         )}
-        {finished && (
+        {tasky && finished && (
           <ActionButton variant="secondary" icon={<RotateCcw className="size-3.5" />} pending={reopen.busy} pendingLabel="Reopening…" disabled={busy} onClick={() => act(reopen, () => api.updateTask(t.id, { status: "inbox" }))}>
             Reopen
           </ActionButton>
         )}
-        {!finished && (
+        {tasky && !finished && (
           <button className="btn" disabled={busy} onClick={() => setDialog("cancel")}>
             <X className="size-3.5" /> Cancel issue
           </button>
@@ -644,19 +748,21 @@ function RunDialog({ task: t, agents, onClose }: { task: Task; agents: Agent[]; 
 }
 
 /** A blocked or failed issue: why it stopped, up front, and Send to… to hand it to an agent again (another one, or
- *  the same one once the block is cleared). */
+ *  the same one once the block is cleared). One an agent on its Delivery's step asked you about shows the question:
+ *  the comment box below answers it. */
 export function StuckCard({ task: t, agents }: { task: Task; agents: Agent[] }) {
   const [sending, setSending] = useState(false);
-  const agent = agents.find((a) => a.id === t.agent_id);
+  const agent = agents.find((a) => a.id === (t.asked?.by ?? t.agent_id));
   const failed = t.status === "failed";
   return (
     <section className={cx("rounded-2xl border p-4", failed ? "border-bad/30 bg-bad/[0.06]" : "border-warn/30 bg-warn/[0.06]")}>
       <div className="flex flex-wrap items-start gap-3">
         <div className="min-w-0 flex-1 max-sm:basis-full">
-          <div className="text-[14px] text-fg">{failed ? "Failed" : "Blocked"}{agent ? ` · ${agent.name}` : ""}</div>
+          <div className="text-[14px] text-fg">{t.asked ? `${agent?.name ?? "An agent"} asks you` : `${failed ? "Failed" : "Blocked"}${agent ? ` · ${agent.name}` : ""}`}</div>
           <div className="mt-1 whitespace-pre-wrap break-words text-[13px] text-fg-2">{t.error.trim() || "No reason given."}</div>
+          {t.asked && <div className="mt-1.5 text-[12.5px] text-fg-3">Its Delivery waits for your answer: reply below{agent ? `, and ${agent.name} carries on with it` : ""}.</div>}
         </div>
-        {!isSpec(t) && (
+        {!isSpec(t) && !t.asked && (
           <button className="btn-primary" onClick={() => setSending(true)} title="Hand it to an agent again, with this reason">
             <UserRoundPlus className="size-3.5" /> Send to…
           </button>
@@ -709,6 +815,8 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
   const [send, setSend] = useState(true);
   const [github, setGithub] = useState(true);
   const [reopen, setReopen] = useState(false);
+  // The question open when the text was begun: if another one takes its place meanwhile, this isn't the answer to it.
+  const [answering, setAnswering] = useState<string>();
   const comment = useAction();
   const [note, setNote] = useState<string | null>(null);
   const finished = FINISHED.includes(t.status);
@@ -732,6 +840,7 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
     setText("");
     setReopen(false);
     setPicked("");
+    setAnswering(undefined);
     comment.setError(null);
   }, [t.id, comment.setError]);
   useEffect(() => {
@@ -744,15 +853,18 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
     const v = text.trim();
     if (!v) return;
     await comment.run(async () => {
-      const sending = !!agent && send;
+      const question = send ? (answering ?? t.asked?.item) : undefined;
+      const sending = !!question || (!!agent && send);
       const posting = !!t.github && github;
-      const r = await api.commentTask(t.id, v, { send: sending, github: posting, reopen: sending && rerun, agent_id: onIt ? undefined : agent?.id });
+      // Refused as out of date, the text stays, and sending it again goes by what the page shows now.
+      setAnswering(undefined);
+      const r = await api.commentTask(t.id, v, { send: sending, github: posting, reopen: sending && rerun, agent_id: onIt && !t.asked ? undefined : agent?.id, question });
       setText("");
       setReopen(false);
       setPicked("");
       setNote(
         r.task ? `Reopened; ${agent!.name} is on it${r.queued ? " after its current run" : ""}.`
-        : r.delivered_to ? `Sent to ${agent!.name}${r.queued ? "; it reads it after its current run" : ""}.`
+        : r.delivered_to ? `Sent to ${agents.find((a) => a.id === r.delivered_to)?.name ?? "the agent"}${r.queued ? "; it reads it after its current run" : ""}.`
         : posting ? "Saved; it goes to GitHub once approved."
         : "Saved as a private note.",
       );
@@ -766,7 +878,10 @@ export function CommentBox({ task: t, agent: onIt, agents }: { task: Task; agent
       <div className="rounded-2xl border border-line-strong bg-ink-850 p-2 pl-3 transition focus-within:border-accent/40">
         <textarea
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            if (!text.trim()) setAnswering(t.asked?.item);
+            setText(e.target.value);
+          }}
           onKeyDown={(e) => {
             if (flat.length > 0) {
               if (e.key === "ArrowDown" || e.key === "ArrowUp") {

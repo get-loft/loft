@@ -14,10 +14,19 @@ final class NeedsYouReasonTests: XCTestCase {
         XCTAssertEqual(item("permission", reason: r, text: "$ gh pr checks 1").reasonAboveText([]), r)
     }
 
+    /// The Mac row shows a comment or a hand-off in the reason's place too: where Approve posts it, and why there is no
+    /// Approve or Run it for a text the server couldn't show whole, would otherwise never be drawn.
+    func testACommentAndAHandOffShowTheirReasonAboveTheirText() {
+        let cut = "Not on GitHub yet: approve to post it on octo/site#3.\nIt isn't shown here whole: open the issue to read all of it."
+        XCTAssertEqual(item("comment_approval", reason: cut, text: "Fixed in the last commit…").reasonAboveText([]), cut)
+        let handOff = "High risk. It changes the live site.\nIt isn't shown here whole, so it can't be run: decline it and ask for a shorter one, without keys or passwords."
+        XCTAssertEqual(item("handoff", reason: handOff, text: "Deploy the site…").reasonAboveText([]), handOff)
+    }
+
     func testNothingMoreWhenTheReasonIsAlreadyShownOrThereIsNone() {
         XCTAssertNil(item("permission", reason: "Waiting.", text: "").reasonAboveText([]), "no command: the reason is the row's text")
         XCTAssertNil(item("permission", reason: "", text: "$ ls").reasonAboveText([]))
-        XCTAssertNil(item("review", reason: "Ready to review", text: "PR #1").reasonAboveText([]), "only permissions")
+        XCTAssertNil(item("review", reason: "Ready to review", text: "PR #1").reasonAboveText([]), "only what approves its text")
         let questions = PermissionRequest(id: "p", agentId: "a", source: "questions", toolName: "AskUserQuestion", input: nil, reason: nil, rule: "", status: "pending", createdAt: Date())
         XCTAssertNil(item("permission", reason: "Answer them in the chat.", text: "Which store?").reasonAboveText([questions]), "questions, as on the iPhone")
     }

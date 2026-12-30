@@ -36,8 +36,8 @@ function workOf(s: Pick<LiveStep, "ticket" | "title" | "what" | "step">, since: 
 /** What a submitted ticket waits on, in its LoftFlow step with the Delivery card's words ("QA + Security · waiting for
  *  CI"); without a step (no LoftFlow checks, or an older server) just the wait. */
 function waitStep(w: LiveWait): string {
-  if (w.step) return ticketState({ state: "review", waiting_for_ci: w.on === "ci", step: w.step }).text;
-  return w.on === "ci" ? "Waiting for CI" : "Waiting for review";
+  if (w.step) return ticketState({ state: "review", waiting_for_ci: w.on !== "review", waiting_for_loft_ci: w.on === "loft_ci", step: w.step }).text;
+  return w.on === "loft_ci" ? "Waiting for Loft CI" : w.on === "ci" ? "Waiting for CI" : "Waiting for review";
 }
 
 /** Each agent's Delivery work, by agent id: a step its run is on before a ticket it waits on, the first of each. */

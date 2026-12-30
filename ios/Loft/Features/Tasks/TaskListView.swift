@@ -11,6 +11,8 @@ struct TaskListView: View {
     @State private var group: String?
     @State private var agentId: String?
     @State private var showDropped = false
+    /// The Follow-ups section (#744): shown unless the filter menu turns it off, kept on the device.
+    @AppStorage("issuesShowFollowUps") private var showFollowUps = true
     /// List or Specs, kept on the device.
     @AppStorage("issuesView") private var mode = IssuesMode.list
 
@@ -49,6 +51,9 @@ struct TaskListView: View {
         }
         .sorted(by: Self.order)
     }
+
+    /// The issues the list shows, and its Follow-ups section unless Show Follow-ups is off.
+    private var shown: (issues: [HBTask], followUps: [HBTask]) { FollowUps.split(filtered, show: showFollowUps) }
 
     /// Active work first, then by priority, then newest.
     static func order(_ a: HBTask, _ b: HBTask) -> Bool {
@@ -102,7 +107,8 @@ struct TaskListView: View {
             Section {
                 filterBar.listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0)).listRowBackground(Color.clear)
             }
-            let items = filtered
+            let split = shown
+            let items = split.issues
             if showsTree {
                 let ids = Set(items.map(\.id))
                 ForEach(items.filter { $0.parentId == nil || !ids.contains($0.parentId!) }) { t in
@@ -113,11 +119,21 @@ struct TaskListView: View {
                     NavigationLink(value: TaskRoute(id: t.id)) { TaskRow(task: t, showParent: true) }
                 }
             }
+            // The Follow-ups in their own section after the other issues, with a filter or a search too: high, medium,
+            // low, then the most recently seen.
+            if !split.followUps.isEmpty {
+                Section("Follow-ups · \(split.followUps.count)") {
+                    ForEach(split.followUps.sorted(by: FollowUps.order)) { t in
+                        NavigationLink(value: TaskRoute(id: t.id)) { FollowUpRow(task: t) }
+                    }
+                }
+                .accessibilityIdentifier("followUpsSection")
+            }
         }
         .overlay {
             if !store.hasLoaded {
                 NotLoadedView()
-            } else if filtered.isEmpty {
+            } else if shown.issues.isEmpty && shown.followUps.isEmpty {
                 if !search.isEmpty {
                     ContentUnavailableView.search(text: search)
                 } else {
@@ -165,6 +181,7 @@ struct TaskListView: View {
     private var filterMenu: some View {
         Menu {
             if mode == .list {
+                Toggle("Show Follow-ups", isOn: $showFollowUps).accessibilityIdentifier("showFollowUps")
                 Picker("Priority", selection: $priority) {
                     Text("Any priority").tag(TaskPriority?.none)
                     ForEach(TaskPriority.allCases) { Text($0.label).tag(TaskPriority?.some($0)) }
@@ -291,6 +308,45 @@ struct TaskRow: View {
     }
 }
 
+/// A Follow-up's row (#744): its severity and title, then "Follow-up · Kiln Security on #416 · seen 3× · kiln".
+struct FollowUpRow: View {
+    @Environment(LoftStore.self) private var store
+    let task: HBTask
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                SeverityBadge(severity: FollowUps.severity(task))
+                Text(task.title)
+                    .font(.body)
+                    .strikethrough(task.state.isClosed, color: .secondary)
+                    .foregroundStyle(task.state.isClosed ? .secondary : .primary)
+                    .readableLineLimit(3)
+            }
+            Text(FollowUps.cardLine(task, finder: task.followUp.flatMap { FollowUps.finder($0, current: store.agent($0.foundBy)?.name) }))
+                .font(.caption).foregroundStyle(.secondary).readableLineLimit(2)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(FollowUps.severity(task).word) severity. \(task.title)")
+        .accessibilityValue(task.state.isClosed ? task.state.label : "")
+        .accessibilityIdentifier("followUpRow-\(task.title)")
+    }
+}
+
+/// A Follow-up's severity as a `StatusBadge` (DESIGN.md `severity-chip`): High in `Theme.failure`, Medium in
+/// `Theme.attention`, Low neutral, always with the word.
+struct SeverityBadge: View {
+    let severity: FollowUps.Severity
+
+    var body: some View {
+        StatusBadge(text: severity.word, symbol: Self.symbol(severity), color: severity.tint ?? .secondary, ink: severity.ink, compact: true)
+            .accessibilityLabel("\(severity.word) severity")
+    }
+
+    static func symbol(_ s: FollowUps.Severity) -> String { s == .low ? "circle.fill" : "arrowtriangle.up.fill" }
+}
+
 /// A mirrored Loft issue's GitHub mark: "loft#42", struck through once it's closed on GitHub.
 struct IssueOriginMark: View {
     let link: HBTask.GitHubLink
@@ -303,7 +359,7 @@ struct IssueOriginMark: View {
         .font(.caption.weight(.semibold))
         .foregroundStyle(link.state == "closed" ? Color.secondary : Theme.accent)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("On GitHub, \(link.shortName)\(link.state == "closed" ? ", closed" : "")")
+        .accessibilityLabel("\(link.shortName)\(link.state == "closed" ? ", closed" : "")")
     }
 }
 

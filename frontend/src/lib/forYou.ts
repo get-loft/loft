@@ -1,6 +1,7 @@
 /** For you, at the top of the Home's Overview: the most urgent Needs you items, in its order, sorted into four groups,
  * each item with one main action taken from its Needs you actions. */
 import { itemView, shortTitle, type NeedsYouAction, type NeedsYouItem, type Place } from "./needsYou.ts";
+import { OPEN } from "./openLabels.ts";
 
 export type Tone = "good" | "warn" | "bad" | "info";
 
@@ -61,6 +62,10 @@ const DENY_LABEL: Record<string, string> = { comment_approval: "Keep in Loft" };
 /** Whether an action sends the user's words: its body has a `text` for them. */
 const takesWords = (a: NeedsYouAction) => !!a.body && typeof a.body === "object" && "text" in a.body;
 
+/** Whether an answer edits a text that's already written (a comment's "Edit and approve": its body has the draft).
+ *  The row's reply field starts empty and would post what is typed in the comment's place. */
+const editsDraft = (a: NeedsYouAction) => takesWords(a) && !!(a.body as Record<string, unknown>).text;
+
 /** Whether the server may have cut an item's text (needs_you.rs `clip` ends it with "…", after trimming the spaces
  *  before the cut, so its length says nothing), so its end can't be read here. */
 const cut = (text: string) => text.endsWith("…");
@@ -80,12 +85,14 @@ export function rowActions(i: NeedsYouItem, host: string): { main: Main | null; 
   const approves = call?.kind === "approve" && !!i.text.trim();
   if (approves && cut(i.text)) main = open ? { kind: "open", place: open, label: "Open to approve" } : null;
   else if (call) main = { kind: takesWords(call) ? "answer" : "call", action: call, label: LABEL[call.kind] };
+  // A comment the server offers no Approve for (it can't show all of it): its issue shows it whole.
+  else if (view.answer && editsDraft(view.answer)) main = open ? { kind: "open", place: open, label: "Open to approve" } : null;
   else if (view.answer) main = { kind: "answer", action: view.answer, label: LABEL.answer };
   else if (open) {
     const group = groupOf(i.type)?.key;
     // A PR goes to GitHub when the item offers it; a question with no reply field (an interview round) opens where it's answered.
     const place = group === "merge" ? (view.open.find((o) => "href" in o.place)?.place ?? open) : open;
-    main = { kind: "open", place, label: group === "questions" ? LABEL.answer : group === "merge" ? "Open PR" : "Open" };
+    main = { kind: "open", place, label: group === "questions" ? LABEL.answer : group === "merge" ? OPEN.pullRequest : "Open" };
   }
   const what = approves ? i.text : null;
   return { main, deny, open, what };

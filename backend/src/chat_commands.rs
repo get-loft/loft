@@ -10,8 +10,6 @@ use crate::agents::{add_msg, emit_agent};
 use crate::api::{bad, not_found, ApiResult};
 use crate::state::AppState;
 
-const MODELS: [&str; 4] = ["sonnet", "opus", "fable", "haiku"];
-const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Deserialize)]
 pub struct Body {
@@ -21,7 +19,7 @@ pub struct Body {
 }
 
 /// Shows or sets one agent setting: its name, its choices, and whether "default" is one (it clears the setting).
-fn setting(state: &AppState, id: &str, (what, choices, allow_default): (&str, &[&str], bool), arg: &str, current: String, set: fn(&mut crate::db::Agent, String)) -> Result<String, crate::api::ApiError> {
+fn setting(state: &AppState, id: &str, (what, choices, allow_default): (&str, &[String], bool), arg: &str, current: String, set: fn(&mut crate::db::Agent, String)) -> Result<String, crate::api::ApiError> {
     let arg = arg.trim().to_lowercase();
     let list = if allow_default { format!("{}, default", choices.join(", ")) } else { choices.join(", ") };
     if arg.is_empty() {
@@ -29,7 +27,7 @@ fn setting(state: &AppState, id: &str, (what, choices, allow_default): (&str, &[
         return Ok(format!("{what}: {now}. Choices: {list}."));
     }
     let value = if allow_default && arg == "default" { String::new() } else { arg };
-    if !value.is_empty() && !choices.contains(&value.as_str()) {
+    if !value.is_empty() && !choices.contains(&value) {
         return Err(bad(format!("{what} is one of {list}.")));
     }
     let a = state.db.update_agent(id, |a| set(a, value.clone()))?.ok_or_else(not_found)?;
@@ -44,7 +42,9 @@ fn cap(s: &str) -> String {
 
 async fn usage_text(state: &AppState, id: &str, with_plan: bool) -> Result<String, crate::api::ApiError> {
     let a = state.db.get_agent(id)?.ok_or_else(not_found)?;
-    let usage = crate::usage::get(state).await;
+    let codex = a.harness() == crate::harness::CODEX;
+    // Claude's usage: its week and its plan limits aren't a Codex agent's.
+    let usage = if codex { Value::Null } else { crate::usage::get(state).await };
     let (since, kind) = match crate::usage::usage_week(&usage) {
         Some((start, _)) => (start, "this usage week"),
         None => (Utc::now() - Duration::days(7), "the last 7 days"),
@@ -52,11 +52,11 @@ async fn usage_text(state: &AppState, id: &str, with_plan: bool) -> Result<Strin
     let (runs, cost) = state.db.spend_between(&since.to_rfc3339(), None)?;
     let tokens = a.context_tokens.map_or("not reported yet".to_string(), |t| if t >= 1000 { format!("{}k tokens in context", t / 1000) } else { format!("{t} tokens in context") });
     let usd = |v: f64| if v > 0.0 && v < 0.01 { "<$0.01".to_string() } else { format!("${v:.2}") };
-    let mut out = format!(
-        "{}: {tokens}; {} in total, {} this session.\nAll agents, {kind}: {runs} run{}, {}.",
-        a.name, usd(a.total_cost_usd), usd(a.session_cost_usd), if runs == 1 { "" } else { "s" }, usd(cost)
-    );
-    if with_plan {
+    let own = if codex { "Codex doesn't report its context size or cost.".to_string() } else { format!("{tokens}; {} in total, {} this session.", usd(a.total_cost_usd), usd(a.session_cost_usd)) };
+    let mut out = format!("{}: {own}\nAll agents, {kind}: {runs} run{}, {}.", a.name, if runs == 1 { "" } else { "s" }, usd(cost));
+    if with_plan && codex {
+        out.push_str("\nPlan limits: Loft can't read Codex's. Run /status in Codex's own terminal app.");
+    } else if with_plan {
         match usage["windows"].as_array().filter(|w| !w.is_empty()) {
             Some(ws) => {
                 for w in ws {
@@ -72,8 +72,34 @@ async fn usage_text(state: &AppState, id: &str, with_plan: bool) -> Result<Strin
 pub async fn run(State(state): State<AppState>, Path(id): Path<String>, Json(b): Json<Body>) -> ApiResult<Value> {
     let a = state.db.get_agent(&id)?.ok_or_else(not_found)?;
     let text = match b.name.as_str() {
-        "model" => setting(&state, &id, ("Model", &MODELS, false), &b.arg, a.model, |a, v| a.model = v)?,
-        "effort" => setting(&state, &id, ("Effort", &EFFORTS, true), &b.arg, a.effort, |a, v| a.effort = v)?,
+        // The choices are the agent's harness's: its models, and the efforts its model takes.
+        // Before Codex's first run Loft knows none of its models by name.
+        "model" if crate::harness::models(a.harness()).iter().all(|m| m.id.is_empty()) => {
+            let now = "Model (Codex): Codex default. Codex lists its other models once it has run on this machine.";
+            match b.arg.trim() {
+                "" => now.into(),
+                // An error, so what was typed stays in the message box.
+                x => return Err(bad(format!("{x} wasn't set. {now}"))),
+            }
+        }
+        "model" => {
+            let models: Vec<String> = crate::harness::models(a.harness()).into_iter().map(|m| m.id).filter(|m| !m.is_empty()).collect();
+            let what = format!("Model ({})", crate::harness::label(a.harness()));
+            let text = setting(&state, &id, (&what, &models, false), &b.arg, a.model, |a, v| a.model = v)?;
+            // An effort the new model doesn't take goes back to its default.
+            if let Some(x) = state.db.get_agent(&id)?
+                && crate::harness::check(x.harness(), &x.model, &x.effort).is_err()
+                && let Some(x) = state.db.update_agent(&id, |x| x.effort = String::new())?
+            {
+                emit_agent(&state, &x);
+            }
+            text
+        }
+        "effort" => {
+            let efforts = crate::harness::efforts(a.harness(), &a.model);
+            setting(&state, &id, ("Effort", &efforts, true), &b.arg, a.effort, |a, v| a.effort = v)?
+        }
+        "login" if a.harness() == crate::harness::CODEX => crate::login::codex_text(&state.settings.get().codex_bin).await,
         "login" => crate::login::text().await,
         "cost" => usage_text(&state, &id, false).await?,
         "status" => usage_text(&state, &id, true).await?,
@@ -113,6 +139,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_model_named_before_codex_lists_any_is_said_not_to_be_set() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        st.db.update_agent(&a.id, |x| (x.harness, x.model) = ("codex".into(), String::new())).unwrap();
+        assert!(call(&st, &a.id, "model", "").await.unwrap().starts_with("Model (Codex): Codex default."));
+        let text = call(&st, &a.id, "model", "gpt-9").await.unwrap_err();
+        assert!(text.starts_with("gpt-9 wasn't set.") && text.contains("once it has run"), "{text}");
+        assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().model, "");
+    }
+
+    #[tokio::test]
     async fn the_model_can_be_set_while_the_agent_is_running_and_the_next_run_uses_it() {
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
@@ -138,5 +175,40 @@ mod tests {
         assert!(call(&st, &a.id, "cost", "").await.unwrap().contains("<$0.01 in total"));
         assert!(status.contains("Plan Session: 42% used."), "{status}");
         assert!(call(&st, &a.id, "nope", "").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cost_and_status_on_codex_leave_claudes_plan_out() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        st.db.update_agent(&a.id, |x| x.harness = "codex".into()).unwrap();
+        crate::usage::fake(&st, json!({ "windows": [{ "key": "seven_day", "label": "week", "percent": 42.0, "resets_at": "2030-01-01T00:00:00Z" }], "error": null })).await;
+        for name in ["cost", "status"] {
+            let text = call(&st, &a.id, name, "").await.unwrap();
+            assert!(text.contains("the last 7 days") && text.contains("Codex doesn't report") && !text.contains("42%") && !text.contains("$0.00 in total"), "{text}");
+        }
+        assert!(call(&st, &a.id, "status", "").await.unwrap().contains("Loft can't read Codex's"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn login_on_codex_says_what_codex_says_and_never_shows_its_key() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        st.db.update_agent(&a.id, |x| x.harness = "codex".into()).unwrap();
+        let script = st.cfg.root.join("fake-codex");
+        let mut s = st.settings.get();
+        s.codex_bin = script.to_string_lossy().into();
+        st.settings.save(s).unwrap();
+        let mut says = Vec::new();
+        for (line, code) in [("Logged in using ChatGPT", 0), ("API key configured - sk-proj-***ABCDE", 0), ("Not logged in", 1), ("Error checking login status: boom", 1)] {
+            crate::fake_program::write(&script, format!("#!/bin/sh\n[ \"$*\" = 'login status' ] || exit 9\necho '{line}' >&2\nexit {code}\n"));
+            says.push(call(&st, &a.id, "login", "").await.unwrap());
+        }
+        assert!(says[0].starts_with("Codex is logged in with ChatGPT.") && says[1].starts_with("Codex is logged in with an API key.") && !says[1].contains("ABCDE"), "{says:?}");
+        assert!(says[2].starts_with("Codex is not logged in.") && says[3].contains("boom"), "{says:?}");
+        assert!(says.iter().all(|s| s.contains("codex login") && !s.contains("Claude") && !s.contains("claude")), "{says:?}");
+        std::fs::remove_file(&script).unwrap();
+        assert!(call(&st, &a.id, "login", "").await.unwrap().starts_with("Couldn't run"));
     }
 }

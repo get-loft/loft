@@ -13,6 +13,12 @@ final class PermissionRequestTests: XCTestCase {
         XCTAssertTrue(request("Bash", ["command": "gh pr checks 619"], rule: "Bash(gh *)").canAlwaysAllow)
     }
 
+    /// The backend refuses Always allow for a CI recipe a Lead tries (#712): each new recipe is shown to the user.
+    func testATriedCiRecipeIsOnlyEverAllowedOnce() {
+        XCTAssertFalse(request("LoftCiTry", ["command": "[[check]]\nname = \"t\"\nrun = \"true\"\ntimeout = \"1m\""]).canAlwaysAllow)
+        XCTAssertFalse(request("LoftCiTry", ["command": "x"], rule: "LoftCiTry(*)").canAlwaysAllow)
+    }
+
     /// An allowed probe or watch command is remembered for the agent (#1003), so its button says Allow, not Allow once.
     func testOnlyAProbeTheAgentAskedForRemembersItsAllow() {
         XCTAssertTrue(request("Probe", ["command": "gh pr checks 1003"]).remembersAllow)
@@ -20,6 +26,23 @@ final class PermissionRequestTests: XCTestCase {
         var asked = request("Probe", ["command": "gh pr checks 1003"])
         asked.source = "request"
         XCTAssertFalse(asked.remembersAllow)
+    }
+
+    /// Allowing what an agent asked for itself always saves the rule (#903), so its card has no Allow once and says the rule.
+    func testAnAgentsOwnRequestIsNeverAllowedOnce() {
+        var asked = request("Bash(npm *)", .object([:]), rule: "Bash(npm *)")
+        asked.source = "request"
+        XCTAssertFalse(asked.canAllowOnce)
+        XCTAssertTrue(asked.canAlwaysAllow)
+        XCTAssertEqual(asked.alwaysRule, "Bash(npm *)")
+        XCTAssertEqual(SavedRuleLabel(words: "Always allow", rule: asked.alwaysRule).drawn, "Bash(npm *)", "a short rule breaks only at its space")
+        XCTAssertEqual(asked.alwaysMessage, "Bash(npm *) is added to the agent's allowed tools, so it won't ask again.")
+        asked.rule = "Bash(docker compose --file docker-compose.override.yml *)"
+        XCTAssertTrue(asked.alwaysMessage.contains("docker-compose.override.yml".breakable), "the dialog breaks a long word with no hyphen")
+        XCTAssertTrue(asked.alwaysMessage.replacingOccurrences(of: "\u{200B}", with: "").hasPrefix(asked.alwaysRule))
+        for tool in ["Bash", "Kill", "Checkout", "Probe", "LoftCiTry"] {
+            XCTAssertTrue(request(tool, ["command": "ls"]).canAllowOnce, "\(tool): a blocked tool call keeps it")
+        }
     }
 
     /// `said` holds the agent's own words under Loft's sentence (#629); an older server sends none.

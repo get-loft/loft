@@ -38,6 +38,11 @@ public enum Theme {
     public static let failureInk = dynamic(light: PlatformColor(red: 0.76, green: 0.18, blue: 0.16, alpha: 1),
                                            dark: PlatformColor(red: 1.00, green: 0.42, blue: 0.40, alpha: 1))
     #endif
+    /// A diff's added and removed lines: DESIGN.md's `syntax-string` mint (#5fd4b8) and `syntax-keyword` violet
+    /// (#b99bff) in dark mode, a deeper teal and violet in light mode, where those read at about 2:1 on the grey diff
+    /// block (about 6:1 instead, #1236).
+    public static let syntaxStringInk = dynamic(light: rgb(0x14, 0x63, 0x54), dark: rgb(0x5F, 0xD4, 0xB8))
+    public static let syntaxKeywordInk = dynamic(light: rgb(0x66, 0x40, 0xC4), dark: rgb(0xB9, 0x9B, 0xFF))
     public static let neutral = Color.secondary
 
     #if os(iOS)

@@ -30,3 +30,20 @@ export function groupChoiceText(project: string, groups: string[], what: "spec" 
   const it = named ?? `this ${what}`;
   return `Agents of ${groups.length} groups work in ${project}. Which one delivers ${it}? Its Lead and Devs build ${what === "spec" ? (named ? "its tickets" : "the tickets") : "it"} and its reviewers check ${what === "spec" ? "them" : "it"}.`;
 }
+
+/** "Start all / remaining N" on an end card of several specs: the specs whose Delivery is still `planned`, by its live
+ *  summary once read (`live`) and otherwise by the card (`started` on it, or a key of `startedHere`: `repo#spec`), and
+ *  the button's label, null when none is left and the button goes. */
+export function startAll<T extends { delivery?: { repo: string; spec: number; started?: unknown } | null }>(
+  items: T[],
+  live: { repo: string; spec: number; state: string }[] | null | undefined,
+  startedHere: string[] = [],
+): { todo: T[]; label: string | null } {
+  const specs = items.filter((i) => i.delivery);
+  const todo = specs.filter(({ delivery: d }) => {
+    const l = live?.find((l) => l.repo === d!.repo && l.spec === d!.spec);
+    return l ? l.state === "planned" : !d!.started && !startedHere.includes(`${d!.repo}#${d!.spec}`);
+  });
+  if (!todo.length) return { todo, label: null };
+  return { todo, label: todo.length === specs.length ? `Start all ${todo.length}` : `Start remaining ${todo.length}` };
+}

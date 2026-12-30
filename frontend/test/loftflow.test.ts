@@ -1,7 +1,7 @@
 // The LoftFlow editor in Project settings (#990, #1032): its list operations keep the fixed shape, each change reads as
 // one log line, a proposal's marks come from the two flows, the graph's layout follows the canvas width, and the card
-// (in jsdom, `api` stubbed) draws the agent graph, saves every edit from a panel at once with Undo and puts back a
-// failed one, and shows a waiting proposal with its marks.
+// (in jsdom, `api` stubbed) draws the agent graph, keeps every edit and template pick in a draft until Save (#1186),
+// asks before leaving one, and shows a waiting proposal with its marks.
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { JSDOM } from "jsdom";
@@ -20,8 +20,10 @@ for (const k of ["HTMLElement", "Node", "Event", "MouseEvent", "KeyboardEvent", 
 // jsdom has no layout: the canvas is `width` wide, and xl (the side panel) is `xl`.
 let width = 390;
 let xl = false;
+// md: from a tablet up (the bar names the changes); off, a phone (it counts them).
+let md = false;
 Object.defineProperty(dom.window.HTMLElement.prototype, "clientWidth", { get: () => width });
-const matchMedia = (q: string) => ({ matches: q.includes("80rem") ? xl : false, media: q, addEventListener() {}, removeEventListener() {} });
+const matchMedia = (q: string) => ({ matches: q.includes("80rem") ? xl : q.includes("48rem") ? md : false, media: q, addEventListener() {}, removeEventListener() {} });
 Object.assign(dom.window, { matchMedia });
 Object.assign(globalThis, { matchMedia, ResizeObserver: class { observe() {} unobserve() {} disconnect() {} } });
 // The live event stream: `emit` sends the card an event.
@@ -300,6 +302,7 @@ let api: any;
 let LoftFlowCard: (p: { project: string }) => ReactNode;
 let Toaster: () => ReactNode;
 let MemoryRouter: any;
+let router: any;
 let createRoot: typeof import("react-dom/client").createRoot;
 before(async () => {
   ({ createRoot } = await import("react-dom/client"));
@@ -307,7 +310,8 @@ before(async () => {
   ({ api } = await vite.ssrLoadModule("/src/lib/api.ts"));
   ({ LoftFlowCard } = await vite.ssrLoadModule("/src/components/LoftFlowCard.tsx"));
   ({ Toaster } = await vite.ssrLoadModule("/src/components/FloatingBar.tsx"));
-  ({ MemoryRouter } = await vite.ssrLoadModule("/test/withRouter.ts"));
+  router = await vite.ssrLoadModule("/test/withRouter.ts");
+  ({ MemoryRouter } = router);
 });
 after(() => vite.close());
 
@@ -342,6 +346,13 @@ const panel = () => document.body.querySelector("section[aria-label]:not([data-w
 const steps = (div: Element) => [...div.querySelectorAll('ol[aria-label="LoftFlow"] > li')].map((li) => `${li.getAttribute("data-kind")}: ${text(li)}`);
 const noProposal = () => (api.needsYouList = async () => ({ items: [] }));
 const labels = () => (api.projectLabels = async () => ({ repo: "o/loft", labels: ["backend", "ui"] }));
+/** The draft's bar at the bottom, and its words. */
+const bar = () => all(".fixed").find((b) => b.querySelector("button") && /Discard/.test(text(b))) ?? null;
+const barWords = () => text(bar()!.querySelector("p, span")!);
+const saveDraft = async () => {
+  await click(button("Save"));
+  await act(async () => {});
+};
 const radio = (name: string) => all('input[type="radio"]').find((r) => text(r.parentElement!) === name) as HTMLInputElement;
 
 test("the card draws the flow as the agent graph: a skeleton canvas first, Try again after a failed load, then a node per role, the frame, the edge's words and the loop", async () => {
@@ -380,7 +391,7 @@ test("the card draws the flow as the agent graph: a skeleton canvas first, Try a
   await unmount();
 });
 
-test("a role's panel (the sheet below xl): Checks picks a label in one tap with Undo, and Remove from Check closes it", async () => {
+test("a role's panel (the sheet below xl): Checks picks a label in one tap, in the draft; Discard brings the saved flow back", async () => {
   noProposal();
   labels();
   width = 358;
@@ -389,6 +400,7 @@ test("a role's panel (the sheet below xl): Checks picks a label in one tap with 
   const sent: FlowStep[][] = [];
   api.setLoftflow = async (_p: string, steps: FlowStep[]) => (sent.push(steps), (shown = view(steps)));
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  assert.equal(bar(), null, "no draft, no bar");
 
   await click(node("check:0:qa"));
   assert.equal(sheet()?.getAttribute("aria-label"), "QA");
@@ -396,43 +408,94 @@ test("a role's panel (the sheet below xl): Checks picks a label in one tap with 
   assert.match(text(sheet()!), /QACheck step, with Security and DesignerDoesTries the change like a user would\.ChecksEvery ticketOnly tickets labelledbackenduiIf it doesn't passBack to the Dev\. Then every check runs again\.Remove from Check/);
   assert.equal(radio("Every ticket").checked, true);
   await act(async () => void radio("backend").click());
-  assert.deepEqual(sent[0][2].roles[0], { role: "qa", label: "backend" });
-  assert.match(text(document.body), /Put QA in Check only on backend tickets.*Undo/);
+  assert.deepEqual(sent, [], "nothing saves");
   assert.ok(button("QA checks backend tickets only. Change."), "its words on its edge");
-  await click(button("Undo"));
-  assert.deepEqual(sent[1], DEFAULT, "Undo saves the flow back");
+  assert.equal(barWords(), "1 change", "a phone: the count only");
+  assert.doesNotMatch(text(document.body), /Undo/, "no toast, no per-edit Undo");
+  assert.equal(div.querySelector("[data-draft-said]")!.textContent, "Unsaved changes.", "announced once, politely");
 
   await click(button("Remove from Check"));
-  assert.deepEqual(sent[2][2].roles.map((r) => r.role), ["security", "designer"]);
   assert.equal(sheet(), null, "its node is gone: the panel closes");
   assert.equal(document.activeElement, node("check:0:"), "focus on its step's caption");
-  assert.match(text(document.body), /Removed QA from Check/);
+  assert.equal(barWords(), "2 changes");
+  await click(button("Discard"));
+  assert.equal(bar(), null);
+  assert.deepEqual(sent, []);
+  assert.match(steps(div)[2], /^check: Check · all at onceQA/, "the saved flow is back");
+  assert.equal(div.querySelector("[data-draft-said]")!.textContent, "");
   await unmount();
 });
 
-test("an edge's words open their role's panel on Checks; a failed save puts the flow back and says so at the top of the open panel", async () => {
+test("the bar names the changes from md up, counts them over three; Save writes them as one change, and a failed save keeps the draft", async () => {
+  noProposal();
+  labels();
+  width = 358;
+  md = true;
+  let shown = view(DEFAULT);
+  api.loftflow = async () => shown;
+  let answer = later<LoftFlowView>();
+  const sent: FlowStep[][] = [];
+  api.setLoftflow = (_p: string, steps: FlowStep[]) => (sent.push(steps), answer.promise);
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  try {
+    await click(node("check:0:qa"));
+    await act(async () => void radio("backend").click());
+    await click(button("Close"));
+    assert.equal(barWords(), "Unsaved changes · Put QA in Check only on backend tickets");
+    await click(node("check:0:security"));
+    await click(button("Remove from Check"));
+    assert.equal(barWords(), "Unsaved changes · Put QA in Check only on backend tickets, removed Security from Check");
+    // Save and Discard come after the editor.
+    const tab = all("button, input, textarea");
+    assert.ok(tab.indexOf(button("Discard")) > tab.indexOf(button("+ Add a check step")));
+    assert.ok(tab.indexOf(button("Save")) === tab.indexOf(button("Discard")) + 1);
+
+    await click(button("Save"));
+    assert.equal(button("Saving…").getAttribute("aria-busy"), "true");
+    assert.ok((button("Saving…") as HTMLButtonElement).disabled && (button("Discard") as HTMLButtonElement).disabled, "both off while it saves");
+    await act(async () => answer.reject(new Error("the server didn't answer")));
+    assert.equal(barWords(), "Couldn't save: the server didn't answer");
+    const why = bar()!.querySelector('[role="alert"]')!;
+    assert.ok(why.className.includes("text-bad") && why.className.includes("basis-full") && why.className.includes("[overflow-wrap:anywhere]"), "the whole reason, on its own line");
+    assert.doesNotMatch(why.className, /truncate/);
+    assert.match(bar()!.querySelector(".pointer-events-auto")!.className, /rounded-2xl/, "a box, not a pill, while it's two lines");
+    assert.ok(button("Discard") && button("Save"), "Discard and Save stay");
+    assert.match(steps(div)[2], /backend tickets only/, "the draft stays");
+    assert.doesNotMatch(steps(div)[2], /Security/);
+
+    await click(node("design:0:designer"));
+    await click(sheet()!.querySelector('[role="switch"]')!);
+    await click(button("Close"));
+    await click(node("final_review:0:code_reviewer"));
+    await click(sheet()!.querySelector('[role="switch"]')!);
+    await click(button("Close"));
+    assert.equal(barWords(), "Unsaved changes · 4 changes");
+    answer = later();
+    await click(button("Save"));
+    const draft = sent[1];
+    await act(async () => answer.resolve(view(draft, [{ at: new Date().toISOString(), by: "user", before: { steps: DEFAULT }, after: { steps: draft } }])));
+    assert.equal(sent.length, 2, "one save");
+    assert.deepEqual(draft[2].roles, [{ role: "qa", label: "backend" }, { role: "designer", label: "ui" }]);
+    assert.equal(draft[0].on, true);
+    assert.deepEqual(kinds(draft), ["design", "build", "qa+designer"]);
+    assert.equal(bar(), null, "saved: the bar goes");
+    assert.equal(text(div).match(/ChangesYou [^]*?just now/)!.length, 1, "one line in Changes");
+  } finally {
+    md = false;
+    await unmount();
+  }
+});
+
+test("an edge's words open their role's panel on Checks", async () => {
   noProposal();
   labels();
   width = 358;
   api.loftflow = async () => view(DEFAULT);
-  let save = later<LoftFlowView>();
-  const sent: FlowStep[][] = [];
-  api.setLoftflow = (_p: string, steps: FlowStep[]) => (sent.push(steps), save.promise);
-  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
-
+  const { unmount } = await render(h(LoftFlowCard, { project: "loft" }));
   await click(button("Designer checks UI tickets only. Change."));
   await act(async () => {});
   assert.equal(sheet()?.getAttribute("aria-label"), "Designer");
   assert.equal(document.activeElement, radio("ui"), "focus on its label in Checks");
-  await act(async () => void radio("Every ticket").click());
-  assert.deepEqual(sent[0][2].roles[2], { role: "designer" });
-  await act(async () => save.reject(new Error("the server didn't answer")));
-  assert.equal(radio("ui").checked, true, "put back");
-  assert.match(text(sheet()!), /^Couldn't save: the server didn't answer\. Your change was undone\./, "at the top of the panel, which stays open");
-  assert.equal(div.querySelectorAll('[role="alert"]').length, 0, "once: not under the canvas too");
-  await act(async () => void sheet()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
-  assert.equal(sheet(), null);
-  assert.match(text(div), /Couldn't save: the server didn't answer\./, "with the panel closed, under the canvas");
   await unmount();
 });
 
@@ -445,12 +508,13 @@ test("a frame's panel: its agents and + Add a check, Move earlier and later amon
   const sent: FlowStep[][] = [];
   api.setLoftflow = async (_p: string, steps: FlowStep[]) => (sent.push(steps), (shown = view(steps)));
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  const draft = () => steps(div).map((s) => s.split(":")[0] === "check" ? s.replace(/^check: Check( · all at once)?/, "").replace(/\+ Add a check.*/, "") : s.split(":")[0]);
 
   await click(button("Check step 2 of 2. Change."));
   assert.match(text(sheet()!), /^CheckCheck step 2 of 2AgentsSecurity\+ Add a check/);
   assert.equal(button("Move later").hasAttribute("disabled"), true);
   await click(button("Move earlier"));
-  assert.deepEqual(kinds(sent[0]), ["design", "build", "security", "qa+security+designer", "final_review"]);
+  assert.deepEqual(draft(), ["design", "build", "SecurityNo agent · skipped", "QASecuritySkippedUI tickets onlyDesigner", "final_review"]);
   assert.match(text(sheet()!), /Check step 1 of 2/, "the panel follows its step");
   assert.match(text(div), /Check moved to step 1 of 2\./);
   assert.equal(button("Move earlier").hasAttribute("disabled"), true);
@@ -458,21 +522,23 @@ test("a frame's panel: its agents and + Add a check, Move earlier and later amon
   await click(sheet()!.querySelector('[aria-haspopup="menu"]')!);
   assert.deepEqual(all('[role="menuitem"]').map((b) => b.textContent), ["QAProbe", "DesignerSketch", "Code reviewerReader"]);
   await click(all('[role="menuitem"]')[0]);
-  assert.deepEqual(sent[1][2].roles, [{ role: "security" }, { role: "qa" }]);
+  assert.match(draft()[2], /^Security.*QA/);
 
   await click(button("Remove this step"));
-  assert.deepEqual(kinds(sent[2]), ["design", "build", "qa+security+designer", "final_review"]);
   assert.equal(sheet(), null);
   assert.equal(document.activeElement?.textContent, "+ Add a check step", "the step is gone: focus on + Add a check step");
 
   // + Add a check step, on the spine.
   await click(button("+ Add a check step"));
-  await click(all('[role="menuitem"]')[1]);
-  assert.deepEqual(kinds(sent[3]), ["design", "build", "qa+security+designer", "security", "final_review"]);
+  await click(all('[role="menuitem"]')[0]);
+  assert.equal(barWords(), "4 changes");
+  assert.deepEqual(sent, [], "all in the draft");
+  await saveDraft();
+  assert.deepEqual(kinds(sent[0]), ["design", "build", "qa+security+designer", "qa", "final_review"]);
   await unmount();
 });
 
-test("the Design and Code Review switches: a ghost node opens its panel, the switch saves, and no Code Review is a ghost", async () => {
+test("the Design and Code Review switches: a ghost node opens its panel, the switch changes the draft, and no Code Review is a ghost", async () => {
   noProposal();
   width = 358;
   let shown = view(DEFAULT);
@@ -485,22 +551,25 @@ test("the Design and Code Review switches: a ghost node opens its panel, the swi
   // The Designer's panel says where it works in this flow: with the Design step off, only after the build.
   assert.match(text(sheet()!), /DesignerDesign stepIn this flowAfter the build: reviews the built screens of UI tickets\.Design stepDraw the mockups for UI tickets before the Dev builds them\./);
   await click(sheet()!.querySelector('[role="switch"]')!);
-  assert.equal(sent[0][0].on, true);
   assert.match(steps(div)[0], /^design: UI tickets onlyDesignerDraws the mockups/);
-  assert.match(text(div), /ChangesYou turned the Design step onjust now/);
+  assert.doesNotMatch(text(div), /You turned/, "Changes waits for Save");
   await click(button("Close"));
+  await saveDraft();
+  assert.equal(sent[0][0].on, true);
+  assert.match(text(div), /ChangesYou turned the Design step onjust now/);
 
   await click(node("final_review:0:code_reviewer"));
   await click(sheet()!.querySelector('[role="switch"]')!);
-  assert.deepEqual(kinds(sent[1]), ["design", "build", "qa+security+designer"]);
   assert.equal(steps(div)[3], "final_review: Code reviewerOff · final read");
   assert.equal(sheet()!.querySelector('[role="switch"]')!.getAttribute("aria-checked"), "false", "the panel stays on its ghost");
+  assert.ok(bar());
   await click(sheet()!.querySelector('[role="switch"]')!);
-  assert.deepEqual(kinds(sent[2]), kinds(DEFAULT));
+  assert.equal(bar(), null, "back at the saved flow: no draft");
 
   await click(button("Close"));
   await click(node("build:0:dev"));
   assert.match(text(sheet()!), /DevBuild stepDoesWrites the code and opens the pull request\.When a check failsThe ticket comes back here\..*Always in the flow\.$/);
+  assert.equal(sent.length, 1);
   await unmount();
 });
 
@@ -518,6 +587,8 @@ test("a flow with no Design step (a proposal dropped it) shows its ghost; the sw
   await click(node("design:0:designer"));
   assert.equal(sheet()!.querySelector('[role="switch"]')!.getAttribute("aria-checked"), "false");
   await click(sheet()!.querySelector('[role="switch"]')!);
+  await click(button("Close"));
+  await saveDraft();
   assert.deepEqual(sent, [setDesign(DEFAULT, true)], "first, before the Build");
   assert.match(steps(div)[0], /^design: UI tickets onlyDesignerDraws the mockups/);
   assert.match(text(div), /ChangesYou turned the Design step onjust now/);
@@ -586,47 +657,6 @@ test("In plain words: in the side panel at xl while nothing is picked, under the
   await r.unmount();
 });
 
-test("an edit made while a save runs shows at once and saves right after it, never dropped; a failed save takes it too", async () => {
-  noProposal();
-  labels();
-  width = 358;
-  api.loftflow = async () => view(DEFAULT);
-  const sent: FlowStep[][] = [];
-  const answers: ReturnType<typeof later<LoftFlowView>>[] = [];
-  api.setLoftflow = (_p: string, steps: FlowStep[]) => {
-    sent.push(steps);
-    const a = later<LoftFlowView>();
-    answers.push(a);
-    return a.promise;
-  };
-  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
-
-  await click(node("design:0:designer"));
-  await click(sheet()!.querySelector('[role="switch"]')!);
-  await click(button("Close"));
-  await click(node("check:0:qa"));
-  await click(button("Remove from Check"));
-  assert.equal(sent.length, 1, "one save at a time");
-  assert.doesNotMatch(steps(div)[2], /QA/, "the second edit shows at once");
-  await act(async () => answers[0].resolve(view(sent[0])));
-  assert.doesNotMatch(steps(div)[2], /QA/, "the first answer doesn't put QA back");
-  assert.equal(sent.length, 2, "the waiting edit saves next");
-  assert.equal(sent[1][0].on, true, "with the first edit in it");
-  assert.deepEqual(sent[1][2].roles.map((r) => r.role), ["security", "designer"]);
-  await act(async () => answers[1].resolve(view(sent[1])));
-  assert.match(text(document.body), /Removed QA from Check.*Undo/);
-
-  await click(node("check:0:security"));
-  await click(button("Remove from Check"));
-  await click(node("design:0:designer"));
-  await click(sheet()!.querySelector('[role="switch"]')!);
-  await act(async () => answers[2].reject(new Error("the server didn't answer")));
-  assert.equal(sent.length, 3, "the waiting edit isn't sent");
-  assert.equal(sheet()!.querySelector('[role="switch"]')!.getAttribute("aria-checked"), "true", "Design is back on");
-  assert.match(steps(div)[2], /Security/);
-  await unmount();
-});
-
 test("a Lead's proposal waiting in Needs you takes the graph's place, read-only with its marks, until it's approved here", async () => {
   width = 880;
   const proposed = addCheckStep(removeStep(removeRole(setLabel(setDesign(DEFAULT, true), 2, "qa", "backend"), 2, "security"), 3), "security");
@@ -681,7 +711,7 @@ const emit = (e: object) => act(async () => stream!.onmessage!({ data: JSON.stri
 const cards = (div: Element) => [...div.querySelectorAll("[data-start] li > button")];
 const templates = (div: Element) => cards(div).map((b) => `${text(b)}${b.getAttribute("aria-pressed") === "true" ? " (now)" : ""}`);
 
-test("a flow never changed opens on the templates; one tap applies a template with Undo and closes them", async () => {
+test("a flow never changed opens on the templates; one tap puts a template in the draft and closes them", async () => {
   noProposal();
   width = 358;
   let shown = view(DEFAULT);
@@ -702,49 +732,70 @@ test("a flow never changed opens on the templates; one tap applies a template wi
   assert.equal(button("Careful").getAttribute("aria-expanded"), "true", "the card's button says which template it is");
   assert.match(text(div), /no Lead to draft a flow from your words\. Pick a template to change it\./, "no Lead: it says so, the templates stay");
 
-  await click(cards(div)[0]);
-  await act(async () => {});
-  assert.deepEqual(saved, [[DEFAULT[0], DEFAULT[1], DEFAULT[3]]], "no question over a flow never changed");
-  assert.equal(div.querySelector("[data-start]"), null, "the templates close");
-  assert.match(text(document.body), /Used the Quick template/);
-  assert.equal(button("Quick").getAttribute("aria-expanded"), "false");
-  await click(button("Undo"));
-  await act(async () => {});
-  assert.deepEqual(saved[1], DEFAULT);
-  await unmount();
+  md = true;
+  try {
+    await click(cards(div)[0]);
+    await act(async () => {});
+    assert.equal(sheet(), null, "no question");
+    assert.deepEqual(saved, [], "only the draft");
+    assert.equal(div.querySelector("[data-start]"), null, "the templates close");
+    assert.equal(barWords(), "Unsaved changes · Used the Quick template");
+    assert.equal(button("Quick").getAttribute("aria-expanded"), "false", "the button names the draft's template");
+    assert.doesNotMatch(text(document.body), /Undo/);
+    await saveDraft();
+    assert.deepEqual(saved, [[DEFAULT[0], DEFAULT[1], DEFAULT[3]]]);
+    assert.match(text(div), /ChangesYou removed the check step with QA, Security, Designer/, "one line in Changes");
+  } finally {
+    md = false;
+    await unmount();
+  }
 });
 
-test("over a flow the user changed, a template asks first; Cancel keeps the flow, and a template's own flow doesn't ask", async () => {
+test("a template asks only over unsaved hand edits: Cancel keeps them, Use replaces them; over a saved change or another template it doesn't ask", async () => {
   noProposal();
   width = 880;
+  md = true;
   const mine = removeRole(DEFAULT, 2, "qa");
   let shown = view(mine, [{ at: "2026-12-08T10:00:00Z", by: "user", before: { steps: DEFAULT }, after: { steps: mine } }]);
   api.loftflow = async () => shown;
   const saved: FlowStep[][] = [];
   api.setLoftflow = async (_: string, s: FlowStep[]) => (saved.push(s), (shown = { ...shown, flow: { steps: s } }));
   const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
-  await act(async () => {});
-  assert.equal(div.querySelector("[data-start]"), null, "closed on a changed flow");
-  await click(button("Templates"));
-  await click(cards(div)[2]);
-  const dialog = sheet()!;
-  assert.equal(dialog.getAttribute("aria-label"), "Use the Full team template?");
-  assert.match(text(dialog), /It replaces the flow you changed\. You can undo it right after\./);
-  await click(button("Cancel"));
-  assert.deepEqual(saved, [], "Cancel keeps the flow");
-  assert.ok(div.querySelector("[data-start]"), "and the templates");
-  await click(cards(div)[2]);
-  await click(button("Use Full team"));
-  await act(async () => {});
-  assert.equal(saved.length, 1);
-  assert.equal(saved[0][0].on, true, "the Design step on");
-  // Now the flow is a template: another one replaces nothing of the user's.
-  await click(button("Full team"));
-  await click(cards(div)[1]);
-  await act(async () => {});
-  assert.equal(sheet(), null);
-  assert.deepEqual(saved[1], DEFAULT);
-  await unmount();
+  try {
+    await act(async () => {});
+    assert.equal(div.querySelector("[data-start]"), null, "closed on a changed flow");
+    // The saved flow is the user's own, but nothing unsaved: no question.
+    await click(button("Templates"));
+    await click(cards(div)[2]);
+    assert.equal(sheet(), null);
+    assert.ok(button("Full team"));
+    // A draft that is a template: another one replaces nothing of the user's.
+    await click(button("Full team"));
+    await click(cards(div)[0]);
+    assert.equal(sheet(), null);
+    assert.equal(barWords(), "Unsaved changes · Used the Quick template", "the pick replaces the one before");
+
+    // A hand edit on top: the button reads Templates, and a pick asks.
+    await click(node("final_review:0:code_reviewer"));
+    await click(sheet()!.querySelector('[role="switch"]')!);
+    await click(button("Close"));
+    assert.equal(barWords(), "Unsaved changes · Used the Quick template, removed the Code Review");
+    await click(button("Templates"));
+    await click(cards(div)[2]);
+    const dialog = sheet()!;
+    assert.equal(dialog.getAttribute("aria-label"), "Use the Full team template?");
+    assert.match(text(dialog), /It replaces your unsaved changes\./);
+    await click(button("Cancel"));
+    assert.equal(barWords(), "Unsaved changes · Used the Quick template, removed the Code Review", "Cancel keeps the draft");
+    assert.ok(div.querySelector("[data-start]"), "and the templates");
+    await click(cards(div)[2]);
+    await click(button("Use Full team"));
+    assert.equal(barWords(), "Unsaved changes · Used the Full team template");
+    assert.deepEqual(saved, []);
+  } finally {
+    md = false;
+    await unmount();
+  }
 });
 
 test("the server's key order still finds the template: it's marked, the button names it, and another one doesn't ask", async () => {
@@ -763,15 +814,16 @@ test("the server's key order still finds the template: it's marked, the button n
   assert.equal(cards(div)[1].getAttribute("aria-pressed"), "true", "the default flow is Careful");
   assert.ok(button("Careful"), "and the button says so");
   await click(cards(div)[0]);
-  await act(async () => {});
+  await saveDraft();
   assert.equal(saved.length, 1);
+  assert.equal(bar(), null, "the server's copy of the draft is the same flow: nothing unsaved");
   assert.ok(button("Quick"), "after the save, the button names Quick");
   await click(button("Quick"));
   assert.equal(cards(div)[0].getAttribute("aria-pressed"), "true", "and Quick is marked");
   await click(cards(div)[2]);
   await act(async () => {});
   assert.equal(sheet(), null, "a template's own flow doesn't ask");
-  assert.equal(saved.length, 2);
+  assert.ok(bar());
   await unmount();
 });
 
@@ -854,4 +906,122 @@ test("a Lead's run that ends without a draft says so in one line, with its chat"
   assert.equal(fail.querySelector("a")!.getAttribute("href"), "/agents/lead");
   assert.equal((div.querySelector("textarea") as HTMLTextAreaElement).disabled, false, "it can be sent again");
   await unmount();
+});
+
+// ---- The draft beside Live, Describe, a proposal and leaving (#1186) ----
+
+test("Live shows the saved flow while a draft exists, with a line; Edit and Live switch without asking and the bar stays", async () => {
+  noProposal();
+  width = 880;
+  api.loftflow = async () => view(DEFAULT);
+  api.liveWork = async () => ({ deliveries: [], outside: [], idle: [] });
+  api.agents = async () => [];
+  // From md up, Live draws its graph beside the tickets.
+  md = true;
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  await click(node("check:0:qa"));
+  await click(button("Remove from Check"));
+  assert.doesNotMatch(steps(div)[2], /QA/);
+  await click(button("Live"));
+  await act(async () => {});
+  assert.equal(sheet(), null, "no question");
+  assert.match(steps(div)[2], /QA/, "Live draws the saved flow");
+  assert.match(text(div), /Showing the saved flow\. Your changes aren't saved yet\./);
+  assert.ok(bar(), "the bar stays");
+  await click(button("Edit"));
+  assert.doesNotMatch(steps(div)[2], /QA/, "back to the draft");
+  assert.doesNotMatch(text(div), /Showing the saved flow/);
+  await click(button("Discard"));
+  await click(button("Live"));
+  assert.doesNotMatch(text(div), /Showing the saved flow/, "no draft, no line");
+  md = false;
+  await unmount();
+});
+
+test("Describe a change is off during a draft, and a proposal that arrives meanwhile waits behind its line until Save", async () => {
+  width = 880;
+  let waiting: any[] = [];
+  api.needsYouList = async () => ({ items: waiting });
+  let shown: LoftFlowView = { ...view(DEFAULT, [{ at: "2026-12-08T10:00:00Z", by: "user", before: { steps: DEFAULT }, after: { steps: DEFAULT } }]), lead: LEAD };
+  api.loftflow = async () => shown;
+  const saved: FlowStep[][] = [];
+  api.setLoftflow = async (_: string, s: FlowStep[]) => (saved.push(s), (shown = { ...shown, flow: { steps: s } }));
+  api.draftLoftflow = async () => ({ lead: LEAD });
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  await act(async () => {});
+  // The Lead drafts; the user edits meanwhile.
+  await typeIn(div.querySelector("textarea")!, "Security only on login tickets");
+  await click(button("Draft my flow"));
+  await click(node("check:0:qa"));
+  await click(button("Remove from Check"));
+  const box = div.querySelector("textarea")!;
+  assert.equal(box.disabled, true);
+  assert.equal(box.getAttribute("placeholder"), "Save or discard your changes first.");
+  assert.ok(box.closest(".opacity-55"), "dimmed");
+
+  const proposed = setLabel(DEFAULT, 2, "security", "login");
+  waiting = [{ id: "loftflow:9", type: "loftflow", title: "Security on login", text: "You asked for it.", agent: { id: "lead", name: "Loft Lead" }, loftflow: { id: 9, project: "loft", now: { steps: DEFAULT }, proposed: { steps: proposed }, stale: false, roles: ROLES, lead_avatar: { svg: "<svg/>" } } }];
+  await emit({ type: "needs_you", count: 1, urgent: 0, new: 1, new_urgent: 0, ids: ["loftflow:9"] });
+  await act(async () => {});
+  const line = div.querySelector("[data-proposal-waits]")!;
+  assert.equal(text(line), "Loft Lead proposed a change. Save or discard yours to see it.");
+  assert.ok(line.querySelector("svg, [class*='sticker'], span"), "with the Lead's sticker");
+  assert.equal(div.querySelector("[data-loftflow-proposal]"), null, "the draft stays on the graph");
+  assert.doesNotMatch(steps(div)[2], /QA/);
+
+  // After Save, today's banner, stale now.
+  waiting = [{ ...waiting[0], loftflow: { ...waiting[0].loftflow, stale: true } }];
+  await saveDraft();
+  await act(async () => {});
+  assert.equal(saved.length, 1);
+  assert.equal(div.querySelector("[data-proposal-waits]"), null);
+  assert.match(text(div.querySelector("[data-loftflow-proposal]")!), /Security on login.*You changed the LoftFlow after the Lead proposed this\./);
+  await unmount();
+});
+
+test("leaving with unsaved changes asks: Esc and Keep editing stay, Discard changes leaves; a reload gets the browser's prompt", async () => {
+  noProposal();
+  width = 880;
+  api.loftflow = async () => view(DEFAULT);
+  const { createMemoryRouter, RouterProvider, Link } = router;
+  const page = createMemoryRouter([
+    { path: "/settings", element: h("div", null, h(Link, { to: "/agents" }, "Agents"), h(LoftFlowCard, { project: "loft" })) },
+    { path: "/agents", element: h("p", null, "The agents") },
+  ], { initialEntries: ["/agents", "/settings"], initialIndex: 1 });
+  const div = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(div);
+  await act(async () => root.render(h(RouterProvider, { router: page })));
+  await act(async () => {});
+  const link = () => all("a").find((a) => a.textContent === "Agents")!;
+  const unload = () => {
+    const e = new dom.window.Event("beforeunload", { cancelable: true });
+    window.dispatchEvent(e);
+    return e.defaultPrevented;
+  };
+  assert.equal(unload(), false, "nothing unsaved: no prompt");
+
+  await click(node("check:0:qa"));
+  await click(button("Remove from Check"));
+  assert.equal(unload(), true, "the browser's own prompt");
+  await click(link());
+  const dialog = sheet()!;
+  assert.equal(dialog.getAttribute("aria-label"), "Leave without saving?");
+  assert.match(text(dialog), /Your changes to the LoftFlow aren't saved\.Discard changesKeep editing/);
+  assert.ok(button("Keep editing").className.includes("btn-primary"));
+  await act(async () => void dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+  assert.equal(sheet(), null);
+  assert.equal(page.state.location.pathname, "/settings", "Esc keeps editing");
+  assert.ok(bar());
+  // Back asks too.
+  await act(async () => void page.navigate(-1));
+  assert.equal(sheet()?.getAttribute("aria-label"), "Leave without saving?");
+  await click(button("Keep editing"));
+  assert.equal(page.state.location.pathname, "/settings");
+  await click(link());
+  await click(button("Discard changes"));
+  await act(async () => {});
+  assert.equal(page.state.location.pathname, "/agents");
+  assert.match(text(div), /The agents/);
+  assert.equal(unload(), false, "gone with the card");
+  await act(async () => (root.unmount(), div.remove()));
 });

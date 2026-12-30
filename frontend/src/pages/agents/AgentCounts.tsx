@@ -1,11 +1,13 @@
+import type { ReactNode } from "react";
 import { Link } from "react-router";
 import { Waypoints } from "lucide-react";
 import { cx } from "../../lib/format";
 import { liveHref } from "../../lib/liveView";
 
 /** "48 total · 6 working" and the Live view link, which opens on `team` (the open agent's): under the roster's title,
- *  and on a phone in a line under the chat header. The link drops under the counts when they don't fit side by side. */
-export function AgentCounts({ total, working, team, phone = false }: { total: number; working: number; team?: string; phone?: boolean }) {
+ *  and on a phone in a line under the chat header. The link drops under the counts when they don't fit side by side.
+ *  `children` follow the link (on a phone, the open agent's group flow button). */
+export function AgentCounts({ total, working, team, phone = false, children }: { total: number; working: number; team?: string; phone?: boolean; children?: ReactNode }) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
       <span className="whitespace-nowrap font-mono text-[11px] text-fg-3">
@@ -20,6 +22,7 @@ export function AgentCounts({ total, working, team, phone = false }: { total: nu
       >
         <Waypoints className="size-3 text-accent" aria-hidden /> Live view
       </Link>
+      {children}
     </div>
   );
 }

@@ -9,15 +9,22 @@ mod ask;
 mod avatar;
 mod backup;
 mod commands;
+mod components;
 mod db;
 mod delivery;
 mod design;
 mod design_md;
 mod derived_data;
+#[cfg(test)]
+mod fake_program;
 mod file_search;
 mod folders;
+mod follow_ups;
 mod devices;
+mod disk_counters;
+mod disk_writes;
 mod git_check;
+mod git_gc;
 mod github;
 mod github_inbox;
 mod greenfield;
@@ -35,7 +42,17 @@ mod org;
 mod kill_guard;
 mod lead_delivery;
 mod loftflow;
+mod loft_ci;
+mod ci_history;
+mod ci_output;
+mod ci_paths;
+mod ci_queue;
+mod ci_suggestion;
+mod ci_usage;
 mod chat_commands;
+mod codex;
+mod codex_commands;
+mod harness;
 mod login;
 mod loops;
 mod schedules;
@@ -58,6 +75,7 @@ mod sessions;
 mod settings;
 mod setup;
 mod signing;
+mod skip_checks;
 mod simulator;
 mod state;
 mod stats;
@@ -68,9 +86,11 @@ mod system;
 mod tailnet;
 mod tags;
 mod tasks;
+mod test_docs;
 #[cfg(test)]
 mod testdir;
 mod updater;
+mod wrapped;
 mod uploads;
 mod voice;
 mod whisper;
@@ -119,9 +139,11 @@ fn api_routes() -> Router<AppState> {
         .route("/claude/login", get(login::get))
         .route("/claude/login/terminal", post(login::open_terminal))
         .route("/system", get(system::get))
+        .route("/disk-writes", get(disk_writes::get))
         .route("/system/mac-access", post(mac_access::check))
         .route("/system/https", get(tailnet::https))
         .route("/settings", get(api::get_settings).put(api::put_settings))
+        .route("/components", get(components::route))
         .route("/folders/suggest", get(folders::suggest_route))
         .route("/backups", get(backup::get).post(backup::now))
         .route("/restart", post(api::restart))
@@ -131,7 +153,7 @@ fn api_routes() -> Router<AppState> {
         .route("/repos/{name}/commits", get(api::repo_commits))
         .route("/repos/{name}/activity", get(api::repo_activity))
         .route("/projects/lead-delivery", get(lead_delivery::get_route).put(lead_delivery::put_route))
-        .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route))
+        .route("/projects/loftflow", get(loftflow::get_route).put(loftflow::put_route).delete(loftflow::delete_route))
         .route("/projects/loftflow/proposals/{id}", post(loftflow::decide_route))
         .route("/projects/loftflow/draft", post(loftflow::draft_route))
         .route("/projects", post(new_project::create))
@@ -146,6 +168,7 @@ fn api_routes() -> Router<AppState> {
         .route("/agent-templates", get(setup::templates_route))
         .route("/agents/summary", get(api::agents_summary))
         .route("/stats/weeks", get(api::stats_weeks))
+        .route("/wrapped", get(wrapped::get))
         .route("/agents/order", put(api::reorder_agents))
         .route("/agents/{id}", get(api::get_agent).patch(api::update_agent).delete(api::delete_agent))
         .route("/agents/{id}/workspace-size", get(api::workspace_size))
@@ -161,12 +184,21 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/messages/{mid}/team-setup", post(planning::send_team_setup))
         .route("/agents/{id}/messages/{mid}/ui-grill", post(planning::start_ui_grill))
         .route("/agents/{id}/messages/{mid}/start-delivery", post(delivery::start_from_card))
+        .route("/loft-ci/runs", post(loft_ci::run_route))
+        .route("/loft-ci/runs/{id}", get(loft_ci::get_route))
+        .route("/loft-ci/runs/{id}/cancel", post(loft_ci::cancel_route))
+        .route("/loft-ci/runs/{id}/run-again", post(loft_ci::run_again_route))
+        .route("/loft-ci/queue", get(loft_ci::queue_route))
+        .route("/loft-ci/recipe", get(loft_ci::recipe_route))
+        .route("/loft-ci/history", get(loft_ci::history_route))
         .route("/deliveries/state", get(delivery::state_route))
         .route("/deliveries/summary", get(delivery::summary_route))
         .route("/deliveries/live", get(delivery::live_route))
         .route("/deliveries/merge", post(delivery::merge_route))
         .route("/deliveries/resume", post(delivery::resume_route))
         .route("/deliveries/reopen", post(delivery::reopen_route))
+        .route("/deliveries/skip-design", post(delivery::skip_design_route))
+        .route("/deliveries/ci-recipe", post(delivery::recipe_route))
         .route("/agents/{id}/uploads", post(uploads::upload))
         .route("/agents/{id}/uploads/{file}", get(uploads::get))
         .route("/agents/{id}/run", post(api::run_now))
@@ -181,6 +213,7 @@ fn api_routes() -> Router<AppState> {
         .route("/agents/{id}/compact", post(api::compact_session))
         .route("/agents/{id}/loop", post(loops::start).delete(loops::stop))
         .route("/agents/{id}/command", post(chat_commands::run))
+        .route("/harnesses", get(harness::get))
         .route("/agents/{id}/schedules", post(schedules::add))
         .route("/agents/{id}/schedules/{sid}", axum::routing::delete(schedules::cancel))
         .route("/agents/{id}/heartbeats", get(heartbeat::list))
@@ -276,6 +309,8 @@ fn app(state: &AppState, dist: &std::path::Path) -> Router {
         .layer(compression())
         // Hosted, one Loft per member: only loft-gate and the member's own processes get in (org.rs).
         .layer(axum::middleware::from_fn(org::require_instance))
+        // Last, so it's outside every other layer: their refusals carry it too.
+        .layer(axum::middleware::from_fn(guard::never_framed))
         .with_state(state.clone())
 }
 
@@ -288,11 +323,16 @@ async fn serve() -> anyhow::Result<()> {
     }
     tracing_subscriber::fmt().init();
     signing::ensure();
+    sys::raise_open_files();
 
     // The repo root is the parent of the backend crate, unless overridden.
     let root = std::env::var("LOFT_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf());
+    // Before anything is changed there: a second Loft on the same data folder would end the first one's CI commands and
+    // delete its checkouts. Held until Loft exits, so another Loft's Clean all never offers this Loft's data folder either
+    // (sweep.rs).
+    let _lock = storage::claim(&storage::to_choose(&root, &root.join(".loft"), storage::data_home)?)?;
     let data_dir = settings::data_dir(&root)?;
     let db = db::Db::open(&data_dir.join("loft.db"))?;
     // Agents' workspaces live outside any repo (ADR 0005); an older install's move out of the checkout, before any run.
@@ -307,6 +347,9 @@ async fn serve() -> anyhow::Result<()> {
         xcrun: "xcrun".into(),
         xcode: state::XcodeLookup::system(),
         derived_data: derived_data::dir(),
+        simulator: api::ON_MAC && !hosted::on(),
+        transcripts: sessions::claude_dir().join("projects"),
+        lofts: storage::data_home().ok().map(|h| h.join("loft")),
     };
     std::fs::create_dir_all(&cfg.storage_dir)?;
     agents::remove_old_agent_files(&cfg.storage_dir);
@@ -333,10 +376,17 @@ async fn serve() -> anyhow::Result<()> {
         listings: Arc::new(Default::default()),
         xcode: Arc::new(Default::default()),
         needs_you: Arc::new(Default::default()),
+        ci: Arc::new(Default::default()),
+        claude_models: Arc::new(Default::default()),
     };
     // Needs you says why, until the move happens.
     state.rt.lock().unwrap().workspaces_not_moved = not_moved;
     setup::ensure_loft(&state);
+    // A CI run left running by the Loft before this one never ends: its processes are ended, and it is an error.
+    loft_ci::interrupted(&state);
+    // Stopped on purpose, Loft ends the CI commands it runs first.
+    #[cfg(unix)]
+    tokio::spawn(loft_ci::stop_on_signals(state.clone()));
     {
         // GitHub publishing moved from Settings to each project's Project settings: the projects there now inherit it.
         let projects: Vec<String> = repos::list(&state, false).await.into_iter().map(|r| r.name).collect();
@@ -349,13 +399,17 @@ async fn serve() -> anyhow::Result<()> {
     // Before any run starts: the runs Deliveries were waiting on were lost with the last process.
     // The work the last process held for its restart, which also says whether it restarted on purpose.
     let held = agents::take_held(&state);
+    // A Follow-up's rewrite whose Lead's run was lost goes back to open (#740).
+    follow_ups::lost_on_restart(&state, &held);
+    // Once after the update: the Inbox issues agents opened for their findings become low Follow-ups (#743).
+    follow_ups::mark_old_once(&state);
     let lost = delivery::stall_lost_runs(&state);
     tokio::spawn(agents::scheduler(state.clone()));
     tokio::spawn(loops::scheduler(state.clone()));
     // Memory: the embedding model loads in the background (recall is keyword-only until then), and dreams run in
     // agents' off hours.
-    if let Ok(home) = storage::data_home() {
-        memory::start(home.join("loft").join("models"), state.db.clone());
+    if let Some(models) = memory::models_dir(storage::data_home().ok()) {
+        memory::start(models, state.db.clone());
     }
     tokio::spawn(dream::scheduler(state.clone()));
     tokio::spawn(prs::poller(state.clone()));
@@ -377,6 +431,11 @@ async fn serve() -> anyhow::Result<()> {
         tokio::spawn(updater::updater(state.clone(), root.clone()));
     }
     tokio::spawn(system::sampler(state.clone()));
+    tokio::spawn(harness::watcher(state.clone()));
+    // A hosted machine's disk isn't the user's to spare: nothing reads its writes there, and the apps hide them.
+    if !hosted::on() {
+        tokio::spawn(disk_writes::sampler(state.clone()));
+    }
     tokio::spawn(grill::sweeper(state.clone()));
     tokio::spawn(needs_you::watcher(state.clone()));
     tokio::spawn(agents::quiet_watcher(state.clone()));
@@ -391,13 +450,18 @@ async fn serve() -> anyhow::Result<()> {
     }
     tokio::spawn(mirror::poller(state.clone()));
     tokio::spawn(delivery::ci_poller(state.clone()));
+    tokio::spawn(loft_ci::status_poller(state.clone()));
+    tokio::spawn(loft_ci::line_teller(state.clone()));
+    tokio::spawn(loft_ci::read_known(state.clone()));
     tokio::spawn(actions::poller(state.clone()));
     tokio::spawn(backup::scheduler(state.clone()));
     tokio::spawn(sweep::scheduler(state.clone()));
-    // Measured again after each sweep or clean, and for an agent when its run ends.
+    // Measured again after each sweep or clean, and for an agent when its run ends; Loft's total after each sweep or
+    // clean, and when Settings → Disk or Clean asks for the sizes.
     let st = state.clone();
     tokio::task::spawn_blocking(move || sweep::measure_notes(&st));
-    if api::ON_MAC && !hosted::on() {
+    tokio::spawn(sweep::measure_total(state.clone()));
+    if state.cfg.simulator {
         tokio::spawn(simulator::tidier(state.clone()));
     }
     tokio::spawn(processes::idle_stopper(state.clone()));
@@ -472,9 +536,14 @@ mod tests {
     async fn serve(st: &AppState) -> String {
         let dist = crate::testdir::for_this_test("dist-paths");
         std::fs::create_dir_all(&dist).unwrap();
+        serve_with(st, &dist).await
+    }
+
+    /// The same, with the built frontend in `dist`.
+    async fn serve_with(st: &AppState, dist: &std::path::Path) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let router = app(st, &dist);
+        let router = app(st, dist);
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         addr
     }
@@ -503,6 +572,47 @@ mod tests {
         assert_eq!(raw_get(&addr, &format!("/api/agents/a/uploads/{file}")).await, "200");
         assert_eq!(raw_get(&addr, &format!("/api/agents/../uploads/{file}")).await, "404", "an id of .. leaves the workspaces");
         assert_eq!(raw_get(&addr, &format!("/api/agents/%2E%2E/uploads/{file}")).await, "404");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_other_site_can_frame_anything_loft_answers() {
+        let st = tasks::tests::state();
+        let dist = crate::testdir::for_this_test("dist-frames");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(dist.join("index.html"), "<!doctype html><title>Loft</title>").unwrap();
+        std::fs::write(dist.join("app.js"), "1").unwrap();
+        let up = st.cfg.storage_dir.join("a/uploads");
+        std::fs::create_dir_all(&up).unwrap();
+        let page = "2f1c4a8e-1d7b-4c43-9a43-0f6f0d7c1a11.html";
+        std::fs::write(up.join(page), "<main>Mockup</main>").unwrap();
+        let addr = serve_with(&st, &dist).await;
+        let http = reqwest::Client::new();
+        let url = |path: &str| format!("http://{addr}{path}");
+        let upload = format!("/api/agents/a/uploads/{page}");
+        for (what, req, status) in [
+            ("the page", http.get(url("/")), 200),
+            ("a web route", http.get(url("/needs-you")), 200),
+            ("a static file", http.get(url("/app.js")), 200),
+            ("the API", http.get(url("/api/info")), 200),
+            ("an HTML preview", http.get(url(&upload)), 200),
+            ("an error", http.get(url("/api/agents/a/uploads/x.png")), 404),
+            ("a body it can't read", http.put(url("/api/settings")).header("content-type", "text/plain").body("{}"), 415),
+            ("a wrong method", http.post(url("/api/info")), 405),
+            ("another host refused", http.get(url("/api/info")).header("host", "evil.example"), 403),
+            ("another site's write refused", http.post(url("/api/restart")).header("sec-fetch-site", "cross-site"), 403),
+        ] {
+            let r = req.send().await.unwrap();
+            assert_eq!(r.status().as_u16(), status, "{what}");
+            let all = |name: &str| r.headers().get_all(name).iter().map(|v| v.to_str().unwrap().to_string()).collect::<Vec<_>>();
+            assert_eq!(all("x-frame-options"), ["DENY"], "{what}");
+            if what == "an HTML preview" {
+                // Its own policy stays beside the frame's.
+                assert_eq!(all("content-security-policy"), ["sandbox", "frame-ancestors 'none'"]);
+                assert_eq!(all("x-content-type-options"), ["nosniff"]);
+            } else {
+                assert_eq!(all("content-security-policy"), ["frame-ancestors 'none'"], "{what}");
+            }
+        }
     }
 
     /// On Unix a backslash is a plain character, so these are real folders: reaching them shows the name is used

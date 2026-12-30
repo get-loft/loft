@@ -134,11 +134,12 @@ function Thread({ t, at, onAt, role }: { t: LiveTicket; at: number | null; onAt:
   const lines = thread(t, roleOfAgent(role));
   const who = (by: string) => {
     if (by === "ci") return <span className="w-5 shrink-0 text-center font-mono text-[10.5px] text-fg-3">CI</span>;
+    if (by === "loft_ci") return <span className="shrink-0 font-mono text-[10.5px] text-fg-3">Loft CI</span>;
     const r = role(by);
     return r.agent ? <Sticker avatar={r.agent.avatar} size={20} /> : <span className="size-5 shrink-0 rounded-full border border-dashed border-fg-3/60" />;
   };
   // The CI's tag names it: its line says only what happened.
-  const name = (by: string) => by !== "ci" && <span className="shrink-0">{role(by).label}</span>;
+  const name = (by: string) => by !== "ci" && by !== "loft_ci" && <span className="shrink-0">{role(by).label}</span>;
   const LINE = "flex w-full items-center gap-2 rounded-[9px] px-2 py-[5px] text-left text-[13px] focus-visible:outline-2 focus-visible:outline-accent";
   const line = (l: ThreadLine, i: number) => {
     switch (l.kind) {
