@@ -213,16 +213,16 @@ async fn each_agent_has_its_own_copy_and_the_next_job_sends_only_what_changed() 
     std::os::unix::fs::symlink("scene", ws.join("game/link")).unwrap();
     std::fs::write(ws.join("game/old"), "goes").unwrap();
     // What the job changed or made in its copy is put back at the next one.
-    let look = ["--folder", "game", "sh", "-c", "cd game; ls; cat scene link; ls -i art/tree scene | sort -k 2; echo mess > scene; echo x > made"];
+    let look = ["--folder", "game", "sh", "-c", "cd game; ls; cat scene link; ls -i art/tree; echo mess > scene; echo x > made"];
     let (_, first, err) = ran(&st, &a, &look).await;
     assert!(first.starts_with("art\nlink\nold\nscene\na scenea scene"), "{first} {err}");
     std::fs::remove_file(ws.join("game/old")).unwrap();
     std::fs::write(ws.join("game/new"), "comes").unwrap();
     let (_, second, _) = ran(&st, &a, &look).await;
     assert!(second.starts_with("art\nlink\nnew\nscene\na scenea scene"), "{second}");
-    let inode = |out: &str, back: usize| out.lines().rev().nth(back).unwrap().to_string();
-    assert_eq!(inode(&first, 1), inode(&second, 1), "the tree didn't change: it is the same file, not sent again");
-    assert_ne!(inode(&first, 0), inode(&second, 0), "the scene did");
+    // Not the other way round for the scene, which was sent again, as what it holds says: Linux may give the new file the
+    // number of the one it replaced.
+    assert_eq!(first.lines().last(), second.lines().last(), "the tree didn't change: it is the same file, not sent again");
 
     let b = agent(&st, "Bob", "");
     std::fs::create_dir_all(workspace(&st, &b.id).join("game")).unwrap();
