@@ -19,10 +19,37 @@ pub struct HelperMac {
     pub last_seen_at: String,
     /// The user keeps it for themselves: it gets no more jobs.
     pub paused: bool,
+    /// `mac`, `linux`, or `windows` for a Windows PC, whose helper runs in WSL.
+    pub system: String,
+}
+
+impl HelperMac {
+    /// Whether Loft rented it (helpers/rent.rs), so it isn't the user's.
+    pub fn rented(&self) -> bool {
+        self.id.starts_with(crate::helpers::rent::NAME)
+    }
+}
+
+/// A computer Loft rented (helpers/rent.rs). Saved before it is asked for, so one is never forgotten.
+#[derive(Clone, Debug)]
+pub struct Rental {
+    /// Its name at the provider, and its id and name as a helper.
+    pub name: String,
+    /// The provider's organisation it is in.
+    pub org: String,
+    pub kind: String,
+    /// Dollars an hour.
+    pub price: f64,
+    pub created_at: String,
+    /// `starting`, `running`, `deleting`, then `gone`.
+    pub state: String,
+    /// The provider listed it: one that never was cost nothing.
+    pub seen: bool,
+    pub gone_at: Option<String>,
 }
 
 fn helper_mac(r: &rusqlite::Row) -> rusqlite::Result<HelperMac> {
-    Ok(HelperMac { id: r.get(0)?, name: r.get(1)?, at_once: r.get(2)?, last_seen_at: r.get(3)?, paused: r.get(4)? })
+    Ok(HelperMac { id: r.get(0)?, name: r.get(1)?, at_once: r.get(2)?, last_seen_at: r.get(3)?, paused: r.get(4)?, system: r.get(5)? })
 }
 
 #[derive(Clone)]
@@ -1779,7 +1806,8 @@ CREATE TABLE IF NOT EXISTS heavy_jobs (
     state TEXT NOT NULL,
     data TEXT NOT NULL
 );
--- The user's Helper Macs (helpers.rs). `key_hash`: the SHA-256 of the key only that Mac has.
+-- The user's Helper Macs and other helper computers (helpers.rs). `key_hash`: the SHA-256 of the key only that one has.
+-- `system`: `mac`, `linux` or `windows`.
 CREATE TABLE IF NOT EXISTS helper_macs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -1787,12 +1815,25 @@ CREATE TABLE IF NOT EXISTS helper_macs (
     at_once INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
-    paused INTEGER NOT NULL DEFAULT 0
+    paused INTEGER NOT NULL DEFAULT 0,
+    system TEXT NOT NULL DEFAULT 'mac'
 );
 -- The keys, as hashes, of the Helper Macs the user removed: one that calls with it is told so, and cleans itself up.
 CREATE TABLE IF NOT EXISTS removed_helper_macs (
     key_hash TEXT PRIMARY KEY,
     removed_at TEXT NOT NULL
+);
+-- The computers Loft rented (helpers/rent.rs). `created_at`: just before it was asked for. `gone_at`: when the provider
+-- no longer had it. What was spent in a month comes from these.
+CREATE TABLE IF NOT EXISTS rentals (
+    name TEXT PRIMARY KEY,
+    org TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    price REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0,
+    gone_at TEXT
 );
 -- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
 -- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
@@ -2121,6 +2162,11 @@ impl Db {
         let has_components: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('saved_items') WHERE name = 'components'", [], |r| r.get(0))?;
         if !has_components {
             conn.execute("ALTER TABLE saved_items ADD COLUMN components TEXT NOT NULL DEFAULT '[]'", [])?;
+        }
+        // Helpers added before Linux computers could be were Macs.
+        let has_system: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('helper_macs') WHERE name = 'system'", [], |r| r.get(0))?;
+        if !has_system {
+            conn.execute("ALTER TABLE helper_macs ADD COLUMN system TEXT NOT NULL DEFAULT 'mac'", [])?;
         }
         // Agent devices made before Loft erased them have no erase time.
         let has_erased: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('agent_devices') WHERE name = 'erased_at'", [], |r| r.get(0))?;
@@ -3298,12 +3344,12 @@ impl Db {
     }
 
     /// Saves a Helper Mac the user allowed. One allowed before gets the new name and key, and keeps its number.
-    pub fn save_helper_mac(&self, id: &str, name: &str, key_hash: &str, at: &str) -> Result<()> {
+    pub fn save_helper_mac(&self, id: &str, name: &str, system: &str, key_hash: &str, at: &str) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(
-            "INSERT INTO helper_macs (id, name, key_hash, created_at, last_seen_at) VALUES (?1, ?2, ?3, ?4, ?4)
-             ON CONFLICT (id) DO UPDATE SET name = ?2, key_hash = ?3, last_seen_at = ?4",
-            params![id, name, key_hash, at],
+            "INSERT INTO helper_macs (id, name, key_hash, created_at, last_seen_at, system) VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+             ON CONFLICT (id) DO UPDATE SET name = ?2, key_hash = ?3, last_seen_at = ?4, system = ?5",
+            params![id, name, key_hash, at, system],
         )?;
         Ok(())
     }
@@ -3311,7 +3357,7 @@ impl Db {
     /// The Helper Macs, in the order they were added.
     pub fn helper_macs(&self) -> Result<Vec<HelperMac>> {
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare("SELECT id, name, at_once, last_seen_at, paused FROM helper_macs ORDER BY created_at, rowid")?;
+        let mut st = c.prepare("SELECT id, name, at_once, last_seen_at, paused, system FROM helper_macs ORDER BY created_at, rowid")?;
         let rows = st.query_map([], helper_mac)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -3319,7 +3365,7 @@ impl Db {
     /// The Helper Mac whose key has this hash.
     pub fn helper_mac_with(&self, key_hash: &str) -> Result<Option<HelperMac>> {
         let c = self.0.lock().unwrap();
-        Ok(c.query_row("SELECT id, name, at_once, last_seen_at, paused FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
+        Ok(c.query_row("SELECT id, name, at_once, last_seen_at, paused, system FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
     }
 
     pub fn helper_mac_seen(&self, id: &str, at: &str) -> Result<()> {
@@ -3342,7 +3388,7 @@ impl Db {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
         tx.execute("INSERT OR REPLACE INTO removed_helper_macs (key_hash, removed_at) SELECT key_hash, ?2 FROM helper_macs WHERE id = ?1", params![id, at])?;
-        let mac = tx.query_row("DELETE FROM helper_macs WHERE id = ?1 RETURNING id, name, at_once, last_seen_at, paused", [id], helper_mac).optional()?;
+        let mac = tx.query_row("DELETE FROM helper_macs WHERE id = ?1 RETURNING id, name, at_once, last_seen_at, paused, system", [id], helper_mac).optional()?;
         tx.commit()?;
         Ok(mac)
     }
@@ -3351,6 +3397,23 @@ impl Db {
     pub fn helper_mac_removed(&self, key_hash: &str) -> Result<bool> {
         let c = self.0.lock().unwrap();
         Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM removed_helper_macs WHERE key_hash = ?1)", [key_hash], |r| r.get(0))?)
+    }
+
+    pub fn save_rental(&self, r: &Rental) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO rentals (name, org, kind, price, created_at, state, seen, gone_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![r.name, r.org, r.kind, r.price, r.created_at, r.state, r.seen, r.gone_at],
+        )?;
+        Ok(())
+    }
+
+    /// The rented computers that aren't gone, and those that went at `since` (RFC 3339, UTC) or later, oldest first.
+    pub fn rentals(&self, since: &str) -> Result<Vec<Rental>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT name, org, kind, price, created_at, state, seen, gone_at FROM rentals WHERE gone_at IS NULL OR gone_at >= ?1 ORDER BY created_at")?;
+        let row = |r: &rusqlite::Row| Ok(Rental { name: r.get(0)?, org: r.get(1)?, kind: r.get(2)?, price: r.get(3)?, created_at: r.get(4)?, state: r.get(5)?, seen: r.get(6)?, gone_at: r.get(7)? });
+        let rows = st.query_map([since], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// CI run `id`, as JSON.

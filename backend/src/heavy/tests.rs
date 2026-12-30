@@ -52,7 +52,7 @@ fn an_allow_rule_covers_the_same_command_as_a_heavy_job_and_nothing_else() {
     // None when Loft can't read which command it is.
     for unread in [
         "loft-heavy", "loft-heavy --", "loft-heavy --folder", "loft-heavy --folder game", "loft-heavy --folder=game", "loft-heavy --mac 'Attic'", "loft-heavy --folder game --bring game/out --needs ffmpeg",
-        "loft-heavy --folder game --", "loft-heavy --folder $PWD/game blender -b x", "loft-heavy --folder game --bring game/out/*.png blender -b x", "loft-heavy --folder game\\ assets blender -b x",
+        "loft-heavy --folder game --", "loft-heavy --any-computer", "loft-heavy --folder $PWD/game blender -b x", "loft-heavy --folder game --bring game/out/*.png blender -b x", "loft-heavy --folder game\\ assets blender -b x",
         "loft-heavy --verbose blender -b x", "loft-heavy $TOOL -b x", "loft-heavy loft-heavy blender", "loft-heavy\nblender", "loft-heavy; blender", "'loft-heavy' blender", "/opt/loft/loft-heavy blender",
         "(loft-heavy blender -b x)", "( loft-heavy blender -b x )", "{ loft-heavy blender -b x; }", "{\tloft-heavy blender -b x; }", "((loft-heavy blender -b x))", "( ( loft-heavy blender -b x ) )",
         "{ { loft-heavy blender -b x; }; }", "{ (loft-heavy blender -b x); }", "({ loft-heavy blender -b x; })", "(\nloft-heavy blender -b x\n)",
@@ -64,18 +64,18 @@ fn an_allow_rule_covers_the_same_command_as_a_heavy_job_and_nothing_else() {
         assert_eq!(suggest_rule("Bash", &bash(other)), rule, "{other}");
     }
     // Past its own options, unless they could hide another command.
-    for options in ["--needs ffmpeg --needs=/opt/x/node", "--folder game", "--folder=game --bring 'game/my out' --mac \"Attic\"", "--mac Attic --"] {
+    for options in ["--needs ffmpeg --needs=/opt/x/node", "--folder game", "--folder=game --bring 'game/my out' --mac \"Attic\"", "--mac Attic --", "--any-computer", "--any-computer --folder game --needs ffmpeg", "--folder game --any-computer --"] {
         assert_eq!(unwrapped(&format!("loft-heavy {options} blender -b x")), "blender -b x", "{options}");
         assert!(rule_matches("Bash(blender *)", "Bash", &bash(&format!("loft-heavy {options} blender -b x"))), "{options}");
         assert!(!rule_matches("Bash(blender *)", "Bash", &bash(&format!("loft-heavy {options} rm x"))), "{options}");
         assert_eq!(suggest_rule("Bash", &bash(&format!("loft-heavy {options} godot --test"))), "Bash(godot *)");
     }
-    for hides in ["--folder x; rm y; blender", "--folder $(rm y) blender", "--folder \"`rm y`\" blender", "--folder x\nrm y\nblender", "--folder {x,rm} blender", "--folder'' x blender", "--folder 'x blender", "--other blender"] {
+    for hides in ["--folder x; rm y; blender", "--folder $(rm y) blender", "--folder \"`rm y`\" blender", "--folder x\nrm y\nblender", "--folder {x,rm} blender", "--folder'' x blender", "--folder 'x blender", "--other blender", "--any-computer; rm y; blender", "--any-computer=rm blender", "--any-computer'' blender", "--any-computer $(rm y) blender"] {
         assert!(!rule_matches("Bash(blender *)", "Bash", &bash(&format!("loft-heavy {hides} -b x"))), "{hides}");
     }
     // White space that ends no word for a shell: what runs is `rm`.
     for blank in ['\u{a0}', '\u{b}', '\u{c}', '\r', '\u{85}', '\u{2003}', '\u{2028}', '\u{3000}'] {
-        for option in ["--folder . --bring x", "--folder=.", "--mac Attic", "--"] {
+        for option in ["--folder . --bring x", "--folder=.", "--mac Attic", "--any-computer", "--"] {
             let command = bash(&format!("loft-heavy {option}{blank}blender rm -v victim"));
             assert!(!rule_matches("Bash(blender *)", "Bash", &command), "{command}");
             assert_eq!(suggest_rule("Bash", &command), "", "{command}");
@@ -120,6 +120,24 @@ fn a_program_only_needs_names_is_run_for_its_version_only_with_an_allow_rule() {
     assert!(may(&a, "ffmpeg"));
 }
 
+/// While Loft updates, `loft-heavy` and the Loft it asks are of different versions.
+#[cfg(unix)]
+#[test]
+fn loft_heavy_and_a_loft_of_another_version_understand_each_other() {
+    let ws = crate::testdir::TempDir::new("ws");
+    for lacks in [true, false] {
+        // As the first `loft-heavy` that looked for programs asks.
+        let old = json!({ "command": ["blender"], "folder": null, "bring": [], "mac": null, "needs": ["blender"], "lacks_here": lacks, "cwd": *ws });
+        let want = wanted(&ws, &serde_json::from_value(old).unwrap()).unwrap();
+        assert_eq!((want.lacks_here, want.missing_here.len()), (lacks, 0));
+    }
+    // And as that Loft reads it.
+    for (program, lacks) in [("no-such-program", true), ("sh", false)] {
+        let ask = os::options(&mut vec![program.to_string()]).unwrap();
+        assert_eq!((&ask["lacks_here"], &ask["missing_here"]), (&json!(lacks), &if lacks { json!([program]) } else { json!([]) }));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_command_s_own_programs_and_the_line_that_says_a_version() {
@@ -160,22 +178,29 @@ fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
     let a = crate::tasks::tests::agent(&st, "Worker");
     let mac = crate::agents::system_prompt_on(&st, &a, "macos");
     assert!(mac.contains("Put `loft-heavy` in front of a heavy command") && mac.contains("`run_in_background`") && mac.contains("Ran on Mac mini in 4 min"));
-    for says in ["`--needs <program>`", "in the same version as on this Mac", "When an install needs the user's password or a click on that Mac, ask the user", "`--folder <folder>`", "`--bring <path>`", "`--mac '<name>'`", "A job may run twice", "Measurements you compare (times, frame rates) must all ask for one Mac"] {
+    for says in ["`--needs <program>`", "in the same version as on this Mac", "When an install needs the user's password or a click on that Mac, ask the user", "`--folder <folder>`", "`--bring <path>`", "`--mac '<name>'`", "A job may run twice", "Measurements you compare (times, frame rates), and results that must match between runs, must all ask for one Mac", "`--any-computer`: the job may run on any computer, a Linux one too", "Without it a job runs only on a Mac", "use `--mac` instead for what you compare"] {
         assert!(mac.contains(says), "{says}");
     }
+    // Only while Loft may rent a computer are they told that such a job may go to one that isn't the user's.
+    assert!(!mac.contains("rents"));
+    let mut s = st.settings.get();
+    s.rent = crate::settings::Rent { on: true, kinds: vec!["small".into()], price: 1.0, month: 10.0, ..Default::default() };
+    st.settings.save(s).unwrap();
+    assert!(crate::agents::system_prompt_on(&st, &a, "macos").contains("never name a folder with keys, passwords or private data in it"));
     // One on Codex runs its heavy jobs on this Mac: the same words, without the Helper Mac parts.
     let codex = st.db.update_agent(&a.id, |a| a.harness = crate::harness::CODEX.into()).unwrap().unwrap();
     let mac = crate::agents::system_prompt_on(&st, &codex, "macos");
     assert!(mac.contains("Put `loft-heavy` in front of a heavy command") && mac.contains("which would hold a place for as long as they run."));
-    for says in ["Helper Mac", "--folder", "--bring", "--mac", "--needs"] {
+    for says in ["Helper Mac", "--folder", "--bring", "--mac", "--needs", "--any-computer", "Linux"] {
         assert!(!mac.contains(says), "{says}");
     }
     for os in ["windows", "linux"] {
         assert!(!crate::agents::system_prompt_on(&st, &a, os).contains(COMMAND), "{os}");
     }
-    let shims = crate::processes::write_shims(&st.cfg.storage_dir, std::path::Path::new("/opt/loft/loft")).unwrap();
-    let shim = std::fs::read_to_string(shims.join(COMMAND)).ok();
-    assert_eq!(shim.as_deref(), crate::api::ON_MAC.then_some("#!/bin/sh\nexec '/opt/loft/loft' heavy-job \"$@\"\n"));
+    let shims = crate::processes::write_shims(&st.cfg.storage_dir, std::path::Path::new("/opt/loft/loft"), false).unwrap();
+    assert!(!shims.join(COMMAND).exists());
+    crate::processes::write_shims(&st.cfg.storage_dir, std::path::Path::new("/opt/loft/loft"), true).unwrap();
+    assert_eq!(std::fs::read_to_string(shims.join(COMMAND)).unwrap(), "#!/bin/sh\nexec '/opt/loft/loft' heavy-job \"$@\"\n");
 }
 
 /// An agent of `group`.
@@ -376,7 +401,7 @@ async fn a_ci_run_takes_no_place_and_waits_for_none() {
     until(&st, &run, "passed", |r| r.state == "passed").await;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[path = "helper_tests.rs"]
 mod on_a_helper_mac;
 
@@ -638,7 +663,7 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         // One whose PID is another process's by now: that one is left alone.
         let mut other = command("/bin/sleep").arg("45").process_group(0).spawn().unwrap();
         let job = |id: &str, state: &str, root: Option<Root>, file: Option<File>| {
-            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), only: None, helper: None, state: state.into(), asked_at: now(), started_at: None, ended_at: None, exit_code: None, why: None, root, file };
+            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), only: None, any: false, helper: None, state: state.into(), asked_at: now(), started_at: None, ended_at: None, exit_code: None, why: None, root, file };
             save(&st, &j);
         };
         // Loft stopped before it was told the process: the file is enough.

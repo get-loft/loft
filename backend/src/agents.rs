@@ -639,8 +639,8 @@ fn simulator_line(state: &AppState, a: &Agent) -> String {
     )
 }
 
-/// When and how to run a heavy job (heavy.rs), which only a Mac has.
-fn heavy_lines(a: &Agent) -> String {
+/// When and how to run a heavy job (heavy.rs), which only a Mac has. `rents`: Loft may rent a computer for one.
+fn heavy_lines(a: &Agent, rents: bool) -> String {
     let here = format!(
         "\n\nPut `{c}` in front of a heavy command, one that keeps this Mac's processor busy for more than a minute or so, like a render or a game test: `{c} blender -b scene.blend -a`. Loft runs only a few heavy jobs at once on each Mac, whichever agents they come from, and the others wait their turn. It is still your command: the same folder, output, exit code and permission rules, with a line for its place in the queue while it waits and a last one like `Ran on Mac mini in 4 min`. It takes one command: for several, or a pipe, put them in a script or in `sh -c '…'`. Waiting counts in the Bash call's `timeout`, so run a job that may take longer than a call allows with `run_in_background`. Don't use it for quick commands or for servers, which would hold a place for as long as they run.",
         c = crate::heavy::COMMAND
@@ -650,8 +650,9 @@ fn heavy_lines(a: &Agent) -> String {
         return here;
     }
     here + &format!(
-        "\n\nThe user may have Helper Macs, other Macs of theirs that take heavy jobs. Name the folder the job needs and what to bring back, and it goes to one with room, else it runs here: `{c} --folder game --bring game/out blender -b game/scene.blend -o //out/ -a`. Without `--folder` it runs on this Mac.\n- `--folder <folder>`: a folder in your workspace. The Helper Mac gets a copy, and the next job sends only what changed. The command runs there in the same place in your workspace, so use relative paths, and only to what is in that folder. It gets no input and none of your shell's variables: put them in the command (`env SEED=4 …`).\n- `--bring <path>`: a file or folder it makes in that folder. Name each one (repeat the option): anything else it writes stays there and is gone at the next job. They replace yours once the job ended and all arrived, also when it failed.\n- `--mac '<name>'`: only on that Mac, this one included. The job waits for it. Measurements you compare (times, frame rates) must all ask for one Mac. A wrong name lists the Macs there are.\n- `--needs <program>`: a program the command runs, by name (repeat the option). The command's own program counts by itself, but name those a script or `sh -c` uses. When a Helper Mac lacks one, the job runs on another Mac, and its output says what is missing there and the version this Mac has. With `--mac` it fails instead.\n- You set up a Helper Mac yourself, as you do this Mac: install what is missing there with a job of its own (`{c} --mac '<name>' brew install ffmpeg`), in the same version as on this Mac, so both give the same result. The next job finds it. When an install needs the user's password or a click on that Mac, ask the user to do it there.\n- A job may run twice, from the beginning, so it must be safe to repeat. What it leaves running on a Helper Mac is stopped when it ends, and `kill` there reaches only what the job started.",
-        c = crate::heavy::COMMAND
+        "\n\nThe user may have Helper Macs, other Macs of theirs that take heavy jobs, and Linux computers that do too. Name the folder the job needs and what to bring back, and it goes to a Helper Mac with room, else it runs here: `{c} --folder game --bring game/out blender -b game/scene.blend -o //out/ -a`. Without `--folder` it runs on this Mac.\n- `--folder <folder>`: a folder in your workspace. The Helper Mac gets a copy, and the next job sends only what changed. The command runs there in the same place in your workspace, so use relative paths, and only to what is in that folder. It gets no input and none of your shell's variables: put them in the command (`env SEED=4 …`).\n- `--bring <path>`: a file or folder it makes in that folder. Name each one (repeat the option): anything else it writes stays there and is gone at the next job. They replace yours once the job ended and all arrived, also when it failed.\n- `--mac '<name>'`: only on that Mac, this one included. The job waits for it. Measurements you compare (times, frame rates), and results that must match between runs, must all ask for one Mac. A wrong name lists the computers there are. It takes a Linux computer's name too.\n- `--any-computer`: the job may run on any computer, a Linux one too, and Loft picks one with room and the programs it needs: `{c} --any-computer --folder game --bring game/out ffmpeg -i game/in.mov game/out/film.mp4`. It takes no value. Without it a job runs only on a Mac. Use it when the command and its programs work the same on Linux and the result may differ a little; leave it out for what needs macOS (Xcode, a Mac's own programs in the folder), and use `--mac` instead for what you compare. Without `--folder` it may go to another computer too, with none of your files. When no computer has what it needs, it ends and says so.{rented}\n- `--needs <program>`: a program the command runs, by name (repeat the option). The command's own program counts by itself, but name those a script or `sh -c` uses. When a Helper Mac lacks one, the job runs on another one, and its output says what is missing there and the version this Mac has. With `--mac` it fails instead.\n- You set up a Helper Mac yourself, as you do this Mac: install what is missing there with a job of its own (`{c} --mac '<name>' brew install ffmpeg`), in the same version as on this Mac, so both give the same result. The next job finds it. When an install needs the user's password or a click on that Mac, ask the user to do it there.\n- A job may run twice, from the beginning, so it must be safe to repeat. What it leaves running on a Helper Mac is stopped when it ends, and `kill` there reaches only what the job started.",
+        c = crate::heavy::COMMAND,
+        rented = if rents { " Such a job may also go to a computer Loft rents for a while, called `loft-rent-…`, which isn't the user's: never name a folder with keys, passwords or private data in it. A rented computer starts empty, so have the job install what it needs first." } else { "" }
     )
 }
 
@@ -768,7 +769,7 @@ Be concise in chat. Lead with the answer or the result. When you finish a task, 
         ws = shown(&ws),
         at = shown(&at_base(state, a)),
         projects = shown(&state.settings.boot().projects_dir),
-        heavy = if mac { heavy_lines(a) } else { String::new() },
+        heavy = if mac { heavy_lines(a, crate::helpers::rent::on(state)) } else { String::new() },
         simulator = if mac { simulator_line(state, a) } else { String::new() },
         host = crate::tailnet::host().unwrap_or_else(|| if mac { "<this Mac's Tailscale or LAN host name>" } else { "<this computer's Tailscale or LAN host name>" }.into()),
         ports = crate::ports::range(state, &a.id).map(|r| format!("{}–{}", r.start(), r.end())).unwrap_or_else(|_| "your port range".into()),
@@ -2235,7 +2236,7 @@ fn build_command(state: &AppState, a: &Agent, resume: bool) -> Result<Command> {
     // Run in each Bash command's shell: records its process session as the agent's, and sends kills through Loft.
     let storage = &state.cfg.storage_dir;
     write_agent_file(state, &a.id, "env.sh", &crate::processes::env_script(storage, &a.id, &exe))?;
-    crate::processes::write_shims(storage, &exe)?;
+    crate::processes::write_shims(storage, &exe, crate::api::ON_MAC)?;
     // Its own process session: Loft knows the run's processes by it, and a group kill (`kill 0`) in the agent's
     // commands can't reach Loft.
     #[cfg(unix)]

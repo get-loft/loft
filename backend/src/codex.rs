@@ -188,7 +188,7 @@ fn build_command(state: &AppState, a: &Agent, resume: Option<&str>, throwaway: b
     // On a Mac, `loft-heavy` (heavy.rs) is in the folder of Loft's commands. Its `kill`, `pkill` and `killall` are the
     // system's own here, with no LOFT_KILL_URL.
     if crate::api::ON_MAC {
-        let shims = crate::processes::write_shims(&state.cfg.storage_dir, &crate::agents::loft_exe()?)?;
+        let shims = crate::processes::write_shims(&state.cfg.storage_dir, &crate::agents::loft_exe()?, true)?;
         let path = std::env::var_os("PATH").unwrap_or_default();
         cmd.env("PATH", std::env::join_paths(std::iter::once(shims).chain(std::env::split_paths(&path)))?);
     }

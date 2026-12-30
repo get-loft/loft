@@ -295,6 +295,8 @@ pub struct AppState {
     pub heavy: Arc<crate::heavy::Heavy>,
     /// The Macs that ask to be Helper Macs, and the Helper Macs online (helpers.rs).
     pub helpers: Arc<crate::helpers::Helpers>,
+    /// The computers Loft rents (helpers/rent.rs).
+    pub rent: Arc<crate::helpers::rent::Rent>,
     /// What Claude Code last said its models are (harness.rs).
     pub claude_models: Arc<crate::harness::ClaudeModels>,
 }

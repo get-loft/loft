@@ -116,7 +116,7 @@ function serve(q: any) {
 test("this Mac shows how many jobs run and how many at once, and Enter or leaving the field saves a new number by itself", async () => {
   const sent = serve(queue({ running: [RUNS] }));
   const c = await render();
-  assert.match(c.macs().textContent!, /StudioThis Mac1 running/);
+  assert.match(c.macs().textContent!, /StudioThis Mac1 runningKiln Dev · blender -b shot_04\.blend -a/);
   assert.equal(c.input().getAttribute("aria-label"), "Heavy jobs at once on Studio");
   assert.equal(c.input().value, "2");
   await c.type("3");
@@ -258,29 +258,30 @@ test("with no job it says what a heavy job is; loading, both cards have skeleton
 
 test("each job shows the Mac it runs on or asked for, and each Mac counts its own", async () => {
   const there = { ...RUNS, id: "r2", agent_name: "Fern", mac: "Attic MacBook", helper: "m1" };
-  serve(queue({ running: [RUNS, there], waiting: [{ ...WAITS[0], only: "Attic MacBook" }, WAITS[1]], finished: [{ ...ENDED[0], mac: "Attic MacBook", helper: "m1" }], helpers: [helper("m1", "Attic MacBook", { running: 1 })] }));
+  serve(queue({ running: [RUNS, there], waiting: [{ ...WAITS[0], only: "Attic MacBook" }, WAITS[1], { ...WAITS[1], id: "w3", any: true }], finished: [{ ...ENDED[0], mac: "Attic MacBook", helper: "m1" }], helpers: [helper("m1", "Attic MacBook", { running: 1 })] }));
   const c = await render();
-  assert.deepEqual(c.rows().map((r) => r[3]), ["Studio", "Attic MacBook", "Only Attic MacBook", "Any Mac", "Attic MacBook, Done"]);
-  assert.match(c.macs().textContent!, /StudioThis Mac1 running.*Attic MacBookOnline1 running/);
+  assert.deepEqual(c.rows().map((r) => r[3]), ["Studio", "Attic MacBook", "Only Attic MacBook", "Any Mac", "Any computer", "Attic MacBook, Done"]);
+  assert.match(c.macs().textContent!, /StudioThis Mac1 runningKiln Dev · blender -b shot_04\.blend -a.*Attic MacBookMacOnline1 runningFern · blender -b shot_04\.blend -a/);
 });
 
-const helper = (id: string, name: string, more: object = {}) => ({ id, name, state: "online", paused: false, at_once: 1, running: 0, update_error: null, last_seen_at: ago(0), ...more });
-const asks = (more: object = {}) => ({ id: "a1", name: "Attic MacBook", state: "waiting", code: "482 913", expires_in: 102, ...more });
+const helper = (id: string, name: string, more: object = {}) => ({ id, name, system: "mac", state: "online", paused: false, at_once: 1, running: 0, update_error: null, last_seen_at: ago(0), ...more });
+const asks = (more: object = {}) => ({ id: "a1", name: "Attic MacBook", system: "mac", state: "waiting", code: "482 913", expires_in: 102, ...more });
 const LINE = "curl -fsSL https://studio.tail1234.ts.net/helper/install | sh";
-const add = (c: { macs: () => HTMLElement }) => press([...c.macs().querySelectorAll("button")].find((b) => b.textContent === "+ Add a Helper Mac")!);
+const WINDOWS_LINE = "irm https://studio.tail1234.ts.net/helper/windows | iex";
+const add = (c: { macs: () => HTMLElement }) => press([...c.macs().querySelectorAll("button")].find((b) => b.textContent === "+ Add a computer")!);
 
 test("each Helper Mac shows its name, its state in a word, and its own number at once, saved by itself", async () => {
   serve(queue({ helpers: [helper("m1", "Attic MacBook", { running: 1 }), helper("m2", "Old Mini", { state: "offline", last_seen_at: ago(180), at_once: 3 }), helper("m3", "Travel Air", { state: "updating" }), helper("m4", "Full Mini", { state: "updating", update_error: "couldn't save it: No space left on device (os error 28)" })] }));
   const c = await render();
   const rows = () => [...c.macs().querySelectorAll("li")];
-  assert.deepEqual(rows().map((r) => [r.querySelector(".font-medium > span")!.textContent, r.querySelector(".chip")!.textContent, r.querySelector(".text-fg-3")!.textContent, r.querySelector("input")!.value]), [
+  assert.deepEqual(rows().map((r) => [r.querySelector(".font-medium > span")!.textContent, [...r.querySelectorAll(".chip")].map((x) => x.textContent).join(""), r.querySelector(".text-fg-3")!.textContent, r.querySelector("input")!.value]), [
     ["Studio", "This Mac", "Nothing running", "2"],
-    ["Attic MacBook", "Online", "1 running", "1"],
-    ["Old Mini", "Offline", "Last seen 3h ago", "3"],
-    ["Travel Air", "Updating", "Gets jobs once it has this Loft's version", "1"],
-    ["Full Mini", "Updating", "Couldn't update: couldn't save it: No space left on device (os error 28). Tries again in a few minutes", "1"],
+    ["Attic MacBook", "MacOnline", "1 running", "1"],
+    ["Old Mini", "MacOffline", "Last seen 3h ago", "3"],
+    ["Travel Air", "MacUpdating", "Gets jobs once it has this Loft's version", "1"],
+    ["Full Mini", "MacUpdating", "Couldn't update: couldn't save it: No space left on device (os error 28). Tries again in a few minutes", "1"],
   ]);
-  assert.deepEqual(rows().slice(1).map((r) => r.querySelector(".chip")!.className.match(/text-(good|warn|fg-2)/)![1]), ["good", "warn", "fg-2", "fg-2"]);
+  assert.deepEqual(rows().slice(1).map((r) => r.querySelector(".chip:last-of-type")!.className.match(/text-(good|warn|fg-2)/)![1]), ["good", "warn", "fg-2", "fg-2"]);
   const sent: any[] = [];
   api.saveHelper = async (id: string, n: number) => (sent.push([id, n]), { ok: true });
   const field = rows()[2].querySelector("input")!;
@@ -294,23 +295,23 @@ test("each Helper Mac shows its name, its state in a word, and its own number at
   assert.deepEqual(sent, [["m2", 5]]);
 });
 
-test("Add a Helper Mac shows the line, then the code of the Mac that asks, and Allow adds it with a toast", async () => {
+test("Add a computer shows the line, then the code of the Mac that asks, and Allow adds it with a toast", async () => {
   serve(queue());
-  api.helperLine = async () => ({ line: LINE });
+  api.helperLine = async () => ({ line: LINE, windows: WINDOWS_LINE });
   const c = await render();
   const { Toaster } = await vite.ssrLoadModule("/src/components/FloatingBar.tsx");
   const root = createRoot(document.body.appendChild(document.createElement("div")));
   mounted.push(() => act(() => root.unmount()));
   await act(async () => root.render(h(Toaster)));
   await add(c);
-  assert.match(dialog()!.textContent!, /^Add a Helper MacAnother Mac of yours that runs heavy jobs for this Loft\. It needs Tailscale, signed in to your account\./);
+  assert.match(dialog()!.textContent!, /^Add a computerWhich kind of computer is it\?MacWindowsLinuxAnother Mac of yours, with the same kind of processor as this one\. It needs Tailscale, signed in to your account\.On that Mac, open Terminal/);
   assert.equal(dialog()!.querySelector("pre")!.textContent, LINE);
   assert.ok(dialog()!.querySelector("[aria-label='Copy code']"));
   assert.match(dialog()!.textContent!, /Waiting for that Mac…/);
 
   line = { ...line, asks: [asks()] };
   await moved();
-  assert.match(dialog()!.textContent!, /^Attic MacBook asks to be a Helper MacCheck that the Terminal on that Mac shows this code\. Allow only if it is the same\.482 913expires in 1m 4[12]sHeavy jobs run there as you, with your full access on that Mac\.DenyAllow$/);
+  assert.match(dialog()!.textContent!, /^Attic MacBook asks to be a Helper MacCheck that the Terminal on that Mac shows this code\. Allow only if it is the same\.482 913Macexpires in 1m 4[12]sHeavy jobs run there as you, with your full access on that Mac\.DenyAllow$/);
   // Another Mac that asks meanwhile doesn't take its place.
   line = { ...line, asks: [asks({ id: "a0", name: "Stranger", code: "111 111" }), asks()] };
   await moved();
@@ -329,12 +330,44 @@ test("Add a Helper Mac shows the line, then the code of the Mac that asks, and A
   assert.deepEqual(sent, [["a1", true]]);
   assert.equal(dialog(), null);
   assert.match(document.body.textContent!, /Attic MacBook is now a Helper Mac\./);
-  assert.match(c.macs().textContent!, /Attic MacBookOnlineNothing running/);
+  assert.match(c.macs().textContent!, /Attic MacBookMacOnlineNothing running/);
+});
+
+test("Add asks which kind of computer it is and shows that kind's line", async () => {
+  serve(queue());
+  api.helperLine = async () => ({ line: LINE, windows: WINDOWS_LINE });
+  const c = await render();
+  await add(c);
+  const group = dialog()!.querySelector("[role=group]")!;
+  assert.equal(document.getElementById(group.getAttribute("aria-labelledby")!)!.textContent, "Which kind of computer is it?");
+  const shown = () => [group.querySelector("[aria-pressed=true]")!.textContent, dialog()!.querySelector("pre")!.textContent, dialog()!.querySelector("[role=status]")!.textContent];
+  assert.deepEqual(shown(), ["Mac", LINE, "Waiting for that Mac…"]);
+  await press(inDialog("Windows"));
+  assert.deepEqual(shown(), ["Windows", WINDOWS_LINE, "Waiting for that PC…"]);
+  assert.match(dialog()!.textContent!, /On that PC, open PowerShell as yourself and paste this line:.*It downloads a Linux of Loft's own, about 400 MB, then shows a 6-digit code\./);
+  await press(inDialog("Linux"));
+  assert.deepEqual(shown(), ["Linux", LINE, "Waiting for that computer…"]);
+  assert.match(dialog()!.textContent!, /On that computer, open a terminal as yourself, not as root, and paste this line:/);
+});
+
+test("a request to join shows the computer's kind beside its code, whichever kind was chosen, and what Allow gives", async () => {
+  for (const [system, kind, says, then] of [
+    ["linux", "Linux", "Check that the terminal on that computer shows this code.", "Heavy jobs run there as you, with your full access on that computer."],
+    ["windows", "Windows", "Check that PowerShell on that PC shows this code.", "Heavy jobs run there in a Linux of Loft's own, apart from your Windows files."],
+  ]) {
+    serve(queue({ asks: [asks({ name: "tower", system })] }));
+    const c = await render();
+    await add(c);
+    const text = dialog()!.textContent!;
+    assert.ok(text.startsWith(`tower asks to be a helper computer${says} Allow only if it is the same.482 913${kind}expires in`), text);
+    assert.ok(text.includes(then), text);
+    await mounted.pop()!();
+  }
 });
 
 test("Deny, or an answer in Needs you, closes the dialog; a code that expired goes back to the line and says so", async () => {
   serve(queue({ asks: [asks()] }));
-  api.helperLine = async () => ({ line: LINE });
+  api.helperLine = async () => ({ line: LINE, windows: WINDOWS_LINE });
   const c = await render();
   const ends = (state: string) => (line = { ...line, asks: [asks({ state, code: null, expires_in: null })] });
   await add(c);
@@ -352,7 +385,7 @@ test("Deny, or an answer in Needs you, closes the dialog; a code that expired go
   line = queue({ asks: [asks({ id: "a2", state: "expired", code: null, expires_in: null })] });
   await moved();
   assert.equal(dialog()!.querySelector("[role=alert]")!.textContent, "Attic MacBook's code expired before you answered. Run the line there again for a new one.");
-  assert.match(dialog()!.textContent!, /^Add a Helper Mac.*Waiting for that Mac…/);
+  assert.match(dialog()!.textContent!, /^Add a computer.*Waiting for that Mac…/);
   // It asks again, and is allowed in Needs you.
   line = queue({ asks: [asks({ id: "a3" })] });
   await moved();
@@ -385,9 +418,9 @@ test("Pause and Resume act at once in every state, the button breathes meanwhile
   assert.deepEqual([sent, waits.getAttribute("aria-busy"), waits.disabled, waits.classList.contains("animate-breathe")], [[["m1", true]], "true", false, true], "sent once, and it keeps the focus");
   await act(async () => answer());
   await flush();
-  const said = (n: number) => [rows()[n].querySelector(".chip")!.textContent, rows()[n].querySelector(".text-fg-3")!.textContent];
+  const said = (n: number) => [rows()[n].querySelector(".chip:last-of-type")!.textContent, rows()[n].querySelector(".text-fg-3")!.textContent];
   assert.deepEqual(said(1), ["Paused", "Finishing 1 job, then gets no more until you resume it"]);
-  assert.match(rows()[1].querySelector(".chip")!.className, /text-fg-2/);
+  assert.match(rows()[1].querySelector(".chip:last-of-type")!.className, /text-fg-2/);
   line = { ...line, helpers: line.helpers.map((m: any) => ({ ...m, running: 0 })) };
   await moved();
   assert.deepEqual(said(1), ["Paused", "Gets no jobs until you resume it"]);
@@ -416,6 +449,46 @@ test("a job that waits for a paused Mac says so under its command", async () => 
   assert.deepEqual(under(), [undefined, undefined, undefined]);
 });
 
+test("a Windows PC and a Linux computer are paused, resumed, removed and given a number as a Mac is", async () => {
+  serve(queue({ helpers: [helper("m2", "tower", { system: "linux" }), helper("m3", "DEN", { system: "windows" })] }));
+  const c = await render();
+  const sent: any[] = [];
+  const set = (id: string, more: object) => (line = { ...line, helpers: line.helpers.map((m: any) => (m.id === id ? { ...m, ...more } : m)) });
+  api.pauseHelper = async (id: string, paused: boolean) => (sent.push([id, paused]), set(id, { paused }), { ok: true });
+  api.saveHelper = async (id: string, at_once: number) => (sent.push([id, at_once]), set(id, { at_once }), { ok: true });
+  api.removeHelper = async (id: string) => (sent.push([id, "removed"]), (line = { ...line, helpers: line.helpers.filter((m: any) => m.id !== id) }), { ok: true });
+  const button = (name: string) => c.macs().querySelector<HTMLButtonElement>(`button[aria-label="${name}"]`)!;
+  for (const [id, name, where] of [["m2", "tower", "that computer's terminal"], ["m3", "DEN", "that PC's PowerShell"]]) {
+    await press(button(`Pause ${name}`));
+    await press(button(`Resume ${name}`));
+    const field = c.macs().querySelector<HTMLInputElement>(`input[aria-label="Heavy jobs at once on ${name}"]`)!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(field, "4");
+      field.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+    });
+    await act(async () => void field.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await flush();
+    await press(button(`Remove ${name}`));
+    assert.match(dialog()!.textContent!, /It stops being a helper computer at once\./);
+    assert.ok(dialog()!.textContent!.includes(`paste this in ${where}:`));
+    assert.doesNotMatch(dialog()!.textContent!, /Mac/);
+    await press(inDialog("Remove"));
+    assert.deepEqual(sent.splice(0), [[id, true], [id, false], [id, 4], [id, "removed"]]);
+  }
+  assert.doesNotMatch(c.macs().textContent!, /tower|DEN/);
+});
+
+test("a Windows PC and a Linux computer say what they are, and a PC is cleaned up by hand in PowerShell", async () => {
+  serve(queue({ helpers: [helper("m1", "Attic MacBook", { system: "mac" }), helper("m2", "tower", { system: "linux" }), helper("m3", "DEN", { system: "windows" })] }));
+  const c = await render();
+  assert.deepEqual([...c.macs().querySelectorAll("li")].slice(1).map((r) => [...r.querySelectorAll(".chip")].map((x) => x.textContent)), [["Mac", "Online"], ["Linux", "Online"], ["Windows", "Online"]]);
+  await press(c.macs().querySelector<HTMLButtonElement>('button[aria-label="Remove DEN"]')!);
+  assert.match(dialog()!.textContent!, /paste this in that PC's PowerShell:Copywsl --unregister LoftCancel/);
+  // They are in Loft's Linux, which Remove deletes.
+  assert.doesNotMatch(dialog()!.textContent!, /Stays: the programs/);
+  assert.match(dialog()!.textContent!, /Deleted from that PC: Loft's own Linux with all that is in it, also the programs agents installed there, such as Blender\.Stays: your Windows files and any other Linux you have there\./);
+});
+
 test("Remove asks first, saying what is deleted, what stays and how to do it by hand, then takes the Mac off with a toast", async () => {
   serve(queue({ helpers: [helper("m1", "Attic MacBook", { running: 1 }), helper("m2", "Old Mini", { state: "offline", last_seen_at: ago(180) })] }));
   const c = await render();
@@ -429,7 +502,7 @@ test("Remove asks first, saying what is deleted, what stays and how to do it by 
   api.removeHelper = (id: string) => (sent.push(id), new Promise((ok, no) => (answer = (e) => (e ? no(e) : ((line = { ...line, helpers: line.helpers.filter((m: any) => m.id !== id) }), ok({ ok: true }))))));
   const REST = "Deleted from that Mac: Loft's helper, its key, its background service and the agents' workspaces there.Stays: the programs agents installed there, such as Blender.To clean it up yourself, paste this in that Mac's Terminal:Copy" + REMOVE_LINE + "CancelRemove";
   await press(button("Remove Attic MacBook"));
-  assert.equal(dialog()!.textContent, "Remove Attic MacBook?It stops being a Helper Mac at once. Its running job goes back to the queue and starts again on another Mac." + REST);
+  assert.equal(dialog()!.textContent, "Remove Attic MacBook?It stops being a Helper Mac at once. Its running job goes back to the queue, or fails if it may run only there." + REST);
   await press(inDialog("Cancel"));
   assert.deepEqual([dialog(), sent], [null, []]);
   await press(button("Remove Old Mini"));
@@ -452,10 +525,10 @@ test("Remove asks first, saying what is deleted, what stays and how to do it by 
 
 test("with no Tailscale https address the dialog has no line and leads to Other devices", async () => {
   serve(queue());
-  api.helperLine = async () => ({ line: null });
+  api.helperLine = async () => ({ line: null, windows: null });
   const c = await render();
   await add(c);
-  assert.equal(dialog()!.textContent, "Add a Helper MacA Helper Mac reaches this Loft through its Tailscale https address, and this Loft has none yet.Turn it on in Settings › Other devices, then come back here.CloseOpen Other devices");
+  assert.equal(dialog()!.textContent, "Add a computerYour other computers reach this Loft through its Tailscale https address, and it has none yet.Turn it on in Settings › Other devices, then come back here.CloseOpen Other devices");
   assert.equal(dialog()!.querySelector("a")!.getAttribute("href"), "/settings/devices#https");
   await press(inDialog("Close"));
   assert.equal(dialog(), null);
@@ -467,7 +540,7 @@ test("Heavy jobs is right after This Mac, and off a Mac it isn't listed and its 
   const pages = (div: Element) => [...div.querySelectorAll("nav[aria-label=Settings] a[href^='/settings/']")].map((a) => a.textContent);
   let c = await render();
   assert.deepEqual(pages(c.div).slice(3, 6), ["This Mac", "Heavy jobs", "Other devices"]);
-  assert.equal(c.div.querySelector("#settings-page")!.nextElementSibling!.textContent, "Long commands your agents give to Loft, such as a render or a game test, and the Macs that run them.");
+  assert.equal(c.div.querySelector("#settings-page")!.nextElementSibling!.textContent, "Long commands your agents give to Loft, such as a render or a game test, and the computers that run them.");
   for (const platform of ["linux", "windows"]) {
     info = { platform, features: ["tasks"] };
     await act(async () => void (await reloadInfo()));
@@ -477,4 +550,84 @@ test("Heavy jobs is right after This Mac, and off a Mac it isn't listed and its 
   }
   info = { platform: "macos", features: ["heavy_jobs"] };
   await act(async () => void (await reloadInfo()));
+});
+
+const RENT = { on: false, kinds: [], price: 0, month: 0, jobs: 5, minutes: 15 };
+const KINDS = [
+  { kind: "g2-standard-8", gpu: "L4", gpus: 1, vram_gb: 24, cpus: 8, ram_gb: 32, price: 1.1 },
+  { kind: "a10-large", gpu: "A10", gpus: 2, vram_gb: 24, cpus: 30, ram_gb: 200, price: 2.5 },
+  { kind: "h100-big", gpu: "H100", gpus: 1, vram_gb: 80, cpus: 26, ram_gb: 225, price: 9 },
+];
+/** A server that rents computers: what is saved. */
+function rents(settings: object, more: object = {}, problem: string | null = null) {
+  const saved: any[] = [];
+  const now = (s: object) => serve(queue({ rent: { settings: { ...RENT, ...s }, spent: 0, computers: [], failed: null, ...more } }));
+  now(settings);
+  api.rentKinds = async () => ({ kinds: KINDS, problem });
+  api.saveRent = async (s: any) => (saved.push(s), now(s));
+  return saved;
+}
+const card = (div: HTMLElement) => div.querySelector<HTMLElement>("#heavy-rent")!;
+const field = (label: string) => [...dialog()!.querySelectorAll("label")].find((l) => l.textContent!.startsWith(label))!.querySelector("input")!;
+const put = (el: HTMLInputElement | HTMLSelectElement, v: string) =>
+  act(async () => {
+    const select = el instanceof dom.window.HTMLSelectElement;
+    Object.getOwnPropertyDescriptor((select ? dom.window.HTMLSelectElement : dom.window.HTMLInputElement).prototype, "value")!.set!.call(el, v);
+    el.dispatchEvent(new dom.window.Event(select ? "change" : "input", { bubbles: true }));
+  });
+
+test("renting is off, and turning it on first asks which computers in which order and what they may cost", async () => {
+  const saved = rents({});
+  const c = await render();
+  const on = () => card(c.div).querySelector<HTMLElement>("[role=switch]")!;
+  assert.equal(on().getAttribute("aria-checked"), "false");
+  assert.match(card(c.div).textContent!, /Spent this month: \$0\.00Choose which computers Loft may rent, and what they may cost\.Set up/);
+  await press(on());
+  assert.match(dialog()!.textContent!, /none of your keys or logins\. Loft deletes one after 5 minutes with no job, and after 8 hours at most\./);
+  assert.deepEqual([field("Jobs to wait for").value, field("Longest wait").value, field("Highest price").value, field("Monthly limit").value], ["5", "15", "", ""]);
+  await put(field("Highest price"), "3");
+  const add = () => dialog()!.querySelector("select")!;
+  assert.deepEqual([...add().options].map((o) => o.textContent), ["Add a kind…", "$1.10 · L4 24 GB · 8 CPUs · 32 GB · g2-standard-8", "$2.50 · 2 × A10 24 GB · 30 CPUs · 200 GB · a10-large"], "none over the price");
+  await put(add(), "g2-standard-8");
+  await put(add(), "a10-large");
+  await press(dialog()!.querySelector<HTMLElement>("[aria-label='Move a10-large up']")!);
+  await put(field("Monthly limit"), "40");
+  await press(inDialog("Turn on"));
+  assert.deepEqual(saved, [{ on: true, kinds: ["a10-large", "g2-standard-8"], price: 3, month: 40, jobs: 5, minutes: 15 }]);
+  assert.equal(dialog(), null);
+  assert.equal(on().getAttribute("aria-checked"), "true");
+  assert.match(card(c.div).textContent!, /\$0\.00 of \$40\.00Up to \$3\.00 an hour, when 5 jobs wait or one has for 15 min\.Change/);
+  // Chosen once, the switch works by itself.
+  await press(on());
+  assert.deepEqual([dialog(), saved[1].on, saved[1].kinds.length], [null, false, 2]);
+});
+
+test("a rented computer shows its state, price, time and cost, and one that can't be deleted that it may still cost", async () => {
+  const one = (state: string, min: number, stuck: string | null = null) => ({ name: `loft-rent-${state}`, kind: "a10-large", price: 2.5, created_at: ago(min), state, stuck });
+  rents({ on: true, kinds: ["a10-large"], price: 3, month: 40 }, { spent: 7.456, computers: [one("running", 60), one("starting", 2), one("deleting", 120, "it can't be deleted yet")], failed: "a10-large: no capacity" });
+  const c = await render();
+  const rows = [...card(c.div).querySelectorAll("li")].map((li) => [...li.children].map((e) => e.textContent));
+  assert.deepEqual(rows, [
+    ["loft-rent-runningRunning", "a10-large · $2.50 an hour · 1h · $2.50"],
+    ["loft-rent-startingStarting", "a10-large · $2.50 an hour · 2m · $0.09"],
+    ["loft-rent-deletingCan't delete", "a10-large · $2.50 an hour · 2h · $5.00", "It may still cost money. Loft goes on trying, or delete it in Brev. Brev's tool said: it can't be deleted yet"],
+  ]);
+  assert.match(card(c.div).textContent!, /Loft couldn't rent a computer the last time: a10-large: no capacity\./);
+  assert.match(card(c.div).textContent!, /Spent this month: \$7\.46 of \$40\.00/);
+});
+
+test("the dialog says what keeps Loft from renting, which kinds aren't offered or cost too much, and why a save failed", async () => {
+  rents({ kinds: ["gone", "h100-big"], price: 3, month: 40 }, {}, "Brev's tool is logged out");
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
+  assert.equal(dialog()!.querySelector("[role=alert]")!.textContent, "Brev's tool is logged out.");
+  assert.deepEqual([...dialog()!.querySelectorAll("li .flex-1")].map((e) => e.textContent), ["goneNot offered now", "H100 80 GB · 26 CPUs · 225 GBh100-big · $9.00 an hourOver your highest price"]);
+  api.saveRent = async () => {
+    throw new Error("Jobs to wait for must be a whole number from 1 to 100");
+  };
+  await press(inDialog("Save"));
+  assert.match(dialog()!.textContent!, /Jobs to wait for must be a whole number from 1 to 100/);
+  // An older server has no such card.
+  serve(queue());
+  assert.equal(card((await render()).div), null);
 });

@@ -205,7 +205,11 @@ EOF
   # The fake Claude and a gh that refuses: gh would reach github.com.
   printf '#!/bin/sh\nexec python3 "%s" --kit "%s" "$@"\n' "$kit/test-loft/fake_claude.py" "$dir" > "$dir/bin/claude"
   printf '#!/bin/sh\necho "gh: not in a test Loft, which talks to its fake GitHub only" >&2\nexit 1\n' > "$dir/bin/gh"
-  chmod +x "$dir/bin/claude" "$dir/bin/gh"
+  # A provider of rented computers, which costs nothing: its computers are folders here, which run Loft's own program.
+  cp "$kit/test-loft/brev" "$kit/test-loft/ssh" "$dir/bin/"
+  mkdir -p "$dir/brev/there" "$dir/root/scripts"
+  printf 'mkdir -p "$1" && cp "%s" "$1/loft-$2"\n' "$bin" > "$dir/root/scripts/build-linux-helper.sh"
+  chmod +x "$dir"/bin/{claude,gh,brev,ssh}
   [ -z "$replies" ] || cp "$replies" "$dir/claude/replies.json"
 
   if [ ! -f "$dir/root/.loft/settings.json" ]; then

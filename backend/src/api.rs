@@ -178,6 +178,9 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     } else {
         None
     };
+    if let Some(why) = s.rent.refused() {
+        return Err(bad(why));
+    }
     let wake_updater = s.update_from != state.settings.get().update_from;
     let slots_changed = s.ci_slots != state.settings.get().ci_slots;
     s.github_token = match token {
@@ -197,6 +200,8 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     }
     // The same for heavy jobs.
     crate::heavy::admit(&state);
+    // What rented computers needed goes once Loft may rent none.
+    crate::helpers::sweep(&state);
     Ok(Json(settings_view(&state)))
 }
 

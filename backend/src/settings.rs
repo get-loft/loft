@@ -84,6 +84,8 @@ pub struct Settings {
     pub max_agents: u32,
     /// How many heavy jobs run at once on this Mac (heavy.rs). A change applies at once, but stops none that runs.
     pub heavy_jobs: u32,
+    /// The computers Loft may rent for heavy jobs (helpers/rent.rs).
+    pub rent: Rent,
     /// Hosted, in an org: the highest risk of a colleague's hand-off that runs without asking ("none", "low",
     /// "medium" or "high"; org.rs). Riskier ones wait in Needs you.
     pub handoff_auto_approve: String,
@@ -107,6 +109,51 @@ pub struct Push {
     /// The push relay's address (https), where its portal lives too. Empty: LOFT_RELAY_URL, else the official relay. Only
     /// `PUT /api/push` sets it. A `portal_url` saved by older versions is ignored.
     pub relay_url: String,
+}
+
+/// Whether Loft rents a computer for heavy jobs that wait, and which.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rent {
+    pub on: bool,
+    /// The kinds of computer allowed, as the provider names them, the preferred one first.
+    pub kinds: Vec<String>,
+    /// The highest price per hour and the most to spend in a month, in dollars. 0: not chosen yet.
+    pub price: f64,
+    pub month: f64,
+    /// How many jobs wait before it rents one, and after how many minutes it does for fewer.
+    pub jobs: u32,
+    pub minutes: u32,
+}
+
+impl Default for Rent {
+    fn default() -> Self {
+        Self { on: false, kinds: vec![], price: 0.0, month: 0.0, jobs: 5, minutes: 15 }
+    }
+}
+
+impl Rent {
+    /// Why these can't be saved.
+    pub fn refused(&self) -> Option<&'static str> {
+        let money = |m: f64| (0.0..=100_000.0).contains(&m);
+        if !money(self.price) || !money(self.month) {
+            return Some("The highest price and the monthly limit must be amounts from 0 to 100000 dollars");
+        }
+        if !(1..=100).contains(&self.jobs) {
+            return Some("Jobs to wait for must be a whole number from 1 to 100");
+        }
+        if !(1..=1440).contains(&self.minutes) {
+            return Some("The longest wait must be a whole number of minutes from 1 to 1440");
+        }
+        // Each is an argument of the provider's tool.
+        if self.kinds.len() > 20 || self.kinds.iter().any(|k| k.is_empty() || k.len() > 200 || k.starts_with('-') || k.contains(char::is_whitespace)) {
+            return Some("Choose at most 20 kinds of computer from the list");
+        }
+        if self.on && (self.kinds.is_empty() || self.price == 0.0 || self.month == 0.0) {
+            return Some("Choose a kind of computer, the highest price per hour and a monthly limit first");
+        }
+        None
+    }
 }
 
 impl Default for Push {
@@ -147,6 +194,7 @@ impl Default for Settings {
             ci_slots_changed_at: None,
             max_agents: 60,
             heavy_jobs: 2,
+            rent: Rent::default(),
             handoff_auto_approve: "low".into(),
             voice: false,
             upload_types: crate::uploads::DEFAULT_FILE_TYPES.map(String::from).to_vec(),
@@ -271,6 +319,9 @@ impl Store {
         // The same for `heavy_jobs`, and for `max_agents`, so it never blocks a save either.
         s.heavy_jobs = s.heavy_jobs.clamp(*HEAVY_JOBS.start(), *HEAVY_JOBS.end());
         s.max_agents = s.max_agents.clamp(*MAX_AGENTS.start(), *MAX_AGENTS.end());
+        if s.rent.refused().is_some() {
+            s.rent = Rent::default();
+        }
         Ok(Self { path, current: RwLock::new(s.clone()), boot: s })
     }
 
@@ -311,6 +362,9 @@ impl Store {
             bail!("Idle timeout must be at least 1 hour");
         }
         if let Some(why) = build_output_days_refused(&s.build_output_days.into()).or_else(|| idle_clone_days_refused(&s.idle_clone_days.into())).or_else(|| transcript_days_refused(&s.transcript_days.into())).or_else(|| notes_warn_mb_refused(&s.notes_warn_mb.into())).or_else(|| loft_warn_gb_refused(&s.loft_warn_gb.into())).or_else(|| ci_slots_refused(&s.ci_slots.into())).or_else(|| max_agents_refused(&s.max_agents.into())).or_else(|| heavy_jobs_refused(&s.heavy_jobs.into())) {
+            bail!(why);
+        }
+        if let Some(why) = s.rent.refused() {
             bail!(why);
         }
         let before = self.get();

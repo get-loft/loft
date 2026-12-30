@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, jobResult, MAX_AT_ONCE, runningLine, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
+import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, helperTerm, jobResult, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, systemName, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -14,13 +14,15 @@ import { toast } from "../components/FloatingBar";
 import { LiveDot } from "../components/LoftCiRun";
 import { SettingsCard } from "../components/SettingsCard";
 import { SlotsField } from "../components/SlotsField";
+import { Chip, StateChip } from "../components/StateChip";
 import { Sticker } from "../components/Sticker";
 import { AddHelperMac } from "./AddHelperMac";
+import { RentedComputers } from "./RentedComputers";
 import { CodeBlock } from "./agents/Components";
 
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
-/** Settings › Heavy jobs: this Mac with the Helper Macs, each with how many heavy jobs it runs at once, and the jobs that
+/** Settings › Heavy jobs: this Mac with the helper computers, each with how many heavy jobs it runs at once, and the jobs that
  *  run, wait and ended, live. */
 export function HeavyJobs() {
   const { jobs, failed, reload, retry } = useHeavyJobs();
@@ -29,13 +31,14 @@ export function HeavyJobs() {
     <>
       <SettingsCard
         id="heavy-macs"
-        title="Macs"
-        description="How many heavy jobs each Mac runs at once. The others wait their turn, and teams take turns."
+        title="Computers"
+        description="How many heavy jobs each computer runs at once. The others wait their turn, and teams take turns."
         stackAction
-        action={<button type="button" className={cx("btn shrink-0 max-sm:h-11 max-sm:w-full max-sm:justify-center", FOCUS)} disabled={!jobs} onClick={() => setAdding(true)}>+ Add a Helper Mac</button>}
+        action={<button type="button" className={cx("btn shrink-0 max-sm:h-11 max-sm:w-full max-sm:justify-center", FOCUS)} disabled={!jobs} onClick={() => setAdding(true)}>+ Add a computer</button>}
       >
-        {jobs ? <Macs jobs={jobs} onSaved={reload} /> : failed ? <p className="text-[12.5px] text-fg-3">Your Mac shows here once Loft can read its heavy jobs.</p> : <Loading what="the Macs" />}
+        {jobs ? <Computers jobs={jobs} onSaved={reload} /> : failed ? <p className="text-[12.5px] text-fg-3">Your computers show here once Loft can read its heavy jobs.</p> : <Loading what="your computers" />}
       </SettingsCard>
+      {jobs ? jobs.rent && <RentedComputers rent={jobs.rent} onChanged={reload} /> : !failed && <SettingsCard id="heavy-rent" title="Rented computers" loading />}
       <Jobs jobs={jobs} failed={failed} onCancelled={reload} onRetry={retry} />
       {adding && jobs && <AddHelperMac jobs={jobs} onChanged={reload} onClose={() => setAdding(false)} />}
     </>
@@ -48,8 +51,8 @@ const Loading = ({ what }: { what: string }) => (
   </div>
 );
 
-/** A Mac's row. Its number is saved on its own, not with the page's Save. */
-function MacRow({ jobs, name, chip, sub, atOnce, save: send, onSaved, helper }: { jobs: HeavyJobsView; name: string; chip: ReactNode; sub: string; atOnce: number; save: (n: number) => Promise<unknown>; onSaved: () => void; helper?: HelperMac }) {
+/** A computer's row, with the jobs it runs now. Its number is saved on its own, not with the page's Save. */
+function ComputerRow({ jobs, name, chip, sub, runs, atOnce, save: send, onSaved, helper }: { jobs: HeavyJobsView; name: string; chip: ReactNode; sub: string; runs: HeavyJob[]; atOnce: number; save: (n: number) => Promise<unknown>; onSaved: () => void; helper?: HelperMac }) {
   // The number just saved, until the queue is read again.
   const [saved, setSaved] = useState<{ n: number; read: HeavyJobsView } | null>(null);
   const save = useAction();
@@ -81,6 +84,9 @@ function MacRow({ jobs, name, chip, sub, atOnce, save: send, onSaved, helper }: 
             {chip}
           </div>
           <div className="text-[12px] text-fg-3">{sub}</div>
+          {runs.map((j) => (
+            <div key={j.id} className="truncate font-mono text-[12px] text-fg-2" title={j.command}>{j.agent_name} · {j.command}</div>
+          ))}
         </div>
         <SlotsField
           value={saved?.read === jobs ? saved.n : atOnce}
@@ -112,20 +118,21 @@ function MacRow({ jobs, name, chip, sub, atOnce, save: send, onSaved, helper }: 
       </div>
       <ErrorLine error={save.error} />
       <ErrorLine error={pause.error} />
-      {helper && removing && <RemoveDialog mac={helper} line={jobs.remove_line} onRemoved={onSaved} onClose={() => setRemoving(false)} />}
+      {helper && removing && <RemoveDialog mac={helper} line={helper.system === "windows" ? REMOVE_ON_WINDOWS : jobs.remove_line} onRemoved={onSaved} onClose={() => setRemoving(false)} />}
     </li>
   );
 }
 
-function Macs({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
+function Computers({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
   // "Last seen 3h ago" goes on.
   useNow(30_000, jobs.helpers.some((m) => m.state === "offline"));
+  const here = jobs.running.filter((j) => !j.helper);
   return (
     <ul>
-      <MacRow jobs={jobs} name={jobs.mac} chip={<Chip className="font-normal">This Mac</Chip>} sub={runningLine(jobs.running.filter((j) => !j.helper).length)} atOnce={jobs.at_once} save={api.saveHeavyJobs} onSaved={onSaved} />
+      <ComputerRow jobs={jobs} name={jobs.mac} chip={<Chip className="font-normal">This Mac</Chip>} sub={runningLine(here.length)} runs={here} atOnce={jobs.at_once} save={api.saveHeavyJobs} onSaved={onSaved} />
       {jobs.helpers.map((m) => {
         const is = helperState(m);
-        return <MacRow key={m.id} jobs={jobs} name={m.name} chip={<StateChip {...is} />} sub={is.sub} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} helper={m} />;
+        return <ComputerRow key={m.id} jobs={jobs} name={m.name} chip={<><Chip className="font-normal">{systemName(m.system)}</Chip><StateChip {...is} /></>} sub={is.sub} runs={jobs.running.filter((j) => j.helper === m.id)} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} helper={m} />;
       })}
     </ul>
   );
@@ -151,7 +158,7 @@ function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | nu
         <Loading what="the heavy jobs" />
       ) : jobs.running.length + jobs.waiting.length + jobs.finished.length === 0 ? (
         <p className="text-[12.5px] text-fg-3">
-          No heavy job yet. A heavy job is a long command an agent gives to Loft, such as a render or a game test. Loft runs it on a Mac that has room, and it shows here while it runs or waits.
+          No heavy job yet. A heavy job is a long command an agent gives to Loft, such as a render or a game test. Loft runs it on a computer that has room, and it shows here while it runs or waits.
         </p>
       ) : (
         <div className="space-y-4">
@@ -164,15 +171,15 @@ function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | nu
   );
 }
 
-/** One job: the live dot or its place, its agent, its command, its Mac, its time, and Cancel or how it ended. `paused`: the
- *  Mac it waits for is. On a phone
- *  the Mac and the time go beside the agent's name, and the command wraps. */
+/** One job: the live dot or its place, its agent, its command, its computer, its time, and Cancel or how it ended. `paused`: the
+ *  computer it waits for is. On a phone
+ *  the computer and the time go beside the agent's name, and the command wraps. */
 function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: HeavyJob; paused: boolean; place: number; now: number; onError: (why: string | null) => void; onCancelled: () => void }) {
   const [asking, setAsking] = useState(false);
   const cancel = useAction();
   const live = j.state === "running" || j.state === "waiting";
-  // One that never ran has no Mac and no time.
-  const mac = j.state === "waiting" ? (j.only ? `Only ${j.only}` : "Any Mac") : j.started_at && j.mac;
+  // One that never ran has no computer and no time.
+  const mac = j.state === "waiting" ? (j.only ? `Only ${j.only}` : j.any ? "Any computer" : "Any Mac") : j.started_at && j.mac;
   const ran = j.started_at ? fmtSpan(((j.ended_at ? Date.parse(j.ended_at) : now) - Date.parse(j.started_at)) / 1000) : "";
   const time = j.state === "waiting" ? `waited ${fmtSpan((now - Date.parse(j.asked_at)) / 1000)}` : ran;
   const stop = () =>
@@ -224,16 +231,9 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
   );
 }
 
-const Chip = ({ className, children }: { className?: string; children: ReactNode }) => <span className={cx("chip shrink-0", className)}>{children}</span>;
-
 function Result({ job }: { job: HeavyJob }) {
   return <StateChip {...jobResult(job)} />;
 }
-
-/** A state in a chip: a dot and its word. */
-const StateChip = ({ word, text, dot }: { word: string; text: string; dot: string }) => (
-  <Chip className={cx("font-normal", text)}><span className={cx("size-1.5 rounded-full", dot)} aria-hidden />{word}</Chip>
-);
 
 /** The agent's sticker, which opens it; a plain disc once the agent was deleted. */
 function AgentFace({ id, name }: { id: string; name: string }) {
@@ -246,7 +246,7 @@ function AgentFace({ id, name }: { id: string; name: string }) {
   );
 }
 
-/** Asks before a Helper Mac is removed: what goes from it, what stays, and the line to clean it up by hand. */
+/** Asks before a helper computer is removed: what goes from it, what stays, and the line to clean it up by hand. */
 function RemoveDialog({ mac, line, onRemoved, onClose }: { mac: HelperMac; line: string; onRemoved: () => void; onClose: () => void }) {
   const remove = useAction();
   const title = `Remove ${mac.name}?`;
@@ -261,14 +261,24 @@ function RemoveDialog({ mac, line, onRemoved, onClose }: { mac: HelperMac; line:
     <Dialog title={title} onClose={onClose} size="lg" className="space-y-3 p-5">
       <h3 className="text-[16px] font-medium tracking-[-0.01em] [overflow-wrap:anywhere]">{title}</h3>
       <p className="text-[13px] text-fg-2">
-        It stops being a Helper Mac at once. {mac.state === "offline" ? "It is offline, so it cleans itself up when it next connects." : "Its running job goes back to the queue and starts again on another Mac."}
+        It stops being a {helperTerm(mac.system)} at once. {mac.state === "offline" ? "It is offline, so it cleans itself up when it next connects." : "Its running job goes back to the queue, or fails if it may run only there."}
       </p>
       <p className="text-[13px] text-fg-2">
-        <strong className="font-medium text-fg">Deleted from that Mac:</strong> Loft's helper, its key, its background service and the agents' workspaces there.
-        <br />
-        <strong className="font-medium text-fg">Stays:</strong> the programs agents installed there, such as Blender.
+        {mac.system === "windows" ? (
+          <>
+            <strong className="font-medium text-fg">Deleted from that PC:</strong> Loft's own Linux with all that is in it, also the programs agents installed there, such as Blender.
+            <br />
+            <strong className="font-medium text-fg">Stays:</strong> your Windows files and any other Linux you have there.
+          </>
+        ) : (
+          <>
+            <strong className="font-medium text-fg">Deleted from that {mac.system === "mac" ? "Mac" : "computer"}:</strong> Loft's helper, its key, its background service and the agents' workspaces there.
+            <br />
+            <strong className="font-medium text-fg">Stays:</strong> the programs agents installed there, such as Blender.
+          </>
+        )}
       </p>
-      <p className="text-[13px] text-fg-2">To clean it up yourself, paste this in that Mac's Terminal:</p>
+      <p className="text-[13px] text-fg-2">To clean it up yourself, paste this in {WHERE[mac.system]}:</p>
       <CodeBlock code={line} whole />
       <ErrorLine error={remove.error} />
       <div className="flex justify-end gap-2 pt-1.5">
@@ -278,6 +288,9 @@ function RemoveDialog({ mac, line, onRemoved, onClose }: { mac: HelperMac; line:
     </Dialog>
   );
 }
+
+/** Where the line that cleans a computer up is pasted. */
+const WHERE = { mac: "that Mac's Terminal", linux: "that computer's terminal", windows: "that PC's PowerShell" };
 
 function CancelDialog({ job, ran, pending, onConfirm, onClose }: { job: HeavyJob; ran: string; pending: boolean; onConfirm: () => void; onClose: () => void }) {
   const title = "Cancel this heavy job?";

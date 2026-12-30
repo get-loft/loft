@@ -9,7 +9,7 @@ jobs**. [ADR 0014](adr/0014-a-helper-mac-runs-loft-in-helper-mode.md) says why i
 You need a second Mac with the same kind of processor as the main one, both on your [Tailscale](https://tailscale.com)
 network, and Loft served there (`tailscale serve --bg 7420` on the main Mac).
 
-1. On the main Mac's Loft, open **Settings › Heavy jobs** and press **+ Add a Helper Mac**.
+1. On the main Mac's Loft, open **Settings › Heavy jobs** and press **+ Add a computer**, then **Mac**.
 2. Paste the line it shows in the other Mac's Terminal, as yourself, without `sudo`. A 6-digit code appears there.
 3. Loft shows that Mac's name and a code, there and in **Needs you**. Press **Allow** only if it is the same code. It
    expires after 2 minutes: paste the line again for a new one.
@@ -17,9 +17,71 @@ network, and Loft served there (`tailscale serve --bg 7420` on the main Mac).
 Nothing is installed before you allow it. The helper then runs in the background, starts when you log in, and keeps
 itself on your Loft's version. The number beside each Mac is how many heavy jobs it runs at once.
 
+### A Linux computer
+
+An x86_64 Linux computer joins the same way: choose **Linux** and paste the line in its terminal, logged in as yourself. It needs
+systemd, as Ubuntu, Debian, Fedora and most others have, and `rustup` on the main Mac, which builds the program for it.
+The first time that takes a few minutes, and the terminal waits. The helper starts with the computer, before you log in.
+
+A job goes there when its agent says it may run on any computer (`loft-heavy --any-computer`), or names that one. You can
+ask for either: "run the game test on tower". All others stay on your Macs, as the programs there are Linux ones and what
+they make may differ. `~/.local/share/loft-helper/helper.log` is its log.
+
+### A Windows PC
+
+A PC with an Intel or AMD processor and Windows 11, or Windows 10 kept up to date, joins too. It needs Tailscale and
+[WSL](https://learn.microsoft.com/windows/wsl/), the part of Windows that runs Linux. Choose
+**Windows** and paste the line in PowerShell, as yourself.
+
+It first checks Windows, WSL and the connection, and says what to do when one isn't fine. Then it downloads a Linux of
+Loft's own (Ubuntu, about 400 MB), shows a code to compare, and joins once you press **Allow**. Not allowed, that Linux is
+deleted again.
+
+- **Apart from your files:** jobs run in that Linux, which doesn't have your Windows drives, can't start Windows programs
+  and has no root. Your other Linuxes stay as they are. Everything is in `.loft-helper` in your user folder.
+- **What it shares with your other Linuxes:** Windows runs all your WSL Linuxes as one computer. A job can reach what
+  another of them serves on `localhost`, such as a database, and the folder `/mnt/wsl`. It can't reach the screen that
+  Linux apps with windows use, the Windows clipboard or the microphone.
+- **Start and sleep:** it starts when you log in to Windows, with no window. The PC doesn't go to sleep by itself during a
+  job; closing the lid or choosing Sleep still puts it to sleep.
+- **Graphics card:** a job can use one that Windows shares with WSL. NVIDIA's normal Windows driver does.
+- **Programs:** agents install what they can without root. For the rest they ask you for a line such as
+  `wsl -d Loft -u root apt install -y blender`.
+- **Remove:** Loft's **Remove** deletes that Linux and its start at login, now or when the PC next connects. By hand, run
+  `wsl --unregister Loft`: the rest goes by itself within seconds, or when you next log in.
+
+It gets the same jobs as a Linux computer. Its log: `wsl -d Loft tail /home/loft/.local/share/loft-helper/helper.log`.
+
+### A rented computer
+
+Loft can rent a computer with a strong graphics card for a pile of jobs, and delete it when they are done. This is off
+until you turn it on, and it costs you money. It uses [NVIDIA Brev](https://brev.nvidia.com): make an account there,
+install its command line tool on the main Mac and log in with `brev login`. The main Mac also needs `rustup`, as for a
+Linux computer.
+
+In **Settings › Heavy jobs › Rented computers**, choose the kinds of computer in the order you prefer them, the highest
+price per hour, a monthly limit, how many jobs to wait for (5) and the longest wait (15 minutes). Then turn it on.
+
+- **Which jobs:** those that wait and may run on any computer (`loft-heavy --any-computer`). While there is room on your own
+  computers they run there, and nothing is rented. One is rented at a time.
+- **Which computer:** the first kind on your list. When it isn't offered, costs more than you allow or isn't ready within
+  15 minutes, Loft deletes it and tries the next. When none works, the jobs go back to the queue, or end when no computer of yours
+  has the programs they need. Both say why.
+- **Deleted:** after 5 minutes with no job, after 8 hours at most, a little before the monthly limit is reached, when you
+  turn renting off and when Loft restarts. A job it still had goes back to the queue. Loft asks Brev until the computer is gone, and
+  **Needs you** says so when it still isn't after 10 minutes: it may still cost money, so look for it in Brev.
+- **While your Mac is off or asleep, or Loft isn't running, nothing deletes it.** Loft does so once it runs again.
+- **What it costs:** the page counts the price per hour from when Loft asks for the computer until it is gone. Your bill at Brev is
+  the exact one.
+- **What it gets:** a job's folder, Loft's helper and a key of its own that stops working when it is deleted. It gets none of
+  your keys or logins, and reaches nothing of Loft but what a helper calls. It isn't your computer though: the files a job names
+  leave your network, so agents are told to send nothing private.
+- **Programs:** it starts empty, so a job installs what it needs first.
+
 ## What a job may touch there
 
-**A job runs as you, with your full access on that Mac**, as an agent's commands do on the main Mac. It follows the same
+On a Windows PC a job is kept to Loft's own Linux, with the limits said above. Elsewhere, **a job runs as you, with your full access on
+that computer**, as an agent's commands do on the main Mac. It follows the same
 permission rules of its agent, but nothing locks it into a folder: a mistake in a job can change or delete your own
 files there. Only add a Mac you are fine sharing with your agents. Agents on Codex never use it: their heavy jobs stay on
 the main Mac.
@@ -54,4 +116,4 @@ job starts again on another Mac, or fails if it was only for that one. So nothin
    doesn't open there, the helper can't reach it either. On the main Mac, `tailscale serve status` should list Loft.
 3. Read the end of its log, on the Helper Mac: `tail ~/Library/Logs/loft-helper.log`. `can't reach` or `doesn't answer`
    is the connection. `doesn't know this Mac's key` means that Mac must be added again.
-4. Paste the line from **+ Add a Helper Mac** again. It stays the same Helper Mac, with a new key and a fresh helper.
+4. Paste the line from **+ Add a computer** again. It stays the same Helper Mac, with a new key and a fresh helper.

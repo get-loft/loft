@@ -198,6 +198,7 @@ fn api_routes() -> Router<AppState> {
         .route("/loft-ci/recipe", get(loft_ci::recipe_route))
         .route("/loft-ci/history", get(loft_ci::history_route))
         .route("/heavy-jobs", get(heavy::list_route))
+        .route("/heavy-jobs/kinds", get(helpers::rent::kinds_route))
         .route("/heavy-jobs/{id}/cancel", post(heavy::cancel_route))
         .route("/helper-macs/line", get(helpers::line_route))
         .route("/helper-macs/asks/{id}", post(helpers::answer_route))
@@ -306,8 +307,7 @@ fn api_routes() -> Router<AppState> {
 
 /// The whole server. `dist` is the built frontend, served when present (production mode).
 fn app(state: &AppState, dist: &std::path::Path) -> Router {
-    // Only a Mac has Helper Macs.
-    let helper = if api::ON_MAC && !hosted::on() { helpers::routes(state) } else { Router::new() };
+    let helper = if helpers::on() { helpers::routes(state) } else { Router::new() };
     Router::new()
         .nest("/api", api_routes())
         // What Helper Macs call, with their own key (helpers.rs).
@@ -397,6 +397,7 @@ async fn serve() -> anyhow::Result<()> {
         ci: Arc::new(Default::default()),
         heavy: Arc::new(Default::default()),
         helpers: Arc::new(Default::default()),
+        rent: Arc::new(Default::default()),
         claude_models: Arc::new(Default::default()),
     };
     // Needs you says why, until the move happens.
@@ -465,7 +466,10 @@ async fn serve() -> anyhow::Result<()> {
     // macOS folder access belongs to a Mac, Tailscale's HTTPS name to the user's own machine; a hosted machine has neither.
     if api::ON_MAC && !hosted::on() {
         tokio::spawn(mac_access::watcher(state.clone()));
+    }
+    if helpers::on() {
         tokio::spawn(helpers::watcher(state.clone()));
+        tokio::spawn(helpers::rent::watcher(state.clone()));
     }
     if !hosted::on() {
         let port = state.cfg.port;

@@ -126,7 +126,7 @@ test("every card of the old page is on exactly one page, in the list's order, El
     updates: ["updates", "backups"],
     accounts: ["claude-login", "github", "spend"],
     mac: ["workspaces", "loft-ci", "voice", "mac-access"],
-    heavy: ["heavy-macs", "heavy-jobs"],
+    heavy: ["heavy-macs", "heavy-rent", "heavy-jobs"],
     devices: ["https", "push", "herdr"],
     shortcuts: ["shortcuts"],
   });

@@ -6,7 +6,7 @@
 //! numbered, so a call it had to make twice counts once.
 //!
 //! When its calls stop, its jobs go on there and Loft waits ([`lost`]): what it couldn't send comes once it calls again.
-//! After [`WAITS`] a job starts again on another Mac ([`give_up`]), and the one there is stopped if that Mac returns. When the
+//! After [`WAITS`] a job starts again on another Mac, or any computer that [`super::fits`] it ([`give_up`]), and the one there is stopped if that Mac returns. When the
 //! user removes a Mac, its jobs do so at once ([`removed`]).
 //!
 //! Before anything is sent, the Helper Mac looks for the programs the job needs. When one is missing, the job goes to
@@ -175,7 +175,7 @@ pub fn lost(state: &AppState, macs: &[String], now: Instant) {
             over.push(l.job.id.clone());
         } else {
             l.link.lost = Some(now);
-            let _ = l.tell.send(json!({ "note": format!("{} lost its connection to Loft. The job goes on there, and Loft waits {} for that Mac.", l.job.mac, waits()) }));
+            let _ = l.tell.send(json!({ "note": format!("{} lost its connection to Loft. The job goes on there, and Loft waits {} for it.", l.job.mac, waits()) }));
         }
     }
     for id in over {
@@ -201,7 +201,7 @@ pub fn give_up(state: &AppState, now: Instant) {
             failed.push((l.job.id.clone(), why));
             continue;
         }
-        elsewhere(state, l, &format!("{mac} wasn't back after {}. The job starts again from the beginning on another Mac.", waits()));
+        elsewhere(state, l, &format!("{mac} wasn't back after {}. The job starts again from the beginning on {}.", waits(), another(l)));
         moved = true;
     }
     for (id, why) in failed {
@@ -212,9 +212,9 @@ pub fn give_up(state: &AppState, now: Instant) {
     }
 }
 
-/// The user removed Helper Mac `mac`, whose key is dead already: its jobs wait for a place again, on another Mac, and one that
+/// Helper Mac `mac` was removed by the user, or Loft deleted the computer it rented (`how`). Its key is dead already: its jobs wait for a place again, on another Mac, and one that
 /// asked for it fails. [`super::admit`] fails those that wait for it.
-pub async fn removed(state: &AppState, mac: &HelperMac) {
+pub async fn removed(state: &AppState, mac: &HelperMac, how: &str) {
     let mut inboxes = vec![];
     for l in state.heavy.queue().live.iter_mut().filter(|l| on(l, mac) && !l.link.done) {
         l.link.gone = true;
@@ -235,7 +235,7 @@ pub async fn removed(state: &AppState, mac: &HelperMac) {
             let _ = l.tell.send(json!({ "failed": why }));
             over.push((l.job.id.clone(), "finished", Some(1), Some(why)));
         } else {
-            elsewhere(state, l, &format!("{} was removed from Loft. The job starts again from the beginning on another Mac.", mac.name));
+            elsewhere(state, l, &format!("{} {how}. The job starts again from the beginning on {}.", mac.name, another(l)));
         }
     }
     for (id, how, code, why) in over {
@@ -249,8 +249,14 @@ pub(super) fn only_there(mac: &str) -> String {
     format!("{mac} was removed from Loft, and this job may run only there")
 }
 
+/// Where job `l` goes when its Mac can't run it.
+fn another(l: &Live) -> &'static str {
+    if l.job.any { "another computer" } else { "another Mac" }
+}
+
 /// Has job `l` wait for a place again, on another Mac than the one it was given to, and tells its command `why`.
 fn elsewhere(state: &AppState, l: &mut Live, why: &str) {
+    l.rented |= l.job.helper.as_ref().is_some_and(|h| h.starts_with(crate::helpers::rent::NAME));
     l.left.extend(l.job.helper.take());
     (l.job.state, l.job.mac, l.job.started_at, l.told) = ("waiting".into(), super::mac_name(), None, (0, None));
     l.link = Link { unread: l.link.unread.clone(), ..Default::default() };
@@ -299,7 +305,7 @@ async fn job_route(State(state): State<AppState>, Extension(mac): Extension<Help
 /// `POST /helper/jobs/{id}/files [path, ...]`: those files of the job's folder, as [`files::pack`] sends them.
 async fn files_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath(id): UrlPath<String>, Json(paths): Json<Vec<String>>) -> Result<Body, ApiError> {
     let (ws, _, want) = wants(&state, &mac, &id)?;
-    let folder = want.folder.unwrap_or_default();
+    let Some(folder) = want.folder else { return Err(ApiError(StatusCode::FORBIDDEN, "This job sends no folder.".into())) };
     if let Some(p) = paths.iter().find(|p| !files::under(p, &folder) || files::blocked(&ws, p).is_some()) {
         return Err(ApiError(StatusCode::FORBIDDEN, format!("{p} isn't in the folder this job sends.")));
     }
@@ -423,7 +429,7 @@ fn missing(state: &AppState, mac: &HelperMac, id: &str, programs: &[String]) -> 
         let _ = l.tell.send(json!({ "lacks": programs, "asks": l.want.asks }));
         let moves = l.job.only.is_none();
         if moves {
-            elsewhere(state, l, "This job goes to another Mac.");
+            elsewhere(state, l, &format!("This job {} {}.", if l.job.any { "needs" } else { "goes to" }, another(l)));
         }
         moves
     })?;
