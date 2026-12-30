@@ -424,6 +424,7 @@ test("a Windows PC and a Linux computer say what they are, and a PC is cleaned u
   assert.match(dialog()!.textContent!, /paste this in that PC's PowerShell:Copywsl --unregister LoftCancel/);
   // They are in Loft's Linux, which Remove deletes.
   assert.doesNotMatch(dialog()!.textContent!, /Stays: the programs/);
+  assert.match(dialog()!.textContent!, /Deleted from that PC: Loft's own Linux with all that is in it, also the programs agents installed there, such as Blender\.Stays: your Windows files and any other Linux you have there\./);
 });
 
 test("Remove asks first, saying what is deleted, what stays and how to do it by hand, then takes the Mac off with a toast", async () => {

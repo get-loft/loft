@@ -268,9 +268,19 @@ function RemoveDialog({ mac, line, onRemoved, onClose }: { mac: HelperMac; line:
         It stops being a Helper Mac at once. {mac.state === "offline" ? "It is offline, so it cleans itself up when it next connects." : "Its running job goes back to the queue and starts again on another Mac."}
       </p>
       <p className="text-[13px] text-fg-2">
-        <strong className="font-medium text-fg">Deleted from that Mac:</strong> Loft's helper, its key, its background service and the agents' workspaces there.
-        <br />
-        <strong className="font-medium text-fg">Stays:</strong> the programs agents installed there, such as Blender.
+        {mac.system === "windows" ? (
+          <>
+            <strong className="font-medium text-fg">Deleted from that PC:</strong> Loft's own Linux with all that is in it, also the programs agents installed there, such as Blender.
+            <br />
+            <strong className="font-medium text-fg">Stays:</strong> your Windows files and any other Linux you have there.
+          </>
+        ) : (
+          <>
+            <strong className="font-medium text-fg">Deleted from that Mac:</strong> Loft's helper, its key, its background service and the agents' workspaces there.
+            <br />
+            <strong className="font-medium text-fg">Stays:</strong> the programs agents installed there, such as Blender.
+          </>
+        )}
       </p>
       <p className="text-[13px] text-fg-2">To clean it up yourself, paste this in {mac.system === "windows" ? "that PC's PowerShell" : "that Mac's Terminal"}:</p>
       <CodeBlock code={line} whole />

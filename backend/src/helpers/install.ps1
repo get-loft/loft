@@ -64,16 +64,19 @@
 
   # As root in Loft's Linux. The user its jobs run as has no sudo: root there can open the Windows drives, and those of the
   # user's other Linuxes. Windows also serves its drives on a VSOCK port, which needs no root: no job gets such a socket,
-  # not through io_uring or a 32-bit call either. user@ is all that runs as that user, whatever starts it.
+  # not through io_uring or a 32-bit call either. Nor WSLg's folders, with the microphone and the Windows desktop.
+  # All that runs as that user is in user@, or in loft-join with the same limits. Whatever else starts something as them
+  # (WSL runs login -f for a user, and a job can ask it to) finds no shell, which would read files a job wrote.
   $setup = @'
 set -eu
 mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled
-id loft >/dev/null 2>&1 || useradd --create-home --shell /bin/bash loft
+id loft >/dev/null 2>&1 || useradd --create-home --shell /usr/sbin/nologin loft
+grep -q 'user != loft' /etc/pam.d/login || sed -i '1i account requisite pam_succeed_if.so quiet user != loft' /etc/pam.d/login
 cat > /etc/wsl.conf <<'CONF'
 [boot]
 systemd=true
 [user]
-default=loft
+default=root
 [automount]
 enabled=false
 mountFsTab=false
@@ -81,13 +84,16 @@ mountFsTab=false
 enabled=false
 appendWindowsPath=false
 CONF
-mkdir -p /etc/systemd/system/user@.service.d /var/lib/systemd/linger
+mkdir -p /etc/systemd/system/user@.service.d /etc/systemd/system/loft-join.service.d /var/lib/systemd/linger
 cat > /etc/systemd/system/user@.service.d/loft.conf <<'CONF'
 [Service]
 RestrictAddressFamilies=~AF_VSOCK
 SystemCallFilter=~io_uring_setup:ENOSYS
 SystemCallArchitectures=native
+InaccessiblePaths=-/mnt/wslg -/tmp/.X11-unix
+Environment=SHELL=/bin/bash
 CONF
+cp /etc/systemd/system/user@.service.d/loft.conf /etc/systemd/system/loft-join.service.d/
 touch /var/lib/systemd/linger/loft
 # Nor by cron, which would start it outside user@.
 echo root > /etc/cron.allow
@@ -106,14 +112,18 @@ WATCH
 chmod 755 /usr/local/bin/loft-watch
 '@
 
-  # As its user: joins as a Linux computer does. 20 when Loft can't be reached from there.
+  # Joins as a Linux computer does, as its user. 20 when Loft can't be reached from there.
   $join = @'
+cat > /usr/local/bin/loft-join <<'JOIN'
 for n in $(seq 60); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
 cd
 for n in $(seq 10); do why=$(curl -fsS --max-time 20 -o install.sh '@URL@/helper/install' 2>&1) && break; sleep 2; done
 [ -z "$why" ] || { rm -f install.sh; echo "$why" >&2; exit 20; }
 LOFT_SYSTEM=windows sh install.sh </dev/null || { rm -f install.sh; exit 1; }
 rm -f install.sh
+JOIN
+for n in $(seq 60); do [ -S /run/dbus/system_bus_socket ] && break; sleep 1; done
+systemd-run --quiet --collect --pipe --wait --unit=loft-join --uid=loft sh /usr/local/bin/loft-join </dev/null
 '@
 
   # Runs in the background from login on. WSL stops a Linux that nothing in Windows uses, so this uses it. It keeps the PC awake
@@ -128,7 +138,7 @@ function Test-Linux {
 }
 while (Test-Linux) {
   $said = ''
-  wsl.exe -d $name -u loft --cd / --exec /usr/local/bin/loft-watch | ForEach-Object {
+  wsl.exe -d $name -u root --cd / --exec /usr/local/bin/loft-watch | ForEach-Object {
     $said = $_
     # ES_CONTINUOUS, with ES_SYSTEM_REQUIRED while a job runs: the PC stays awake, its screen may sleep.
     [void]$power::SetThreadExecutionState($(if ($said -eq 'busy') { [uint32]2147483649 } else { [uint32]2147483648 }))
@@ -176,7 +186,7 @@ Unregister-ScheduledTask -TaskName $task -Confirm:$false
       Write-Host "Loft's Linux is ready. Press Enter to ask Loft, which then shows a code to compare."
       Read-Host | Out-Null
     }
-    Invoke-Linux loft $join
+    Invoke-Linux root $join
     if ($LASTEXITCODE -eq 20) { Fail "Windows reaches Loft at $url, but the Linux inside it doesn't: it says why above. Run wsl --update, restart Windows, then paste the line again." }
     if ($LASTEXITCODE -ne 0) { Fail "This PC wasn't added." }
 

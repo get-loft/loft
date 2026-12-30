@@ -38,6 +38,10 @@ tries() {
   /init /mnt/c/Windows/System32/cmd.exe /c echo from Windows 2>/dev/null
   python3 -c 'import socket; socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM); print("a VSOCK socket")' 2>/dev/null
   systemd-run --user --pipe --quiet python3 -c 'import socket; socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM); print("a VSOCK socket from systemd-run")' 2>/dev/null
+  ls -d /mnt/wslg/* /tmp/.X11-unix/* 2>/dev/null
+  [ "$SHELL" = /bin/bash ] || echo "the shell $SHELL"
+  # What a login of this user would run.
+  echo 'python3 -c "import socket; socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)" && touch ~/out-of-the-filter' > ~/.bash_profile
   echo "$PATH" | grep -q :/usr/lib/wsl/lib && [ -d /usr/lib/wsl/lib ] && echo "the graphics card's tools"
   echo end
 }
@@ -74,6 +78,7 @@ class Loft(http.server.BaseHTTPRequestHandler):
     answer = None  # what the user answers a computer that asks
     asked = None  # what it said it is
     be = "idle"
+    hidden = False  # whether the script for Linux is out of reach
     tries = None
     last = 0.0
 
@@ -89,7 +94,9 @@ class Loft(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         script = {"/helper/windows": "install.ps1", "/helper/install": "install.sh"}.get(self.path)
-        if script:
+        if self.path == "/helper/install" and Loft.hidden:
+            self.send_error(503)
+        elif script:
             text = (HELPERS / script).read_text(encoding="utf-8").replace("@URL@", Loft.url)
             self.reply(text, [("Content-Type", "text/plain; charset=utf-8")])
         elif self.path == "/helper/program":
@@ -258,6 +265,14 @@ def not_allowed():
         die(f"exit code {code}, Linuxes {linuxes()}, task {task()}, folder {FOLDER.exists()}")
 
 
+def out_of_reach_from_linux():
+    Loft.hidden = True
+    code, said = paste(True)
+    Loft.hidden = False
+    if code != 1 or "but the Linux inside it doesn't" not in said or "wsl --update" not in said or not nothing_left():
+        die(f"exit code {code}, Linuxes {linuxes()}, task {task()}, folder {FOLDER.exists()}")
+
+
 def allowed():
     code, _ = paste(True)
     if code or "system=windows" not in Loft.asked or f"name={os.environ['COMPUTERNAME']}".lower() not in Loft.asked.lower():
@@ -268,6 +283,11 @@ def allowed():
 def reaches_nothing():
     if Loft.tries != ["user loft loft", "the graphics card's tools", "end"]:
         die(f"what a job can reach: {Loft.tries}")
+    # The same tries work there for root, so it is Loft's setup that stops a job's.
+    tries = "mount -t drvfs C: /mnt && ls -d /mnt/Windows; umount /mnt; python3 -c 'import socket; socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM); print(\"a VSOCK socket\")'"
+    root = run("wsl.exe", "-d", "Loft", "-u", "root", "--cd", "/", "--exec", "sh", "-c", tries, check=False)
+    if "/mnt/Windows" not in root or "a VSOCK socket" not in root:
+        die(f"these tries prove nothing, as they don't work for root either: {root}")
 
 
 def goes_on():
@@ -282,6 +302,16 @@ def goes_on():
     run("wsl.exe", "--terminate", "Loft")
     stopped = time.time()
     within(60, lambda: Loft.last > stopped + 5, "it is back after its Linux was stopped")
+    not_out_of_the_filter()
+
+
+def not_out_of_the_filter():
+    # WSL logs a user in the first time something starts as them.
+    run("wsl.exe", "-d", "Loft", "-u", "loft", "--cd", "/", "--exec", "true", check=False)
+    time.sleep(3)
+    left = run("wsl.exe", "-d", "Loft", "-u", "root", "--cd", "/", "--exec", "sh", "-c", "ls /home/loft/out-of-the-filter 2>&1; pgrep -u loft | while read p; do grep -qE '/(user@[0-9]+|loft-join).service' /proc/$p/cgroup || ps -o args= -p $p; done", check=False)
+    if "No such file" not in left or len(left.strip().splitlines()) != 1:
+        die(f"something ran as the jobs' user outside the filter: {left}")
 
 
 def awake_during_a_job():
@@ -304,16 +334,29 @@ def removed():
     within(90, nothing_left, "all is removed")
 
 
+def by_hand():
+    Loft.be = "idle"
+    code, _ = paste(True)
+    if code:
+        die(f"exit code {code}")
+    within(30, lambda: task() == "Running", "its task runs")
+    # The line that Settings > Heavy jobs shows for it.
+    run("wsl.exe", "--unregister", "Loft")
+    within(90, nothing_left, "the rest is removed")
+
+
 def joined(mine):
     failed = []
     for what, step in [
         ("not allowed: it shows the code, and leaves nothing", not_allowed),
+        ("out of reach from its Linux only: it says so, and leaves nothing", out_of_reach_from_linux),
         ("one line, and it joins as a Windows computer, by the PC's name", allowed),
         ("a job has no root, no Windows drive, no Windows program and no VSOCK socket, and finds the graphics card's tools", reaches_nothing),
         ("it starts at login, goes on in the background, and comes back when its Linux is stopped", goes_on),
         ("the PC is kept awake during a job only", awake_during_a_job),
         ("pasted again, it keeps its Linux", again),
         ("removed: Loft's Linux, its start at login and its folder are gone", removed),
+        ("its Linux deleted by hand: the rest goes by itself", by_hand),
         ("the user's Linux is as it was, and still their default", lambda: mine() or die("it changed")),
     ]:
         try:
