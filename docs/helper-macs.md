@@ -44,10 +44,8 @@ deleted again.
 - **Apart from your files:** jobs run in that Linux, which doesn't have your Windows drives, can't start Windows programs
   and has no root. Your other Linuxes stay as they are. Everything is in `.loft-helper` in your user folder.
 - **What it shares with your other Linuxes:** Windows runs all your WSL Linuxes as one computer. A job can reach what
-  another of them serves on `localhost`, such as a database, and the folder `/mnt/wsl`. It can also reach the screen that
-  Linux apps with windows use, and with it the Windows clipboard, but not the microphone. To close that, turn such
-  apps off for all your Linuxes: put `guiApplications=false` under `[wsl2]` in `.wslconfig` in your user folder, then run
-  `wsl --shutdown`.
+  another of them serves on `localhost`, such as a database, and the folder `/mnt/wsl`. It can't reach the screen that
+  Linux apps with windows use, the Windows clipboard or the microphone.
 - **Start and sleep:** it starts when you log in to Windows, with no window. The PC doesn't go to sleep by itself during a
   job; closing the lid or choosing Sleep still puts it to sleep.
 - **Graphics card:** a job can use one that Windows shares with WSL. NVIDIA's normal Windows driver does.

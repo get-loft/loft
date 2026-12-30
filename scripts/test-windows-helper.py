@@ -75,7 +75,7 @@ def within(seconds, true, what):
 
 class Loft(http.server.BaseHTTPRequestHandler):
     url = ""
-    answer = None  # what the user answers a computer that asks
+    answer = None  # what the user answers a computer that asks: until they do, it waits
     asked = None  # what it said it is
     be = "idle"
     hidden = False  # whether the script for Linux is out of reach
@@ -113,7 +113,10 @@ class Loft(http.server.BaseHTTPRequestHandler):
             Loft.tries = body.splitlines()
             return self.reply("")
         Loft.asked = body
-        self.reply("code 482 913\n" + ("key a-key\n" if Loft.answer else "refused Loft's user didn't allow this computer.\n"))
+        self.reply("code 482 913\n")
+        while Loft.answer is None:
+            time.sleep(0.2)
+        self.wfile.write(("key a-key\n" if Loft.answer else "refused Loft's user didn't allow this computer.\n").encode())
 
 
 def serve(host):
@@ -212,7 +215,8 @@ def awake():
 
 
 def paste(allow):
-    """Pastes the line and presses Enter when it asks to; its exit code and what it said."""
+    """Pastes the line and presses Enter when it asks to; its exit code and what it said. With None for `allow`, nobody
+    answers, and its window is closed while the code shows."""
     Loft.answer = allow
     with tempfile.TemporaryFile() as log:
         said = lambda: (log.seek(0), log.read().decode("utf-8", "replace"))[1]
@@ -226,6 +230,9 @@ def paste(allow):
                 p.stdin.write(b"\r\n")
                 p.stdin.flush()
                 entered = True
+            if allow is None and "482 913" in said():
+                run("taskkill.exe", "/T", "/F", "/PID", str(p.pid))
+                p.wait()
             time.sleep(0.5)
         print(said(), flush=True)
         return p.returncode, said()
@@ -288,6 +295,11 @@ def reaches_nothing():
     root = run("wsl.exe", "-d", "Loft", "-u", "root", "--cd", "/", "--exec", "sh", "-c", tries, check=False)
     if "/mnt/Windows" not in root or "a VSOCK socket" not in root:
         die(f"these tries prove nothing, as they don't work for root either: {root}")
+    # Joining has the same limits, which its unit finds by its name.
+    joining = "systemd-run --quiet --collect --pipe --wait --unit=loft-join --uid=loft python3 -c 'import socket; socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)'"
+    said = run("wsl.exe", "-d", "Loft", "-u", "root", "--cd", "/", "--exec", "sh", "-c", joining, check=False)
+    if "Address family not supported" not in said:
+        die(f"joining isn't refused a VSOCK socket: {said}")
 
 
 def goes_on():
@@ -329,6 +341,15 @@ def again():
         die(f"exit code {code}")
 
 
+def after_a_closed_window():
+    paste(None)
+    if run("wsl.exe", "-d", "Loft", "-u", "root", "--cd", "/", "--exec", "systemctl", "is-active", "loft-join", check=False).strip() != "active":
+        die("this proves nothing, as the closed try doesn't go on")
+    code, said = paste(True)
+    if code or "482 913" not in said:
+        die(f"exit code {code}")
+
+
 def removed():
     Loft.be = "removed"
     within(90, nothing_left, "all is removed")
@@ -355,6 +376,7 @@ def joined(mine):
         ("it starts at login, goes on in the background, and comes back when its Linux is stopped", goes_on),
         ("the PC is kept awake during a job only", awake_during_a_job),
         ("pasted again, it keeps its Linux", again),
+        ("pasted again right after its window was closed, it shows a code and joins", after_a_closed_window),
         ("removed: Loft's Linux, its start at login and its folder are gone", removed),
         ("its Linux deleted by hand: the rest goes by itself", by_hand),
         ("the user's Linux is as it was, and still their default", lambda: mine() or die("it changed")),

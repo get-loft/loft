@@ -123,6 +123,8 @@ LOFT_SYSTEM=windows sh install.sh </dev/null || { rm -f install.sh; exit 1; }
 rm -f install.sh
 JOIN
 for n in $(seq 60); do [ -S /run/dbus/system_bus_socket ] && break; sleep 1; done
+# A try whose window was closed goes on there, with a code nobody sees.
+systemctl stop loft-join 2>/dev/null
 systemd-run --quiet --collect --pipe --wait --unit=loft-join --uid=loft sh /usr/local/bin/loft-join </dev/null
 '@
 
