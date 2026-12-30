@@ -366,6 +366,30 @@ fn the_wrong_computer_or_a_loft_with_no_https_address_gets_a_clear_message_and_n
     assert!(code == 1 && empty && said.ends_with("This Mac wasn't added. Nothing was installed."), "{said}");
 }
 
+/// What the script does on Windows is tried by scripts/test-windows-helper.py, in GitHub's CI.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_windows_pc_joins_with_a_line_of_its_own_and_is_shown_as_one_with_the_program_for_linux() {
+    let l = loft(LONG).await;
+    let sent = l.http.get(format!("{}/helper/windows", l.base)).send().await.unwrap();
+    assert_eq!((sent.status().as_u16(), sent.headers()["content-type"].to_str().unwrap()), (200, "text/plain; charset=utf-8"), "PowerShell reads it as one text");
+    let script = windows_script(Some("https://studio.example".into()));
+    assert!(script.contains("$url = 'https://studio.example'") && script.contains("'https://studio.example/helper/install'") && !script.contains("@URL@"));
+    assert!(script.is_ascii() && !script.contains('\r'), "Windows PowerShell and Linux read it the same");
+    assert!(windows_script(None).starts_with("Write-Host 'This Loft has no Tailscale https address"));
+
+    let mut open = l.http.post(format!("{}/helper/ask", l.base)).header("content-type", FORM).body("name=DEN&system=windows").send().await.unwrap();
+    line(&mut open).await;
+    assert_eq!(l.items().await[0]["title"], "DEN (Windows) asks to be a helper computer");
+    assert_eq!(l.answer("DEN", true).await, 200);
+    let view = l.get("/heavy-jobs").await;
+    assert_eq!((&view["asks"][0]["system"], &view["helpers"][0]["system"]), (&json!("windows"), &json!("windows")));
+    assert_eq!(l.st.db.helper_macs().unwrap()[0].system, "windows");
+    // The program for Linux, which only a Loft on Linux has at once.
+    let mac = l.st.helpers.lock().program.clone();
+    l.st.helpers.lock().linux.script = Some("/nowhere".into());
+    assert_eq!(linux::program(&l.st, "windows").is_ok_and(|p| p == mac), cfg!(all(target_os = "linux", target_arch = "x86_64")));
+}
+
 /// On a Mac, whose own program doesn't run on Linux.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]

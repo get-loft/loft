@@ -14,6 +14,9 @@
 //! A Linux computer joins and works the same way, and gets a program built for it (helpers/linux.rs). Names here say Mac for
 //! both; `system` tells them apart. It gets only jobs that ask for it by name, or that may run on any computer (heavy.rs `fits`).
 //!
+//! A Windows PC does too, with a Linux of Loft's own in WSL: `irm <address>/helper/windows | iex` in PowerShell sets it up
+//! (helpers/install.ps1), runs the script above in it, and has Windows start it when the user logs in.
+//!
 //! A Helper Mac of another version than this Loft's gets no job. Once it has none, Loft's answer names the version it is to
 //! `update` to, and it gets that program from here, checks it, and restarts into it (heavy/helper.rs). An older helper
 //! must always find its way: keep `/helper/hello` and `/helper/program` readable to it.
@@ -44,7 +47,7 @@ use crate::state::{AppState, Event};
 use crate::updater::BUILT_FROM;
 
 mod linux;
-pub use linux::LINUX;
+pub use linux::MAC;
 
 /// The argument that makes this binary run in helper mode.
 pub const ARG: &str = "helper";
@@ -82,7 +85,7 @@ pub const REMOVE_LINE: &str = "~/.local/share/loft-helper/loft helper remove";
 struct Ask {
     id: String,
     name: String,
-    /// `mac` or `linux`.
+    /// `mac`, `linux` or `windows`.
     system: &'static str,
     code: String,
     /// The Helper Mac it already is: the line was pasted there again.
@@ -183,6 +186,7 @@ pub fn routes(state: &AppState) -> Router<AppState> {
     let keyed = Router::new().route("/program", get(program_route)).route("/hello", post(hello_route)).merge(crate::heavy::remote::routes()).route_layer(from_fn_with_state(state.clone(), need_key));
     Router::new()
         .route("/install", get(install_route))
+        .route("/windows", get(windows_route))
         .route("/ask", post(ask_route))
         .merge(keyed)
         .layer(from_fn(crate::guard::same_origin_writes))
@@ -234,10 +238,22 @@ fn script(address: Option<String>) -> String {
     }
 }
 
+/// `GET /helper/windows`: the script the line for a Windows PC runs. As text, which PowerShell's `irm` gives as one string.
+async fn windows_route() -> Response {
+    ([("content-type", "text/plain; charset=utf-8"), ("cache-control", "no-store")], windows_script(address())).into_response()
+}
+
+fn windows_script(address: Option<String>) -> String {
+    match address {
+        Some(url) => include_str!("helpers/install.ps1").replace('\r', "").replace("@URL@", &url),
+        None => "Write-Host 'This Loft has no Tailscale https address, which a helper computer needs. Turn it on in Settings > Other devices. Nothing was installed.' -ForegroundColor Red\n".into(),
+    }
+}
+
 #[derive(Deserialize)]
 struct Asking {
     name: String,
-    /// What it is: `linux`, or a Mac.
+    /// What it is: `linux`, `windows`, or a Mac.
     #[serde(default)]
     system: String,
 }
@@ -271,7 +287,7 @@ async fn ask_route(State(state): State<AppState>, headers: HeaderMap, Form(askin
         // Two that wait never show the same code.
         let code = std::iter::repeat_with(random_code).find(|c| !waiting.contains(&c.as_str())).unwrap_or_default();
         let _ = tell.send(format!("code {code}\n"));
-        h.asks.push(Ask { id: id.clone(), name: clean_name(&asking.name), system: if asking.system == LINUX { LINUX } else { "mac" }, code, was, asked: Instant::now(), asked_at: now(), state: "waiting", tell: Some(tell) });
+        h.asks.push(Ask { id: id.clone(), name: clean_name(&asking.name), system: linux::system(&asking.system), code, was, asked: Instant::now(), asked_at: now(), state: "waiting", tell: Some(tell) });
     }
     let seat = Seat { state: state.clone(), id: id.clone() };
     changed(&state);
@@ -420,11 +436,15 @@ fn look(state: &AppState, now: Instant) {
 
 /// The Macs that wait for an answer, oldest first, for Needs you: id, what it asks, code and since when.
 pub fn waiting(state: &AppState) -> Vec<(String, String, String, String)> {
-    let asks = |a: &Ask| if a.system == LINUX { format!("{} (Linux) asks to be a helper computer", a.name) } else { format!("{} asks to be a Helper Mac", a.name) };
+    let asks = |a: &Ask| match a.system {
+        MAC => format!("{} asks to be a Helper Mac", a.name),
+        linux::WINDOWS => format!("{} (Windows) asks to be a helper computer", a.name),
+        _ => format!("{} (Linux) asks to be a helper computer", a.name),
+    };
     state.helpers.lock().asks.iter().filter(|a| a.state == "waiting").map(|a| (a.id.clone(), asks(a), a.code.clone(), a.asked_at.clone())).collect()
 }
 
-/// For `GET /api/heavy-jobs`: the Helper Macs (`system` is `mac` or `linux`; `state` is `online`, `offline` or `updating`: another version than this
+/// For `GET /api/heavy-jobs`: the Helper Macs (`system` is `mac`, `linux` or `windows`; `state` is `online`, `offline` or `updating`: another version than this
 /// Loft's, with why its last update failed; and whether it is `paused`), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
 pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
     let macs = state.db.helper_macs()?;
@@ -436,7 +456,7 @@ pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
         .map(|(m, running)| {
             let seen = h.online.get(&m.id);
             let is = seen.map_or("offline", |s| if s.version == h.version { "online" } else { "updating" });
-            let failed = seen.filter(|_| is == "updating").and_then(|s| s.failed.as_ref().or(h.linux.failed.as_ref().filter(|_| m.system == LINUX)));
+            let failed = seen.filter(|_| is == "updating").and_then(|s| s.failed.as_ref().or(h.linux.failed.as_ref().filter(|_| m.system != MAC)));
             json!({ "id": m.id, "name": m.name, "system": m.system, "state": is, "paused": m.paused, "at_once": m.at_once, "running": running, "update_error": failed.map(|(why, _)| why), "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
         })
         .collect();
@@ -452,12 +472,14 @@ pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
     Ok((macs, asks))
 }
 
-/// `GET /api/helper-macs/line`: `{line}` to paste on another Mac, null when Loft has no Tailscale https address. Asks
+/// `GET /api/helper-macs/line`: `{line}` to paste on another Mac or a Linux computer, and `{windows}` for a Windows PC, null when Loft has no Tailscale https address. Asks
 /// Tailscale now.
 pub async fn line_route(State(state): State<AppState>) -> Json<Value> {
     let port = state.cfg.port;
     let _ = tokio::task::spawn_blocking(move || crate::tailnet::check_https(port)).await;
-    Json(json!({ "line": address().map(|url| format!("curl -fsSL {url}/helper/install | sh")) }))
+    let url = address();
+    let line = url.as_ref().map(|url| format!("curl -fsSL {url}/helper/install | sh"));
+    Json(json!({ "line": line, "windows": url.map(|url| format!("irm {url}/helper/windows | iex")) }))
 }
 
 #[derive(Deserialize)]

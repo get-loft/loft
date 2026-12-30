@@ -217,7 +217,7 @@ Another Mac of the user's, approved by them, that runs heavy jobs for this Loft.
 _Avoid_: Worker, runner, node, second Loft, remote machine
 
 **Helper computer**:
-Any computer of the user's, approved by them, that runs heavy jobs for this Loft: a Helper Mac, or a Linux computer. Say Helper Mac only for a Mac, and "Linux computer" when it matters that it is one. A Linux computer gets a job only when the job's agent says it may run on any computer, or names that one.
+Any computer of the user's, approved by them, that runs heavy jobs for this Loft: a Helper Mac, a Linux computer, or a Windows PC, whose jobs run in a Linux of Loft's own inside Windows (WSL). Say Helper Mac only for a Mac, and "Linux computer" or "Windows PC" when it matters that it is one. Those two get a job only when the job's agent says it may run on any computer, or names that one.
 _Avoid_: Worker, runner, node, server, remote machine, helper (alone, in what the user reads: that is Loft's program there)
 
 **Heavy job**:

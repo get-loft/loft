@@ -27,6 +27,8 @@ main() {
       fail "Loft's helper runs as a service of your systemd, and it doesn't answer here. Log in on this computer as yourself (not with su or sudo), then paste the line again. Nothing was installed."
   fi
 
+  # What Loft shows it as: `windows` for the Linux that install.ps1 made on a Windows PC.
+  kind=${LOFT_SYSTEM:-$(say "$system" | tr '[:upper:]' '[:lower:]')}
   umask 077
   dir="$HOME/.local/share/loft-helper"
   if [ "$system" = Darwin ]; then name=$(scutil --get ComputerName 2>/dev/null || hostname); else name=$(uname -n); fi
@@ -35,7 +37,7 @@ main() {
   old=$(cat "$dir/key" 2>/dev/null || true)
   say "Asking Loft at $url to have this computer run its heavy jobs…"
   key=$(
-    printf 'Authorization: Bearer %s\n' "$old" | curl -sSN --max-time 150 -H @- --data-urlencode "name=$name" --data-urlencode "system=$(say "$system" | tr '[:upper:]' '[:lower:]')" "$url/helper/ask" |
+    printf 'Authorization: Bearer %s\n' "$old" | curl -sSN --max-time 150 -H @- --data-urlencode "name=$name" --data-urlencode "system=$kind" "$url/helper/ask" |
       while read -r what rest; do
         # macOS's sh needs both parentheses here, inside $(…).
         case $what in
@@ -142,6 +144,7 @@ UNIT
       starts="starts when you log in. To have it start with this computer, run: sudo loginctl enable-linger $me"
     fi
   fi
-  say "This computer now runs heavy jobs for Loft. Its helper runs in the background and $starts"
+  # On Windows it starts with what install.ps1 made, which says so.
+  [ "$kind" = windows ] || say "This computer now runs heavy jobs for Loft. Its helper runs in the background and $starts"
 }
 main

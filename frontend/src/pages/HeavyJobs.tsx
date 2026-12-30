@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, jobResult, MAX_AT_ONCE, runningLine, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
+import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, jobResult, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -112,10 +112,13 @@ function MacRow({ jobs, name, chip, sub, atOnce, save: send, onSaved, helper }: 
       </div>
       <ErrorLine error={save.error} />
       <ErrorLine error={pause.error} />
-      {helper && removing && <RemoveDialog mac={helper} line={jobs.remove_line} onRemoved={onSaved} onClose={() => setRemoving(false)} />}
+      {helper && removing && <RemoveDialog mac={helper} line={helper.system === "windows" ? REMOVE_ON_WINDOWS : jobs.remove_line} onRemoved={onSaved} onClose={() => setRemoving(false)} />}
     </li>
   );
 }
+
+/** What a helper computer that isn't a Mac is. */
+const SYSTEM = { mac: "", linux: "Linux", windows: "Windows" };
 
 function Macs({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
   // "Last seen 3h ago" goes on.
@@ -125,7 +128,8 @@ function Macs({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
       <MacRow jobs={jobs} name={jobs.mac} chip={<Chip className="font-normal">This Mac</Chip>} sub={runningLine(jobs.running.filter((j) => !j.helper).length)} atOnce={jobs.at_once} save={api.saveHeavyJobs} onSaved={onSaved} />
       {jobs.helpers.map((m) => {
         const is = helperState(m);
-        return <MacRow key={m.id} jobs={jobs} name={m.name} chip={<StateChip {...is} />} sub={is.sub} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} helper={m} />;
+        const system = SYSTEM[m.system ?? "mac"];
+        return <MacRow key={m.id} jobs={jobs} name={m.name} chip={<>{system && <Chip className="font-normal">{system}</Chip>}<StateChip {...is} /></>} sub={is.sub} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} helper={m} />;
       })}
     </ul>
   );
@@ -268,7 +272,7 @@ function RemoveDialog({ mac, line, onRemoved, onClose }: { mac: HelperMac; line:
         <br />
         <strong className="font-medium text-fg">Stays:</strong> the programs agents installed there, such as Blender.
       </p>
-      <p className="text-[13px] text-fg-2">To clean it up yourself, paste this in that Mac's Terminal:</p>
+      <p className="text-[13px] text-fg-2">To clean it up yourself, paste this in {mac.system === "windows" ? "that PC's PowerShell" : "that Mac's Terminal"}:</p>
       <CodeBlock code={line} whole />
       <ErrorLine error={remove.error} />
       <div className="flex justify-end gap-2 pt-1.5">

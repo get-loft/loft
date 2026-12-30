@@ -27,9 +27,36 @@ A job goes there when its agent says it may run on any computer (`loft-heavy --a
 ask for either: "run the game test on tower". All others stay on your Macs, as the programs there are Linux ones and what
 they make may differ. `~/.local/share/loft-helper/helper.log` is its log.
 
+### A Windows PC
+
+A PC with an Intel or AMD processor and Windows 11, or Windows 10 kept up to date, joins too. It needs Tailscale and
+[WSL](https://learn.microsoft.com/windows/wsl/), the part of Windows that runs Linux. Paste this in PowerShell, as yourself,
+with the address your Loft has in the other line:
+
+```powershell
+irm https://<your Loft's address>/helper/windows | iex
+```
+
+It first checks Windows, WSL and the connection, and says what to do when one isn't fine. Then it downloads a Linux of
+Loft's own (Ubuntu, about 400 MB), shows a code to compare, and joins once you press **Allow**. Not allowed, that Linux is
+deleted again.
+
+- **Apart from your files:** jobs run in that Linux, which doesn't have your Windows drives, can't start Windows programs
+  and has no root. Your other Linuxes stay as they are. Everything is in `.loft-helper` in your user folder.
+- **Start and sleep:** it starts when you log in to Windows, with no window. The PC doesn't go to sleep by itself during a
+  job; closing the lid or choosing Sleep still puts it to sleep.
+- **Graphics card:** a job can use one that Windows shares with WSL. NVIDIA's normal Windows driver does.
+- **Programs:** agents install what they can without root. For the rest they ask you for a line such as
+  `wsl -d Loft -u root apt install -y blender`.
+- **Remove:** Loft's **Remove** deletes that Linux and its start at login, now or when the PC next connects. By hand, run
+  `wsl --unregister Loft`: the rest goes by itself within seconds, or when you next log in.
+
+It gets the same jobs as a Linux computer. Its log: `wsl -d Loft tail /home/loft/.local/share/loft-helper/helper.log`.
+
 ## What a job may touch there
 
-**A job runs as you, with your full access on that Mac**, as an agent's commands do on the main Mac. It follows the same
+On a Windows PC a job is kept to Loft's own Linux, as said above. Elsewhere, **a job runs as you, with your full access on
+that computer**, as an agent's commands do on the main Mac. It follows the same
 permission rules of its agent, but nothing locks it into a folder: a mistake in a job can change or delete your own
 files there. Only add a Mac you are fine sharing with your agents. Agents on Codex never use it: their heavy jobs stay on
 the main Mac.

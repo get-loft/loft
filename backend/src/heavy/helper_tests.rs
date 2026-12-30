@@ -166,7 +166,7 @@ async fn a_job_that_names_its_folder_runs_on_a_free_helper_mac_and_the_others_ru
 async fn tower(st: &AppState) -> Attic {
     let tower = attic(st, "tower").await;
     let key = sha2::Sha256::digest(text(tower.folder.join("key")).as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
-    st.db.save_helper_mac(&tower.id, "tower", crate::helpers::LINUX, &key, &now()).unwrap();
+    st.db.save_helper_mac(&tower.id, "tower", "linux", &key, &now()).unwrap();
     tower
 }
 

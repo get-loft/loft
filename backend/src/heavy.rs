@@ -224,7 +224,7 @@ fn order(mut waiting: Vec<(String, String)>, mut served: HashMap<String, u64>, m
 fn fits(l: &Live, m: &HelperMac) -> bool {
     let may = match &l.job.only {
         Some(only) => *only == m.name,
-        None => l.job.any || (l.want.folder.is_some() && m.system != crate::helpers::LINUX),
+        None => l.job.any || (l.want.folder.is_some() && m.system == crate::helpers::MAC),
     };
     may && !l.left.contains(&m.id)
 }

@@ -416,6 +416,14 @@ test("a job that waits for a paused Mac says so under its command", async () => 
   assert.deepEqual(under(), [undefined, undefined, undefined]);
 });
 
+test("a Windows PC and a Linux computer say what they are, and a PC is cleaned up by hand in PowerShell", async () => {
+  serve(queue({ helpers: [helper("m1", "Attic MacBook", { system: "mac" }), helper("m2", "tower", { system: "linux" }), helper("m3", "DEN", { system: "windows" })] }));
+  const c = await render();
+  assert.deepEqual([...c.macs().querySelectorAll("li")].slice(1).map((r) => [...r.querySelectorAll(".chip")].map((x) => x.textContent)), [["Online"], ["Linux", "Online"], ["Windows", "Online"]]);
+  await press(c.macs().querySelector<HTMLButtonElement>('button[aria-label="Remove DEN"]')!);
+  assert.match(dialog()!.textContent!, /paste this in that PC's PowerShell:Copywsl --unregister LoftCancel/);
+});
+
 test("Remove asks first, saying what is deleted, what stays and how to do it by hand, then takes the Mac off with a toast", async () => {
   serve(queue({ helpers: [helper("m1", "Attic MacBook", { running: 1 }), helper("m2", "Old Mini", { state: "offline", last_seen_at: ago(180) })] }));
   const c = await render();

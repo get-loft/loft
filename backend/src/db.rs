@@ -19,7 +19,7 @@ pub struct HelperMac {
     pub last_seen_at: String,
     /// The user keeps it for themselves: it gets no more jobs.
     pub paused: bool,
-    /// `mac`, or `linux` for a Linux computer.
+    /// `mac`, `linux`, or `windows` for a Windows PC, whose helper runs in WSL.
     pub system: String,
 }
 
@@ -1782,7 +1782,7 @@ CREATE TABLE IF NOT EXISTS heavy_jobs (
     data TEXT NOT NULL
 );
 -- The user's Helper Macs and other helper computers (helpers.rs). `key_hash`: the SHA-256 of the key only that one has.
--- `system`: `mac` or `linux`.
+-- `system`: `mac`, `linux` or `windows`.
 CREATE TABLE IF NOT EXISTS helper_macs (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

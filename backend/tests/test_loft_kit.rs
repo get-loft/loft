@@ -1200,7 +1200,9 @@ fn a_helper_mac_is_approved_by_its_code_then_runs_loft_in_helper_mode_and_reconn
     std::fs::set_permissions(bin.join("launchctl"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let _helper = Helper(home.join("pid"));
 
-    let line = json(port, "GET", "/api/helper-macs/line", None)["line"].as_str().unwrap().to_string();
+    let lines = json(port, "GET", "/api/helper-macs/line", None);
+    assert_eq!(lines["windows"], format!("irm http://127.0.0.1:{port}/helper/windows | iex"));
+    let line = lines["line"].as_str().unwrap().to_string();
     assert_eq!(line, format!("curl -fsSL http://127.0.0.1:{port}/helper/install | sh"));
     let mut terminal = Command::new("sh")
         .args(["-c", &format!("{line} 2>&1")])

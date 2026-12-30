@@ -8,8 +8,16 @@ use std::time::Instant;
 use super::Inner;
 use crate::state::AppState;
 
-/// What a computer says it is as it asks: `uname -s` in small letters. Any other is a Mac.
+/// What a computer says it is as it asks: `uname -s` in small letters, or `windows` for the Linux that install.ps1 made on a
+/// Windows PC. Any other is a Mac.
 pub const LINUX: &str = "linux";
+pub const WINDOWS: &str = "windows";
+pub const MAC: &str = "mac";
+
+/// The one of those that `said` is.
+pub fn system(said: &str) -> &'static str {
+    [LINUX, WINDOWS].into_iter().find(|s| *s == said).unwrap_or(MAC)
+}
 
 /// Whether this Loft's own program runs on Linux computers, which are all x86_64.
 const OWN: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
@@ -33,11 +41,11 @@ fn folder(state: &AppState) -> PathBuf {
     state.cfg.storage_dir.with_file_name("linux-helper")
 }
 
-/// The program for a computer of this `system`, of this Loft's version. For a Linux one it is built when it isn't there,
+/// The program for a computer of this `system`, of this Loft's version. For one with Linux it is built when it isn't there,
 /// unless that failed less than [`super::RETRY`] ago.
 pub fn program(state: &AppState, system: &str) -> Result<PathBuf, Not> {
     let mut h = state.helpers.lock();
-    if system != LINUX || OWN {
+    if system == MAC || OWN {
         return Ok(h.program.clone());
     }
     let built = folder(state).join(format!("loft-{}", h.version));
@@ -81,7 +89,7 @@ fn start(state: &AppState, h: &mut Inner) {
 
 /// Deletes what the builds left, once there is no Linux computer, unless one is under way.
 pub fn sweep(state: &AppState) {
-    let none = state.db.helper_macs().is_ok_and(|all| all.iter().all(|m| m.system != LINUX));
+    let none = state.db.helper_macs().is_ok_and(|all| all.iter().all(|m| m.system == MAC));
     // Locked, so no build starts meanwhile: moved aside first, as deleting takes a while.
     let h = state.helpers.lock();
     let (at, gone) = (folder(state), folder(state).with_file_name("linux-helper-old"));
