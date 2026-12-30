@@ -74,6 +74,7 @@ class Loft(http.server.BaseHTTPRequestHandler):
     answer = None  # what the user answers a computer that asks
     asked = None  # what it said it is
     be = "idle"
+    hidden = False  # whether the script for Linux is out of reach
     tries = None
     last = 0.0
 
@@ -89,7 +90,9 @@ class Loft(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         script = {"/helper/windows": "install.ps1", "/helper/install": "install.sh"}.get(self.path)
-        if script:
+        if self.path == "/helper/install" and Loft.hidden:
+            self.send_error(503)
+        elif script:
             text = (HELPERS / script).read_text(encoding="utf-8").replace("@URL@", Loft.url)
             self.reply(text, [("Content-Type", "text/plain; charset=utf-8")])
         elif self.path == "/helper/program":
@@ -258,6 +261,14 @@ def not_allowed():
         die(f"exit code {code}, Linuxes {linuxes()}, task {task()}, folder {FOLDER.exists()}")
 
 
+def out_of_reach_from_linux():
+    Loft.hidden = True
+    code, said = paste(True)
+    Loft.hidden = False
+    if code != 1 or "but the Linux inside it doesn't" not in said or "wsl --update" not in said or not nothing_left():
+        die(f"exit code {code}, Linuxes {linuxes()}, task {task()}, folder {FOLDER.exists()}")
+
+
 def allowed():
     code, _ = paste(True)
     if code or "system=windows" not in Loft.asked or f"name={os.environ['COMPUTERNAME']}".lower() not in Loft.asked.lower():
@@ -268,6 +279,11 @@ def allowed():
 def reaches_nothing():
     if Loft.tries != ["user loft loft", "the graphics card's tools", "end"]:
         die(f"what a job can reach: {Loft.tries}")
+    # The same tries work there for root, so it is Loft's setup that stops a job's.
+    tries = "mount -t drvfs C: /mnt && ls -d /mnt/Windows; umount /mnt; python3 -c 'import socket; socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM); print(\"a VSOCK socket\")'"
+    root = run("wsl.exe", "-d", "Loft", "-u", "root", "--cd", "/", "--exec", "sh", "-c", tries, check=False)
+    if "/mnt/Windows" not in root or "a VSOCK socket" not in root:
+        die(f"these tries prove nothing, as they don't work for root either: {root}")
 
 
 def goes_on():
@@ -304,16 +320,29 @@ def removed():
     within(90, nothing_left, "all is removed")
 
 
+def by_hand():
+    Loft.be = "idle"
+    code, _ = paste(True)
+    if code:
+        die(f"exit code {code}")
+    within(30, lambda: task() == "Running", "its task runs")
+    # The line that Settings > Heavy jobs shows for it.
+    run("wsl.exe", "--unregister", "Loft")
+    within(90, nothing_left, "the rest is removed")
+
+
 def joined(mine):
     failed = []
     for what, step in [
         ("not allowed: it shows the code, and leaves nothing", not_allowed),
+        ("out of reach from its Linux only: it says so, and leaves nothing", out_of_reach_from_linux),
         ("one line, and it joins as a Windows computer, by the PC's name", allowed),
         ("a job has no root, no Windows drive, no Windows program and no VSOCK socket, and finds the graphics card's tools", reaches_nothing),
         ("it starts at login, goes on in the background, and comes back when its Linux is stopped", goes_on),
         ("the PC is kept awake during a job only", awake_during_a_job),
         ("pasted again, it keeps its Linux", again),
         ("removed: Loft's Linux, its start at login and its folder are gone", removed),
+        ("its Linux deleted by hand: the rest goes by itself", by_hand),
         ("the user's Linux is as it was, and still their default", lambda: mine() or die("it changed")),
     ]:
         try:

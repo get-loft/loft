@@ -422,6 +422,8 @@ test("a Windows PC and a Linux computer say what they are, and a PC is cleaned u
   assert.deepEqual([...c.macs().querySelectorAll("li")].slice(1).map((r) => [...r.querySelectorAll(".chip")].map((x) => x.textContent)), [["Online"], ["Linux", "Online"], ["Windows", "Online"]]);
   await press(c.macs().querySelector<HTMLButtonElement>('button[aria-label="Remove DEN"]')!);
   assert.match(dialog()!.textContent!, /paste this in that PC's PowerShell:Copywsl --unregister LoftCancel/);
+  // They are in Loft's Linux, which Remove deletes.
+  assert.doesNotMatch(dialog()!.textContent!, /Stays: the programs/);
 });
 
 test("Remove asks first, saying what is deleted, what stays and how to do it by hand, then takes the Mac off with a toast", async () => {
