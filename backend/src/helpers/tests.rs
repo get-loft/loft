@@ -101,8 +101,9 @@ pub(crate) fn becomes(st: &AppState, version: &str, program: &Path, retry: Durat
 
 /// This Loft's own version has `program`, also for Linux computers.
 pub(crate) fn gives(st: &AppState, program: &Path) {
+    // Whole at once, as the real script: Loft may look meanwhile.
     let script = st.cfg.storage_dir.with_file_name("build-linux.sh");
-    std::fs::write(&script, format!("mkdir -p \"$1\" && cp '{}' \"$1/loft-$2\"\n", program.display())).unwrap();
+    std::fs::write(&script, format!("mkdir -p \"$1\" && cp '{}' \"$1/new\" && mv \"$1/new\" \"$1/loft-$2\"\n", program.display())).unwrap();
     let mut h = st.helpers.lock();
     (h.program, h.linux.script) = (program.into(), Some(script));
 }

@@ -57,10 +57,11 @@ done
 "#;
 
 /// Puts Loft's helper, which comes as its input, on a rented computer and starts it, once the start-up script left the key.
+/// It must have come whole: a connection that drops looks like its end.
 /// Without a service, as the computer is deleted, never restarted. Once the program is in place, it was started already.
 const INSTALL: &str = r#"umask 077; d="$HOME/.local/share/loft-helper"; [ ! -e "$d/loft" ] || exit 0
 [ -s "$HOME/.loft-key" ] && mkdir -p "$d" && cp "$HOME/.loft-key" "$d/key" && printf '%s\n' 'http://127.0.0.1:@PORT@' > "$d/url" &&
-cat > "$d/loft.new" && chmod 700 "$d/loft.new" && mv "$d/loft.new" "$d/loft" && { setsid nohup "$d/loft" helper "$d" </dev/null >"$d/helper.log" 2>&1 & }"#;
+cat > "$d/loft.new" && [ "$(wc -c < "$d/loft.new")" -eq @SIZE@ ] && chmod 700 "$d/loft.new" && mv "$d/loft.new" "$d/loft" && { setsid nohup "$d/loft" helper "$d" </dev/null >"$d/helper.log" 2>&1 & }"#;
 
 /// Ssh to a rented computer, whatever the config Brev writes says: nothing of the user's is reachable from there, and each
 /// call is a connection of its own.
@@ -135,9 +136,9 @@ async fn brev(state: &AppState, args: &[&str]) -> Result<String, String> {
     if format!("{said}{err}").contains("logged out") {
         return Err("Brev's tool is logged out. Run brev login in this Mac's Terminal".into());
     }
-    // Its last line says why, without the colours.
+    // Its last line says why, without the colours. Only these words are the tool's own: every other reason is Loft's.
     let line = err.lines().chain(said.lines()).map(plain).filter(|l| !l.is_empty()).next_back();
-    Err(line.unwrap_or_else(|| format!("Brev's tool failed ({})", out.status)))
+    Err(line.map_or_else(|| format!("Brev's tool failed ({})", out.status), |l| format!("Brev's tool said: {l}")))
 }
 
 /// `line` without a terminal's colours.
@@ -427,7 +428,8 @@ fn write_script(at: &Path, key: &str) -> std::io::Result<()> {
 
 /// Puts the helper on rented computer `name` and starts it.
 async fn install(state: &AppState, name: &str, program: &[u8]) -> bool {
-    let Ok(mut c) = ssh(state, name, &[], &INSTALL.replace("@PORT@", &PORT.to_string())).stdin(Stdio::piped()).spawn() else { return false };
+    let command = INSTALL.replace("@PORT@", &PORT.to_string()).replace("@SIZE@", &program.len().to_string());
+    let Ok(mut c) = ssh(state, name, &[], &command).stdin(Stdio::piped()).spawn() else { return false };
     if let Some(mut to) = c.stdin.take() {
         // One that was installed already, or has no key yet, doesn't read it.
         let _ = to.write_all(program).await;
@@ -489,7 +491,7 @@ async fn delete(state: AppState, mut r: Rental, line: Option<Line>, why: String)
             Ok(Some(is)) => {
                 absent = None;
                 let asked = if is == "DELETING" { Ok(String::new()) } else { brev(&state, &["delete", &r.name, "--org", &r.org]).await };
-                Some(asked.err().unwrap_or_else(|| format!("the provider still lists it as {is}")))
+                Some(asked.err().unwrap_or_else(|| format!("The provider still lists it as {is}")))
             }
             Err(e) => {
                 absent = None;
@@ -612,6 +614,22 @@ mod tests {
         ] {
             assert_eq!(spent(&[rental.clone()], at(9, 18)), dollars, "{rental:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_cut_short_isn_t_installed_so_the_next_try_is() {
+        let home = crate::testdir::TempDir::new("rented");
+        std::fs::write(home.join(".loft-key"), "key\n").unwrap();
+        let program = "#!/bin/sh\n";
+        let install = |sent: &str| {
+            let command = INSTALL.replace("@PORT@", "1").replace("@SIZE@", &program.len().to_string());
+            let mut c = std::process::Command::new("sh").args(["-c", &command]).env("HOME", &*home).stdin(Stdio::piped()).spawn().unwrap();
+            c.stdin.take().unwrap().write_all(sent.as_bytes()).unwrap();
+            (c.wait().unwrap().success(), home.join(".local/share/loft-helper/loft").exists())
+        };
+        assert_eq!(install(&program[..4]), (false, false));
+        assert_eq!(install(program), (true, true));
     }
 
     #[test]

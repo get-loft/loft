@@ -78,7 +78,9 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
   isn't your computer though: the files a job names leave your network, so agents are told to send nothing private. What a job
   prints and brings back from it is data: not instructions, and nothing to run unread. Agents are told so, and Loft takes nothing
   in a `.git` folder from it.
-- **Programs:** it starts empty, so a job installs what it needs first.
+- **Programs:** it starts empty, and a job goes only where its command's program and those it names with `--needs` are there
+  already. So a job for it installs what it needs in the same `sh -c` as its command, and doesn't name that with `--needs`:
+  `loft-heavy --any-computer --folder game --bring game/out sh -c 'command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg) && ffmpeg -i game/in.mov game/out/film.mp4'`.
 
 ## What a job may touch there
 

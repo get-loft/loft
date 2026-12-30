@@ -88,6 +88,7 @@ can't run Loft's helper, so it isn't offered.
 
 - `touch brev/keeps`: it deletes no computer. `rm` it to have it do so again.
 - `touch brev/down`: it can't say which computers there are.
+- `touch brev/logged-out`: it is logged out.
 - `brev/calls` has a line for each time Loft ran it, and `brev/there/<name>` is a computer's state (`RUNNING`).
 
 ## The fake GitHub

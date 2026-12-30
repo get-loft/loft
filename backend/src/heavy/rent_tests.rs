@@ -253,7 +253,7 @@ async fn when_none_can_be_rented_a_job_goes_back_to_the_queue_or_ends_and_says_w
     until("it to wait", 30, || for_rented(&st).len() == 1).await;
     // Without renting it would end at once: no computer has the program.
     let (code, _, err) = ran(&st, &a, &["--any-computer", "no-such-renderer"]).await;
-    let why = "Loft couldn't rent a computer for this job: dear costs $9.00 an hour now, over your highest price; none: no capacity for none; none-too: no capacity for none-too.\n";
+    let why = "Loft couldn't rent a computer for this job: dear costs $9.00 an hour now, over your highest price; none: Brev's tool said: no capacity for none; none-too: Brev's tool said: no capacity for none-too.\n";
     assert_eq!(code, 1);
     assert!(err.starts_with("No computer connected to Loft has all this heavy job needs. It waits for one that Loft rents: place 2 of 2") && err.contains(why), "{err}");
     assert!(err.ends_with(&format!("Not run: {} has no no-such-renderer, and there is no other computer left to try.\n", mac_name())), "{err}");
@@ -284,7 +284,18 @@ async fn one_that_can_t_be_deleted_is_in_needs_you_until_it_is_gone_and_no_other
     let item = items(&st).await[0].clone();
     assert_eq!((&item["title"], &item["text"]), (&json!(format!("{name} may still cost money")), &json!(format!("Brev's tool said: {name} can't be deleted yet"))));
     assert!(item["reason"].as_str().unwrap().starts_with("Loft can't delete this rented computer, and goes on trying."));
-    assert_eq!(view(&st).await["computers"][0]["stuck"], format!("{name} can't be deleted yet"));
+    assert_eq!(view(&st).await["computers"][0]["stuck"], format!("Brev's tool said: {name} can't be deleted yet"));
+    // Loft's own words aren't the tool's.
+    p.set("logged-out", true);
+    let own = "Brev's tool is logged out. Run brev login in this Mac's Terminal";
+    for _ in 0..200 {
+        if items(&st).await[0]["text"] == own {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!((&items(&st).await[0]["text"], &view(&st).await["computers"][0]["stuck"]), (&json!(own), &json!(own)));
+    p.set("logged-out", false);
     let (_, _, err) = ran(&st, &a, &["--any-computer", "no-such-renderer"]).await;
     assert!(err.contains(&format!("{name}, rented before, couldn't be deleted yet.")), "{err}");
     assert_eq!(p.asked().len(), 1);

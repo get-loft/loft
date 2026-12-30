@@ -53,7 +53,7 @@ export function RentedComputers({ rent, onChanged }: { rent: Rent; onChanged: ()
                   <StateChip {...rentedState(r)} />
                 </div>
                 <div className="font-mono text-[12px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{`${r.kind} · ${dollars(r.price)} an hour · ${fmtSpan(hours * 3600)} · ${dollars(hours * r.price)}`}</div>
-                {r.stuck && <p className="text-[12.5px] text-bad [overflow-wrap:anywhere]">It may still cost money. Loft goes on trying, or delete it in Brev. Brev's tool said: {r.stuck}</p>}
+                {r.stuck && <p className="text-[12.5px] text-bad [overflow-wrap:anywhere]">It may still cost money. Loft goes on trying, or delete it in Brev. {r.stuck}</p>}
               </li>
             );
           })}

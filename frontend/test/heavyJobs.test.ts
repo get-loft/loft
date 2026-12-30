@@ -604,13 +604,13 @@ test("renting is off, and turning it on first asks which computers in which orde
 
 test("a rented computer shows its state, price, time and cost, and one that can't be deleted that it may still cost", async () => {
   const one = (state: string, min: number, stuck: string | null = null) => ({ name: `loft-rent-${state}`, kind: "a10-large", price: 2.5, created_at: ago(min), state, stuck });
-  rents({ on: true, kinds: ["a10-large"], price: 3, month: 40 }, { spent: 7.456, computers: [one("running", 60), one("starting", 2), one("deleting", 120, "it can't be deleted yet")], failed: "a10-large: no capacity" });
+  rents({ on: true, kinds: ["a10-large"], price: 3, month: 40 }, { spent: 7.456, computers: [one("running", 60), one("starting", 2), one("deleting", 120, "Brev's tool is logged out. Run brev login in this Mac's Terminal")], failed: "a10-large: no capacity" });
   const c = await render();
   const rows = [...card(c.div).querySelectorAll("li")].map((li) => [...li.children].map((e) => e.textContent));
   assert.deepEqual(rows, [
     ["loft-rent-runningRunning", "a10-large · $2.50 an hour · 1h · $2.50"],
     ["loft-rent-startingStarting", "a10-large · $2.50 an hour · 2m · $0.09"],
-    ["loft-rent-deletingCan't delete", "a10-large · $2.50 an hour · 2h · $5.00", "It may still cost money. Loft goes on trying, or delete it in Brev. Brev's tool said: it can't be deleted yet"],
+    ["loft-rent-deletingCan't delete", "a10-large · $2.50 an hour · 2h · $5.00", "It may still cost money. Loft goes on trying, or delete it in Brev. Brev's tool is logged out. Run brev login in this Mac's Terminal"],
   ]);
   assert.match(card(c.div).textContent!, /Loft couldn't rent a computer the last time: a10-large: no capacity\./);
   assert.match(card(c.div).textContent!, /Spent this month: \$7\.46 of \$40\.00/);

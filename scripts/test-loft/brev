@@ -1,10 +1,11 @@
 #!/bin/sh
 # A fake of NVIDIA Brev's command line tool, for a test Loft and Loft's own tests (docs/test-loft.md). Its computers are
 # files in ../brev/there, each with its state. `keeps`, a file beside that: it deletes none. `down`: it can't say what
-# there is.
+# there is. `logged-out`: it says only that.
 d=$(cd "$(dirname "$0")/.." && pwd -P)/brev
 echo "$*" >> "$d/calls"
 cd "$d/there" || exit 1
+[ ! -e ../logged-out ] || { echo 'You are currently logged out' >&2; exit 1; }
 case "$1 $2" in
   "ls orgs") echo '[{"name":"home","is_active":false},{"name":"films","is_active":true}]' ;;
   "search --json")
