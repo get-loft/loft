@@ -23,13 +23,21 @@ export type HeavyJob = {
   exit_code: number | null;
 };
 
-/** Another Mac of the user that runs heavy jobs for this Loft. `updating`: it has another version than this Loft,
- *  and gets this one's by itself; `update_error`: why its last try failed. `paused`: it gets no jobs until resumed, whatever its state. */
-export type HelperMac = { id: string; name: string; system?: "mac" | "linux" | "windows"; state: "online" | "offline" | "updating"; paused: boolean; at_once: number; running: number; update_error: string | null; last_seen_at: string };
+/** A computer's kind. */
+export type System = "mac" | "linux" | "windows";
+export const SYSTEMS: readonly (readonly [System, string])[] = [["mac", "Mac"], ["windows", "Windows"], ["linux", "Linux"]];
+export const systemName = (s: System) => SYSTEMS.find(([v]) => v === s)![1];
 
-/** A Mac that asked to be a Helper Mac in the last minutes. While it waits it has its code, and how many seconds that
- *  can still be allowed; `left`: its Terminal stopped waiting. */
-export type HelperAsk = { id: string; name: string; state: "waiting" | "allowed" | "denied" | "expired" | "left"; code: string | null; expires_in: number | null };
+/** What the user calls a helper of that kind (GLOSSARY.md): only a Mac is a Helper Mac. */
+export const helperTerm = (s: System) => (s === "mac" ? "Helper Mac" : "helper computer");
+
+/** Another computer of the user that runs heavy jobs for this Loft. `updating`: it has another version than this Loft,
+ *  and gets this one's by itself; `update_error`: why its last try failed. `paused`: it gets no jobs until resumed, whatever its state. */
+export type HelperMac = { id: string; name: string; system: System; state: "online" | "offline" | "updating"; paused: boolean; at_once: number; running: number; update_error: string | null; last_seen_at: string };
+
+/** A computer that asked to be a helper in the last minutes. While it waits it has its code, and how many seconds that
+ *  can still be allowed; `left`: its terminal stopped waiting. */
+export type HelperAsk = { id: string; name: string; system: System; state: "waiting" | "allowed" | "denied" | "expired" | "left"; code: string | null; expires_in: number | null };
 
 /** This Mac's name, how many heavy jobs it runs at once, and the jobs: those waiting in the order they start, those that
  *  ended the latest first. Then the Helper Macs, and the Macs that ask to be one, oldest first; and the line that takes Loft's helper off a Mac. */

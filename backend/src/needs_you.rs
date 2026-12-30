@@ -507,11 +507,11 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
 
-    // Another Mac asks to be a Helper Mac: the code is the item's text, shown whole on every client beside Allow.
     for (name, since, why) in crate::helpers::rent::undeleted(state) {
         items.push(undeleted_item(state, &name, since, &why));
     }
-    for (id, title, code, at) in crate::helpers::waiting(state) {
+    // Another computer asks to be a helper: the code is the item's text, shown whole on every client beside Allow.
+    for crate::helpers::Waiting { id, title, reason, code, at } in crate::helpers::waiting(state) {
         let base = format!("/api/helper-macs/asks/{id}");
         let page = "/settings/heavy";
         let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| page.to_string(), |web| format!("{web}{page}"));
@@ -520,7 +520,7 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
             kind: crate::helpers::ITEM,
             urgency: 2,
             title: text(&title, MAX_TITLE),
-            reason: "Allow only if the Terminal on that Mac shows this code. Heavy jobs run there as you, with your full access on that Mac.".into(),
+            reason: reason.into(),
             text: code,
             agent: None,
             task_id: None,

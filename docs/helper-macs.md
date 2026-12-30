@@ -9,7 +9,7 @@ jobs**. [ADR 0014](adr/0014-a-helper-mac-runs-loft-in-helper-mode.md) says why i
 You need a second Mac with the same kind of processor as the main one, both on your [Tailscale](https://tailscale.com)
 network, and Loft served there (`tailscale serve --bg 7420` on the main Mac).
 
-1. On the main Mac's Loft, open **Settings › Heavy jobs** and press **+ Add a Helper Mac**.
+1. On the main Mac's Loft, open **Settings › Heavy jobs** and press **+ Add a computer**, then **Mac**.
 2. Paste the line it shows in the other Mac's Terminal, as yourself, without `sudo`. A 6-digit code appears there.
 3. Loft shows that Mac's name and a code, there and in **Needs you**. Press **Allow** only if it is the same code. It
    expires after 2 minutes: paste the line again for a new one.
@@ -19,7 +19,7 @@ itself on your Loft's version. The number beside each Mac is how many heavy jobs
 
 ### A Linux computer
 
-An x86_64 Linux computer joins the same way: paste the same line in its terminal, logged in as yourself. It needs
+An x86_64 Linux computer joins the same way: choose **Linux** and paste the line in its terminal, logged in as yourself. It needs
 systemd, as Ubuntu, Debian, Fedora and most others have, and `rustup` on the main Mac, which builds the program for it.
 The first time that takes a few minutes, and the terminal waits. The helper starts with the computer, before you log in.
 
@@ -30,12 +30,8 @@ they make may differ. `~/.local/share/loft-helper/helper.log` is its log.
 ### A Windows PC
 
 A PC with an Intel or AMD processor and Windows 11, or Windows 10 kept up to date, joins too. It needs Tailscale and
-[WSL](https://learn.microsoft.com/windows/wsl/), the part of Windows that runs Linux. Paste this in PowerShell, as yourself,
-with the address your Loft has in the other line:
-
-```powershell
-irm https://<your Loft's address>/helper/windows | iex
-```
+[WSL](https://learn.microsoft.com/windows/wsl/), the part of Windows that runs Linux. Choose
+**Windows** and paste the line in PowerShell, as yourself.
 
 It first checks Windows, WSL and the connection, and says what to do when one isn't fine. Then it downloads a Linux of
 Loft's own (Ubuntu, about 400 MB), shows a code to compare, and joins once you press **Allow**. Not allowed, that Linux is
@@ -120,4 +116,4 @@ job starts again on another Mac, or fails if it was only for that one. So nothin
    doesn't open there, the helper can't reach it either. On the main Mac, `tailscale serve status` should list Loft.
 3. Read the end of its log, on the Helper Mac: `tail ~/Library/Logs/loft-helper.log`. `can't reach` or `doesn't answer`
    is the connection. `doesn't know this Mac's key` means that Mac must be added again.
-4. Paste the line from **+ Add a Helper Mac** again. It stays the same Helper Mac, with a new key and a fresh helper.
+4. Paste the line from **+ Add a computer** again. It stays the same Helper Mac, with a new key and a fresh helper.

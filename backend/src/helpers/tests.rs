@@ -330,7 +330,7 @@ fn an_update_that_failed_is_tried_again_after_5_minutes() {
 fn a_mac_s_name_is_one_short_line() {
     assert_eq!(clean_name("  Attic\nMacBook\u{202e} "), "AtticMacBook");
     assert_eq!(clean_name("Zoë’s Mac"), "Zoë’s Mac");
-    assert_eq!(clean_name(" \n"), "A Mac");
+    assert_eq!(clean_name(" \n"), "A computer");
     assert_eq!(clean_name(&"x".repeat(500)).len(), 60);
 }
 
@@ -387,7 +387,9 @@ async fn a_windows_pc_joins_with_a_line_of_its_own_and_is_shown_as_one_with_the_
 
     let mut open = l.http.post(format!("{}/helper/ask", l.base)).header("content-type", FORM).body("name=DEN&system=windows").send().await.unwrap();
     line(&mut open).await;
-    assert_eq!(l.items().await[0]["title"], "DEN (Windows) asks to be a helper computer");
+    let item = l.items().await.remove(0);
+    assert_eq!(item["title"], "DEN (Windows) asks to be a helper computer");
+    assert_eq!(item["reason"], "Allow only if PowerShell on that Windows PC shows this code. Heavy jobs run there in a Linux of Loft's own, apart from your Windows files.");
     assert_eq!(l.answer("DEN", true).await, 200);
     let view = l.get("/heavy-jobs").await;
     assert_eq!((&view["asks"][0]["system"], &view["helpers"][0]["system"]), (&json!("windows"), &json!("windows")));
@@ -406,7 +408,9 @@ async fn a_linux_computer_gets_a_program_built_for_it_for_each_version_of_loft_u
     let mac = l.add("Attic", "").await;
     let mut open = l.http.post(format!("{}/helper/ask", l.base)).header("content-type", FORM).body("name=tower&system=linux").send().await.unwrap();
     line(&mut open).await;
-    assert_eq!(l.items().await[0]["title"], "tower (Linux) asks to be a helper computer");
+    let item = l.items().await.remove(0);
+    assert_eq!(item["title"], "tower (Linux) asks to be a helper computer");
+    assert_eq!(item["reason"], "Allow only if the terminal on that Linux computer shows this code. Heavy jobs run there as you, with your full access on that computer.");
     assert_eq!(l.answer("tower", true).await, 200);
     let key = line(&mut open).await.strip_prefix("key ").unwrap().to_string();
     let view = l.get("/heavy-jobs").await;

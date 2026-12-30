@@ -171,10 +171,10 @@ fn one_line(text: &str, most: usize) -> String {
     text.chars().filter(plain).take(most).collect::<String>().trim().into()
 }
 
-/// A Mac's name as it says it: it is shown beside Allow.
+/// A computer's name as it says it: it is shown beside Allow.
 fn clean_name(name: &str) -> String {
     let name = one_line(name, 60);
-    if name.is_empty() { "A Mac".into() } else { name }
+    if name.is_empty() { "A computer".into() } else { name }
 }
 
 // ---- what a Helper Mac calls ----------------------------------------------
@@ -441,14 +441,34 @@ fn look(state: &AppState, now: Instant) {
 
 // ---- what the user's apps call --------------------------------------------
 
-/// The Macs that wait for an answer, oldest first, for Needs you: id, what it asks, code and since when.
-pub fn waiting(state: &AppState) -> Vec<(String, String, String, String)> {
+/// A computer that waits for an answer, for Needs you.
+pub struct Waiting {
+    pub id: String,
+    /// What it asks, and what to compare its `code` with: both say its kind.
+    pub title: String,
+    pub reason: &'static str,
+    pub code: String,
+    pub at: String,
+}
+
+/// The computers that wait for an answer, oldest first.
+pub fn waiting(state: &AppState) -> Vec<Waiting> {
     let asks = |a: &Ask| match a.system {
-        MAC => format!("{} asks to be a Helper Mac", a.name),
-        linux::WINDOWS => format!("{} (Windows) asks to be a helper computer", a.name),
-        _ => format!("{} (Linux) asks to be a helper computer", a.name),
+        MAC => (format!("{} asks to be a Helper Mac", a.name), "Allow only if the Terminal on that Mac shows this code. Heavy jobs run there as you, with your full access on that Mac."),
+        linux::WINDOWS => (
+            format!("{} (Windows) asks to be a helper computer", a.name),
+            "Allow only if PowerShell on that Windows PC shows this code. Heavy jobs run there in a Linux of Loft's own, apart from your Windows files.",
+        ),
+        _ => (
+            format!("{} (Linux) asks to be a helper computer", a.name),
+            "Allow only if the terminal on that Linux computer shows this code. Heavy jobs run there as you, with your full access on that computer.",
+        ),
     };
-    state.helpers.lock().asks.iter().filter(|a| a.state == "waiting").map(|a| (a.id.clone(), asks(a), a.code.clone(), a.asked_at.clone())).collect()
+    let one = |a: &Ask| {
+        let (title, reason) = asks(a);
+        Waiting { id: a.id.clone(), title, reason, code: a.code.clone(), at: a.asked_at.clone() }
+    };
+    state.helpers.lock().asks.iter().filter(|a| a.state == "waiting").map(one).collect()
 }
 
 /// For `GET /api/heavy-jobs`: the Helper Macs (`system` is `mac`, `linux` or `windows`; `state` is `online`, `offline` or `updating`: another version than this
@@ -498,7 +518,7 @@ pub struct Answer {
 
 /// `POST /api/helper-macs/asks/{id} {allow}`: the user allows or denies a Mac that asks. 409 once it no longer waits.
 pub async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, Json(answer): Json<Answer>) -> ApiResult<Value> {
-    let over = || ApiError(StatusCode::CONFLICT, "This Mac no longer waits for an answer. Paste the line there again for a new code.".into());
+    let over = || ApiError(StatusCode::CONFLICT, "This computer no longer waits for an answer. Paste the line there again for a new code.".into());
     if !answer.allow {
         return if end(&state, &id, "denied", "refused Loft's user didn't allow this computer.\n".into()) { Ok(Json(json!({ "ok": true }))) } else { Err(over()) };
     }

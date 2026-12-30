@@ -72,7 +72,7 @@ It talks to nothing outside the machine: GitHub is the fake (`LOFT_GITHUB_API_UR
 fake, `gh` refuses, the projects' remotes are local, git fetches GitHub repos from those remotes instead of
 github.com (`LOFT_GITHUB_GIT_URL`), and the push relay address is one Loft refuses, so nothing is pushed to a phone. It starts with the sample projects, Loft's own agent and a Dev agent on the first project.
 
-Settings › Heavy jobs › Add a Helper Mac gives a line with the test Loft's own address (`LOFT_HELPER_URL`), in place of
+Settings › Heavy jobs › Add a computer gives lines with the test Loft's own address (`LOFT_HELPER_URL`), in place of
 the Tailscale https one. Don't paste it as it is: it would install the helper as a service of this Mac's user. Nor the
 line in the Remove dialog, which takes this Mac's own helper off. The test
 `a_helper_mac_is_approved_…` in `backend/tests/test_loft_kit.rs` runs both with a `HOME` of its own and a fake `launchctl`.

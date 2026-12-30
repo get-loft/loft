@@ -10,7 +10,7 @@ export function ExpiresIn({ left, read }: { left: number; read: unknown }) {
   return <>expires in {fmtDuration(until - now)}</>;
 }
 
-/** The code a Mac that asks to be a Helper Mac shows, in Needs you: large, to compare, with the time it has left. */
+/** The code a computer that asks to be a helper shows, in Needs you: large, to compare, with the time it has left. */
 export function HelperCode({ code, left, read }: { code: string; left: number; read: unknown }) {
   return (
     <div role="group" aria-label="Code" className="flex flex-wrap items-baseline gap-x-3 rounded-xl border border-line bg-ink-900 px-3.5 py-2.5 font-mono text-[24px] tracking-[0.12em] text-fg tabular-nums">

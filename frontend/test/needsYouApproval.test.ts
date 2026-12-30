@@ -250,10 +250,10 @@ test("a reply still starts empty, to the agent, with Send", () => {
   unmount();
 });
 
-test("a Mac that asks to be a Helper Mac shows its code large with the time left, and Allow, Deny and Open Heavy jobs", async () => {
+test("a computer that asks to be a helper shows its kind, its code large with the time left, and Allow, Deny and Open Heavy jobs", async () => {
   const path = "/api/helper-macs/asks/x";
   const it = item({
-    id: "helper_mac:x", type: "helper_mac", urgency: 2, agent: null, title: "Attic MacBook asks to be a Helper Mac", text: "482 913", age_seconds: 18,
+    id: "helper_mac:x", type: "helper_mac", urgency: 2, agent: null, title: "tower (Linux) asks to be a helper computer", reason: "Allow only if the terminal on that Linux computer shows this code.", text: "482 913", age_seconds: 18,
     actions: [
       { kind: "approve", label: "Allow", method: "POST", path, body: { allow: true } },
       { kind: "deny", label: "Deny", method: "POST", path, body: { allow: false } },
@@ -263,7 +263,8 @@ test("a Mac that asks to be a Helper Mac shows its code large with the time left
   const div = document.body.appendChild(document.createElement("div"));
   const root = createRoot(div);
   await act(async () => root.render(h(MemoryRouter, null, h(ItemCard, { item: it, fresh: true, onDone: () => {}, onMerge: () => {} }))));
-  assert.equal(div.querySelector(".chip")!.textContent, "Helper Mac");
+  assert.equal(div.querySelector(".chip")!.textContent, "Helper computer");
+  assert.match(div.textContent!, /tower \(Linux\) asks to be a helper computer.*that Linux computer shows this code\.482 913/);
   assert.match(div.querySelector("[aria-label=Code]")!.textContent!, /^482 913expires in 1m 4[12]s$/);
   assert.equal(div.textContent!.split("482 913").length, 2, "once");
   assert.equal(div.querySelector("a")!.getAttribute("href"), "/settings/heavy");

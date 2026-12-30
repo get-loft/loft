@@ -1499,9 +1499,9 @@ export const api = {
   saveRent: (rent: import("./heavyJobs").RentSettings) => req<SettingsView>("PUT", "/settings", { rent }),
   /** The kinds of computer Loft can rent now, and what keeps it from renting any. */
   rentKinds: () => req<{ kinds: import("./heavyJobs").RentKind[]; problem: string | null }>("GET", "/heavy-jobs/kinds"),
-  /** The line that makes another Mac a Helper Mac, null when Loft has no Tailscale https address. */
-  helperLine: () => req<{ line: string | null }>("GET", "/helper-macs/line"),
-  /** Allows or denies a Mac that asks to be a Helper Mac. */
+  /** The line that makes another Mac or a Linux computer a helper, and the one for a Windows PC: null when Loft has no Tailscale https address. */
+  helperLine: () => req<{ line: string | null; windows: string | null }>("GET", "/helper-macs/line"),
+  /** Allows or denies a computer that asks to be a helper. */
   answerHelper: (id: string, allow: boolean) => req<{ ok: boolean }>("POST", `/helper-macs/asks/${encodeURIComponent(id)}`, { allow }),
   /** How many heavy jobs a Helper Mac runs at once. */
   saveHelper: (id: string, at_once: number) => req<{ ok: boolean }>("PUT", `/helper-macs/${encodeURIComponent(id)}`, { at_once }),
