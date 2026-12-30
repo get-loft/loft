@@ -624,7 +624,7 @@ mod tests {
         let program = "#!/bin/sh\n";
         let install = |sent: &str| {
             let command = INSTALL.replace("@PORT@", "1").replace("@SIZE@", &program.len().to_string());
-            let mut c = std::process::Command::new("sh").args(["-c", &command]).env("HOME", &*home).stdin(Stdio::piped()).spawn().unwrap();
+            let mut c = crate::sys::command("sh").args(["-c", &command]).env("HOME", &*home).stdin(Stdio::piped()).spawn().unwrap();
             c.stdin.take().unwrap().write_all(sent.as_bytes()).unwrap();
             (c.wait().unwrap().success(), home.join(".local/share/loft-helper/loft").exists())
         };
