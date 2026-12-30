@@ -20,6 +20,8 @@ let createRoot: typeof import("react-dom/client").createRoot;
 let server: any;
 let token: string;
 let sent: any[];
+/** Holds the server's answers until it resolves, for what happens while a save runs. */
+let held: Promise<void> | undefined;
 const view = () => ({ settings: { ...server, github_token: "" }, github_token_set: token !== "", restart_fields: ["projects_dir"], pending_restart: [], running_agents: 0 });
 before(async () => {
   ({ createRoot } = await import("react-dom/client"));
@@ -33,6 +35,7 @@ before(async () => {
     // As it goes over the wire: what's undefined is left out.
     const { github_token, ...rest } = JSON.parse(JSON.stringify(body));
     sent.push(JSON.parse(JSON.stringify(body)));
+    await held;
     if (rest.backup_dir === "/refused") throw new Error("Backups can't go there");
     server = { ...server, ...rest };
     if (github_token !== undefined) token = github_token;
@@ -44,6 +47,7 @@ beforeEach(() => {
   server = { projects_dir: "~/dev", claude_bin: "claude", ssh_host: "demo-mac", auto_update: true, update_from: "", messaging_rules: true, max_agents: 60, backup_dir: "/Volumes/Demo", upload_types: ["log", "txt"], disk_writes_day_gb: null, ci_slots: 1, heavy_jobs: 2 };
   token = "saved";
   sent = [];
+  held = undefined;
 });
 const mounted: (() => unknown)[] = [];
 afterEach(async () => {
@@ -119,6 +123,10 @@ test("a setting put back as it was isn't a change, and an emptied one is sent em
   await c.type("Claude command", "claude2");
   await c.type("Claude command", "claude");
   assert.equal(c.unsaved(), false);
+  // Nor once another tab saves a new one.
+  server.claude_bin = "claude3";
+  await agentUpdated();
+  assert.deepEqual([c.input("Claude command").value, c.unsaved()], ["claude3", false]);
   await c.type("SSH host", "");
   await c.click("Save");
   assert.deepEqual([sent, server.ssh_host, c.unsaved()], [[{ ssh_host: "" }], "", false]);
@@ -147,4 +155,78 @@ test("the file types and the backups folder each go on their own; a refused fold
   await b.type("Backups folder", "");
   await b.click("Save");
   assert.deepEqual([sent.at(-1), server.backup_dir, b.unsaved()], [{ backup_dir: "" }, "", false]);
+});
+
+/** Clicks Save, runs `meanwhile` before the server answers, then lets it answer. */
+const whileSaving = async (c: Awaited<ReturnType<typeof tab>>, meanwhile: () => Promise<unknown>) => {
+  let answer!: () => void;
+  held = new Promise((r) => (answer = r));
+  await c.click("Save");
+  await meanwhile();
+  held = undefined;
+  await act(async () => answer());
+  await flush();
+};
+
+test("a setting changed again while its save runs stays as an unsaved change, also when put back as it was", async () => {
+  const c = await tab();
+  await c.type("SSH host", "studio");
+  await whileSaving(c, () => c.type("SSH host", "attic"));
+  assert.deepEqual([server.ssh_host, c.input("SSH host").value, c.unsaved()], ["studio", "attic", true]);
+  await whileSaving(c, async () => {
+    await c.type("SSH host", "studio");
+    // The settings read meanwhile are still the ones from before the save.
+    await agentUpdated();
+  });
+  assert.deepEqual([server.ssh_host, c.input("SSH host").value, c.unsaved()], ["attic", "studio", true]);
+  await c.click("Save");
+  assert.deepEqual([sent.at(-1), c.unsaved()], [{ ssh_host: "studio" }, false]);
+});
+
+test("a token typed while another saves stays, to save next", async () => {
+  const c = await tab("accounts");
+  await c.type("GitHub token", "ghp_one");
+  await whileSaving(c, () => c.type("GitHub token", "ghp_two"));
+  assert.deepEqual([token, c.input("GitHub token").value, c.unsaved()], ["ghp_one", "ghp_two", true]);
+  await c.click("Save");
+  assert.deepEqual([token, c.unsaved()], ["ghp_two", false]);
+});
+
+test("a change another tab saved too is over: it doesn't come back when that tab saves something else", async () => {
+  const c = await tab();
+  await c.type("SSH host", "studio");
+  server.ssh_host = "studio";
+  await agentUpdated();
+  assert.equal(c.unsaved(), false);
+  server.ssh_host = "attic";
+  await agentUpdated();
+  assert.deepEqual([c.input("SSH host").value, c.unsaved()], ["attic", false]);
+});
+
+test("an emptied number is a change, though nothing is saved for it, and is refused", async () => {
+  api.diskWrites = async () => ({ since: new Date().toISOString(), day: { total: 0, loft: 0, agents: 0, top: [], loft_ci: [], unattributed: 0 }, days: [], line_gb: 250, default_line_gb: 250, wear: null });
+  const c = await tab("mac");
+  await c.click("Automatic cleanup settings");
+  const label = "Warn when the disk writes of a day pass (GB)";
+  await c.type(label, "");
+  assert.deepEqual([c.input(label).value, c.unsaved()], ["", true]);
+  await c.click("Save");
+  assert.deepEqual(sent, []);
+  assert.match(c.div.textContent!, /must be a whole number of GB/);
+});
+
+test("turning auto-update off drops a branch typed under it", async () => {
+  const c = await tab("updates");
+  const auto = () => act(async () => c.div.querySelector<HTMLElement>("#updates [role=switch]")!.click());
+  await c.type("Update from", "develop");
+  await auto();
+  await auto();
+  assert.deepEqual([c.input("Update from").value, c.unsaved()], ["", false]);
+});
+
+test("a refused limit goes back to the one saved last, not the one the page opened with", async () => {
+  const c = await tab();
+  await c.limit("100");
+  await c.limit("0");
+  assert.equal(c.input("Agent limit").value, "100");
 });

@@ -521,6 +521,11 @@ export default function SettingsPage() {
   // Write-only: undefined keeps the saved token, "" clears it.
   const [token, setToken] = useState<string | undefined>(undefined);
   const save = useAction();
+  // An edit that matches what's saved is dropped, or it would come back once another tab saves something else. Not
+  // while a save runs: what's saved is about to change.
+  useEffect(() => {
+    if (view && !save.busy) setEdits((e) => unsaved(e, view.settings));
+  }, [view, save.busy]);
   const [err, setErr] = useState<string | null>(null);
   const [folderErr, setFolderErr] = useState<string | null>(null);
   const [typesErr, setTypesErr] = useState<string | null>(null);
@@ -558,7 +563,8 @@ export default function SettingsPage() {
     // It reads its own.
     if (page.id === "heavy") return offers.heavy_jobs && <HeavyJobs />;
     if (!view || !draft) return err ? <ErrorLine error={err} /> : <div className="skeleton h-96 rounded-2xl" />;
-    const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setEdits((e) => unsaved({ ...e, [k]: v }, view.settings));
+    const edit = (change: (e: Partial<Settings>) => Partial<Settings>) => setEdits((e) => (save.busy ? change(e) : unsaved(change(e), view.settings)));
+    const set = <K extends keyof Settings>(k: K, v: Settings[K]) => edit((e) => ({ ...e, [k]: v }));
     switch (page.id) {
       case "general":
         return (
@@ -627,7 +633,7 @@ export default function SettingsPage() {
                 <Toggle
                   on={draft.auto_update}
                   // Off hides Update from, so a branch typed there goes back to the saved one: none is saved unseen.
-                  onChange={(v) => setEdits(({ update_from: _, ...e }) => unsaved({ ...e, auto_update: v }, view.settings))}
+                  onChange={(v) => edit(({ update_from: _, ...e }) => ({ ...e, auto_update: v }))}
                   label="Install updates automatically"
                   help="Checks for new commits every minute. Installs once no agent is running, then restarts once the CI runs under way end."
                   end
@@ -737,7 +743,8 @@ export default function SettingsPage() {
       const { upload_types, backup_dir, ...rest } = changed;
       if (token !== undefined) rest.github_token = token;
       if (Object.keys(rest).length > 0) await send(rest);
-      setToken(undefined);
+      // One typed while this one was saving stays.
+      setToken((t) => (t === token ? undefined : t));
       if (upload_types) await send({ upload_types }).catch((e) => setTypesErr(errorText(e)));
       if (backup_dir !== undefined) await send({ backup_dir }).catch((e) => setFolderErr(errorText(e)));
     });
