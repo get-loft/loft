@@ -1472,6 +1472,7 @@ pub(crate) mod tests {
             ci: Arc::new(Default::default()),
             heavy: Arc::new(Default::default()),
             helpers: Arc::new(Default::default()),
+            rent: Arc::new(Default::default()),
             claude_models: Arc::new(Default::default()),
         };
         // A test that ends before its CI runs do (a failed assert) leaves none of their commands running.

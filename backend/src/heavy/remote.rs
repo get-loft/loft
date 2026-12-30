@@ -212,9 +212,9 @@ pub fn give_up(state: &AppState, now: Instant) {
     }
 }
 
-/// The user removed Helper Mac `mac`, whose key is dead already: its jobs wait for a place again, on another Mac, and one that
+/// Helper Mac `mac` was removed by the user, or Loft deleted the computer it rented (`how`). Its key is dead already: its jobs wait for a place again, on another Mac, and one that
 /// asked for it fails. [`super::admit`] fails those that wait for it.
-pub async fn removed(state: &AppState, mac: &HelperMac) {
+pub async fn removed(state: &AppState, mac: &HelperMac, how: &str) {
     let mut inboxes = vec![];
     for l in state.heavy.queue().live.iter_mut().filter(|l| on(l, mac) && !l.link.done) {
         l.link.gone = true;
@@ -235,7 +235,7 @@ pub async fn removed(state: &AppState, mac: &HelperMac) {
             let _ = l.tell.send(json!({ "failed": why }));
             over.push((l.job.id.clone(), "finished", Some(1), Some(why)));
         } else {
-            elsewhere(state, l, &format!("{} was removed from Loft. The job starts again from the beginning on {}.", mac.name, another(l)));
+            elsewhere(state, l, &format!("{} {how}. The job starts again from the beginning on {}.", mac.name, another(l)));
         }
     }
     for (id, how, code, why) in over {
@@ -256,6 +256,7 @@ fn another(l: &Live) -> &'static str {
 
 /// Has job `l` wait for a place again, on another Mac than the one it was given to, and tells its command `why`.
 fn elsewhere(state: &AppState, l: &mut Live, why: &str) {
+    l.rented |= l.job.helper.as_ref().is_some_and(|h| h.starts_with(crate::helpers::rent::NAME));
     l.left.extend(l.job.helper.take());
     (l.job.state, l.job.mac, l.job.started_at, l.told) = ("waiting".into(), super::mac_name(), None, (0, None));
     l.link = Link { unread: l.link.unread.clone(), ..Default::default() };

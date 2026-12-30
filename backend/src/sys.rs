@@ -522,7 +522,7 @@ fn install_paths(bin: &str, os: &str, env: &dyn Fn(&str) -> Option<PathBuf>) -> 
         });
     } else {
         dirs.extend([Some("/opt/homebrew/bin".into()), Some("/usr/local/bin".into())]);
-        if bin == "claude" {
+        if matches!(bin, "claude" | "brev") {
             dirs.push(at("HOME", ".local/bin"));
         }
     }

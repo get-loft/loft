@@ -56,6 +56,32 @@ deleted again.
 
 It gets the same jobs as a Linux computer. Its log: `wsl -d Loft tail /home/loft/.local/share/loft-helper/helper.log`.
 
+### A rented computer
+
+Loft can rent a computer with a strong graphics card for a pile of jobs, and delete it when they are done. This is off
+until you turn it on, and it costs you money. It uses [NVIDIA Brev](https://brev.nvidia.com): make an account there,
+install its command line tool on the main Mac and log in with `brev login`. The main Mac also needs `rustup`, as for a
+Linux computer.
+
+In **Settings › Heavy jobs › Rented computers**, choose the kinds of computer in the order you prefer them, the highest
+price per hour, a monthly limit, how many jobs to wait for (5) and the longest wait (15 minutes). Then turn it on.
+
+- **Which jobs:** those that wait and may run on any computer (`loft-heavy --any-computer`). While there is room on your own
+  computers they run there, and nothing is rented. One is rented at a time.
+- **Which computer:** the first kind on your list. When it isn't offered, costs more than you allow or isn't ready within
+  15 minutes, Loft deletes it and tries the next. When none works, the jobs go back to the queue, or end when no computer of yours
+  has the programs they need. Both say why.
+- **Deleted:** after 5 minutes with no job, after 8 hours at most, a little before the monthly limit is reached, when you
+  turn renting off and when Loft restarts. A job it still had goes back to the queue. Loft asks Brev until the computer is gone, and
+  **Needs you** says so when it still isn't after 10 minutes: it may still cost money, so look for it in Brev.
+- **While your Mac is off or asleep, or Loft isn't running, nothing deletes it.** Loft does so once it runs again.
+- **What it costs:** the page counts the price per hour from when Loft asks for the computer until it is gone. Your bill at Brev is
+  the exact one.
+- **What it gets:** a job's folder, Loft's helper and a key of its own that stops working when it is deleted. It gets none of
+  your keys or logins, and reaches nothing of Loft but what a helper calls. It isn't your computer though: the files a job names
+  leave your network, so agents are told to send nothing private.
+- **Programs:** it starts empty, so a job installs what it needs first.
+
 ## What a job may touch there
 
 On a Windows PC a job is kept to Loft's own Linux, with the limits said above. Elsewhere, **a job runs as you, with your full access on

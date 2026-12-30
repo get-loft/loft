@@ -87,9 +87,9 @@ fn start(state: &AppState, h: &mut Inner) {
     });
 }
 
-/// Deletes what the builds left, once there is no Linux computer, unless one is under way.
+/// Deletes what the builds left, once there is no Linux computer and Loft may rent none, unless one is under way.
 pub fn sweep(state: &AppState) {
-    let none = state.db.helper_macs().is_ok_and(|all| all.iter().all(|m| m.system == MAC));
+    let none = !super::rent::on(state) && state.db.helper_macs().is_ok_and(|all| all.iter().all(|m| m.system == MAC));
     // Locked, so no build starts meanwhile: moved aside first, as deleting takes a while.
     let h = state.helpers.lock();
     let (at, gone) = (folder(state), folder(state).with_file_name("linux-helper-old"));

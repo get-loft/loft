@@ -79,7 +79,10 @@ impl Attic {
 
 /// A Loft that answers, an agent, and its workspace with the folder `game` in it.
 async fn setup() -> (AppState, Agent, PathBuf) {
-    let mut st = crate::tasks::tests::state();
+    setup_with(crate::tasks::tests::state()).await
+}
+
+async fn setup_with(mut st: AppState) -> (AppState, Agent, PathBuf) {
     serve(&mut st).await;
     let a = agent(&st, "Ann", "");
     let ws = workspace(&st, &a.id);
@@ -1499,3 +1502,6 @@ async fn a_copy_unused_for_2_days_and_a_deleted_agent_s_workspace_go_from_that_m
     let (_, _, err) = ran(&st, &a, &["--folder", "film", "true"]).await;
     assert!(err.contains("Ran on Attic"), "its copy is made again: {err}");
 }
+
+#[path = "rent_tests.rs"]
+mod on_a_rented_computer;

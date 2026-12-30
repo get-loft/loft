@@ -508,6 +508,9 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
     }
 
     // Another Mac asks to be a Helper Mac: the code is the item's text, shown whole on every client beside Allow.
+    for (name, since, why) in crate::helpers::rent::undeleted(state) {
+        items.push(undeleted_item(state, &name, since, &why));
+    }
     for (id, title, code, at) in crate::helpers::waiting(state) {
         let base = format!("/api/helper-macs/asks/{id}");
         let page = "/settings/heavy";
@@ -2055,6 +2058,39 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
     Ok(items)
 }
 
+/// The item for a rented computer that Loft can't delete: only the provider's own page is left.
+fn undeleted_item(state: &AppState, name: &str, since: String, why: &str) -> Item {
+    use crate::helpers::rent::ITEM;
+    let title = format!("{name} may still cost money");
+    let reason = "Loft can't delete this rented computer, and goes on trying. Look for it in Brev, and delete it there if it is still running.";
+    let page = "/settings/heavy#heavy-rent";
+    let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| page.to_string(), |web| format!("{web}{page}"));
+    let id = format!("{ITEM}:{name}");
+    let actions = vec![json!({ "kind": "open", "label": "Open Brev", "target": { "url": "https://brev.nvidia.com" } }), json!({ "kind": "open", "label": "Open Heavy jobs", "target": { "url": url } }), dismiss(&id)];
+    Item {
+        kind: ITEM,
+        urgency: 2,
+        agent: None,
+        task_id: None,
+        push: (title.clone(), "Loft can't delete this rented computer".into()),
+        title,
+        reason: reason.into(),
+        text: text(&format!("Brev's tool said: {why}"), MAX_TEXT),
+        created_at: since,
+        links: vec![],
+        actions,
+        project: None,
+        pr: None,
+        loftflow: None,
+        command: None,
+        tool: None,
+        severity: None,
+        diff: None,
+        branches: None,
+        id,
+    }
+}
+
 /// The item for a drive that would last under 5 years: the projection, the rate it is of and what the drive says.
 fn ssd_wear_item(state: &AppState) -> Option<Item> {
     use crate::disk_writes::{WARN_YEARS, WEAR_ITEM, years_text};
@@ -2197,7 +2233,7 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
             "mac_access" => "stuck",
             // A Follow-up waits for the user to decide what happens to it.
             "follow_up" => "task_approval",
-            crate::helpers::ITEM => "task_approval",
+            crate::helpers::ITEM | crate::helpers::rent::ITEM => "task_approval",
             "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" | "ci_recipe" => "delivery_stalled",
             k => k,
         },

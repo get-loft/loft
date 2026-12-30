@@ -156,7 +156,7 @@ struct Live {
     want: Want,
     tell: UnboundedSender<Value>,
     /// The place in the queue its command was last told, and why it can't start now even with room: the Mac it
-    /// asked for is `away` or `paused`, or no computer there now has what it needs (`lacks`).
+    /// asked for is `away` or `paused`, or no computer there now has what it needs (`lacks`), so Loft rents one (`rent`).
     told: (usize, Option<&'static str>),
     /// It is being cancelled: it keeps its place until its processes ended.
     ending: bool,
@@ -165,6 +165,8 @@ struct Live {
     /// The Helper Macs that dropped off with it, or lack a program it needs. It never goes back to one: its first copy
     /// may still be there.
     left: Vec<String>,
+    /// It had its turn on a rented computer, or none could be rented: Loft rents no other for it.
+    rented: bool,
 }
 
 #[derive(Default)]
@@ -225,6 +227,7 @@ fn order(mut waiting: Vec<(String, String)>, mut served: HashMap<String, u64>, m
 fn fits(l: &Live, m: &HelperMac) -> bool {
     let may = match &l.job.only {
         Some(only) => *only == m.name,
+        None if m.rented() => l.job.any && !l.rented,
         None => l.job.any || (l.want.folder.is_some() && m.system == crate::helpers::MAC),
     };
     may && !l.left.contains(&m.id)
@@ -291,14 +294,15 @@ pub fn admit(state: &AppState) {
         }
         let others = macs.iter().any(|m| fits(l, m));
         if l.job.any && l.want.lacks_here && !others && let Ok(all) = &all {
-            // One that is paused, away or updating may have them.
-            if !all.iter().any(|m| fits(l, m)) {
+            // One that is paused, away or updating may have them, or one that Loft rents.
+            let there = all.iter().any(|m| !m.rented() && fits(l, m));
+            if !there && (l.rented || !crate::helpers::rent::on(state)) {
                 let why = format!("{} has no {}, and there is no other computer left to try", l.job.mac, l.want.missing_here.join(", "));
                 let _ = l.tell.send(json!({ "failed": why }));
                 failed.push((id.clone(), why));
                 continue;
             }
-            held = Some("lacks");
+            held = Some(if there { "lacks" } else { "rent" });
         }
         // The Mac it waits for: none for one that takes any.
         let mac = l.job.only.clone().or_else(|| (!others).then(|| l.job.mac.clone()));
@@ -317,6 +321,24 @@ pub fn admit(state: &AppState) {
 /// How many heavy jobs run on Helper Mac `id`.
 pub fn running_on(state: &AppState, id: &str) -> usize {
     state.heavy.queue().running(Some(id)).count()
+}
+
+/// The jobs Loft may rent a computer for: since when each waits.
+pub fn for_rented(state: &AppState) -> Vec<String> {
+    state.heavy.queue().live.iter().filter(|l| for_one(l)).map(|l| l.job.asked_at.clone()).collect()
+}
+
+fn for_one(l: &Live) -> bool {
+    l.job.state == "waiting" && !l.ending && l.job.any && !l.rented
+}
+
+/// No computer could be rented for the jobs that wait for one: they wait for the others, or end when none has what they need.
+pub fn not_rented(state: &AppState, why: &str) {
+    for l in state.heavy.queue().live.iter_mut().filter(|l| for_one(l)) {
+        (l.rented, l.told) = (true, (0, None));
+        let _ = l.tell.send(json!({ "note": format!("Loft couldn't rent a computer for this job: {why}.") }));
+    }
+    admit(state);
 }
 
 /// How many heavy jobs wait or run: an update of Loft waits for them.
@@ -617,7 +639,7 @@ impl Drop for Seat {
 /// `POST /heavy/{agent id} {command}`: `loft-heavy` asks for a place. The answer stays open until the job ends, one JSON
 /// line at a time: `{place, of, mac, any, held}` each time its place in the queue changed (`mac`: the one it waits for, none
 /// for any Mac, or any computer with `any`; `held`: `away` when that Mac isn't connected, or `paused`, or `lacks` when no
-/// computer there now has what it needs), `{start: <job id>, mac, file, there}` when it may run,
+/// computer there now has what it needs, or `rent` when Loft rents one for that), `{note}`, `{start: <job id>, mac, file, there}` when it may run,
 /// its processes marked with that file ([`os::mark`]), and `{cancelled: <why>}`, or `{failed: <why>}` when the Mac it asked
 /// for was removed, or no computer has what it needs; or only `{refused: <why>}`. With `there` it runs on a Helper
 /// Mac, and the lines after are remote.rs's.
@@ -675,7 +697,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
     let seat = Seat { state: state.clone(), id: job.id.clone() };
     let link = remote::Link::default();
     let unread = link.unread.clone();
-    state.heavy.queue().live.push(Live { job, want, tell, told: (0, None), ending: false, link, left: vec![] });
+    state.heavy.queue().live.push(Live { job, want, tell, told: (0, None), ending: false, link, left: vec![], rented: false });
     admit(&state);
     let lines = tokio_stream::wrappers::UnboundedReceiverStream::new(told).map(move |v| {
         let _ = &seat;
@@ -725,16 +747,17 @@ pub async fn report_route(State(state): State<AppState>, UrlPath((agent_id, id))
 /// `GET /api/heavy-jobs`: this Mac's name (`mac`), how many run at once on it (`at_once`), the jobs `running`, those
 /// `waiting` in the order they start, and the last ones that ended (`finished`, latest first), each a [`Job`]; and the
 /// Helper Macs (`helpers`) and the Macs that ask to be one (`asks`), as [`crate::helpers::lists`] gives them, and the line
-/// that takes the helper off a Mac (`remove_line`).
+/// that takes the helper off a Mac (`remove_line`); and what Loft rents (`rent`, [`crate::helpers::rent::view`]).
 pub async fn list_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let ended: Vec<Value> = state.db.heavy_jobs()?.iter().filter_map(|d| serde_json::from_str::<Job>(d).ok()).filter(|j| j.ended_at.is_some()).map(|j| j.json()).collect();
     let mac = tokio::task::spawn_blocking(mac_name).await.unwrap_or_default();
     let (helpers, asks) = crate::helpers::lists(&state)?;
+    let rent = crate::helpers::rent::view(&state)?;
     let mut q = state.heavy.queue();
     let running: Vec<Value> = q.live.iter().filter(|l| l.job.state == "running").map(|l| l.job.json()).collect();
     let waiting: Vec<Value> = q.waiting().iter().filter_map(|id| Some(q.at(id)?.job.json())).collect();
-    Ok(Json(json!({ "mac": mac, "at_once": state.settings.get().heavy_jobs, "running": running, "waiting": waiting, "finished": ended, "helpers": helpers, "asks": asks, "remove_line": crate::helpers::REMOVE_LINE })))
+    Ok(Json(json!({ "mac": mac, "at_once": state.settings.get().heavy_jobs, "running": running, "waiting": waiting, "finished": ended, "helpers": helpers, "asks": asks, "rent": rent, "remove_line": crate::helpers::REMOVE_LINE })))
 }
 
 /// `POST /api/heavy-jobs/{id}/cancel`: the user cancels a job that waits or runs, and hears back once it
@@ -929,6 +952,9 @@ Runs a long, heavy command when a Mac has room for it.
                 follow(&mut lines, &mac);
                 continue;
             }
+            if let Some(note) = v["note"].as_str() {
+                eprintln!("{note}");
+            }
             if let Some(id) = v["start"].as_str() {
                 break (id.to_string(), mac, v["file"].as_str().unwrap_or_default().to_string());
             }
@@ -936,6 +962,7 @@ Runs a long, heavy command when a Mac has room for it.
                 let of = &v["of"];
                 match v["held"].as_str() {
                     Some("lacks") => eprintln!("No computer connected to Loft now has all this heavy job needs. It waits for one that is paused, away or updating: place {place} of {of} in the queue."),
+                    Some("rent") => eprintln!("No computer connected to Loft has all this heavy job needs. It waits for one that Loft rents: place {place} of {of} in the queue."),
                     Some(held) => {
                         let why = if held == "paused" { "is paused in Loft" } else { "isn't connected to Loft now" };
                         eprintln!("{mac} {why}. This heavy job waits for it: place {place} of {of} in the queue.");

@@ -181,6 +181,12 @@ fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
     for says in ["`--needs <program>`", "in the same version as on this Mac", "When an install needs the user's password or a click on that Mac, ask the user", "`--folder <folder>`", "`--bring <path>`", "`--mac '<name>'`", "A job may run twice", "Measurements you compare (times, frame rates), and results that must match between runs, must all ask for one Mac", "`--any-computer`: the job may run on any computer, a Linux one too", "Without it a job runs only on a Mac", "use `--mac` instead for what you compare"] {
         assert!(mac.contains(says), "{says}");
     }
+    // Only while Loft may rent a computer are they told that such a job may go to one that isn't the user's.
+    assert!(!mac.contains("rents"));
+    let mut s = st.settings.get();
+    s.rent = crate::settings::Rent { on: true, kinds: vec!["small".into()], price: 1.0, month: 10.0, ..Default::default() };
+    st.settings.save(s).unwrap();
+    assert!(crate::agents::system_prompt_on(&st, &a, "macos").contains("never name a folder with keys, passwords or private data in it"));
     // One on Codex runs its heavy jobs on this Mac: the same words, without the Helper Mac parts.
     let codex = st.db.update_agent(&a.id, |a| a.harness = crate::harness::CODEX.into()).unwrap().unwrap();
     let mac = crate::agents::system_prompt_on(&st, &codex, "macos");

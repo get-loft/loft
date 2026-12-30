@@ -198,6 +198,7 @@ fn api_routes() -> Router<AppState> {
         .route("/loft-ci/recipe", get(loft_ci::recipe_route))
         .route("/loft-ci/history", get(loft_ci::history_route))
         .route("/heavy-jobs", get(heavy::list_route))
+        .route("/heavy-jobs/kinds", get(helpers::rent::kinds_route))
         .route("/heavy-jobs/{id}/cancel", post(heavy::cancel_route))
         .route("/helper-macs/line", get(helpers::line_route))
         .route("/helper-macs/asks/{id}", post(helpers::answer_route))
@@ -396,6 +397,7 @@ async fn serve() -> anyhow::Result<()> {
         ci: Arc::new(Default::default()),
         heavy: Arc::new(Default::default()),
         helpers: Arc::new(Default::default()),
+        rent: Arc::new(Default::default()),
         claude_models: Arc::new(Default::default()),
     };
     // Needs you says why, until the move happens.
@@ -467,6 +469,7 @@ async fn serve() -> anyhow::Result<()> {
     }
     if helpers::on() {
         tokio::spawn(helpers::watcher(state.clone()));
+        tokio::spawn(helpers::rent::watcher(state.clone()));
     }
     if !hosted::on() {
         let port = state.cfg.port;

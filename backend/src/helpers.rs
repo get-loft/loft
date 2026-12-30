@@ -17,6 +17,8 @@
 //! A Windows PC does too, with a Linux of Loft's own in WSL: `irm <address>/helper/windows | iex` in PowerShell sets it up
 //! (helpers/install.ps1), runs the script above in it, and has Windows start it when the user logs in.
 //!
+//! Loft may rent a Linux computer too, which reaches only the routes that need a key (helpers/rent.rs).
+//!
 //! A Helper Mac of another version than this Loft's gets no job. Once it has none, Loft's answer names the version it is to
 //! `update` to, and it gets that program from here, checks it, and restarts into it (heavy/helper.rs). An older helper
 //! must always find its way: keep `/helper/hello` and `/helper/program` readable to it.
@@ -47,7 +49,8 @@ use crate::state::{AppState, Event};
 use crate::updater::BUILT_FROM;
 
 mod linux;
-pub use linux::MAC;
+pub mod rent;
+pub use linux::{MAC, sweep};
 
 /// The argument that makes this binary run in helper mode.
 pub const ARG: &str = "helper";
@@ -183,14 +186,18 @@ pub fn on() -> bool {
 
 /// Everything under `/helper`: the script, the route that asks, and the ones that need a key.
 pub fn routes(state: &AppState) -> Router<AppState> {
-    let keyed = Router::new().route("/program", get(program_route)).route("/hello", post(hello_route)).merge(crate::heavy::remote::routes()).route_layer(from_fn_with_state(state.clone(), need_key));
     Router::new()
         .route("/install", get(install_route))
         .route("/windows", get(windows_route))
         .route("/ask", post(ask_route))
-        .merge(keyed)
+        .merge(keyed(state))
         .layer(from_fn(crate::guard::same_origin_writes))
         .layer(from_fn(crate::guard::local_host))
+}
+
+/// The routes a helper calls once it has a key: all that a rented computer reaches (helpers/rent.rs).
+fn keyed(state: &AppState) -> Router<AppState> {
+    Router::new().route("/program", get(program_route)).route("/hello", post(hello_route)).merge(crate::heavy::remote::routes()).route_layer(from_fn_with_state(state.clone(), need_key))
 }
 
 /// The hash of the key the request carries.
@@ -447,7 +454,9 @@ pub fn waiting(state: &AppState) -> Vec<(String, String, String, String)> {
 /// For `GET /api/heavy-jobs`: the Helper Macs (`system` is `mac`, `linux` or `windows`; `state` is `online`, `offline` or `updating`: another version than this
 /// Loft's, with why its last update failed; and whether it is `paused`), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
 pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
-    let macs = state.db.helper_macs()?;
+    let mut macs = state.db.helper_macs()?;
+    // Those are listed on their own (helpers/rent.rs).
+    macs.retain(|m| !m.rented());
     let running: Vec<usize> = macs.iter().map(|m| crate::heavy::running_on(state, &m.id)).collect();
     let h = state.helpers.lock();
     let macs = macs
@@ -538,7 +547,7 @@ pub async fn remove_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
     state.helpers.lock().online.remove(&id);
     linux::sweep(&state);
     // To its end, also when the page that asked is gone.
-    tokio::spawn(async move { crate::heavy::remote::removed(&state, &mac).await }).await.map_err(anyhow::Error::from)?;
+    tokio::spawn(async move { crate::heavy::remote::removed(&state, &mac, "was removed from Loft").await }).await.map_err(anyhow::Error::from)?;
     Ok(Json(json!({ "ok": true })))
 }
 

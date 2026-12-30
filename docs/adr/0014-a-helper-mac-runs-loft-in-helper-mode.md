@@ -1,6 +1,6 @@
 # A Helper Mac runs Loft in helper mode and connects to the one Loft in charge
 
-Status: accepted (2026-12-29), extended to Linux computers and Windows PCs (2026-12-30, spec #1371)
+Status: accepted (2026-12-29), extended to Linux computers, Windows PCs and rented computers (2026-12-30, spec #1371)
 
 ## Context
 Agents start heavy commands (renders, game tests) straight from their own shell, and nothing limits how many run at once, so several teams can fill one Mac while the user's other Mac sits idle. A second Loft on that Mac doesn't help: it would have its own agents, memory and chat, and because a spec's Owner is a GitHub login (ADR 0008), two Lofts of the same user both count as the Owner and could deliver the same spec twice.
@@ -17,6 +17,9 @@ Loft listens only on this machine's loopback address and has no token (ADR 0004)
 - **A Windows PC is a Linux computer inside**: one line in PowerShell sets up a WSL Linux of Loft's own, beside any the user has, and runs the Linux script in it. Microsoft's list says where Ubuntu is, and WSL checks what it downloads. Windows' Task Scheduler starts a small script when the user logs in, which holds that Linux up (WSL stops one that nothing in Windows uses), keeps the PC awake during a job, and deletes it all once Loft removed the helper.
 - **A job on a Windows PC doesn't reach Windows' files or programs.** Not mounting the drives isn't enough: root in WSL can mount them, and Windows serves them on a VSOCK port to anyone there. So the user jobs run as has no root, and all its processes are refused VSOCK sockets and WSLg's folders (the microphone, the Windows desktop). They run in its systemd or, to join, in a service with the same limits. It has no login shell and may not log in: WSL's own login would run a job's profile outside those limits, and a process outside shows the hidden folders in `/proc`. Programs that need root to install, the user installs.
 - **The main Mac builds the Linux program itself**, from the exact commit it was built from, the first time a Linux computer is allowed and again when one is there and Loft has another version (`scripts/build-linux-helper.sh`). Rust compiles for Linux on a Mac; what it lacks is a C compiler for it, which is Zig's, one fixed version from its own site, used only when it has the checksum written in the script. The program is one file with no libraries to find, so it runs on any distribution, and like a Mac's it is checked against Loft's checksum before it runs.
+- **Loft may rent a Linux computer for a pile of jobs**, once the user turns it on, through the provider's own command line tool (NVIDIA Brev), which the user logged in. It is one at a time, for jobs that may run on any computer and found no room, and is deleted after them.
+- **A rented computer reaches only what a helper calls.** It isn't on the user's Tailscale network, where it would need a login and could reach the whole API, which has no key (ADR 0004). Loft connects to it instead, over the ssh the provider set up, and brings one port there to a listener that serves only the routes that check a helper's key. That connection carries no ssh agent. Loft makes the key and sends it with the program, so nobody compares a code.
+- **A rented computer is written down before it is asked for**, and is deleted until the provider no longer lists it. A Loft that starts deletes any the one before it left, as their jobs ended with it: nothing has to be picked up again halfway.
 
 Rejected:
 - **SSH**, built into macOS. It needs no program of ours, but the main Mac would have to reach into the other one, and following a job through a dropped connection, keeping the Mac awake and cleaning up would all be scripts run from far away.
@@ -28,6 +31,8 @@ Rejected:
 - **Building on the Linux computer**: it would need Rust, a C compiler and Loft's source, and minutes of its own time at each update.
 - **A native Windows helper**: another program to build, and each job would need its commands in two kinds of shell.
 - **A Linux the user already has in WSL**: its jobs would have the user's files, and removing the helper would have to pick out what is Loft's.
+- **Tailscale on a rented computer**, with a key for a tagged device: the user would have to write access rules first, and without them it reaches all of Loft.
+- **Deleting itself after a while**: a rented computer would need the provider's login for that, and switching itself off doesn't end the cost.
 - **Any helper of a close enough version**: both sides would have to understand every older one.
 
 ## Consequences
@@ -39,4 +44,7 @@ Rejected:
 - With a Linux computer, the main Mac needs `rustup`, under 1 GB for the build, which goes with the last such computer, and 1 to 4 minutes of building after each update of Loft. Until it is built, the Linux computer gets no job.
 - Linux may refuse to hold off sleep for a user who isn't at the computer's screen. Loft asks, and the job runs either way.
 - All WSL Linuxes of a Windows user are one virtual machine with one network, which Loft can't change. A job reaches what the user's other Linuxes serve on `localhost` and the shared `/mnt/wsl`. It doesn't reach WSLg's screen or the Windows clipboard: WSLg's X server listens only in the hidden folders, as WSLg turns its abstract socket off.
+- While Loft doesn't run, nothing deletes a rented computer, and it costs money. Loft deletes it once it starts.
+- An agent's `curl` can turn renting on or raise its limits, like any other write (ADR 0004).
+- The provider gives no way to check that a rented computer is the one Loft asked for (ssh's host key), so someone between the two could pose as it. They would get the files of its jobs, and a key that opens only those.
 - Loft CI stays on the main Mac for now.

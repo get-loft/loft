@@ -99,6 +99,14 @@ pub(crate) fn becomes(st: &AppState, version: &str, program: &Path, retry: Durat
     (h.version, h.program, h.retry) = (version.into(), program.into(), retry);
 }
 
+/// This Loft's own version has `program`, also for Linux computers.
+pub(crate) fn gives(st: &AppState, program: &Path) {
+    let script = st.cfg.storage_dir.with_file_name("build-linux.sh");
+    std::fs::write(&script, format!("mkdir -p \"$1\" && cp '{}' \"$1/loft-$2\"\n", program.display())).unwrap();
+    let mut h = st.helpers.lock();
+    (h.program, h.linux.script) = (program.into(), Some(script));
+}
+
 const LONG: Duration = Duration::from_secs(120);
 
 #[tokio::test(flavor = "multi_thread")]

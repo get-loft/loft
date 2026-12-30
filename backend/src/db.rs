@@ -23,6 +23,31 @@ pub struct HelperMac {
     pub system: String,
 }
 
+impl HelperMac {
+    /// Whether Loft rented it (helpers/rent.rs), so it isn't the user's.
+    pub fn rented(&self) -> bool {
+        self.id.starts_with(crate::helpers::rent::NAME)
+    }
+}
+
+/// A computer Loft rented (helpers/rent.rs). Saved before it is asked for, so one is never forgotten.
+#[derive(Clone, Debug)]
+pub struct Rental {
+    /// Its name at the provider, and its id and name as a helper.
+    pub name: String,
+    /// The provider's organisation it is in.
+    pub org: String,
+    pub kind: String,
+    /// Dollars an hour.
+    pub price: f64,
+    pub created_at: String,
+    /// `starting`, `running`, `deleting`, then `gone`.
+    pub state: String,
+    /// The provider listed it: one that never was cost nothing.
+    pub seen: bool,
+    pub gone_at: Option<String>,
+}
+
 fn helper_mac(r: &rusqlite::Row) -> rusqlite::Result<HelperMac> {
     Ok(HelperMac { id: r.get(0)?, name: r.get(1)?, at_once: r.get(2)?, last_seen_at: r.get(3)?, paused: r.get(4)?, system: r.get(5)? })
 }
@@ -1798,6 +1823,18 @@ CREATE TABLE IF NOT EXISTS removed_helper_macs (
     key_hash TEXT PRIMARY KEY,
     removed_at TEXT NOT NULL
 );
+-- The computers Loft rented (helpers/rent.rs). `created_at`: just before it was asked for. `gone_at`: when the provider
+-- no longer had it. What was spent in a month comes from these.
+CREATE TABLE IF NOT EXISTS rentals (
+    name TEXT PRIMARY KEY,
+    org TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    price REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0,
+    gone_at TEXT
+);
 -- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
 -- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
 -- refused is tried again from `next_at`. `settled` once the run's end was posted. Loft never reads the status back.
@@ -3360,6 +3397,23 @@ impl Db {
     pub fn helper_mac_removed(&self, key_hash: &str) -> Result<bool> {
         let c = self.0.lock().unwrap();
         Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM removed_helper_macs WHERE key_hash = ?1)", [key_hash], |r| r.get(0))?)
+    }
+
+    pub fn save_rental(&self, r: &Rental) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO rentals (name, org, kind, price, created_at, state, seen, gone_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![r.name, r.org, r.kind, r.price, r.created_at, r.state, r.seen, r.gone_at],
+        )?;
+        Ok(())
+    }
+
+    /// The rented computers that aren't gone, and those that went at `since` (RFC 3339, UTC) or later, oldest first.
+    pub fn rentals(&self, since: &str) -> Result<Vec<Rental>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT name, org, kind, price, created_at, state, seen, gone_at FROM rentals WHERE gone_at IS NULL OR gone_at >= ?1 ORDER BY created_at")?;
+        let row = |r: &rusqlite::Row| Ok(Rental { name: r.get(0)?, org: r.get(1)?, kind: r.get(2)?, price: r.get(3)?, created_at: r.get(4)?, state: r.get(5)?, seen: r.get(6)?, gone_at: r.get(7)? });
+        let rows = st.query_map([since], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// CI run `id`, as JSON.
