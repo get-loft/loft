@@ -54,8 +54,14 @@ fn an_allow_rule_covers_the_same_command_as_a_heavy_job_and_nothing_else() {
         "loft-heavy", "loft-heavy --", "loft-heavy --folder", "loft-heavy --folder game", "loft-heavy --folder=game", "loft-heavy --mac 'Attic'", "loft-heavy --folder game --bring game/out --needs ffmpeg",
         "loft-heavy --folder game --", "loft-heavy --folder $PWD/game blender -b x", "loft-heavy --folder game --bring game/out/*.png blender -b x", "loft-heavy --folder game\\ assets blender -b x",
         "loft-heavy --verbose blender -b x", "loft-heavy $TOOL -b x", "loft-heavy loft-heavy blender", "loft-heavy\nblender", "loft-heavy; blender", "'loft-heavy' blender", "/opt/loft/loft-heavy blender",
+        "(loft-heavy blender -b x)", "( loft-heavy blender -b x )", "{ loft-heavy blender -b x; }", "{\tloft-heavy blender -b x; }", "((loft-heavy blender -b x))", "( ( loft-heavy blender -b x ) )",
+        "{ { loft-heavy blender -b x; }; }", "{ (loft-heavy blender -b x); }", "({ loft-heavy blender -b x; })", "(\nloft-heavy blender -b x\n)",
     ] {
         assert_eq!(suggest_rule("Bash", &bash(unread)), "", "{unread}");
+    }
+    // Any other command in parentheses or braces keeps its rule.
+    for (other, rule) in [("(npm test)", "Bash((npm *)"), ("{ npm test; }", "Bash({ *)"), ("(loft-heavyish x)", "Bash((loft-heavyish *)")] {
+        assert_eq!(suggest_rule("Bash", &bash(other)), rule, "{other}");
     }
     // Past its own options, unless they could hide another command.
     for options in ["--needs ffmpeg --needs=/opt/x/node", "--folder game", "--folder=game --bring 'game/my out' --mac \"Attic\"", "--mac Attic --"] {

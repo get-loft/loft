@@ -419,11 +419,11 @@ pub fn unwrapped(command: &str) -> &str {
     rest
 }
 
-/// Whether `command`, a Bash call's text, is a heavy job and Loft can't read which program it runs: there is no rule to
-/// save for it.
+/// Whether `command`, a Bash call's text, is a heavy job and Loft can't read which program it runs, as in parentheses or
+/// braces: there is no rule to save for it.
 pub fn unreadable(command: &str) -> bool {
     let heavy = |text: &str| {
-        let first = text.trim_start().split(|c: char| c.is_whitespace() || ";&|<>()".contains(c)).next().unwrap_or_default();
+        let first = text.trim_start_matches(|c: char| c.is_whitespace() || "({".contains(c)).split(|c: char| c.is_whitespace() || ";&|<>()".contains(c)).next().unwrap_or_default();
         first.replace(['"', '\'', '\\'], "").rsplit('/').next() == Some(COMMAND)
     };
     let runs = unwrapped(command);
