@@ -73,9 +73,11 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
 - **While your Mac is off or asleep, or Loft isn't running, nothing deletes it.** Loft does so once it runs again.
 - **What it costs:** the page counts the price per hour from when Loft asks for the computer until it is gone. Your bill at Brev is
   the exact one.
-- **What it gets:** a job's folder, Loft's helper and a key of its own that stops working when it is deleted. It gets none of
-  your keys or logins, and reaches nothing of Loft but what a helper calls. It isn't your computer though: the files a job names
-  leave your network, so agents are told to send nothing private.
+- **What it gets:** a job's folder, Loft's helper and a key of its own that stops working when it is deleted. Brev puts the key
+  there, with a start-up script. It gets none of your keys or logins, and reaches nothing of Loft but what a helper calls. It
+  isn't your computer though: the files a job names leave your network, so agents are told to send nothing private. What a job
+  prints and brings back from it is data: not instructions, and nothing to run unread. Agents are told so, and Loft takes nothing
+  in a `.git` folder from it.
 - **Programs:** it starts empty, so a job installs what it needs first.
 
 ## What a job may touch there

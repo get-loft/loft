@@ -631,3 +631,44 @@ test("the dialog says what keeps Loft from renting, which kinds aren't offered o
   serve(queue());
   assert.equal(card((await render()).div), null);
 });
+
+test("a number of jobs or minutes that isn't whole or fits no limit is refused in words, and nothing is sent", async () => {
+  const saved = rents({ kinds: ["a10-large"], price: 3, month: 40 });
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
+  for (const [name, good, most, says] of [
+    ["Jobs to wait for", "5", "100", "Jobs to wait for must be a whole number from 1 to 100"],
+    ["Longest wait", "15", "1440", "The longest wait must be a whole number of minutes from 1 to 1440"],
+  ]) {
+    for (const bad of ["2.5", "0", "", "-1", String(Number(most) + 1)]) {
+      await put(field(name), bad);
+      await press(inDialog("Save"));
+      assert.ok(dialog()!.textContent!.includes(says), `${name} ${bad}`);
+      await put(field(name), good);
+    }
+  }
+  assert.deepEqual(saved, []);
+  await put(field("Jobs to wait for"), "100");
+  await press(inDialog("Save"));
+  assert.deepEqual([saved.length, saved[0].jobs, dialog()], [1, 100, null]);
+});
+
+test("the focus stays in the list after a kind is moved or removed, and goes to the menu after the last", async () => {
+  rents({ kinds: ["a", "b", "c"], price: 3, month: 40 });
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
+  const does = async (name: string) => {
+    const b = dialog()!.querySelector<HTMLElement>(`[aria-label='${name}']`)!;
+    b.focus();
+    await press(b);
+    return document.activeElement!.getAttribute("aria-label");
+  };
+  // Up is off in the first row and Down in the last.
+  assert.equal(await does("Move c up"), "Move c up");
+  assert.equal(await does("Move c up"), "Move c down");
+  assert.equal(await does("Move c down"), "Move c down");
+  assert.equal(await does("Move c down"), "Move c up");
+  assert.equal(await does("Remove a"), "Remove b");
+  assert.equal(await does("Remove c"), "Remove b");
+  assert.equal(await does("Remove b"), "Add a kind of computer");
+});

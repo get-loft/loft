@@ -83,7 +83,8 @@ On a throwaway Linux computer, `scripts/test-linux-helper.sh <loft program>` doe
 `scripts/test-loft/brev` plays NVIDIA Brev's tool, so Settings › Heavy jobs › Rented computers works and costs nothing. A
 computer is a folder in `brev/homes/`, and `scripts/test-loft/ssh` runs there what Loft sends it, as this user, with
 the test Loft's own program. Its kinds say what they do: `small` starts, `none` and `none-too` are refused, `slow` never
-starts, `dear` costs $9 an hour and `arm` can't run Loft's helper, so it isn't offered.
+starts, `no-key` and `wrong-key` start but their start-up script leaves no key or a wrong one, `dear` costs $9 an hour and `arm`
+can't run Loft's helper, so it isn't offered.
 
 - `touch brev/keeps`: it deletes no computer. `rm` it to have it do so again.
 - `touch brev/down`: it can't say which computers there are.
