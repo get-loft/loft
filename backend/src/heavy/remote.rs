@@ -304,7 +304,7 @@ async fn job_route(State(state): State<AppState>, Extension(mac): Extension<Help
 /// `POST /helper/jobs/{id}/files [path, ...]`: those files of the job's folder, as [`files::pack`] sends them.
 async fn files_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath(id): UrlPath<String>, Json(paths): Json<Vec<String>>) -> Result<Body, ApiError> {
     let (ws, _, want) = wants(&state, &mac, &id)?;
-    let folder = want.folder.unwrap_or_default();
+    let Some(folder) = want.folder else { return Err(ApiError(StatusCode::FORBIDDEN, "This job sends no folder.".into())) };
     if let Some(p) = paths.iter().find(|p| !files::under(p, &folder) || files::blocked(&ws, p).is_some()) {
         return Err(ApiError(StatusCode::FORBIDDEN, format!("{p} isn't in the folder this job sends.")));
     }

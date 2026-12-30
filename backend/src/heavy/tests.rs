@@ -120,6 +120,24 @@ fn a_program_only_needs_names_is_run_for_its_version_only_with_an_allow_rule() {
     assert!(may(&a, "ffmpeg"));
 }
 
+/// While Loft updates, `loft-heavy` and the Loft it asks are of different versions.
+#[cfg(unix)]
+#[test]
+fn loft_heavy_and_a_loft_of_another_version_understand_each_other() {
+    let ws = crate::testdir::TempDir::new("ws");
+    for lacks in [true, false] {
+        // As the first `loft-heavy` that looked for programs asks.
+        let old = json!({ "command": ["blender"], "folder": null, "bring": [], "mac": null, "needs": ["blender"], "lacks_here": lacks, "cwd": *ws });
+        let want = wanted(&ws, &serde_json::from_value(old).unwrap()).unwrap();
+        assert_eq!((want.lacks_here, want.missing_here.len()), (lacks, 0));
+    }
+    // And as that Loft reads it.
+    for (program, lacks) in [("no-such-program", true), ("sh", false)] {
+        let ask = os::options(&mut vec![program.to_string()]).unwrap();
+        assert_eq!((&ask["lacks_here"], &ask["missing_here"]), (&json!(lacks), &if lacks { json!([program]) } else { json!([]) }));
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_command_s_own_programs_and_the_line_that_says_a_version() {

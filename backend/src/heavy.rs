@@ -142,9 +142,10 @@ struct Want {
     cwd: String,
     folder: Option<String>,
     bring: Vec<String>,
-    /// The programs it needs, by name or whole path, and those of them this Mac lacks.
+    /// The programs it needs, by name or whole path, whether this Mac lacks any, and which.
     needs: Vec<String>,
-    lacks_here: Vec<String>,
+    lacks_here: bool,
+    missing_here: Vec<String>,
     /// Those of them `loft-heavy` may run here to read their version ([`may_run`]).
     asks: Vec<String>,
 }
@@ -240,7 +241,7 @@ fn place(q: &Queue, macs: &[HelperMac], here: usize, l: &Live) -> Option<Option<
     match helper {
         Some(m) => Some(Some(m.clone())),
         None => {
-            let may = l.job.only.as_ref().is_none_or(|only| *only == l.job.mac) && (l.want.lacks_here.is_empty() || !(l.job.any || others.next().is_some()));
+            let may = l.job.only.as_ref().is_none_or(|only| *only == l.job.mac) && (!l.want.lacks_here || !(l.job.any || others.next().is_some()));
             (may && q.running(None).count() < here).then_some(None)
         }
     }
@@ -289,10 +290,10 @@ pub fn admit(state: &AppState) {
             }
         }
         let others = macs.iter().any(|m| fits(l, m));
-        if l.job.any && !l.want.lacks_here.is_empty() && !others && let Ok(all) = &all {
+        if l.job.any && l.want.lacks_here && !others && let Ok(all) = &all {
             // One that is paused, away or updating may have them.
             if !all.iter().any(|m| fits(l, m)) {
-                let why = format!("{} has no {}, and there is no other computer left to try", l.job.mac, l.want.lacks_here.join(", "));
+                let why = format!("{} has no {}, and there is no other computer left to try", l.job.mac, l.want.missing_here.join(", "));
                 let _ = l.tell.send(json!({ "failed": why }));
                 failed.push((id.clone(), why));
                 continue;
@@ -525,6 +526,8 @@ fn covers(spec: &str, text: &str) -> bool {
 
 // ---- Loft's side ----------------------------------------------------------
 
+/// What `loft-heavy` asks. While Loft updates, a new `loft-heavy` asks the old Loft: a field never changes its type, and a
+/// new one has a default.
 #[derive(Deserialize)]
 pub struct Ask {
     command: Vec<String>,
@@ -544,7 +547,9 @@ pub struct Ask {
     #[serde(default)]
     needs: Vec<String>,
     #[serde(default)]
-    lacks_here: Vec<String>,
+    lacks_here: bool,
+    #[serde(default)]
+    missing_here: Vec<String>,
 }
 
 /// What `ask` wants, with its paths from the agent's workspace `ws`, or why it can't have it: only what is in the
@@ -557,7 +562,7 @@ fn wanted(ws: &Path, ask: &Ask) -> Result<Want, String> {
     if ask.any && ask.mac.is_some() {
         return Err(format!("--mac names the one computer the job may run on, and {ANY} allows them all: leave one out"));
     }
-    let (needs, lacks_here) = (ask.needs.clone(), ask.lacks_here.clone());
+    let (needs, lacks_here, missing_here) = (ask.needs.clone(), ask.lacks_here, ask.missing_here.clone());
     let inside = |p: &Path| p.strip_prefix(&ws).ok().and_then(Path::to_str).map(String::from);
     let at = ask.cwd.as_deref().and_then(|c| crate::sys::canonical(c).ok());
     let cwd = at.as_deref().and_then(inside);
@@ -565,7 +570,7 @@ fn wanted(ws: &Path, ask: &Ask) -> Result<Want, String> {
         if !ask.bring.is_empty() {
             return Err("--bring needs --folder: results come from the folder you send".into());
         }
-        return Ok(Want { command: ask.command.clone(), cwd: cwd.unwrap_or_default(), needs, lacks_here, ..Default::default() });
+        return Ok(Want { command: ask.command.clone(), cwd: cwd.unwrap_or_default(), needs, lacks_here, missing_here, ..Default::default() });
     };
     let (Some(at), Some(cwd)) = (at, cwd) else { return Err(format!("with --folder, run it from inside your workspace ({})", ws.display())) };
     let sent = crate::sys::canonical(at.join(folder)).ok().filter(|p| p.is_dir()).ok_or_else(|| format!("there is no folder {folder}"))?;
@@ -578,7 +583,7 @@ fn wanted(ws: &Path, ask: &Ask) -> Result<Want, String> {
         let rel = there.as_deref().and_then(inside).filter(|r| files::under(r, &sent) && files::blocked(&ws, r).is_none());
         bring.push(rel.ok_or_else(|| format!("--bring names what is inside the folder you send, and {b} isn't"))?);
     }
-    Ok(Want { command: ask.command.clone(), cwd, folder: Some(sent), bring, needs, lacks_here, ..Default::default() })
+    Ok(Want { command: ask.command.clone(), cwd, folder: Some(sent), bring, needs, lacks_here, missing_here, ..Default::default() })
 }
 
 /// Why an agent on Codex can't have what `ask` wants: its heavy jobs run on this Mac, `here`.
@@ -822,8 +827,8 @@ Runs a long, heavy command when a Mac has room for it.
         needs.extend(own_programs(args));
         let mut named = std::collections::HashSet::new();
         needs.retain(|p| named.insert(p.clone()));
-        let lacks_here: Vec<&String> = needs.iter().filter(|p| here(p).is_none()).collect();
-        Some(json!({ "folder": folder, "bring": bring, "mac": mac, "any": any, "needs": needs, "lacks_here": lacks_here, "cwd": std::env::current_dir().ok() }))
+        let missing_here: Vec<&String> = needs.iter().filter(|p| here(p).is_none()).collect();
+        Some(json!({ "folder": folder, "bring": bring, "mac": mac, "any": any, "needs": needs, "lacks_here": !missing_here.is_empty(), "missing_here": missing_here, "cwd": std::env::current_dir().ok() }))
     }
 
     /// The programs `command` itself names: its first word, and what that runs when it is a wrapper (`env SEED=4 blender`).

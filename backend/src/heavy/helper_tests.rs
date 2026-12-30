@@ -548,6 +548,21 @@ async fn a_helper_mac_reads_and_writes_only_what_its_job_named_and_only_while_it
     post("Attic", "/helper/hello", hello(json!([]))).await;
     assert_eq!(under_way(&st), 0);
 
+    // One that names no folder reads nothing.
+    for options in [&["--any-computer"][..], &["--mac", "Attic"]] {
+        let child = heavy(&st, &a, &[options, &["x"]].concat());
+        until("the job to start", 30, || running_on(&st, "Attic") == 1).await;
+        let v: Value = serde_json::from_str(&post("Attic", "/helper/hello", hello(json!([]))).await.1).unwrap();
+        let id = v["start"][0].as_str().unwrap();
+        for path in ["secret", "game/scene", ""] {
+            assert_eq!(post("Attic", &at(id, "files"), json!([path]).to_string()).await.0, 403, "{options:?}: {path}");
+        }
+        drop(child.wait_with_output_killed());
+        until("the job to go", 30, || st.heavy.queue().live.iter().all(|l| l.ending)).await;
+        post("Attic", "/helper/hello", hello(json!([]))).await;
+        assert_eq!(under_way(&st), 0);
+    }
+
     let file = |path: &str| format!("{}\nbad", json!({ "path": path, "kind": "file", "size": 3, "mtime": 0, "mode": 420 }));
     let link = |path: &str, to: &str| format!("{}\n", json!({ "path": path, "kind": "link", "to": to }));
     for (results, why) in [
