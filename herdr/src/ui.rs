@@ -54,9 +54,9 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     let composer_h = (rows.len().clamp(1, 8) + 2) as u16;
     let menu: Vec<crate::commands::Command> = app.menu().into_iter().cloned().collect();
     let menu_h = if menu.is_empty() { 0 } else { (menu.len() * 2).min(10) as u16 + 2 };
-    let mut perm_lines = permission_lines(app, w);
-    let grill_lines = grill_lines(app, w);
     let max_extra = area.height / 2;
+    let (mut perm_lines, mut rule_whole) = permission_lines(app, w, max_extra as usize);
+    let grill_lines = grill_lines(app, w);
     let perm_h = (perm_lines.len() as u16).min(max_extra);
     let grill_h = (grill_lines.len() as u16).min(max_extra.saturating_sub(perm_h));
 
@@ -96,14 +96,11 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         f.render_widget(Paragraph::new(tag).style(Style::new().fg(Color::Black).bg(Color::Gray)), r);
     }
 
-    if let Some(p) = app.pending().filter(|p| inspector::asks_rule(p)) {
-        if perm_lines.len() <= perm.height as usize {
-            app.rule_seen = Some(str_of(p, "id").to_string());
-        } else {
-            let why = wrap("Too long to show here: allow it on the web · n deny", w.saturating_sub(4));
-            perm_lines.truncate((perm.height as usize).saturating_sub(why.len()));
-            perm_lines.extend(why.into_iter().map(|l| Line::styled(format!("   {l}"), Style::new().fg(WARN))));
-        }
+    if perm_lines.len() > perm.height as usize {
+        (perm_lines, rule_whole) = permission_lines(app, w, perm.height as usize);
+    }
+    if rule_whole {
+        app.rule_seen = app.pending().map(|p| str_of(p, "id").to_string());
     }
     f.render_widget(Paragraph::new(perm_lines), perm);
     f.render_widget(Paragraph::new(grill_lines), grill);
@@ -242,8 +239,9 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect, name: &str) {
     f.render_widget(Paragraph::new(vec![Line::from(first), Line::from(line2)]), area);
 }
 
-fn permission_lines(app: &App, w: usize) -> Vec<Line<'static>> {
-    let Some(p) = app.pending() else { return vec![] };
+/// The permission that waits, in at most `h` lines, and whether they show whole the rule `a` saves.
+fn permission_lines(app: &App, w: usize, h: usize) -> (Vec<Line<'static>>, bool) {
+    let Some(p) = app.pending() else { return (vec![], false) };
     let tool = str_of(p, "tool_name").to_string();
     let mut out = vec![Line::styled(clip(&format!(" ⚠ {} wants to use {tool}", app.name()), w), Style::new().fg(WARN).add_modifier(Modifier::BOLD))];
     let reason = str_of(p, "reason");
@@ -255,15 +253,21 @@ fn permission_lines(app: &App, w: usize) -> Vec<Line<'static>> {
     }
     let more = app.perms.values().filter(|p| str_of(p, "status") == "pending").count().saturating_sub(1);
     let tail = if more > 0 { format!("  (+{more} more)") } else { String::new() };
-    if inspector::asks_rule(p) {
-        for l in inspector::rule_lines(p, "a always allow", w.saturating_sub(4)) {
-            out.push(Line::styled(format!("   {l}"), Style::new().fg(WARN)));
-        }
-        out.push(Line::styled(format!("   n deny{tail}"), Style::new().fg(WARN)));
-        return out;
+    let asks_rule = inspector::asks_rule(p);
+    let answers = format!("{}n deny{tail}", if asks_rule { "" } else { "y allow once · " });
+    let line = |l: String| Line::styled(format!("   {l}"), Style::new().fg(WARN));
+    let start = out.len();
+    out.extend(inspector::rule_lines(p, "a always allow", w.saturating_sub(4)).into_iter().map(line));
+    out.push(line(answers.clone()));
+    if out.len() <= h {
+        return (out, inspector::has_rule(p));
     }
-    out.push(Line::styled(format!("   y allow once · a always allow · n deny{tail}"), Style::new().fg(WARN)));
-    out
+    // Too long: a request says so; a blocked tool call keeps its other answers, with none of the rule.
+    let last = wrap(if asks_rule { "Too long to show here: allow it on the web · n deny" } else { &answers }, w.saturating_sub(4));
+    let room = h.saturating_sub(last.len());
+    out.truncate(if asks_rule { room } else { room.min(start) });
+    out.extend(last.into_iter().map(line));
+    (out, false)
 }
 
 fn grill_lines(app: &App, w: usize) -> Vec<Line<'static>> {
