@@ -33,7 +33,32 @@ export type HelperAsk = { id: string; name: string; state: "waiting" | "allowed"
 
 /** This Mac's name, how many heavy jobs it runs at once, and the jobs: those waiting in the order they start, those that
  *  ended the latest first. Then the Helper Macs, and the Macs that ask to be one, oldest first; and the line that takes Loft's helper off a Mac. */
-export type HeavyJobsView = { mac: string; at_once: number; running: HeavyJob[]; waiting: HeavyJob[]; finished: HeavyJob[]; helpers: HelperMac[]; asks: HelperAsk[]; remove_line: string };
+export type HeavyJobsView = { mac: string; at_once: number; running: HeavyJob[]; waiting: HeavyJob[]; finished: HeavyJob[]; helpers: HelperMac[]; asks: HelperAsk[]; remove_line: string; rent?: Rent };
+
+/** Whether Loft rents a computer for heavy jobs that wait, and which: the `kinds` allowed, the preferred one first, the highest
+ *  `price` per hour and the most in a `month`, in dollars (0: not chosen yet), and how many `jobs` it waits for, or `minutes`. */
+export type RentSettings = { on: boolean; kinds: string[]; price: number; month: number; jobs: number; minutes: number };
+
+/** A computer Loft rents. `stuck`: why it can't be deleted, once that takes too long. */
+export type Rented = { name: string; kind: string; price: number; created_at: string; state: "starting" | "running" | "deleting"; stuck: string | null };
+
+/** What was `spent` this month up to now, what Loft rents, and why it couldn't rent any the last time. */
+export type Rent = { settings: RentSettings; spent: number; computers: Rented[]; failed: string | null };
+
+/** A kind of computer that can be rented now, and its price an hour. */
+export type RentKind = { kind: string; gpu: string; gpus: number; vram_gb: number; cpus: number; ram_gb: number; price: number };
+
+export const dollars = (n: number) => `$${n.toFixed(2)}`;
+
+/** "2 × L4 24 GB · 8 CPUs · 32 GB". */
+export const kindText = (k: RentKind) => `${k.gpus > 1 ? `${k.gpus} × ` : ""}${k.gpu}${k.vram_gb ? ` ${Math.round(k.vram_gb)} GB` : ""} · ${k.cpus} CPUs · ${Math.round(k.ram_gb)} GB`;
+
+/** A rented computer's state in a word, with its colours. */
+export function rentedState(r: Rented): { word: string; text: string; dot: string } {
+  if (r.stuck) return { word: "Can't delete", text: "text-bad", dot: "bg-bad" };
+  if (r.state === "running") return { word: "Running", text: "text-good", dot: "bg-good" };
+  return { word: r.state === "starting" ? "Starting" : "Deleting", text: "text-fg-2", dot: "bg-fg-3" };
+}
 
 /** The line that takes Loft's helper off a Windows PC, in its PowerShell: its Linux, at which the rest goes by itself. */
 export const REMOVE_ON_WINDOWS = "wsl --unregister Loft";

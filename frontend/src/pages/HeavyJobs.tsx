@@ -14,8 +14,10 @@ import { toast } from "../components/FloatingBar";
 import { LiveDot } from "../components/LoftCiRun";
 import { SettingsCard } from "../components/SettingsCard";
 import { SlotsField } from "../components/SlotsField";
+import { Chip, StateChip } from "../components/StateChip";
 import { Sticker } from "../components/Sticker";
 import { AddHelperMac } from "./AddHelperMac";
+import { RentedComputers } from "./RentedComputers";
 import { CodeBlock } from "./agents/Components";
 
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
@@ -36,6 +38,7 @@ export function HeavyJobs() {
       >
         {jobs ? <Macs jobs={jobs} onSaved={reload} /> : failed ? <p className="text-[12.5px] text-fg-3">Your Mac shows here once Loft can read its heavy jobs.</p> : <Loading what="the Macs" />}
       </SettingsCard>
+      {jobs ? jobs.rent && <RentedComputers rent={jobs.rent} onChanged={reload} /> : !failed && <SettingsCard id="heavy-rent" title="Rented computers" loading />}
       <Jobs jobs={jobs} failed={failed} onCancelled={reload} onRetry={retry} />
       {adding && jobs && <AddHelperMac jobs={jobs} onChanged={reload} onClose={() => setAdding(false)} />}
     </>
@@ -228,16 +231,9 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
   );
 }
 
-const Chip = ({ className, children }: { className?: string; children: ReactNode }) => <span className={cx("chip shrink-0", className)}>{children}</span>;
-
 function Result({ job }: { job: HeavyJob }) {
   return <StateChip {...jobResult(job)} />;
 }
-
-/** A state in a chip: a dot and its word. */
-const StateChip = ({ word, text, dot }: { word: string; text: string; dot: string }) => (
-  <Chip className={cx("font-normal", text)}><span className={cx("size-1.5 rounded-full", dot)} aria-hidden />{word}</Chip>
-);
 
 /** The agent's sticker, which opens it; a plain disc once the agent was deleted. */
 function AgentFace({ id, name }: { id: string; name: string }) {

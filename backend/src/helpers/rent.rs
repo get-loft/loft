@@ -241,7 +241,7 @@ fn rentals(state: &AppState, at: DateTime<Utc>) -> anyhow::Result<Vec<Rental>> {
 fn spent(all: &[Rental], at: DateTime<Utc>) -> f64 {
     let from = month(at);
     let hours = |r: &Rental| (r.gone_at.as_deref().map_or(at, when).min(at) - when(&r.created_at).max(from)).num_seconds().max(0) as f64 / 3600.0;
-    all.iter().filter(|r| r.gone_at.is_none() || r.seen).map(|r| r.price * hours(r)).sum()
+    all.iter().filter(|r| r.gone_at.is_none() || r.seen).map(|r| r.price * hours(r)).fold(0.0, |all, one| all + one)
 }
 
 /// Why `r` can't go on, if so. When what was spent can't be read, it doesn't.

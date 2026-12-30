@@ -489,3 +489,83 @@ test("Heavy jobs is right after This Mac, and off a Mac it isn't listed and its 
   info = { platform: "macos", features: ["heavy_jobs"] };
   await act(async () => void (await reloadInfo()));
 });
+
+const RENT = { on: false, kinds: [], price: 0, month: 0, jobs: 5, minutes: 15 };
+const KINDS = [
+  { kind: "g2-standard-8", gpu: "L4", gpus: 1, vram_gb: 24, cpus: 8, ram_gb: 32, price: 1.1 },
+  { kind: "a10-large", gpu: "A10", gpus: 2, vram_gb: 24, cpus: 30, ram_gb: 200, price: 2.5 },
+  { kind: "h100-big", gpu: "H100", gpus: 1, vram_gb: 80, cpus: 26, ram_gb: 225, price: 9 },
+];
+/** A server that rents computers: what is saved. */
+function rents(settings: object, more: object = {}, problem: string | null = null) {
+  const saved: any[] = [];
+  const now = (s: object) => serve(queue({ rent: { settings: { ...RENT, ...s }, spent: 0, computers: [], failed: null, ...more } }));
+  now(settings);
+  api.rentKinds = async () => ({ kinds: KINDS, problem });
+  api.saveRent = async (s: any) => (saved.push(s), now(s));
+  return saved;
+}
+const card = (div: HTMLElement) => div.querySelector<HTMLElement>("#heavy-rent")!;
+const field = (label: string) => [...dialog()!.querySelectorAll("label")].find((l) => l.textContent!.startsWith(label))!.querySelector("input")!;
+const put = (el: HTMLInputElement | HTMLSelectElement, v: string) =>
+  act(async () => {
+    const select = el instanceof dom.window.HTMLSelectElement;
+    Object.getOwnPropertyDescriptor((select ? dom.window.HTMLSelectElement : dom.window.HTMLInputElement).prototype, "value")!.set!.call(el, v);
+    el.dispatchEvent(new dom.window.Event(select ? "change" : "input", { bubbles: true }));
+  });
+
+test("renting is off, and turning it on first asks which computers in which order and what they may cost", async () => {
+  const saved = rents({});
+  const c = await render();
+  const on = () => card(c.div).querySelector<HTMLElement>("[role=switch]")!;
+  assert.equal(on().getAttribute("aria-checked"), "false");
+  assert.match(card(c.div).textContent!, /Spent this month: \$0\.00Choose which computers Loft may rent, and what they may cost\.Set up/);
+  await press(on());
+  assert.match(dialog()!.textContent!, /none of your keys or logins\. Loft deletes one after 5 minutes with no job, and after 8 hours at most\./);
+  assert.deepEqual([field("Jobs to wait for").value, field("Longest wait").value, field("Highest price").value, field("Monthly limit").value], ["5", "15", "", ""]);
+  await put(field("Highest price"), "3");
+  const add = () => dialog()!.querySelector("select")!;
+  assert.deepEqual([...add().options].map((o) => o.textContent), ["Add a kind…", "$1.10 · L4 24 GB · 8 CPUs · 32 GB · g2-standard-8", "$2.50 · 2 × A10 24 GB · 30 CPUs · 200 GB · a10-large"], "none over the price");
+  await put(add(), "g2-standard-8");
+  await put(add(), "a10-large");
+  await press(dialog()!.querySelector<HTMLElement>("[aria-label='Move a10-large up']")!);
+  await put(field("Monthly limit"), "40");
+  await press(inDialog("Turn on"));
+  assert.deepEqual(saved, [{ on: true, kinds: ["a10-large", "g2-standard-8"], price: 3, month: 40, jobs: 5, minutes: 15 }]);
+  assert.equal(dialog(), null);
+  assert.equal(on().getAttribute("aria-checked"), "true");
+  assert.match(card(c.div).textContent!, /\$0\.00 of \$40\.00Up to \$3\.00 an hour, when 5 jobs wait or one has for 15 min\.Change/);
+  // Chosen once, the switch works by itself.
+  await press(on());
+  assert.deepEqual([dialog(), saved[1].on, saved[1].kinds.length], [null, false, 2]);
+});
+
+test("a rented computer shows its state, price, time and cost, and one that can't be deleted that it may still cost", async () => {
+  const one = (state: string, min: number, stuck: string | null = null) => ({ name: `loft-rent-${state}`, kind: "a10-large", price: 2.5, created_at: ago(min), state, stuck });
+  rents({ on: true, kinds: ["a10-large"], price: 3, month: 40 }, { spent: 7.456, computers: [one("running", 60), one("starting", 2), one("deleting", 120, "it can't be deleted yet")], failed: "a10-large: no capacity" });
+  const c = await render();
+  const rows = [...card(c.div).querySelectorAll("li")].map((li) => [...li.children].map((e) => e.textContent));
+  assert.deepEqual(rows, [
+    ["loft-rent-runningRunning", "a10-large · $2.50 an hour · 1h · $2.50"],
+    ["loft-rent-startingStarting", "a10-large · $2.50 an hour · 2m · $0.09"],
+    ["loft-rent-deletingCan't delete", "a10-large · $2.50 an hour · 2h · $5.00", "It may still cost money. Loft goes on trying, or delete it in Brev. Brev's tool said: it can't be deleted yet"],
+  ]);
+  assert.match(card(c.div).textContent!, /Loft couldn't rent a computer the last time: a10-large: no capacity\./);
+  assert.match(card(c.div).textContent!, /Spent this month: \$7\.46 of \$40\.00/);
+});
+
+test("the dialog says what keeps Loft from renting, which kinds aren't offered or cost too much, and why a save failed", async () => {
+  rents({ kinds: ["gone", "h100-big"], price: 3, month: 40 }, {}, "Brev's tool is logged out");
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
+  assert.equal(dialog()!.querySelector("[role=alert]")!.textContent, "Brev's tool is logged out.");
+  assert.deepEqual([...dialog()!.querySelectorAll("li .flex-1")].map((e) => e.textContent), ["goneNot offered now", "H100 80 GB · 26 CPUs · 225 GBh100-big · $9.00 an hourOver your highest price"]);
+  api.saveRent = async () => {
+    throw new Error("Jobs to wait for must be a whole number from 1 to 100");
+  };
+  await press(inDialog("Save"));
+  assert.match(dialog()!.textContent!, /Jobs to wait for must be a whole number from 1 to 100/);
+  // An older server has no such card.
+  serve(queue());
+  assert.equal(card((await render()).div), null);
+});

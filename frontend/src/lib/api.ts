@@ -872,6 +872,8 @@ export type Settings = {
   ci_slots_changed_at?: string | null;
   /** How many heavy jobs run at once on this Mac: a whole number from 1 to 16, 2 by default. Missing from older servers. */
   heavy_jobs?: number;
+  /** The computers Loft may rent for heavy jobs. Missing from older servers. */
+  rent?: import("./heavyJobs").RentSettings;
   /** How many agents Loft can have before agents can't create more; the user always can: a whole number from 1 to 1000, 60 by default. Missing from older servers. */
   max_agents?: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
@@ -1493,6 +1495,10 @@ export const api = {
   heavyJobs: () => req<import("./heavyJobs").HeavyJobsView>("GET", "/heavy-jobs"),
   /** How many heavy jobs run at once on this Mac, saved at once. */
   saveHeavyJobs: (heavy_jobs: number) => req<SettingsView>("PUT", "/settings", { heavy_jobs }),
+  /** What Loft may rent for heavy jobs, saved at once. */
+  saveRent: (rent: import("./heavyJobs").RentSettings) => req<SettingsView>("PUT", "/settings", { rent }),
+  /** The kinds of computer Loft can rent now, and what keeps it from renting any. */
+  rentKinds: () => req<{ kinds: import("./heavyJobs").RentKind[]; problem: string | null }>("GET", "/heavy-jobs/kinds"),
   /** The line that makes another Mac a Helper Mac, null when Loft has no Tailscale https address. */
   helperLine: () => req<{ line: string | null }>("GET", "/helper-macs/line"),
   /** Allows or denies a Mac that asks to be a Helper Mac. */
