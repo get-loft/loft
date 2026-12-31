@@ -54,6 +54,10 @@ mod service;
 pub const ARG: &str = "heavy-job";
 /// The command agents put in front of theirs, a script in the folder of Loft's commands on their PATH (processes.rs).
 pub const COMMAND: &str = "loft-heavy";
+/// How agents are told to refresh the job folder of the project `game`: without what its git ignores, as a key file there
+/// would go where the job goes. rsync's own `.gitignore` filter also leaves out what a `!` line keeps, so git gives the list,
+/// each name made a pattern for that one path. Without a git clone it stops before anything is copied.
+pub const REFRESH: &str = r"git -C game rev-parse && git -C game ls-files -zoi --exclude-standard --directory | tr '\0' '\n' | sed 's|[[*?]|\\&|g;s|^|/|' | rsync -rlpc --delete --exclude .git --exclude .godot --exclude /out --exclude-from=- game/ jobs/game/";
 /// Where `loft-heavy` asks Loft: `http://127.0.0.1:<port>/heavy/<agent id>`, in the agent's environment.
 pub const URL_VAR: &str = "LOFT_HEAVY_URL";
 /// `loft-heavy`'s own options, which come before the command and each take a value: the folder the job needs, a file or
