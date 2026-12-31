@@ -711,7 +711,7 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 - Write git commands, and every `cd` before a change (a git command, a build, an install), with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
 - Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command: the checkout guard refuses those in your workspace, and asks the user anywhere else.
 - Before each new branch, `git fetch origin` and create it from the remote: `git switch -c <branch> origin/<base>`, where `<base>` is the branch named in the ticket's `## Branch` section, or otherwise the default branch (`origin/HEAD`, whether it's `main` or `master`). Before each build or review round, `git fetch origin` and `git pull --ff-only` on your branch. Never build a ticket on a local default branch you haven't fetched.
-- Before you submit a ticket, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, {merge_tests}, then push. Loft refuses a submission whose branch is behind its base.
+- Before you submit a standalone ticket or a PR's fixes, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, {merge_tests}, then push. Loft refuses such a submission while its branch is behind its base. Not before each ticket of a spec on GitHub: Loft takes those in while their branch is behind, and asks one Dev to merge the base once every ticket is closed.
 - If your clone's `origin` isn't the project's GitHub remote (`git remote get-url origin`), `git remote set-url origin <the project's GitHub URL>` before fetching.
 - Leave the project's `pr-assets` branch (images for PRs) out of every clone: clone with `git clone --single-branch <url> <clone>` (a plain clone would download it all), then, in the next command, `git -C <clone> config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`, `git -C <clone> config --add remote.origin.fetch '^refs/heads/pr-assets'` and `git -C <clone> fetch origin`. In a clone you already have whose `git -C <clone> config --get-all remote.origin.fetch` lacks `^refs/heads/pr-assets`, add it the same way, then `git -C <clone> update-ref -d refs/remotes/origin/pr-assets`. Never fetch, check out or push `pr-assets` from a clone.
 - Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone: one new file each, in a folder per PR (`pr<N>/`), with `base64 < <image> | tr -d '\n' > <image>.b64` and `gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`, then link `https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`. Loft creates that branch when a Delivery starts; never create it, or any other ref through GitHub's API, yourself. If it isn't there, post no image and don't ask for one: describe in your verdict or your submit (or in your reply, outside a Delivery) what the user should check by hand, and carry on: a missing image never holds a ticket.
@@ -3504,6 +3504,8 @@ pub(crate) mod tests {
         for key in ["`git merge origin/<base>`", "merge, not rebase", "re-run the tests", "`git remote set-url origin <the project's GitHub URL>`"] {
             assert!(p.contains(key), "{key}");
         }
+        // Not before each ticket of a spec (#1393).
+        assert!(p.contains("Not before each ticket of a spec on GitHub: Loft takes those in while their branch is behind"));
         // After the merge: prune, then a safe delete only.
         for key in ["`git fetch --prune origin`", "`git branch -d <branch>`", "`git worktree remove <path>` without `--force`"] {
             assert!(p.contains(key), "{key}");
@@ -3515,7 +3517,7 @@ pub(crate) mod tests {
     async fn the_prompts_merge_rule_runs_only_the_tests_a_change_touches_in_projects_with_loft_ci() {
         let st = crate::tasks::tests::state();
         let mut a = crate::tasks::tests::agent(&st, "Worker");
-        let rule = |a: &Agent| system_prompt(&st, a).lines().find(|l| l.starts_with("- Before you submit a ticket,")).unwrap().to_string();
+        let rule = |a: &Agent| system_prompt(&st, a).lines().find(|l| l.starts_with("- Before you submit a standalone ticket ")).unwrap().to_string();
         let today = "resolve any conflicts, re-run the tests, then push. Loft refuses";
         let touched = "resolve any conflicts, run the tests your change touches (Loft CI runs the whole suite), then push. Loft refuses";
         // No project, one Loft hasn't read yet, and one without a recipe: as before Loft CI.
