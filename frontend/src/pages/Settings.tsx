@@ -632,12 +632,21 @@ export default function SettingsPage() {
                 {olderBuild && <OlderBuildNotice build={olderBuild} />}
                 <Toggle
                   on={draft.auto_update}
-                  // Off hides Update from, so a branch typed there goes back to the saved one: none is saved unseen.
-                  onChange={(v) => edit(({ update_from: _, ...e }) => ({ ...e, auto_update: v }))}
+                  // Off hides the settings below, so a change there goes back to the saved one: none is saved unseen.
+                  onChange={(v) => edit(({ update_from: _, sweep_before_update: __, ...e }) => ({ ...e, auto_update: v }))}
                   label="Install updates automatically"
                   help="Checks for new commits every minute. Installs once no agent is running, then restarts once the CI runs under way end."
                   end
                 />
+                {draft.auto_update && (
+                  <Toggle
+                    on={!!draft.sweep_before_update}
+                    onChange={(v) => set("sweep_before_update", v)}
+                    label="Sweep before restarting"
+                    help="Frees disk space first, so the update takes longer."
+                    end
+                  />
+                )}
                 {draft.auto_update && <UpdateFrom value={draft.update_from ?? ""} saved={view.settings.update_from ?? ""} onChange={(v) => set("update_from", v)} />}
               </div>
             </SettingsCard>

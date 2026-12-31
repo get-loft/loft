@@ -24,6 +24,9 @@ pub struct Settings {
     pub github_token: String,
     /// Pull, rebuild and restart when the upstream branch moves (see updater.rs).
     pub auto_update: bool,
+    /// Run a full Sweep before an update restarts Loft, unless one ended in the last 24 hours. Off by default: the
+    /// update takes longer, and the daily Sweep runs soon after each start anyway.
+    pub sweep_before_update: bool,
     /// The branch of origin auto-update follows. Empty: whatever branch the checkout tracks, as before. Saving
     /// another switches the checkout to it (see `updater::can_switch`).
     pub update_from: String,
@@ -173,6 +176,7 @@ impl Default for Settings {
             ssh_host: String::new(),
             github_token: String::new(),
             auto_update: false,
+            sweep_before_update: false,
             update_from: String::new(),
             show_simulator: false,
             readings_in_bar: false,
@@ -696,6 +700,15 @@ mod tests {
             s.save(other).unwrap();
             assert_eq!((s.get().idle_timeout_hours, s.get().ci_slots), (5, kept), "{read}");
         }
+    }
+
+    #[test]
+    fn the_sweep_before_an_update_is_off_by_default_and_is_kept_after_a_restart() {
+        assert!(!Settings::default().sweep_before_update, "a new install");
+        let s = store(r#"{ "projects_dir": "PROJECTS", "auto_update": true }"#);
+        assert!(!s.get().sweep_before_update, "settings saved before it");
+        s.save(Settings { sweep_before_update: true, ..s.get() }).unwrap();
+        assert!(Store::load(s.dir()).unwrap().get().sweep_before_update, "read again at the next start");
     }
 
     #[test]
