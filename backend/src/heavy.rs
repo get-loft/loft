@@ -42,6 +42,8 @@ use crate::state::AppState;
 
 #[cfg(unix)]
 mod copies;
+#[cfg(unix)]
+mod dns;
 mod files;
 #[cfg(unix)]
 pub mod helper;
