@@ -70,8 +70,8 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
 - **Which computer:** the first kind on your list. When it isn't offered, costs more than you allow or isn't ready within
   15 minutes, Loft deletes it and tries the next. When none works, the jobs go back to the queue, or end when no computer of yours
   has the programs they need. Both say why.
-- **Deleted:** after 5 minutes with no job, after 8 hours at most, a little before the monthly limit is reached, when you
-  turn renting off and when Loft restarts. A job it still had goes back to the queue. Loft asks Brev until the computer is gone, and
+- **Deleted:** after 5 minutes with no job, at once when no job waits for it any more before it is ready, after 8 hours at most, a
+  little before the monthly limit is reached, when you turn renting off and when Loft restarts. A job it still had goes back to the queue. Loft asks Brev until the computer is gone, and
   **Needs you** says so when it still isn't after 10 minutes: it may still cost money, so look for it in Brev.
 - **While your Mac is off or asleep, or Loft isn't running, nothing deletes it.** Loft does so once it runs again.
 - **What it costs:** the page counts the price per hour from when Loft asks for the computer until it is gone. Your bill at Brev is
