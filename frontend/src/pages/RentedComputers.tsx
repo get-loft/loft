@@ -87,7 +87,7 @@ const FIELDS = [
 function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings; on: boolean; onSaved: () => void; onClose: () => void }) {
   const [kinds, setKinds] = useState(settings.kinds);
   const [draft, setDraft] = useState(() => Object.fromEntries(FIELDS.map(({ key }) => [key, settings[key] ? String(settings[key]) : ""])) as Record<(typeof FIELDS)[number]["key"], string>);
-  const [offered, setOffered] = useState<{ kinds: RentKind[]; problem: string | null } | null>(null);
+  const [offered, setOffered] = useState<{ kinds: RentKind[]; partial?: boolean; problem: string | null } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const load = useCallback(() => {
     setFailed(null);
@@ -145,7 +145,7 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
                   <span className="w-5 shrink-0 text-center font-mono text-[11px] text-fg-3 tabular-nums">{i + 1}</span>
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] [overflow-wrap:anywhere]">{k ? kindText(k) : kind}</div>
-                    <div className="font-mono text-[11.5px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{k ? `${kind} · ${dollars(k.price)} an hour` : offered && "Not offered now"}</div>
+                    <div className="font-mono text-[11.5px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{k ? `${kind} · ${dollars(k.price)} an hour` : offered && !offered.partial && "Not offered now"}</div>
                     {k && k.price > most && <div className="text-[12px] text-warn">Over your highest price</div>}
                   </div>
                   <button type="button" className={icon} aria-label={`Move ${kind} up`} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp className="size-3.5" /></button>

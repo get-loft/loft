@@ -191,12 +191,26 @@ struct Kind {
     price_per_hour: f64,
 }
 
-/// The kinds offered now that Loft's helper runs on, the cheapest first.
-async fn offered(state: &AppState) -> Result<Vec<Kind>, String> {
-    let mut all: Vec<Kind> = parse(&brev(state, &["search", "--json"]).await?)?;
-    all.retain(|k| k.arch == "x86_64" && k.price_per_hour > 0.0);
+impl Kind {
+    /// How many heavy jobs one runs at once: one for every 8 CPUs, and at least one.
+    fn at_once(&self) -> u32 {
+        ((self.vcpus / 8.0) as u32).max(1)
+    }
+}
+
+/// The kinds offered now that Loft's helper runs on, the cheapest first, and why some are missing, if so. Brev lists those
+/// with a graphics card and those without apart: when one list can't be read, the other's can still be rented.
+async fn offered(state: &AppState) -> Result<(Vec<Kind>, Option<String>), String> {
+    let list = async |args: &[&str]| parse::<Vec<Kind>>(&brev(state, args).await?);
+    let (mut all, problem) = match tokio::join!(list(&["search", "--json"]), list(&["search", "cpu", "--json"])) {
+        (Ok(with), Ok(without)) => (with.into_iter().chain(without).collect(), None),
+        (Ok(with), Err(why)) => (with, Some(format!("Loft couldn't read the kinds without a graphics card: {why}"))),
+        (Err(why), Ok(without)) => (without, Some(format!("Loft couldn't read the kinds with a graphics card: {why}"))),
+        (Err(why), Err(_)) => return Err(why),
+    };
+    all.retain(|k: &Kind| k.arch == "x86_64" && k.price_per_hour > 0.0);
     all.sort_by(|a, b| a.price_per_hour.total_cmp(&b.price_per_hour));
-    Ok(all)
+    Ok((all, problem))
 }
 
 /// The state of `r` at the provider, None when it isn't there. An error says nothing about that.
@@ -334,7 +348,7 @@ async fn rent(state: &AppState) -> Result<(Rental, Line), String> {
         }
         tokio::time::sleep(state.rent.times.tick).await;
     }
-    let (org, offered) = (org(state).await?, offered(state).await?);
+    let (org, (offered, problem)) = (org(state).await?, offered(state).await?);
     let mut why = vec![];
     for kind in state.settings.get().rent.kinds {
         // Read again each time: the one before may have cost something, and the user may have changed their mind.
@@ -342,10 +356,11 @@ async fn rent(state: &AppState) -> Result<(Rental, Line), String> {
         if !wanted(state) {
             break;
         }
-        let Some(price) = offered.iter().find(|k| k.kind == kind).map(|k| k.price_per_hour) else {
-            why.push(format!("{kind} isn't offered now"));
+        let Some(found) = offered.iter().find(|k| k.kind == kind) else {
+            why.push(problem.as_ref().map_or_else(|| format!("{kind} isn't offered now"), |p| format!("{kind} isn't in what Loft could read. {p}")));
             continue;
         };
+        let price = found.price_per_hour;
         if price > limits.price {
             why.push(format!("{kind} costs ${price:.2} an hour now, over your highest price"));
             continue;
@@ -359,7 +374,7 @@ async fn rent(state: &AppState) -> Result<(Rental, Line), String> {
         // Not asked for unless it is written down.
         state.db.save_rental(&r).map_err(|e| e.to_string())?;
         super::changed(state);
-        let started = tokio::time::timeout(state.rent.times.start, start(state, &mut r)).await;
+        let started = tokio::time::timeout(state.rent.times.start, start(state, &mut r, found.at_once())).await;
         let failed = match started {
             Ok(Ok(line)) => return Ok((r, line)),
             Ok(Err(e)) => e,
@@ -371,8 +386,8 @@ async fn rent(state: &AppState) -> Result<(Rental, Line), String> {
     Err(why.join("; "))
 }
 
-/// Has the provider start `r` and joins it to this Loft.
-async fn start(state: &AppState, r: &mut Rental) -> Result<Line, String> {
+/// Has the provider start `r` and joins it to this Loft, to run `at_once` jobs at once.
+async fn start(state: &AppState, r: &mut Rental, at_once: u32) -> Result<Line, String> {
     let tick = state.rent.times.tick;
     let key = super::random_key();
     let script = script(state, &r.name);
@@ -399,6 +414,7 @@ async fn start(state: &AppState, r: &mut Rental) -> Result<Line, String> {
     let program = linux::program(state, linux::LINUX).map_err(|_| "Loft's helper for Linux isn't there any more")?;
     let program = tokio::fs::read(program).await.map_err(|e| e.to_string())?;
     state.db.save_helper_mac(&r.name, &r.name, linux::LINUX, &super::hash(&key), &now()).map_err(|e| e.to_string())?;
+    state.db.set_helper_mac_at_once(&r.name, at_once).map_err(|e| e.to_string())?;
     let mut sent = false;
     loop {
         // Read before whether it joined: one that did may have taken the last job that waited, and is then in use.
@@ -592,13 +608,13 @@ pub fn view(state: &AppState) -> anyhow::Result<Value> {
 }
 
 /// `GET /api/heavy-jobs/kinds`: the `kinds` of computer that can be rented now, the cheapest first, and the `problem` that keeps
-/// Loft from renting any, such as Brev's tool being logged out.
+/// Loft from renting any, such as Brev's tool being logged out, or some (then the list is `partial`).
 pub async fn kinds_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let (org, offered) = tokio::join!(org(&state), offered(&state));
-    let kinds = offered.map_err(|why| ApiError(axum::http::StatusCode::BAD_GATEWAY, why))?;
+    let (kinds, missing) = offered.map_err(|why| ApiError(axum::http::StatusCode::BAD_GATEWAY, why))?;
     let kinds: Vec<Value> = kinds.iter().map(|k| json!({ "kind": k.kind, "gpu": k.gpu_name, "gpus": k.gpu_count, "vram_gb": k.vram_per_gpu_gb, "cpus": k.vcpus, "ram_gb": k.ram_gb, "price": k.price_per_hour })).collect();
-    Ok(Json(json!({ "kinds": kinds, "problem": org.err() })))
+    Ok(Json(json!({ "kinds": kinds, "partial": missing.is_some(), "problem": org.err().or(missing) })))
 }
 
 #[cfg(test)]
@@ -638,6 +654,14 @@ mod tests {
         };
         assert_eq!(install(&program[..4]), (false, false));
         assert_eq!(install(program), (true, true));
+    }
+
+    #[test]
+    fn one_runs_a_job_for_every_8_cpus_and_at_least_one() {
+        for (cpus, jobs) in [(0, 1), (2, 1), (8, 1), (15, 1), (16, 2), (30, 3), (32, 4)] {
+            let kind: Kind = serde_json::from_value(json!({ "type": "x", "vcpus": cpus, "price_per_hour": 1 })).unwrap();
+            assert_eq!(kind.at_once(), jobs, "{cpus} CPUs");
+        }
     }
 
     #[test]

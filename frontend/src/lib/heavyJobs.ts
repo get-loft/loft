@@ -59,8 +59,11 @@ export type RentKind = { kind: string; gpu: string; gpus: number; vram_gb: numbe
 
 export const dollars = (n: number) => `$${n.toFixed(2)}`;
 
-/** "2 × L4 24 GB · 8 CPUs · 32 GB". */
-export const kindText = (k: RentKind) => `${k.gpus > 1 ? `${k.gpus} × ` : ""}${k.gpu}${k.vram_gb ? ` ${Math.round(k.vram_gb)} GB` : ""} · ${k.cpus} CPUs · ${Math.round(k.ram_gb)} GB`;
+/** "2 × L4 24 GB · 8 CPUs · 32 GB", or "No graphics card · 8 CPUs · 32 GB". */
+export function kindText(k: RentKind): string {
+  const card = k.gpus > 0 ? `${k.gpus > 1 ? `${k.gpus} × ` : ""}${k.gpu}${k.vram_gb ? ` ${Math.round(k.vram_gb)} GB` : ""}` : "No graphics card";
+  return `${card} · ${k.cpus} ${k.cpus === 1 ? "CPU" : "CPUs"} · ${Math.round(k.ram_gb)} GB`;
+}
 
 /** A rented computer's state in a word, with its colours. */
 export function rentedState(r: Rented): { word: string; text: string; dot: string } {

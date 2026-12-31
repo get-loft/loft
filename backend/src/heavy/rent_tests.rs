@@ -263,6 +263,44 @@ async fn one_that_joins_and_takes_the_last_waiting_job_is_kept_until_that_ends()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_without_a_graphics_card_runs_a_job_for_every_8_cpus_but_never_two_on_one_folder() {
+    let p = Provider::new();
+    // The list that has it is enough.
+    p.set("no-gpu-list", true);
+    let (st, a, ws, full) = p.loft(times()).await;
+    std::fs::create_dir_all(ws.join("other")).unwrap();
+    std::fs::create_dir_all(ws.join("third")).unwrap();
+    for f in ["other/scene", "third/scene"] {
+        std::fs::write(ws.join(f), "a scene").unwrap();
+    }
+    assert_eq!(turn(&st, json!({ "jobs": 4, "kinds": ["small", "cpu-16"] })).await, 200);
+    let mut jobs = vec![];
+    for folder in ["game", "game", "other", "third"] {
+        jobs.push(heavy(&st, &a, &["--any-computer", "--folder", folder, "sh", "-c", "sleep 4"]));
+        until("it to wait", 30, || for_rented(&st).len() == jobs.len()).await;
+    }
+    let there = || st.heavy.queue().live.iter().filter(|l| l.job.helper.is_some()).map(|l| l.want.folder.clone()).collect::<Vec<_>>();
+    until("two to run there", 60, || there().len() == 2).await;
+    let most = std::sync::atomic::AtomicUsize::new(2);
+    until("all to have run", 90, || {
+        let now = there();
+        most.fetch_max(now.len(), std::sync::atomic::Ordering::Relaxed);
+        assert!(now.len() < 2 || now[0] != now[1], "two on one folder: {now:?}");
+        now.is_empty() && for_rented(&st).is_empty()
+    })
+    .await;
+    assert_eq!(most.into_inner(), 2, "16 CPUs");
+    for c in jobs {
+        let done = ends(c).await;
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+    }
+    assert_eq!(p.asked(), ["cpu-16"]);
+    gone(&st).await;
+    assert!(p.there().is_empty());
+    end(full);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn nothing_of_a_git_repository_comes_back_from_it() {
     let p = Provider::new();
     let (st, a, ws, full) = p.loft(times()).await;
@@ -427,9 +465,23 @@ async fn the_settings_say_what_is_missing_and_the_page_gets_the_kinds_there_are(
     }
     let kinds = async || st.http.get(url(&st, "/api/heavy-jobs/kinds")).send().await.unwrap().json::<Value>().await.unwrap();
     let all = kinds().await;
-    assert_eq!(all["problem"], Value::Null);
-    assert_eq!(all["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["none", "none-too", "slow", "no-key", "wrong-key", "small", "dear"], "the cheapest first, and only x86_64");
-    assert_eq!(all["kinds"][5], json!({ "kind": "small", "gpu": "L4", "gpus": 1.0, "vram_gb": 24.0, "cpus": 8.0, "ram_gb": 32.0, "price": 2.5 }));
+    assert_eq!((&all["problem"], &all["partial"]), (&Value::Null, &json!(false)));
+    assert_eq!(all["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["cpu-8", "cpu-16", "none", "none-too", "slow", "no-key", "wrong-key", "small", "dear"], "the cheapest first, with and without a graphics card, and only x86_64");
+    assert_eq!(all["kinds"][1], json!({ "kind": "cpu-16", "gpu": "-", "gpus": 0.0, "vram_gb": 0.0, "cpus": 16.0, "ram_gb": 64.0, "price": 0.54 }));
+    assert_eq!(all["kinds"][7], json!({ "kind": "small", "gpu": "L4", "gpus": 1.0, "vram_gb": 24.0, "cpus": 8.0, "ram_gb": 32.0, "price": 2.5 }));
+    // One list that can't be read doesn't hide the other.
+    for (file, first, n, problem) in [
+        ("no-gpu-list", "cpu-8", 2, "Loft couldn't read the kinds with a graphics card: Brev's tool said: no list of graphics cards"),
+        ("no-cpu-list", "none", 7, "Loft couldn't read the kinds without a graphics card: Brev's tool said: no list of processors"),
+    ] {
+        p.set(file, true);
+        let some = kinds().await;
+        assert_eq!((&some["kinds"][0]["kind"], some["kinds"].as_array().unwrap().len(), &some["problem"], &some["partial"]), (&json!(first), n, &json!(problem), &json!(true)));
+        p.set(file, false);
+    }
+    p.set("no-gpu-list", true);
+    p.set("no-cpu-list", true);
+    assert_eq!(st.http.get(url(&st, "/api/heavy-jobs/kinds")).send().await.unwrap().status(), 502);
     tool(&p.dir.join("bin/brev"), "[ \"$1\" = search ] && echo '[]' && exit\nprintf 'You are currently logged out, would you like to log in? [Y/n]: '; echo EOF >&2; exit 1");
     assert_eq!(kinds().await["problem"], "Brev's tool is logged out. Run brev login in this Mac's Terminal");
 }
