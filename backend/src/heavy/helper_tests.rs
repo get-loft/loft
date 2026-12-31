@@ -6,6 +6,7 @@ use std::process::{Child, Output, Stdio};
 use std::time::Duration;
 
 use sha2::Digest;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::super::{MARK, URL_VAR};
 use super::*;
@@ -355,6 +356,56 @@ async fn each_agent_has_its_own_copy_and_the_next_job_sends_only_what_changed() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_new_folder_is_sent_only_the_files_no_other_copy_of_its_agent_has() {
+    let (st, a, ws) = setup().await;
+    let wire = Wire::new(&st).await;
+    let mac = attic_by(&st, "Attic", &wire.url()).await;
+    let all = ["a scene", "a tree", "a leaf", "my tree"];
+    // As `git archive` leaves them: all of one time.
+    let make = |folder: &str, files: &[(&str, &str)]| {
+        for (path, text) in files {
+            let at = ws.join(folder).join(path);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, text).unwrap();
+            std::fs::File::options().write(true).open(&at).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000)).unwrap();
+        }
+    };
+    let run = async |a: &Agent, folder: &str| {
+        let (code, out, err) = ran(&st, a, &["--folder", folder, "sh", "-c", "cd \"$0\"; cat scene art/*; echo mess > scene", folder]).await;
+        assert!(code == 0 && err.contains("Ran on Attic"), "{err}");
+        out
+    };
+    make("game", &[("scene", all[0]), ("art/tree", all[1])]);
+    assert_eq!(run(&a, "game").await, "a scenea tree");
+    assert_eq!(wire.sent(&all), all[..2], "all of the first");
+    // Its scene is a mess there now. A job that leaves it alone puts it back.
+    ran(&st, &a, &["--folder", "game", "true"]).await;
+    assert_eq!(wire.sent(&all), all[..1]);
+
+    make("tests/1/game", &[("scene", all[0]), ("art/tree", all[1]), ("art/leaf", all[2])]);
+    assert_eq!(run(&a, "tests/1/game").await, "a scenea leafa tree");
+    assert_eq!(wire.sent(&all), ["a leaf"], "only what no copy has");
+    assert_eq!(text(mac.copy(&a).join("tests/1/game/scene")), "mess\n");
+    assert_eq!(text(mac.copy(&a).join("game/scene")), "a scene", "the other copy is as it was");
+
+    // The same path, size and time, with something else in it: in a new folder, and in one that is there.
+    make("tests/2/game", &[("scene", all[0]), ("art/tree", "b tree")]);
+    assert_eq!(run(&a, "tests/2/game").await, "a sceneb tree");
+    make("game", &[("art/tree", "c tree")]);
+    assert_eq!(run(&a, "game").await, "a scenec tree");
+    assert!(wire.sent(&all).is_empty());
+
+    // Another agent's copies aren't looked at.
+    let b = agent(&st, "Bob", "");
+    let own = workspace(&st, &b.id).join("game/art");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("../scene"), all[0]).unwrap();
+    std::fs::write(own.join("tree"), all[1]).unwrap();
+    assert_eq!(run(&b, "game").await, "a scenea tree");
+    assert_eq!(wire.sent(&all), all[..2]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn only_a_folder_in_the_workspace_is_sent_and_only_what_is_in_it_comes_back() {
     let (st, a, ws) = setup().await;
     let outside = crate::testdir::TempDir::new("outside");
@@ -535,6 +586,7 @@ async fn a_helper_mac_reads_and_writes_only_what_its_job_named_and_only_while_it
     for key in ["", "nope", "Cellar"] {
         let expected = if key == "Cellar" { 404 } else { 401 };
         assert_eq!(post(key, &at(&id, "files"), json!(["game/scene"]).to_string()).await.0, expected, "{key:?}");
+        assert_eq!(post(key, &at(&id, "sums"), json!(["game/scene"]).to_string()).await.0, expected, "{key:?}");
         assert_eq!(post(key, &at(&id, "end/0"), json!({ "code": 0, "missing": [] }).to_string()).await.0, expected, "{key:?}");
         assert_eq!(st.http.get(url(&st, &format!("/helper/jobs/{id}"))).bearer_auth(key).send().await.unwrap().status().as_u16(), expected, "{key:?}");
     }
@@ -542,7 +594,9 @@ async fn a_helper_mac_reads_and_writes_only_what_its_job_named_and_only_while_it
     assert!(code == 200 && sent.ends_with("}\na scene"), "{sent}");
     for path in ["secret", "game/../secret", "/etc/hosts", "gamer", "game/way/x"] {
         assert_eq!(post("Attic", &at(&id, "files"), json!([path]).to_string()).await.0, 403, "{path}");
+        assert_eq!(post("Attic", &at(&id, "sums"), json!([path]).to_string()).await.0, 403, "{path}");
     }
+    assert_eq!(post("Attic", &at(&id, "sums"), json!(["game/way", "game/ext"]).to_string()).await, (200, String::new()), "nor what a link leads to");
     let (_, sent) = post("Attic", &at(&id, "files"), json!(["game/way"]).to_string()).await;
     assert!(sent.contains("can't read game/way") && !sent.ends_with("\ns"), "a link isn't followed: {sent}");
     drop(child.wait_with_output_killed());
@@ -559,6 +613,7 @@ async fn a_helper_mac_reads_and_writes_only_what_its_job_named_and_only_while_it
         let id = v["start"][0].as_str().unwrap();
         for path in ["secret", "game/scene", ""] {
             assert_eq!(post("Attic", &at(id, "files"), json!([path]).to_string()).await.0, 403, "{options:?}: {path}");
+            assert_eq!(post("Attic", &at(id, "sums"), json!([path]).to_string()).await.0, 403, "{options:?}: {path}");
         }
         drop(child.wait_with_output_killed());
         until("the job to go", 30, || st.heavy.queue().live.iter().all(|l| l.ending)).await;
@@ -915,6 +970,8 @@ struct Wire {
     port: u16,
     /// The port of the Loft at its other end; none while it is cut.
     to: tokio::sync::watch::Sender<Option<u16>>,
+    /// All that Loft sent over it.
+    sent: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 impl Wire {
@@ -922,20 +979,40 @@ impl Wire {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let (to, seen) = tokio::sync::watch::channel(Some(st.cfg.port));
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let heard = sent.clone();
         tokio::spawn(async move {
             while let Ok((mut near, _)) = listener.accept().await {
                 let mut seen = seen.clone();
                 let Some(port) = *seen.borrow_and_update() else { continue };
+                let heard = heard.clone();
                 tokio::spawn(async move {
                     let mut far = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    let ((mut from_near, mut to_near), (mut from_far, mut to_far)) = (near.split(), far.split());
+                    let back = async {
+                        let mut buf = vec![0; 64 * 1024];
+                        while let Ok(n @ 1..) = from_far.read(&mut buf).await {
+                            heard.lock().unwrap().extend(&buf[..n]);
+                            if to_near.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
                     tokio::select! {
-                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                        _ = tokio::io::copy(&mut from_near, &mut to_far) => {}
+                        _ = back => {}
                         _ = seen.changed() => {}
                     }
                 });
             }
         });
-        Wire { port, to }
+        Wire { port, to, sent }
+    }
+
+    /// Which of `texts` Loft sent since this was last asked.
+    fn sent<'a>(&self, texts: &[&'a str]) -> Vec<&'a str> {
+        let sent = String::from_utf8_lossy(&std::mem::take(&mut *self.sent.lock().unwrap())).into_owned();
+        texts.iter().filter(|t| sent.contains(**t)).copied().collect()
     }
 
     fn url(&self) -> String {

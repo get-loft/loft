@@ -183,7 +183,7 @@ fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
     }
     // One job folder per project, refreshed, wherever the job runs. What a Helper Mac does with it only where one may be used.
     let keep = ["keep one job folder per project", "`rsync -rlpc --delete --exclude .git --exclude .godot game/ jobs/game/`", "Never refresh a folder while a job that uses it runs or waits", "keep a fixed second folder", "`cp -cR jobs/game jobs/game-2`"];
-    let sent = ["a new folder is sent whole", "`--bring jobs/game/.godot`), but never with `--any-computer`: a build or cache folder"];
+    let sent = ["only the files it doesn't have yet from your earlier jobs are sent", "`--bring jobs/game/.godot`), but never with `--any-computer`: a build or cache folder"];
     for says in keep.iter().chain(&sent) {
         assert!(mac.contains(says), "{says}");
     }
@@ -203,7 +203,7 @@ fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
     for says in keep {
         assert!(mac.contains(says), "{says}");
     }
-    for says in ["sent whole", "Helper Mac", "--folder", "--bring", "--mac", "--needs", "--any-computer", "Linux"] {
+    for says in ["earlier jobs", "Helper Mac", "--folder", "--bring", "--mac", "--needs", "--any-computer", "Linux"] {
         assert!(!mac.contains(says), "{says}");
     }
     for os in ["windows", "linux"] {
