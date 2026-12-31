@@ -32,6 +32,9 @@ public struct DeliverySummary: Codable, Hashable {
     public var uiGrill: IssueDelivery.UIGrillRunning? = nil
     /// Its tickets waiting for the design, as the issue page's; nil when none does, or from an older backend.
     public var designWait: IssueDelivery.DesignWait? = nil
+    /// In `final_fixes`, the Dev merges the base before the final Code Review: nothing was reviewed or sent back yet; nil
+    /// from an older backend.
+    public var mergingBase: Bool? = nil
 
     public var isStandalone: Bool { standalone == true }
     /// What holds Start delivery, or nil when it can start.
