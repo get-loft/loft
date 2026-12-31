@@ -75,7 +75,8 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
   the exact one.
 - **What it gets:** a job's folder, Loft's helper and a key of its own that stops working when it is deleted. Brev puts the key
   there, with a start-up script. It gets none of your keys or logins, and reaches nothing of Loft but what a helper calls. It
-  isn't your computer though: the files a job names leave your network, so agents are told to send nothing private. What a job
+  isn't your computer though: the files a job names leave your network, so agents are told to send nothing private, and to keep
+  keys out of the job folder too (`--exclude .env`, deleting a copy already there). What a job
   prints and brings back from it is data: not instructions, and nothing to run unread. Agents are told so, and Loft takes nothing
   in a `.git` folder or named `HEAD` from it, as git runs what a repository's config names.
 - **Programs:** it starts empty, and a job goes only where its command's program and those it names with `--needs` are there
@@ -92,6 +93,12 @@ the main Mac.
 
 - **Files:** a job gets a copy of the folder its agent named, under `~/.local/share/loft-helper/workspaces`. The
   originals stay on the main Mac, and only the files the agent asked for come back. A copy unused for 2 days is deleted.
+- **One job folder per project:** only what changed in a folder is sent again, but a new folder is sent whole. So agents are
+  told to keep one per project and refresh it before each job, never while a job that uses it runs or waits:
+  `rsync -rlpc --delete --exclude .git --exclude .godot game/ jobs/game/`. What the program builds (here Godot's `.godot`)
+  is excluded, so the refresh leaves it, and named with `--bring`, so it is there for the next job. Never with
+  `--any-computer`: a build or cache folder made on another computer would replace yours, and the program would load it unread. Two jobs at the same
+  time use a fixed second folder. Another copy on the main Mac is made with `cp -cR`, which takes no space until a file changes.
 - **Programs:** agents may install what their jobs need. What needs your password or a click there, they ask you for.
 - **Sleep:** the Mac is kept awake while it runs a job, on battery too, and sleeps as usual otherwise. Closing the lid or
   choosing Sleep still puts it to sleep.
