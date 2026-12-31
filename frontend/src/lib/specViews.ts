@@ -62,13 +62,13 @@ export const standaloneOnStages = (t: Task, all: DeliverySummary[]) => {
 /** The Delivery waits for the user: its final review, or a standalone ticket (which shows no tickets) after too many rounds of changes. */
 export const waitsForYou = (d: Pick<DeliverySummary, "state" | "standalone" | "needs_human"> | null) => d?.state === "needs_human" || (!!d?.standalone && !!d.needs_human);
 
-/** A spec card's badge: its stage, and while In Delivery what it's at: the final review, fixes, needs you, or
+/** A spec card's badge: its stage, and while In Delivery what it's at: the merge of the base, the final review, fixes, needs you, or
  *  "Waiting for CI" in place of the stage when no agent is at work and only CI is left (the server's `ci` tone). */
-export function badgeText(stage: Stage, d: Pick<DeliverySummary, "state" | "state_line" | "standalone" | "needs_human"> | null): string {
+export function badgeText(stage: Stage, d: Pick<DeliverySummary, "state" | "merging_base" | "state_line" | "standalone" | "needs_human"> | null): string {
   const label = [...STAGES, DROPPED].find((s) => s.key === stage)!.label;
   if (stage !== "delivery") return label;
   if (d?.state_line?.tone === "ci") return d.state_line.text.startsWith("Waiting for Loft CI") ? "Waiting for Loft CI" : "Waiting for CI";
-  const sub = d?.state === "final_review" ? " · final review" : d?.state === "final_fixes" ? " · fixing" : waitsForYou(d) ? ` · ${NEEDS_YOU_LABEL}` : "";
+  const sub = d?.state === "final_review" ? " · final review" : d?.state === "final_fixes" ? (d.merging_base ? " · merging base" : " · fixing") : waitsForYou(d) ? ` · ${NEEDS_YOU_LABEL}` : "";
   return label + sub;
 }
 
@@ -175,13 +175,15 @@ function stateOnly(t: Parameters<typeof ticketState>[0]): ReturnType<typeof tick
  *  review left, once Loft CI runs every check before the PR goes ready ("Every check"). Its state in a word and a tone,
  *  like a ticket's: done only once the PR is ready, and muted while the Delivery is stalled or paused, at the step it
  *  stopped at. An older server doesn't say whose run it is, nor that step. */
-export function finalReviewRow(d: (Pick<DeliverySummary, "state" | "final_loft_ci_run" | "final_row"> & { tickets?: { state: string }[] }) | null | undefined): { run: CiRunBrief; name: string; text: string; tone: "good" | "accent" | "warn" | "muted" } | null {
+export function finalReviewRow(d: (Pick<DeliverySummary, "state" | "merging_base" | "final_loft_ci_run" | "final_row"> & { tickets?: { state: string }[] }) | null | undefined): { run: CiRunBrief; name: string; text: string; tone: "good" | "accent" | "warn" | "muted" } | null {
   const run = d?.final_loft_ci_run;
   if (!run) return null;
   const every = d.final_row?.kind === "every_check";
   const row = { run, name: every ? "Every check" : "Final review" };
   const still = d.state === "stalled" || d.state === "paused";
   const tone = still ? "muted" : "accent";
+  // An earlier review's run: the next one starts once the base is merged in.
+  if (d.merging_base) return { ...row, text: "waiting", tone: "muted" };
   switch (still ? d.final_row?.step : d.state) {
     case "final_fixes": return { ...row, text: "fixing", tone };
     case "needs_human": return { ...row, text: NEEDS_YOU_LABEL, tone: "warn" };

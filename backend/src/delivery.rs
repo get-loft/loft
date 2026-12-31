@@ -135,6 +135,7 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
                 final_rounds: 0,
                 final_checks: Default::default(),
                 merging_base: false,
+                base_checked: false,
                 final_ci: String::new(),
                 final_ci_since: String::new(),
                 final_ci_fix: String::new(),
@@ -2032,6 +2033,7 @@ fn stall_why_fixed(reason: &str) -> &'static str {
         "billing" => "GitHub Actions is blocked by billing (a failed payment or the spending limit): fix it on GitHub, then Resume, and Loft re-runs the failed jobs",
         "infra" => "its CI failed twice for GitHub's infrastructure, not the code: check GitHub Actions, then Resume, and Loft re-runs the failed jobs",
         "ci_queued" => "its CI sat queued for 30 minutes without starting, with no job running: check GitHub Actions (minutes left, runners), then Resume for 30 more minutes",
+        "no_dev" => "nobody can merge the base into its branch, as the team has no Dev and its planner is gone: add a Dev, then Resume",
         "loft_ci" => "Loft CI couldn't run a CI run, for the machine or the CI recipe rather than the code: fix what it says, then Resume, and Loft asks for the CI run again",
         _ => "the run Loft woke for its step ended without its call",
     }
@@ -2931,6 +2933,8 @@ async fn begin(state: &AppState, d: &Delivery, n: i64, agent: &crate::db::Agent)
             d.draft_again = Some(a);
         }
         run(d);
+        // Whatever the ready step had begun, it starts over once this ticket closes.
+        (d.ready_retry, d.base_checked) = (false, false);
         (d.current, d.dev) = (Some(n), agent.id.clone());
         if let Some(x) = d.ticket_mut(n) {
             (x.state, x.agent) = ("started".into(), agent.id.clone());
@@ -4100,6 +4104,13 @@ pub(crate) fn final_roles(d: &Delivery) -> Vec<String> {
     crate::project_settings::REVIEWER_ROLES.iter().filter(|(r, _)| v.contains_key(*r)).map(|(r, _)| r.to_string()).collect()
 }
 
+/// Whether every role of `d`'s final review passed with no Code reviewer among them: only the Code reviewer answers for
+/// Loft CI's run of every check, so [`whole_run_hold`] reads it before the PR goes ready.
+pub(crate) fn passed_without_code_review(d: &Delivery) -> bool {
+    let v = &d.final_checks.verdicts;
+    d.state == "final_review" && !v.is_empty() && !v.contains_key("code_reviewer") && v.values().all(|v| v == "pass")
+}
+
 /// The roles whose verdict `d`'s final review still waits for. None once it passed and only waits on Loft's ready retry.
 fn final_pending(d: &Delivery) -> Vec<&'static str> {
     if d.step_state() != "final_review" || d.ready_retry {
@@ -4187,14 +4198,15 @@ fn recipe_base(d: &Delivery) -> Option<&str> {
 
 /// How far `d`'s branch is behind the base of its PR, by GitHub's compare (Loft runs no git in agents' clones): the
 /// base, and how many commits. Keeps the count on the PR for its card and the Delivery's. None when it isn't behind, or
-/// when Loft can't tell (no PR, or GitHub didn't answer).
-async fn behind_base(state: &AppState, d: &Delivery) -> Option<(String, i64)> {
-    let base = pr_base(state, d).filter(|_| !d.branch.is_empty())?;
+/// when Loft can't tell and asking again won't help (no PR, or one of the branches is gone). Err when GitHub didn't answer.
+async fn behind_base(state: &AppState, d: &Delivery) -> Result<Option<(String, i64)>, String> {
+    let Some(base) = pr_base(state, d).filter(|_| !d.branch.is_empty()) else { return Ok(None) };
     let v = match crate::github::get(state, &format!("/repos/{}/compare/{base}...{}", d.repo, d.branch)).await {
         Ok(v) => v,
         Err(e) => {
-            tracing::warn!("delivery {}#{}: couldn't compare `{}` with `{base}`: {e}", d.repo, d.spec, d.branch);
-            return None;
+            let e = format!("couldn't compare `{}` with `{base}`: {e}", d.branch);
+            tracing::warn!("delivery {}#{}: {e}", d.repo, d.spec);
+            return if crate::github::is_lasting(&e) { Ok(None) } else { Err(e) };
         }
     };
     let behind = v["behind_by"].as_i64().unwrap_or(0);
@@ -4206,7 +4218,7 @@ async fn behind_base(state: &AppState, d: &Delivery) -> Option<(String, i64)> {
             changed(state, d);
         }
     }
-    (behind > 0).then_some((base, behind))
+    Ok((behind > 0).then_some((base, behind)))
 }
 
 /// "`spec/40-rounds` is 3 commits behind origin/main".
@@ -4217,7 +4229,7 @@ fn behind_text(d: &Delivery, base: &str, behind: i64) -> String {
 /// Refuses a submission whose branch is behind the base of its PR ([`behind_base`]): a standalone ticket's, and the fixes
 /// of the final round. When Loft can't tell it lets the submission through.
 async fn refuse_behind(state: &AppState, d: &Delivery) -> Result<(), String> {
-    let Some((base, behind)) = behind_base(state, d).await else { return Ok(()) };
+    let Ok(Some((base, behind))) = behind_base(state, d).await else { return Ok(()) };
     let runner = suite_runner(d, loft_ci_on(state, d).await.unwrap_or_else(|_| used_loft_ci(d)));
     Err(format!(
         "{}, so Loft took nothing in: `git fetch origin`, `git merge origin/{base}` into it (merge, not rebase), resolve any conflicts, {tests}, push, then submit again.",
@@ -4470,7 +4482,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     let made = crate::follow_ups::made(state, &d, Some(t), me, "dev", &handed, AFTER)?;
     // A spec's tickets share one branch: one merge to the base doesn't hold them all up (#1393).
     let behind = if taken_behind(&d) {
-        behind_base(state, &d).await.map(|(base, n)| format!(" {}: Loft asks one Dev to merge it once every ticket is closed.", behind_text(&d, &base, n))).unwrap_or_default()
+        behind_base(state, &d).await.ok().flatten().map(|(base, n)| format!(" {}: Loft asks one Dev to merge it once every ticket is closed.", behind_text(&d, &base, n))).unwrap_or_default()
     } else {
         refuse_behind(state, &d).await?;
         String::new()
@@ -6964,15 +6976,18 @@ pub(crate) async fn recipe_hold(state: &AppState, d: &Delivery) -> Result<Option
     }
 }
 
-/// What holds `d`'s PR from going ready with no final Code Review when a ticket's CI run skipped a check by its paths:
-/// a review was to come when that run was asked for, and none did (the Code reviewer left the team, or the LoftFlow lost
-/// the step). Loft CI then runs the whole recipe on the PR's last commit, a green run of the same content standing for
+/// What holds `d`'s PR from going ready with no final Code Review when no CI run of its tickets stands for all of it: one
+/// skipped a check by its paths (a review was to come when that run was asked for, and none did: the Code reviewer left
+/// the team, or the LoftFlow lost the step), or a spec's last commit came after them, as the merge of the base does
+/// ([`merge_base_first`]), or a final review with no Code reviewer passed ([`passed_without_code_review`]). Loft CI then runs the whole recipe on the PR's last commit, a green run of the same content standing for
 /// it, and the PR stays a draft until it's green (Loft tries the ready step again as that run ends). Red, it's a final
 /// round for the Dev ([`whole_run_failed`]); one Loft couldn't run stalls the Delivery for the user. None when nothing
 /// holds it; else the line for the reply, empty when it was held already. The caller holds the repo's publish lock.
 pub(crate) async fn whole_run_hold(state: &AppState, d: &Delivery) -> Result<Option<String>, String> {
     let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten().unwrap_or_else(|| d.clone());
-    if d.local || d.state != "running" || !d.tickets.iter().any(|t| crate::loft_ci::is_partial(state, &t.loft_ci)) {
+    let partial = d.tickets.iter().any(|t| crate::loft_ci::is_partial(state, &t.loft_ci));
+    let reviewed = passed_without_code_review(&d);
+    if d.local || !(reviewed || d.state == "running") || !(partial || (reviewed || taken_behind(&d)) && used_loft_ci(&d)) {
         return Ok(None);
     }
     // Marked first: the run is recorded, and stays, only for a Delivery that waits for it ([`takes_final_run`]).
@@ -6988,7 +7003,10 @@ pub(crate) async fn whole_run_hold(state: &AppState, d: &Delivery) -> Result<Opt
     if !loft_ci_on(state, &d).await? {
         return Ok(None);
     }
-    let head = branch_head(state, &d).await.map_err(|e| format!("Loft couldn't read the last commit of `{}` on GitHub, to run the checks its tickets' CI runs skipped: {e}", d.branch))?;
+    let head = branch_head(state, &d).await.map_err(|e| format!("Loft couldn't read the last commit of `{}` on GitHub, to run every check on it: {e}", d.branch))?;
+    if !partial && d.tickets.iter().filter_map(|t| crate::loft_ci::get(state, &t.loft_ci)).any(|r| r.sha == head && r.state == "passed") {
+        return Ok(None);
+    }
     // The one asked for before, unless a pause cancelled it or Loft stopped in the middle of it.
     let run = match crate::loft_ci::get(state, &d.final_loft_ci).filter(|r| r.sha == head && r.state != "cancelled" && r.error.as_deref() != Some(crate::loft_ci::INTERRUPTED)) {
         Some(run) => run,
@@ -6999,13 +7017,19 @@ pub(crate) async fn whole_run_hold(state: &AppState, d: &Delivery) -> Result<Opt
         "passed" => Ok(None),
         "queued" | "running" if again && run.id == before => Ok(Some(String::new())),
         "queued" | "running" => Ok(Some(format!(
-            "\nThe {} stays a draft: its tickets' CI runs skipped checks by their paths, and no final Code Review runs them. Loft CI runs every check on `{}` now, and Loft marks it ready once they pass.",
+            "\nThe {} stays a draft: {}, and no final Code Review runs them. Loft CI runs every check on `{}` now, and Loft marks it ready once they pass.",
             final_tag(&d),
+            unchecked_why(partial),
             short(&head)
         ))),
         "failed" if environment.is_none() => whole_run_failed(state, &d, &run).await.map(Some),
         _ => Ok(Some(whole_run_cant(state, &d, &environment.or(run.error.clone()).unwrap_or_else(|| "its CI run ended in an error".into())))),
     }
+}
+
+/// Why Loft CI runs every check before a PR goes ready ([`whole_run_hold`]), by whether a ticket's CI run was `partial`.
+fn unchecked_why(partial: bool) -> &'static str {
+    if partial { "its tickets' CI runs skipped checks by their paths" } else { "its last commit came after its tickets' CI runs" }
 }
 
 /// Loft CI couldn't run `d`'s run of every check before its PR goes ready (`why`): not the code's failure, so the
@@ -7031,11 +7055,12 @@ async fn whole_run_failed(state: &AppState, d: &Delivery, run: &crate::loft_ci::
     let rounds = d.final_rounds + 1;
     let stuck = rounds >= limit || dev.is_none();
     let notes = format!(
-        "Loft CI failed on `{}`, the last commit of the {} `{}`: {checks}.{again} The tickets' CI runs skipped checks by their paths, and with no final Code Review Loft ran every check before marking the {} ready. Run the command in your clone to see it fail.\n\n{logs}",
+        "Loft CI failed on `{}`, the last commit of the {} `{}`: {checks}.{again} With no final Code Review Loft ran every check before marking the {} ready, as {}. Run the command in your clone to see it fail.\n\n{logs}",
         short(&run.sha),
         branch_name(d),
         d.branch,
-        pr_name(d)
+        pr_name(d),
+        unchecked_why(d.tickets.iter().any(|t| crate::loft_ci::is_partial(state, &t.loft_ci))),
     );
     let d = update(state, &d.repo, d.spec, |d| {
         d.final_rounds = rounds;
@@ -7058,7 +7083,7 @@ async fn whole_run_failed(state: &AppState, d: &Delivery, run: &crate::loft_ci::
 
 /// Whether `d`'s ready step waits for Loft CI's run of every check, still queued or running ([`whole_run_hold`]).
 fn waits_for_whole_run(state: &AppState, d: &Delivery) -> bool {
-    !in_final_review(d) && takes_final_run(d) && crate::loft_ci::get(state, &d.final_loft_ci).is_some_and(|r| matches!(r.state.as_str(), "queued" | "running"))
+    (!in_final_review(d) || d.ready_retry && passed_without_code_review(d)) && takes_final_run(d) && crate::loft_ci::get(state, &d.final_loft_ci).is_some_and(|r| matches!(r.state.as_str(), "queued" | "running"))
 }
 
 /// Whether `d`'s last final round came from Loft CI's run of every check before the PR goes ready ([`whole_run_failed`]).
@@ -7898,12 +7923,13 @@ pub(crate) async fn follow_all(state: &AppState) {
         }
     }
     // The PRs whose every check Loft CI ran before the ready step: that run ended, so they go ready or back to the Dev.
-    for d in state.db.deliveries_in_state("running").unwrap_or_default() {
-        if d.local || d.final_loft_ci.is_empty() || !takes_final_run(&d) || waits_for_whole_run(state, &d) {
+    let at_ready = |d: &Delivery| takes_final_run(d) && (d.state == "running" || d.ready_retry && passed_without_code_review(d));
+    for d in ["running", "final_review"].iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        if d.local || d.final_loft_ci.is_empty() || !at_ready(&d) || waits_for_whole_run(state, &d) {
             continue;
         }
         let _held = state.publish_locks.of(&d.repo).lock_owned().await;
-        let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten().filter(takes_final_run) else { continue };
+        let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten().filter(at_ready) else { continue };
         match Box::pin(crate::planning::after_tickets(state, &d)).await {
             Ok(Some(line)) if !line.trim().is_empty() => tracing::info!("delivery {}#{}: {}", d.repo, d.spec, line.trim()),
             Ok(_) => {}
@@ -8567,7 +8593,7 @@ async fn resume_loft_ci(state: &AppState, d: Delivery) -> Result<String, String>
         d.unstall();
     })
     .ok_or("Nothing was resumed: the Delivery record couldn't be saved.")?;
-    if saved.state == "running" && !saved.tickets.is_empty() && saved.tickets.iter().all(|t| t.state == "closed") {
+    if (saved.state == "running" || passed_without_code_review(&saved)) && !saved.tickets.is_empty() && saved.tickets.iter().all(|t| t.state == "closed") {
         let line = crate::planning::after_tickets(state, &saved).await.unwrap_or_else(|e| Some(format!("\nBut {e}: Loft tries again on its next poll."))).unwrap_or_default();
         return Ok(format!("Resumed {}.{}", subject(&saved), line.replace('\n', " ").trim_end()));
     }
@@ -9500,6 +9526,10 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
             stalled = format!("Needs you: the final review is {asked}");
             ("needs_you", stalled.as_str())
         }
+        "running" | "final_review" if waits_for_whole_run(state, d) => {
+            stalled = format!("Waiting for Loft CI on {}: every check runs before it's ready", final_tag(d));
+            ("ci", stalled.as_str())
+        }
         "final_review" => {
             let (roles, left) = (final_roles(d), final_pending(d));
             stalled = if left.is_empty() && roles != ["code_reviewer"] {
@@ -9520,10 +9550,6 @@ fn state_line(state: &AppState, d: &Delivery) -> Value {
         "final_fixes" => {
             stalled = format!("Final review: the Dev is fixing what {} found.", the_roles(&final_askers(d)));
             ("final", stalled.as_str())
-        }
-        "running" if waits_for_whole_run(state, d) => {
-            stalled = format!("Waiting for Loft CI on {}: every check runs before it's ready", final_tag(d));
-            ("ci", stalled.as_str())
         }
         _ if follows_ready_ci(d) => {
             let waiting = if ci_queued(d).is_some() { "CI queued, not started" } else { "Waiting for CI" };
@@ -9601,6 +9627,7 @@ pub(crate) fn delivery_json(state: &AppState, d: &Delivery) -> Value {
         "stall_resets_at": (d.state == "stalled" && !d.stall_resets_at.is_empty()).then_some(d.stall_resets_at.as_str()),
         "billing_url": d.billing.as_ref().filter(|_| d.state == "stalled" && d.stall_reason == "billing").map(|b| b.url.as_str()),
         "state_line": state_line(state, d),
+        "merging_base": d.merging_base && d.step_state() == "final_fixes",
         "can_pause": pausable(d),
         "can_resume": can_resume(state, d),
         "can_reopen": can_reopen(state, d),
@@ -10197,23 +10224,33 @@ fn before_ready(state: &AppState, d: &Delivery) -> String {
 
 /// Every ticket of a spec's Delivery is closed, but its branch is behind the base: asks one Dev, the last that built, to
 /// merge it before the final Code Review (or the ready step, with none), which starts once that merge is submitted
-/// ([`final_submit`]). Not again while a ready step already begun is only retried. None when the branch is level, or when
-/// Loft can't tell. The caller holds the repo's publish lock. The line for the reply.
-pub(crate) async fn merge_base_first(state: &AppState, d: &Delivery) -> Option<String> {
-    if !taken_behind(d) || d.ready_retry {
-        return None;
+/// ([`final_submit`]). With nobody to ask, the Delivery stalls for the user. Not again once the branch was level, while the
+/// ready step is only retried. None when the branch is level. Err when GitHub didn't say: asked again on Loft's next poll.
+/// The caller holds the repo's publish lock. The line for the reply.
+pub(crate) async fn merge_base_first(state: &AppState, d: &Delivery) -> Result<Option<String>, String> {
+    if !taken_behind(d) || d.base_checked {
+        return Ok(None);
     }
-    let (base, behind) = behind_base(state, d).await?;
-    let Some(dev) = state.db.get_agent(&d.dev).ok().flatten().or_else(|| builder(state, d, &d.dev)) else {
-        tracing::warn!("delivery {}#{}: {}, and nobody can merge it", d.repo, d.spec, behind_text(d, &base, behind));
-        return None;
+    let found = behind_base(state, d).await;
+    let dev = state.db.get_agent(&d.dev).ok().flatten().or_else(|| builder(state, d, &d.dev));
+    let d = update(state, &d.repo, d.spec, |d| match &found {
+        Err(_) => d.ready_retry = true,
+        Ok(None) => d.base_checked = true,
+        Ok(Some(_)) => {
+            (d.state, d.merging_base, d.ready_retry) = ("final_fixes".into(), true, false);
+            if let Some(dev) = &dev {
+                d.dev = dev.id.clone();
+            }
+        }
+    })
+    .ok_or("The Delivery record couldn't be saved.")?;
+    let Some((base, behind)) = found? else { return Ok(None) };
+    let Some(dev) = dev else {
+        stall(state, &d, "no_dev", vec![], None, None);
+        return Ok(Some(format!("\nIt was the spec's last open ticket. {}, and nobody can merge it: the team has no Dev and the agent that planned the spec is gone. The Delivery stalled for the user.", behind_text(&d, &base, behind))));
     };
-    let d = update(state, &d.repo, d.spec, |d| {
-        (d.state, d.merging_base) = ("final_fixes".into(), true);
-        d.dev = dev.id.clone();
-    })?;
     crate::agents::wake_on_ticket(state, &dev.id, &ticket_key(&d, None), true, fixes_brief(state, &d), wake_for(&d, Step::FinalFixes { round: d.final_rounds }));
-    Some(format!("\nIt was the spec's last open ticket. {}: {} merges it before {}.", behind_text(&d, &base, behind), dev.name, before_ready(state, &d)))
+    Ok(Some(format!("\nIt was the spec's last open ticket. {}: {} merges it before {}.", behind_text(&d, &base, behind), dev.name, before_ready(state, &d))))
 }
 
 /// Every ticket of a Delivery Loft ran is closed: wakes every role of the LoftFlow's final review at once to check the
@@ -10226,7 +10263,7 @@ pub(crate) fn begin_final_review(state: &AppState, d: &Delivery) -> Option<Strin
     }
     // A ready call that failed before is moot: the last pass makes it again.
     let d = update(state, &d.repo, d.spec, |d| {
-        (d.state, d.ready_retry) = ("final_review".into(), false);
+        (d.state, d.ready_retry, d.merging_base) = ("final_review".into(), false, false);
         d.final_checks = crate::db::FinalChecks { verdicts: reviewers.iter().map(|(r, _)| (r.clone(), "pending".to_string())).collect(), ..Default::default() };
     })?;
     start_final_loft_ci(state, &d);
@@ -10422,6 +10459,7 @@ pub async fn reopen(state: &AppState, repo: &str, spec: i64) -> Result<String, S
     let d = update(state, repo, spec, |d| {
         d.state = "running".into();
         (d.done_at, d.ready_retry, d.final_rounds, d.current) = (String::new(), false, 0, None);
+        (d.merging_base, d.base_checked) = (false, false);
         d.ended_at.clear();
         (d.final_ci, d.final_ci_since, d.final_ci_fix) = (String::new(), String::new(), String::new());
         d.final_no_ci.clear();
@@ -10469,6 +10507,7 @@ pub(crate) async fn build_again(state: &AppState, d: &Delivery) -> Option<String
         }
         d.state = "running".into();
         (d.ready_retry, d.final_rounds, d.current) = (false, 0, None);
+        (d.merging_base, d.base_checked) = (false, false);
         (d.final_ci, d.final_ci_since, d.final_ci_fix) = (String::new(), String::new(), String::new());
         d.final_no_ci.clear();
         if let Some(head) = head {
@@ -10632,6 +10671,10 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
         d.final_checks.verdicts = reviewers.iter().map(|(r, _)| (r.clone(), if kept.contains(r) { "pass" } else { "pending" }.to_string())).collect();
         d.final_checks.asks.clear();
         d.final_checks.recheck.clear();
+        // As above: a red run of every check doesn't count for the fixes.
+        if whole_run_red(d) {
+            d.final_loft_ci.clear();
+        }
     }) else {
         return Some(Err("The Delivery record couldn't be saved.".into()));
     };
@@ -10815,6 +10858,12 @@ async fn final_passed(state: &AppState, d: &Delivery) -> String {
     // A change to the CI recipe nobody approved doesn't go ready with it.
     match recipe_hold(state, d).await {
         Ok(Some(held)) => return held,
+        Ok(None) => {}
+        Err(e) => return format!(" But {e}: Loft tries again on its next poll."),
+    }
+    // Nor does one Loft CI hasn't passed whole, when no Code reviewer read that run.
+    match Box::pin(whole_run_hold(state, d)).await {
+        Ok(Some(held)) => return held.replace('\n', " "),
         Ok(None) => {}
         Err(e) => return format!(" But {e}: Loft tries again on its next poll."),
     }
