@@ -169,6 +169,8 @@ pub struct Runtime {
     /// agent id -> the agent messages (their ids in its chat, with the prompt each added to `queued`) waiting
     /// for the current run to end
     pub queued_messages: HashMap<String, Vec<(i64, String)>>,
+    /// agent id -> agents' messages about another ticket than the one it is building, waiting until it is done with it
+    pub after_ticket: HashMap<String, Vec<crate::agents::AfterTicket>>,
     /// agents whose queued work includes the user's own message or a schedule: the run it starts counts
     /// for an Unread reply
     pub queued_for_user: std::collections::HashSet<String>,

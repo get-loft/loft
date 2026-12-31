@@ -460,6 +460,14 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
     Ok((t, queued))
 }
 
+/// The Loft issue a ticket's key names (`agents::message_ticket_key`): owner/repo#N or a Loft issue id.
+pub(crate) fn of_key(state: &AppState, ticket: &str) -> Option<Task> {
+    match ticket.rsplit_once('#') {
+        Some((repo, n)) if repo.contains('/') => n.parse().ok().and_then(|n| state.db.task_of_issue(repo, n).ok().flatten()),
+        _ => state.db.get_task(ticket).ok().flatten(),
+    }
+}
+
 /// A needs-action message naming `ticket` (owner/repo#N or a Loft issue id) hands its Loft issue to `to` when
 /// nobody has it yet: no agent and no started Delivery. Only a standalone ticket in a project both agents work in:
 /// never a spec, a spec's ticket (its Delivery builds it) or a Follow-up (only the user starts one). The issue takes `to` as its agent and moves to in progress,
@@ -470,11 +478,7 @@ pub fn hand_by_message(state: &AppState, from: &Agent, to: &Agent, ticket: &str)
     if to.role != "dev" {
         return;
     }
-    let t = match ticket.rsplit_once('#') {
-        Some((repo, n)) if repo.contains('/') => n.parse().ok().and_then(|n| state.db.task_of_issue(repo, n).ok().flatten()),
-        _ => state.db.get_task(ticket).ok().flatten(),
-    };
-    let Some(mut t) = t.filter(|t| {
+    let Some(mut t) = of_key(state, ticket).filter(|t| {
         t.agent_id.is_none()
             && matches!(t.status.as_str(), "inbox" | "ready")
             && refuse_spec(t).is_ok()

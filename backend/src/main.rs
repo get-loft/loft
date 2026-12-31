@@ -446,7 +446,11 @@ async fn serve() -> anyhow::Result<()> {
     // Agents can run now: the Deliveries the restart stalled carry on, as the user's Resume would.
     tokio::spawn({
         let state = state.clone();
-        async move { delivery::resume_after_restart(&state, lost).await }
+        async move {
+            delivery::resume_after_restart(&state, lost).await;
+            // A message that waited for a ticket nobody resumed has nothing left to wait for.
+            agents::start_after_ticket(&state);
+        }
     });
     // And the work the last process held for its restart.
     agents::start_held_after_restart(&state, held);

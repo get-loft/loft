@@ -13,13 +13,15 @@ export function fyiTitle(agentName: string): string {
 }
 
 /** What a `message_agent` call shows under the message once it was queued behind the recipient's run (#185):
- * queued while any agent still holds the message id in `queued_messages`, then delivered. Null for any other
+ * queued while any agent still holds the message id in `queued_messages`, then delivered. One about another ticket than
+ * the recipient is building says which it waits for (#1404). Null for any other
  * result: a message to an idle agent, an FYI or an error. */
 export function sendState(result: string | undefined, agents: { queued_messages?: number[] }[]): string | null {
-  const q = /^Queued: (.+) is busy and will read it when its current run ends \(message (\d+)\)\.$/.exec(result ?? "");
+  const q = /^Queued: (.+ is busy) and will read it when its current run ends \(message (\d+)\)\.$/.exec(result ?? "")
+    ?? /^Queued: (.+ is building .+) and reads it after that ticket \(message (\d+)\)\.$/.exec(result ?? "");
   if (!q) return null;
   const id = Number(q[2]);
-  return agents.some((a) => a.queued_messages?.includes(id)) ? `Queued: ${q[1]} is busy` : "Delivered";
+  return agents.some((a) => a.queued_messages?.includes(id)) ? `Queued: ${q[1]}` : "Delivered";
 }
 
 /** The mark on an agent message still waiting for the recipient's current run to end. */

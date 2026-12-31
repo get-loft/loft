@@ -145,6 +145,12 @@ final class AgentMessageTests: XCTestCase {
         XCTAssertNil(SentAgentMessage(use: call, result: nil)?.state(in: []))
     }
 
+    func testQueuedForTheTicketTheRecipientIsBuilding() throws {
+        let sent = SentAgentMessage(use: use(["agent": "Dev", "text": "Go"]), result: result("Queued: Dev is building #189 and reads it after that ticket (message 15)."))
+        XCTAssertEqual(sent?.state(in: [try agent(queued: [15])]), "Queued: Dev is building #189")
+        XCTAssertEqual(sent?.state(in: [try agent(queued: [])]), "Delivered")
+    }
+
     func testAMarkerRightAfterQueuedIsNoState() throws {
         let call = use(["agent": "Tester", "text": "Go"])
         let odd = SentAgentMessage(use: call, result: result("Queued: is busy and will read it when its current run ends (message 15)."))

@@ -157,15 +157,23 @@ public struct SentAgentMessage: Hashable, Sendable {
     }
 
     /// What shows under it once the send was queued behind the recipient's run (web `sendState`): "Queued: X is
-    /// busy" while an agent still holds the message, then "Delivered". Nil for any other result.
+    /// busy", or "Queued: X is building #189" when it waits for that ticket, while an agent still holds the message,
+    /// then "Delivered". Nil for any other result.
     public func state(in agents: [Agent]) -> String? {
         guard let result, result.hasPrefix("Queued: "), result.hasSuffix(").") else { return nil }
-        let marker = " is busy and will read it when its current run ends (message "
         let start = result.index(result.startIndex, offsetBy: 8)
-        guard let r = result.range(of: marker, range: start..<result.endIndex) else { return nil }
-        let name = result[start..<r.lowerBound]
-        guard !name.isEmpty, let id = Int64(result[r.upperBound..<result.index(result.endIndex, offsetBy: -2)]) else { return nil }
-        return agents.contains { $0.queuedMessages?.contains(id) == true } ? "Queued: \(name) is busy" : "Delivered"
+        let why: Substring
+        let r: Range<String.Index>
+        if let busy = result.range(of: " is busy and will read it when its current run ends (message ", range: start..<result.endIndex) {
+            guard busy.lowerBound > start else { return nil }
+            (why, r) = (result[start..<busy.lowerBound] + " is busy", busy)
+        } else if let after = result.range(of: " and reads it after that ticket (message ", range: start..<result.endIndex) {
+            (why, r) = (result[start..<after.lowerBound], after)
+        } else {
+            return nil
+        }
+        guard let id = Int64(result[r.upperBound..<result.index(result.endIndex, offsetBy: -2)]) else { return nil }
+        return agents.contains { $0.queuedMessages?.contains(id) == true } ? "Queued: \(why)" : "Delivered"
     }
 
     /// The agent it went to, by id, else by name.
