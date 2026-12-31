@@ -1,8 +1,9 @@
 //! The files a heavy job on a Helper Mac needs and makes. Both sides use it: Loft sends the job's folder from the agent's
 //! workspace and takes the results in, and the Helper Mac does the reverse (helper.rs).
 //!
-//! A folder travels as its list first ([`walk`]). The Helper Mac makes its copy the same ([`mirror`]) and asks only for
-//! the files whose size, time or mode differ, as rsync does. Files are sent one after the other, each a JSON line that
+//! A folder travels as its list first ([`walk`]). The Helper Mac makes its copy the same ([`mirror`]). For the files it
+//! seems to have, there or in another of the agent's copies, it asks for their checksums ([`sums`]), and takes its own when
+//! they match (copies.rs). It asks only for the others. Files are sent one after the other, each a JSON line that
 //! says what it is and then its bytes ([`pack`]). They are kept aside ([`Unpack`]) and moved where they belong only once
 //! they are all there ([`place`]), never through a link.
 
@@ -10,11 +11,13 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 /// A file, folder or link, by its path from the agent's workspace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -148,6 +151,112 @@ pub fn pack(root: &Path, entries: &[Entry], mut send: impl FnMut(Vec<u8>) -> boo
     }
 }
 
+/// The SHA-256 of what a file holds.
+pub type Sum = [u8; 32];
+
+/// A file, with its checksum.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Summed {
+    #[serde(flatten)]
+    pub entry: Entry,
+    pub sum: Sum,
+}
+
+/// How many checksums are remembered, about 100 bytes each.
+const REMEMBERED: usize = 500_000;
+
+/// The checksums taken since this program started.
+static SUMS: LazyLock<Sums> = LazyLock::new(Sums::default);
+
+/// Checksums by file (its disk and its number there), each with what changes when the file does, so none is read again
+/// before that.
+#[derive(Default)]
+struct Sums(Mutex<HashMap<(u64, u64), (Stamp, Sum)>>);
+
+/// A file's size, when it was written, and when anything about it last changed, which no program can set back.
+type Stamp = [i64; 5];
+
+#[cfg(unix)]
+fn stamp(m: &fs::Metadata) -> ((u64, u64), Stamp) {
+    use std::os::unix::fs::MetadataExt;
+    ((m.dev(), m.ino()), [m.size() as i64, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()])
+}
+
+impl Sums {
+    /// The file at `path` in `root`, as it is `now`.
+    fn of(&self, root: &Path, path: &str, now: SystemTime) -> std::io::Result<Summed> {
+        let mut f = open(root, path)?;
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let entry = Entry { path: path.into(), kind: file_kind(&m) };
+        #[cfg(unix)]
+        {
+            let (id, was) = stamp(&m);
+            if let Some((_, sum)) = self.lock().get(&id).filter(|(s, _)| *s == was) {
+                return Ok(Summed { entry, sum: *sum });
+            }
+            let sum = checksum(&mut f)?;
+            if stamp(&f.metadata()?).1 != was {
+                return Err(std::io::Error::other("it changed while it was read"));
+            }
+            // One that just changed could change again within the same tick of the disk's clock.
+            let settled = now.duration_since(UNIX_EPOCH).is_ok_and(|d| was[3] + 2 <= d.as_secs() as i64);
+            if settled {
+                let mut all = self.lock();
+                if all.len() >= REMEMBERED {
+                    all.clear();
+                }
+                all.insert(id, (was, sum));
+            }
+            Ok(Summed { entry, sum })
+        }
+        // Windows doesn't say when a file last changed, only what a program may set: it is read each time.
+        #[cfg(not(unix))]
+        {
+            let _ = (self, now);
+            let sum = checksum(&mut f)?;
+            if file_kind(&f.metadata()?) != entry.kind {
+                return Err(std::io::Error::other("it changed while it was read"));
+            }
+            Ok(Summed { entry, sum })
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, u64), (Stamp, Sum)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// The checksum of what is left to read of `f`.
+pub fn checksum(f: &mut fs::File) -> std::io::Result<Sum> {
+    let (mut sum, mut buf) = (Sha256::new(), vec![0; CHUNK]);
+    loop {
+        match f.read(&mut buf)? {
+            0 => return Ok(sum.finalize().into()),
+            n => sum.update(&buf[..n]),
+        }
+    }
+}
+
+/// The file at `path` in `root` as it is now, with its checksum. It is read only when it changed since the last time.
+pub fn summed(root: &Path, path: &str) -> std::io::Result<Summed> {
+    SUMS.of(root, path, SystemTime::now())
+}
+
+/// Gives `send` a line with each of `paths` that is a file in `root`, [`Summed`], until it says no. One that can't be read
+/// is left out: asked for, [`pack`] says why.
+pub fn sums(root: &Path, paths: &[String], mut send: impl FnMut(Vec<u8>) -> bool) {
+    for path in paths {
+        if let Ok(file) = summed(root, path)
+            && !send(format!("{}\n", json!(file)).into_bytes())
+        {
+            return;
+        }
+    }
+}
+
 /// What [`pack`] sent, kept aside in a folder of its own: each entry, and where its bytes are.
 pub struct Unpack {
     dir: PathBuf,
@@ -200,11 +309,7 @@ impl Unpack {
         if let Some((f, 0)) = &self.file
             && let Some((Entry { kind: Kind::File { mtime, mode, .. }, .. }, _)) = self.got.last()
         {
-            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_nanos((*mtime).max(0) as u64))?;
-            #[cfg(unix)]
-            f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode & 0o777))?;
-            #[cfg(not(unix))]
-            let _ = mode;
+            date(f, *mtime, *mode)?;
             self.file = None;
         }
         Ok(())
@@ -215,6 +320,16 @@ impl Unpack {
         ensure!(self.file.is_none() && self.head.is_empty(), "the files didn't all arrive");
         Ok(self.got)
     }
+}
+
+/// Gives `f` its time and mode.
+pub fn date(f: &fs::File, mtime: i64, mode: u32) -> std::io::Result<()> {
+    f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_nanos(mtime.max(0) as u64))?;
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode & 0o777))?;
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(())
 }
 
 /// Lets this user change what is in the folder at `path`, which a job may have made read-only.
@@ -406,4 +521,43 @@ pub fn mirror(root: &Path, at: &str, entries: &[Entry]) -> Result<Vec<String>> {
         }
     }
     Ok(need)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_is_read_again_only_once_it_changed_whatever_its_size_and_time_say() {
+        let dir = crate::testdir::TempDir::new("sums");
+        let root = dir.canonicalize().unwrap();
+        let write = |text: &str| {
+            fs::write(root.join("f"), text).unwrap();
+            date(&fs::File::options().write(true).open(root.join("f")).unwrap(), 1_000_000_000, 0o644).unwrap();
+        };
+        let sum = |text: &str| -> Sum { Sha256::digest(text).into() };
+        let sums = Sums::default();
+        let of = |later: u64| sums.of(&root, "f", SystemTime::now() + Duration::from_secs(later)).unwrap().sum;
+
+        write("one");
+        assert_eq!(of(0), sum("one"));
+        assert!(sums.lock().is_empty(), "it changed just now, so it may again with the same times");
+        assert_eq!(of(10), sum("one"));
+        // Another sum is remembered for it: that one comes back, as the file isn't read.
+        sums.lock().values_mut().for_each(|(_, s)| *s = [7; 32]);
+        assert_eq!(of(10), [7; 32]);
+
+        std::thread::sleep(Duration::from_millis(50));
+        write("two");
+        assert_eq!(of(10), sum("two"));
+
+        std::os::unix::fs::symlink("f", root.join("link")).unwrap();
+        let mut said = vec![];
+        super::sums(&root, &["link", "gone", "f"].map(String::from), |line| {
+            said.extend(line);
+            true
+        });
+        let said: Summed = serde_json::from_slice(&said).expect("one line, of the only file");
+        assert_eq!(said, Summed { entry: Entry { path: "f".into(), kind: Kind::File { size: 3, mtime: 1_000_000_000, mode: 0o644 } }, sum: sum("two") });
+    }
 }

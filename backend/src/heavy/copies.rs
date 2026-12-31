@@ -1,14 +1,16 @@
 //! The copies a Helper Mac keeps in `<folder>/workspaces/<agent id>`, and when a job last used each folder of them
 //! (`<folder>/used.json`): what none used for [`KEPT`] is deleted, never what one uses.
+//!
+//! A job's files that are in another of them already aren't sent again ([`Others`]).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 
-use super::files::{unlock, wipe};
+use super::files::{self, Entry, Kind, Sum, Summed, unlock, wipe};
 
 /// How long a copy no job uses is kept.
 const KEPT: Duration = Duration::from_secs(2 * 24 * 60 * 60);
@@ -148,6 +150,121 @@ fn prune(ws: &Path, at: &Path, keep: &[&Path]) -> Result<()> {
     Ok(())
 }
 
+/// The files in an agent's workspace that may be the same as those a job needs. Only their checksums tell.
+pub(super) struct Others {
+    /// By name and size, those whose checksum wasn't looked at yet.
+    alike: HashMap<String, HashMap<u64, Vec<String>>>,
+    known: HashMap<Sum, String>,
+}
+
+fn name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+impl Others {
+    /// Those in workspace `ws` with the name and size of one of `need`. What can't be read, or goes meanwhile, is left out.
+    pub(super) fn find<'a>(ws: &Path, need: impl Iterator<Item = &'a Entry>) -> Others {
+        let mut alike: HashMap<String, HashMap<u64, Vec<String>>> = HashMap::new();
+        for e in need {
+            if let Kind::File { size, .. } = e.kind {
+                alike.entry(name(&e.path).into()).or_default().entry(size).or_default();
+            }
+        }
+        let mut left = if alike.is_empty() { vec![] } else { vec![String::new()] };
+        while let Some(dir) = left.pop() {
+            for e in std::fs::read_dir(ws.join(&dir)).into_iter().flatten().flatten() {
+                let (Ok(kind), Ok(name)) = (e.file_type(), e.file_name().into_string()) else { continue };
+                let path = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
+                if kind.is_dir() {
+                    left.push(path);
+                } else if kind.is_file()
+                    && let Some(sizes) = alike.get_mut(&name)
+                    && let Some(all) = e.metadata().ok().and_then(|m| sizes.get_mut(&m.len()))
+                {
+                    all.push(path);
+                }
+            }
+        }
+        Others { alike, known: HashMap::new() }
+    }
+
+    /// Whether one of them may be the same as `e`.
+    pub(super) fn may_have(&self, e: &Entry) -> bool {
+        matches!(e.kind, Kind::File { size, .. } if self.alike.get(name(&e.path)).and_then(|s| s.get(&size)).is_some_and(|all| !all.is_empty()))
+    }
+
+    /// One that holds the same as `file`.
+    fn same(&mut self, ws: &Path, file: &Summed) -> Option<&String> {
+        let Kind::File { size, .. } = file.entry.kind else { return None };
+        if let Some(all) = self.alike.get_mut(name(&file.entry.path)).and_then(|s| s.get_mut(&size)) {
+            while !self.known.contains_key(&file.sum)
+                && let Some(path) = all.pop()
+            {
+                if let Ok(other) = files::summed(ws, &path) {
+                    self.known.insert(other.sum, path);
+                }
+            }
+        }
+        self.known.get(&file.sum)
+    }
+
+    /// Puts those of `paths` that are in workspace `ws` already in their place, by way of the folder `aside`: a file that
+    /// holds what `sums` says it does on the main Mac. Returns the others, which are to be sent.
+    pub(super) fn reuse(&mut self, ws: &Path, aside: &Path, paths: Vec<String>, sums: &[Summed]) -> Result<Vec<String>> {
+        std::fs::create_dir_all(aside)?;
+        let sums: HashMap<&str, &Summed> = sums.iter().map(|s| (s.entry.path.as_str(), s)).collect();
+        let (mut got, mut rest) = (vec![], vec![]);
+        for (i, path) in paths.into_iter().enumerate() {
+            let Some(file) = sums.get(path.as_str()) else {
+                rest.push(path);
+                continue;
+            };
+            // In its place, with the same size and time: it may still hold something else.
+            if files::summed(ws, &path).is_ok_and(|is| is == **file) {
+                continue;
+            }
+            let to = aside.join(format!("same-{i}"));
+            match self.same(ws, file).map(|from| copy(&ws.join(from), &to, file)) {
+                Some(Ok(())) => got.push((file.entry.clone(), to)),
+                // It went or changed since its checksum was taken.
+                Some(Err(_)) | None => rest.push(path),
+            }
+        }
+        files::place(ws, &got)?;
+        Ok(rest)
+    }
+}
+
+/// Copies `from` to `to`, which must turn out to be `file`: `from` may be changing. Where the file system can (APFS), the copy
+/// is a clone, which takes no space until one of the two changes.
+fn copy(from: &Path, to: &Path, file: &Summed) -> Result<()> {
+    std::fs::copy(from, to)?;
+    // A clone has the flags too, such as the one that locks a file.
+    #[cfg(target_os = "macos")]
+    {
+        let to = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(to.as_os_str()))?;
+        // SAFETY: a path that ends in NUL.
+        ensure!(unsafe { libc::chflags(to.as_ptr(), 0) } == 0, std::io::Error::last_os_error());
+    }
+    std::fs::set_permissions(to, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(to)?;
+    ensure!(files::checksum(&mut f)? == file.sum, "it changed");
+    if let Kind::File { mtime, mode, .. } = file.entry.kind {
+        files::date(&f, mtime, mode)?;
+    }
+    Ok(())
+}
+
+/// Of `entries`, a job's folder, the files that may be in workspace `ws` already and those that can't, given what
+/// [`files::mirror`] says it needs.
+pub(super) fn split(ws: &Path, entries: &[Entry], need: Vec<String>) -> (Others, Vec<String>, Vec<String>) {
+    let need: HashSet<&str> = need.iter().map(String::as_str).collect();
+    let others = Others::find(ws, entries.iter().filter(|e| need.contains(e.path.as_str())));
+    let (maybe, lacks): (Vec<&Entry>, Vec<&Entry>) = entries.iter().filter(|e| matches!(e.kind, Kind::File { .. })).partition(|e| !need.contains(e.path.as_str()) || others.may_have(e));
+    let paths = |all: Vec<&Entry>| all.into_iter().map(|e| e.path.clone()).collect();
+    (others, paths(maybe), paths(lacks))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +318,70 @@ mod tests {
         assert_eq!(copies.agents(), ["unknown"], "with nothing in use, the whole workspace goes; one it knows nothing of counts from when it is seen");
         copies.sweep(after(47 + 49));
         assert!(copies.agents().is_empty());
+    }
+
+    /// Workspace `ws` with these files, and what `new/<each>` would be with its text, as the main Mac says it.
+    fn wanted(ws: &Path, there: &[(&str, &str)], want: &[(&str, &str)]) -> (Vec<Entry>, Vec<Summed>) {
+        for (path, text) in there {
+            std::fs::create_dir_all(ws.join(path).parent().unwrap()).unwrap();
+            std::fs::write(ws.join(path), text).unwrap();
+        }
+        let sums = want.iter().map(|(path, text)| {
+            let entry = Entry { path: format!("new/{path}"), kind: Kind::File { size: text.len() as u64, mtime: 5_000_000_000, mode: 0o444 } };
+            Summed { entry, sum: <sha2::Sha256 as sha2::Digest>::digest(text).into() }
+        });
+        let sums: Vec<_> = sums.collect();
+        (sums.iter().map(|s| s.entry.clone()).collect(), sums)
+    }
+
+    #[test]
+    fn a_file_another_copy_has_is_taken_from_it_and_changes_on_its_own() {
+        let dir = crate::testdir::TempDir::new("copies");
+        let ws = dir.canonicalize().unwrap().join("ws");
+        let there = [("a/x/scene", "scene 1"), ("b/scene", "scene 2"), ("b/locked", "locked"), ("b/tree", "tree 1"), ("c/other", "renamed")];
+        let (entries, sums) = wanted(&ws, &there, &[("scene", "scene 2"), ("deep/scene", "scene 1"), ("locked", "locked"), ("tree", "tree 2"), ("leaf", "leaf")]);
+        #[cfg(target_os = "macos")]
+        assert!(crate::sys::command("/usr/bin/chflags").arg("uchg").arg(ws.join("b/locked")).status().unwrap().success());
+        let need = files::mirror(&ws, "new", &entries).unwrap();
+        let (mut others, maybe, lacks) = split(&ws, &entries, need);
+        assert_eq!(lacks, ["new/leaf"], "nothing here has its name and size");
+        let rest = others.reuse(&ws, &dir.join("aside"), maybe, &sums).unwrap();
+        #[cfg(target_os = "macos")]
+        assert!(crate::sys::command("/usr/bin/chflags").arg("nouchg").arg(ws.join("b/locked")).status().unwrap().success());
+        assert_eq!(rest, ["new/tree"], "the same name and size, but not the same");
+        let text = |p: &str| std::fs::read_to_string(ws.join(p)).unwrap();
+        assert_eq!(["new/scene", "new/deep/scene", "new/locked"].map(text), ["scene 2", "scene 1", "locked"]);
+        let now = files::walk(&ws, "new").unwrap();
+        for e in entries.iter().filter(|e| !["new/tree", "new/leaf"].contains(&e.path.as_str())) {
+            assert!(now.contains(e), "{e:?} has the main Mac's time and mode: {now:?}");
+        }
+
+        std::fs::set_permissions(ws.join("new/scene"), std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        std::fs::write(ws.join("new/scene"), "a mess").unwrap();
+        assert_eq!(text("b/scene"), "scene 2");
+    }
+
+    #[test]
+    fn what_goes_or_changes_in_another_copy_while_it_is_reused_is_sent() {
+        let dir = crate::testdir::TempDir::new("copies");
+        let ws = dir.canonicalize().unwrap().join("ws");
+        let there = [("a/gone", "gone"), ("a/gone2", "gone 2"), ("a/changed", "before"), ("a/kept", "kept")];
+        let (entries, sums) = wanted(&ws, &there, &[("gone", "gone"), ("gone2", "gone 2"), ("changed", "before"), ("kept", "kept")]);
+        let need = files::mirror(&ws, "new", &entries).unwrap();
+        let (mut others, maybe, _) = split(&ws, &entries, need);
+        assert_eq!(maybe.len(), 4);
+        // One goes before its checksum is taken, and the others after.
+        std::fs::remove_file(ws.join("a/gone")).unwrap();
+        for file in &sums[1..] {
+            assert!(others.same(&ws, file).is_some());
+        }
+        std::fs::remove_file(ws.join("a/gone2")).unwrap();
+        std::fs::write(ws.join("a/changed"), "after!").unwrap();
+        let mut rest = others.reuse(&ws, &dir.join("aside"), maybe, &sums).unwrap();
+        rest.sort();
+        assert_eq!(rest, ["new/changed", "new/gone", "new/gone2"]);
+        assert_eq!(std::fs::read_to_string(ws.join("new/kept")).unwrap(), "kept");
+        assert!(!ws.join("new/changed").exists());
     }
 
     #[test]

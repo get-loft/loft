@@ -91,7 +91,8 @@ files there. Only add a Mac you are fine sharing with your agents. Agents on Cod
 the main Mac.
 
 - **Files:** a job gets a copy of the folder its agent named, under `~/.local/share/loft-helper/workspaces`. The
-  originals stay on the main Mac, and only the files the agent asked for come back. A copy unused for 2 days is deleted.
+  originals stay on the main Mac, and only the files the agent asked for come back. Files that computer already has in
+  another copy of the same agent aren't sent again, also when the folder is new. A copy unused for 2 days is deleted.
 - **Programs:** agents may install what their jobs need. What needs your password or a click there, they ask you for.
 - **Sleep:** the Mac is kept awake while it runs a job, on battery too, and sleeps as usual otherwise. Closing the lid or
   choosing Sleep still puts it to sleep.
