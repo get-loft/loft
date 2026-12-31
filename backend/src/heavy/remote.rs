@@ -406,7 +406,8 @@ async fn finish(state: AppState, mac: HelperMac, id: String, n: u64, end: End) -
     // Loft may have given it up just now: then its results are dropped.
     live(&state, &mac, &id, |l| l.link.done = true)?;
     let files = inbox.files.take();
-    let placed = blocking(move || files.map_or(Ok(vec![]), |f| place(&ws, &want.bring, f))).await?;
+    let rented = mac.rented();
+    let placed = blocking(move || files.map_or(Ok(vec![]), |f| place(&ws, &want.bring, rented, f))).await?;
     let mut note = (!end.missing.is_empty()).then(|| format!("Not brought back, as it isn't there: {}", end.missing.join(", ")));
     let lacks = match placed {
         Ok(out) if out.is_empty() => None,
@@ -442,11 +443,13 @@ fn missing(state: &AppState, mac: &HelperMac, id: &str, programs: &[String]) -> 
 }
 
 /// Moves the results to their place in the agent's workspace `ws`: only what it asked to `bring` back, and no link that
-/// leads out of the workspace. Returns the links it took away again, as they lead out through another that came.
-fn place(ws: &std::path::Path, bring: &[String], files: Unpack) -> anyhow::Result<Vec<String>> {
+/// leads out of the workspace. From a `rented` computer, which isn't the user's, nothing of a git repository either: git runs
+/// the commands its config and hooks name. Returns the links it took away again, as they lead out through another that came.
+fn place(ws: &std::path::Path, bring: &[String], rented: bool, files: Unpack) -> anyhow::Result<Vec<String>> {
     let got = files.finish()?;
     for (e, _) in &got {
         anyhow::ensure!(bring.iter().any(|b| files::under(&e.path, b)), "{} isn't among what it was to bring back", e.path);
+        anyhow::ensure!(!rented || !e.path.split('/').any(is_git), "{} belongs to a git repository, and Loft takes nothing in a .git or named HEAD from a rented computer: name only the files the job makes with --bring", e.path);
         if let Kind::Link { to } = &e.kind {
             anyhow::ensure!(files::link_stays(ws, &e.path, to), "{} is a link that leads outside your workspace ({to})", e.path);
         }
@@ -462,6 +465,13 @@ fn place(ws: &std::path::Path, bring: &[String], files: Unpack) -> anyhow::Resul
         }
     }
     Ok(out)
+}
+
+/// Whether a Mac's disk may take `name` for `.git`, or for the `HEAD` without which git takes no other folder for a repository:
+/// it ignores case, and some ignore invisible characters.
+fn is_git(name: &str) -> bool {
+    let name: String = name.chars().filter(char::is_ascii).collect();
+    [".git", "HEAD"].iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
 /// Job `id` couldn't be run, or its results couldn't be taken in.

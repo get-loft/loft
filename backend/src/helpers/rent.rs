@@ -7,14 +7,17 @@
 //!
 //! It is a Linux helper like any other (helpers.rs), but not the user's, and it isn't on their Tailscale network. So Loft
 //! connects to it, over the ssh that Brev set up, and that connection brings one port there to a listener here which serves
-//! only what a helper calls with its key ([`super::keyed`], [`Line`]). Loft makes the key and sends it with the program, so there is
-//! no code to compare. Nothing of the user goes along: no ssh agent, key or login.
+//! only what a helper calls with its key ([`super::keyed`], [`Line`]). Nothing says that what answers that ssh is the computer
+//! (Brev's config turns the check off), so the key never goes over it: Loft makes the key and gives it to Brev, whose start-up
+//! script puts it there ([`KEY`]). Another that answers has no key, and every call of its is refused. Nothing of the user goes
+//! along: no ssh agent, key or login.
 //!
 //! What costs money is written down before it is asked for (`rentals` in db.rs), and is deleted until the provider no longer
 //! lists it ([`delete`]). A Loft that starts deletes any the one before it left: their jobs ended with it. Loft only
 //! ever touches the ones it wrote down.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -42,11 +45,23 @@ pub const ITEM: &str = "rented_computer";
 /// The port at which Loft answers on a rented computer, on its loopback address only.
 const PORT: u16 = 47420;
 
-/// Puts Loft's helper on a rented computer and starts it: the key comes as the first line of its input, then the program.
+/// The start-up script the provider runs on a rented computer: it leaves the helper's key in the home of whoever ssh logs in
+/// as. Brev doesn't say who runs it: as root, that is every home there is.
+const KEY: &str = r#"#!/bin/bash
+umask 077
+for h in "${HOME:-/root}" /home/*; do
+  [ -w "$h" ] || continue
+  printf '%s\n' '@KEY@' > "$h/.loft-key"
+  [ "$(id -u)" != 0 ] || chown --reference="$h" "$h/.loft-key"
+done
+"#;
+
+/// Puts Loft's helper, which comes as its input, on a rented computer and starts it, once the start-up script left the key.
+/// It must have come whole: a connection that drops looks like its end.
 /// Without a service, as the computer is deleted, never restarted. Once the program is in place, it was started already.
 const INSTALL: &str = r#"umask 077; d="$HOME/.local/share/loft-helper"; [ ! -e "$d/loft" ] || exit 0
-mkdir -p "$d" && IFS= read -r key && printf '%s\n' "$key" > "$d/key" && printf '%s\n' 'http://127.0.0.1:@PORT@' > "$d/url" &&
-cat > "$d/loft.new" && chmod 700 "$d/loft.new" && mv "$d/loft.new" "$d/loft" && { setsid nohup "$d/loft" helper "$d" </dev/null >"$d/helper.log" 2>&1 & }"#;
+[ -s "$HOME/.loft-key" ] && mkdir -p "$d" && cp "$HOME/.loft-key" "$d/key" && printf '%s\n' 'http://127.0.0.1:@PORT@' > "$d/url" &&
+cat > "$d/loft.new" && [ "$(wc -c < "$d/loft.new")" -eq @SIZE@ ] && chmod 700 "$d/loft.new" && mv "$d/loft.new" "$d/loft" && { setsid nohup "$d/loft" helper "$d" </dev/null >"$d/helper.log" 2>&1 & }"#;
 
 /// Ssh to a rented computer, whatever the config Brev writes says: nothing of the user's is reachable from there, and each
 /// call is a connection of its own.
@@ -121,9 +136,9 @@ async fn brev(state: &AppState, args: &[&str]) -> Result<String, String> {
     if format!("{said}{err}").contains("logged out") {
         return Err("Brev's tool is logged out. Run brev login in this Mac's Terminal".into());
     }
-    // Its last line says why, without the colours.
+    // Its last line says why, without the colours. Only these words are the tool's own: every other reason is Loft's.
     let line = err.lines().chain(said.lines()).map(plain).filter(|l| !l.is_empty()).next_back();
-    Err(line.unwrap_or_else(|| format!("Brev's tool failed ({})", out.status)))
+    Err(line.map_or_else(|| format!("Brev's tool failed ({})", out.status), |l| format!("Brev's tool said: {l}")))
 }
 
 /// `line` without a terminal's colours.
@@ -359,7 +374,12 @@ async fn rent(state: &AppState) -> Result<(Rental, Line), String> {
 /// Has the provider start `r` and joins it to this Loft.
 async fn start(state: &AppState, r: &mut Rental) -> Result<Line, String> {
     let tick = state.rent.times.tick;
-    brev(state, &["create", &r.name, "--type", &r.kind, "--detached", "--jupyter=false", "--org", &r.org]).await?;
+    let key = super::random_key();
+    let script = script(state, &r.name);
+    write_script(&script, &key).map_err(|e| format!("Loft couldn't write its start-up script: {e}"))?;
+    let created = brev(state, &["create", &r.name, "--type", &r.kind, "--detached", "--jupyter=false", "--org", &r.org, "--startup-script", &format!("@{}", script.display())]).await;
+    let _ = std::fs::remove_file(&script);
+    created?;
     loop {
         if let Some(why) = over(state, r) {
             return Err(why);
@@ -378,16 +398,15 @@ async fn start(state: &AppState, r: &mut Rental) -> Result<Line, String> {
     let line = Line::open(state, &r.name).await.map_err(|e| e.to_string())?;
     let program = linux::program(state, linux::LINUX).map_err(|_| "Loft's helper for Linux isn't there any more")?;
     let program = tokio::fs::read(program).await.map_err(|e| e.to_string())?;
-    let key = super::random_key();
     state.db.save_helper_mac(&r.name, &r.name, linux::LINUX, &super::hash(&key), &now()).map_err(|e| e.to_string())?;
     let mut sent = false;
     while !super::ready(state).iter().any(|m| m.id == r.name) {
         if let Some(why) = over(state, r) {
             return Err(why);
         }
-        // Again until it answers: ssh may start a while after the computer.
+        // Again until it answers and has its key: both may take a while after the computer started.
         if !sent {
-            sent = install(state, &r.name, &key, &program).await;
+            sent = install(state, &r.name, &program).await;
         }
         tokio::time::sleep(tick).await;
     }
@@ -397,12 +416,22 @@ async fn start(state: &AppState, r: &mut Rental) -> Result<Line, String> {
     Ok(line)
 }
 
-/// Puts the helper on rented computer `name` and starts it. The key goes through ssh's input, where no other process sees it.
-async fn install(state: &AppState, name: &str, key: &str, program: &[u8]) -> bool {
-    let Ok(mut c) = ssh(state, name, &[], &INSTALL.replace("@PORT@", &PORT.to_string())).stdin(Stdio::piped()).spawn() else { return false };
+/// Where the start-up script of rented computer `name` is while the provider's tool reads it, in Loft's own folder.
+fn script(state: &AppState, name: &str) -> PathBuf {
+    state.cfg.storage_dir.with_file_name(format!("{name}.sh"))
+}
+
+/// Writes it with `key`, for the user only: as an argument, other programs here would see the key.
+fn write_script(at: &Path, key: &str) -> std::io::Result<()> {
+    crate::owner_only::options().write(true).create_new(true).open(at)?.write_all(KEY.replace("@KEY@", key).as_bytes())
+}
+
+/// Puts the helper on rented computer `name` and starts it.
+async fn install(state: &AppState, name: &str, program: &[u8]) -> bool {
+    let command = INSTALL.replace("@PORT@", &PORT.to_string()).replace("@SIZE@", &program.len().to_string());
+    let Ok(mut c) = ssh(state, name, &[], &command).stdin(Stdio::piped()).spawn() else { return false };
     if let Some(mut to) = c.stdin.take() {
-        // One that was installed already doesn't read it.
-        let _ = to.write_all(format!("{key}\n").as_bytes()).await;
+        // One that was installed already, or has no key yet, doesn't read it.
         let _ = to.write_all(program).await;
         let _ = to.shutdown().await;
     }
@@ -433,6 +462,8 @@ async fn delete(state: AppState, mut r: Rental, line: Option<Line>, why: String)
     tracing::info!("deleting rented computer {}: {why}", r.name);
     r.state = "deleting".into();
     save(&state, &r);
+    // Still there when asking for it was cut short.
+    let _ = std::fs::remove_file(script(&state, &r.name));
     match state.db.remove_helper_mac(&r.name, &now()) {
         Ok(Some(mac)) => {
             state.helpers.lock().online.remove(&r.name);
@@ -460,7 +491,7 @@ async fn delete(state: AppState, mut r: Rental, line: Option<Line>, why: String)
             Ok(Some(is)) => {
                 absent = None;
                 let asked = if is == "DELETING" { Ok(String::new()) } else { brev(&state, &["delete", &r.name, "--org", &r.org]).await };
-                Some(asked.err().unwrap_or_else(|| format!("the provider still lists it as {is}")))
+                Some(asked.err().unwrap_or_else(|| format!("The provider still lists it as {is}")))
             }
             Err(e) => {
                 absent = None;
@@ -583,6 +614,22 @@ mod tests {
         ] {
             assert_eq!(spent(&[rental.clone()], at(9, 18)), dollars, "{rental:?}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_cut_short_isn_t_installed_so_the_next_try_is() {
+        let home = crate::testdir::TempDir::new("rented");
+        std::fs::write(home.join(".loft-key"), "key\n").unwrap();
+        let program = "#!/bin/sh\n";
+        let install = |sent: &str| {
+            let command = INSTALL.replace("@PORT@", "1").replace("@SIZE@", &program.len().to_string());
+            let mut c = crate::sys::command("sh").args(["-c", &command]).env("HOME", &*home).stdin(Stdio::piped()).spawn().unwrap();
+            c.stdin.take().unwrap().write_all(sent.as_bytes()).unwrap();
+            (c.wait().unwrap().success(), home.join(".local/share/loft-helper/loft").exists())
+        };
+        assert_eq!(install(&program[..4]), (false, false));
+        assert_eq!(install(program), (true, true));
     }
 
     #[test]

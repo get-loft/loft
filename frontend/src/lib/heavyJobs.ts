@@ -1,3 +1,4 @@
+import { parseSlots } from "./loftCi.ts";
 import { relTime } from "./time.ts";
 
 /** A heavy job, as `GET /api/heavy-jobs` lists it. */
@@ -95,6 +96,13 @@ export const runningLine = (n: number) => (n ? `${n} running` : "Nothing running
 /** The most heavy jobs a Mac runs at once. */
 export const MAX_AT_ONCE = 16;
 export const AT_ONCE_REFUSED = `Jobs at once must be a whole number from 1 to ${MAX_AT_ONCE}`;
+
+/** Why these limits of rented computers, as typed, can't be saved, as the server says it (settings.rs). */
+export function rentRefused(jobs: string, minutes: string): string | null {
+  const whole = (typed: string, most: number) => (parseSlots(typed) ?? Infinity) <= most;
+  if (!whole(jobs, 100)) return "Jobs to wait for must be a whole number from 1 to 100";
+  return whole(minutes, 1440) ? null : "The longest wait must be a whole number of minutes from 1 to 1440";
+}
 
 /** How many of the jobs that ended the page shows. */
 export const FINISHED_SHOWN = 10;

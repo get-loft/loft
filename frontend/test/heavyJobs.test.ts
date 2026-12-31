@@ -604,13 +604,13 @@ test("renting is off, and turning it on first asks which computers in which orde
 
 test("a rented computer shows its state, price, time and cost, and one that can't be deleted that it may still cost", async () => {
   const one = (state: string, min: number, stuck: string | null = null) => ({ name: `loft-rent-${state}`, kind: "a10-large", price: 2.5, created_at: ago(min), state, stuck });
-  rents({ on: true, kinds: ["a10-large"], price: 3, month: 40 }, { spent: 7.456, computers: [one("running", 60), one("starting", 2), one("deleting", 120, "it can't be deleted yet")], failed: "a10-large: no capacity" });
+  rents({ on: true, kinds: ["a10-large"], price: 3, month: 40 }, { spent: 7.456, computers: [one("running", 60), one("starting", 2), one("deleting", 120, "Brev's tool is logged out. Run brev login in this Mac's Terminal")], failed: "a10-large: no capacity" });
   const c = await render();
   const rows = [...card(c.div).querySelectorAll("li")].map((li) => [...li.children].map((e) => e.textContent));
   assert.deepEqual(rows, [
     ["loft-rent-runningRunning", "a10-large · $2.50 an hour · 1h · $2.50"],
     ["loft-rent-startingStarting", "a10-large · $2.50 an hour · 2m · $0.09"],
-    ["loft-rent-deletingCan't delete", "a10-large · $2.50 an hour · 2h · $5.00", "It may still cost money. Loft goes on trying, or delete it in Brev. Brev's tool said: it can't be deleted yet"],
+    ["loft-rent-deletingCan't delete", "a10-large · $2.50 an hour · 2h · $5.00", "It may still cost money. Loft goes on trying, or delete it in Brev. Brev's tool is logged out. Run brev login in this Mac's Terminal"],
   ]);
   assert.match(card(c.div).textContent!, /Loft couldn't rent a computer the last time: a10-large: no capacity\./);
   assert.match(card(c.div).textContent!, /Spent this month: \$7\.46 of \$40\.00/);
@@ -630,4 +630,46 @@ test("the dialog says what keeps Loft from renting, which kinds aren't offered o
   // An older server has no such card.
   serve(queue());
   assert.equal(card((await render()).div), null);
+});
+
+test("a number of jobs or minutes that isn't whole or fits no limit is refused in words, and nothing is sent", async () => {
+  const saved = rents({ kinds: ["a10-large"], price: 3, month: 40 });
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
+  for (const [name, good, most, says] of [
+    ["Jobs to wait for", "5", "100", "Jobs to wait for must be a whole number from 1 to 100"],
+    ["Longest wait", "15", "1440", "The longest wait must be a whole number of minutes from 1 to 1440"],
+  ]) {
+    for (const bad of ["2.5", "0", "", "-1", String(Number(most) + 1)]) {
+      await put(field(name), bad);
+      await press(inDialog("Save"));
+      assert.ok(dialog()!.textContent!.includes(says), `${name} ${bad}`);
+      await put(field(name), good);
+      assert.ok(!dialog()!.textContent!.includes(says), "typing clears it");
+    }
+  }
+  assert.deepEqual(saved, []);
+  await put(field("Jobs to wait for"), "100");
+  await press(inDialog("Save"));
+  assert.deepEqual([saved.length, saved[0].jobs, dialog()], [1, 100, null]);
+});
+
+test("the focus stays in the list after a kind is moved or removed, and goes to the menu after the last", async () => {
+  rents({ kinds: ["a", "b", "c"], price: 3, month: 40 });
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
+  const does = async (name: string) => {
+    const b = dialog()!.querySelector<HTMLElement>(`[aria-label='${name}']`)!;
+    b.focus();
+    await press(b);
+    return document.activeElement!.getAttribute("aria-label");
+  };
+  // Up is off in the first row and Down in the last.
+  assert.equal(await does("Move c up"), "Move c up");
+  assert.equal(await does("Move c up"), "Move c down");
+  assert.equal(await does("Move c down"), "Move c down");
+  assert.equal(await does("Move c down"), "Move c up");
+  assert.equal(await does("Remove a"), "Remove b");
+  assert.equal(await does("Remove c"), "Remove b");
+  assert.equal(await does("Remove b"), "Add a kind of computer");
 });

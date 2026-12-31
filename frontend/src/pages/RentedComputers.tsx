@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, X } from "lucide-react";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { dollars, kindText, rentedState, type Rent, type RentKind, type RentSettings } from "../lib/heavyJobs";
+import { dollars, kindText, rentedState, rentRefused, type Rent, type RentKind, type RentSettings } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -53,7 +53,7 @@ export function RentedComputers({ rent, onChanged }: { rent: Rent; onChanged: ()
                   <StateChip {...rentedState(r)} />
                 </div>
                 <div className="font-mono text-[12px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{`${r.kind} · ${dollars(r.price)} an hour · ${fmtSpan(hours * 3600)} · ${dollars(hours * r.price)}`}</div>
-                {r.stuck && <p className="text-[12.5px] text-bad [overflow-wrap:anywhere]">It may still cost money. Loft goes on trying, or delete it in Brev. Brev's tool said: {r.stuck}</p>}
+                {r.stuck && <p className="text-[12.5px] text-bad [overflow-wrap:anywhere]">It may still cost money. Loft goes on trying, or delete it in Brev. {r.stuck}</p>}
               </li>
             );
           })}
@@ -96,13 +96,35 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
   useEffect(load, [load]);
   const save = useAction();
   const most = Number(draft.price) || Infinity;
-  const move = (i: number, by: number) => setKinds((all) => all.map((k, n) => (n === i ? all[i + by] : n === i + by ? all[i] : k)));
-  const submit = () =>
-    save.run(async () => {
+  // After a move or a removal the button pressed may be off or gone: the focus goes on in the row the user is at, or to
+  // the menu once none is left.
+  const area = useRef<HTMLDivElement>(null);
+  const goesTo = useRef<{ row: number; button: number } | null>(null);
+  useEffect(() => {
+    const to = goesTo.current;
+    goesTo.current = null;
+    if (!to) return;
+    const buttons = area.current?.querySelectorAll("li")[to.row]?.querySelectorAll("button");
+    // Up is off in the first row, Down in the last: then the other of the two.
+    (buttons ? (buttons[to.button].disabled ? buttons[1 - to.button] : buttons[to.button]) : area.current?.querySelector<HTMLElement>("select, button"))?.focus();
+  }, [kinds]);
+  const move = (i: number, by: number) => {
+    goesTo.current = { row: i + by, button: by < 0 ? 0 : 1 };
+    setKinds(kinds.map((k, n) => (n === i ? kinds[i + by] : n === i + by ? kinds[i] : k)));
+  };
+  const remove = (i: number) => {
+    goesTo.current = { row: Math.min(i, kinds.length - 2), button: 2 };
+    setKinds(kinds.filter((_, n) => n !== i));
+  };
+  const submit = () => {
+    const refused = rentRefused(draft.jobs, draft.minutes);
+    if (refused) return save.setError(refused);
+    return save.run(async () => {
       await api.saveRent({ on, kinds, price: Number(draft.price), month: Number(draft.month), jobs: Number(draft.jobs), minutes: Number(draft.minutes) });
       onSaved();
       onClose();
     });
+  };
   const icon = cx("btn-ghost hit-44 shrink-0 px-1.5 disabled:opacity-40", FOCUS);
   return (
     <Dialog title="Rented computers" onClose={onClose} size="lg" className="space-y-4 p-5">
@@ -111,7 +133,7 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
         They get the folders their jobs name, and none of your keys or logins. Loft deletes one after 5 minutes with no job, and after 8 hours at most.
       </p>
       {offered?.problem && <Callout tone="warn">{offered.problem}.</Callout>}
-      <div className="space-y-2">
+      <div ref={area} className="space-y-2">
         <h4 className="eyebrow">Kinds of computer</h4>
         {kinds.length > 0 && (
           <ol>
@@ -128,7 +150,7 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
                   </div>
                   <button type="button" className={icon} aria-label={`Move ${kind} up`} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp className="size-3.5" /></button>
                   <button type="button" className={icon} aria-label={`Move ${kind} down`} disabled={last} onClick={() => move(i, 1)}><ArrowDown className="size-3.5" /></button>
-                  <button type="button" className={icon} aria-label={`Remove ${kind}`} onClick={() => setKinds(kinds.filter((o) => o !== kind))}><X className="size-3.5" /></button>
+                  <button type="button" className={icon} aria-label={`Remove ${kind}`} onClick={() => remove(i)}><X className="size-3.5" /></button>
                 </li>
               );
             })}
@@ -158,7 +180,10 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
                 min={unit === "$" ? 0 : 1}
                 step={unit === "$" ? "any" : 1}
                 value={draft[key]}
-                onChange={(e) => setDraft({ ...draft, [key]: e.target.value })}
+                onChange={(e) => {
+                  save.setError(null);
+                  setDraft({ ...draft, [key]: e.target.value });
+                }}
               />
               {unit !== "$" && unit}
             </span>

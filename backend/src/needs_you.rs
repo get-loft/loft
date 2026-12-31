@@ -2075,7 +2075,7 @@ fn undeleted_item(state: &AppState, name: &str, since: String, why: &str) -> Ite
         push: (title.clone(), "Loft can't delete this rented computer".into()),
         title,
         reason: reason.into(),
-        text: text(&format!("Brev's tool said: {why}"), MAX_TEXT),
+        text: text(why, MAX_TEXT),
         created_at: since,
         links: vec![],
         actions,

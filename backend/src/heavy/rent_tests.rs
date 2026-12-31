@@ -146,6 +146,11 @@ async fn a_pile_of_jobs_runs_on_one_rented_computer_which_is_then_deleted() {
     assert_eq!(key.len(), 64);
     let (calls, ssh) = (text(p.at("calls")), text(p.at("ssh-calls")));
     assert!(!calls.contains(&key) && !ssh.contains(&key), "never among a program's arguments");
+    // The provider puts it there. Over ssh, which may reach another, goes only the program.
+    assert!(calls.lines().any(|l| l.starts_with("create") && l.contains("--startup-script @")), "{calls}");
+    assert_eq!(text(p.at("script-mode")).trim(), "-rw-------");
+    assert!(!st.cfg.storage_dir.with_file_name(format!("{name}.sh")).exists(), "kept no longer than needed");
+    assert!(std::fs::read(home.join(".local/share/loft-helper/loft")).unwrap() == std::fs::read(loft_exe().unwrap()).unwrap());
     for never in ["ForwardAgent=no", "ForwardX11=no", "AddKeysToAgent=no", "ControlMaster=no", "RemoteCommand=none"] {
         assert!(ssh.lines().filter(|l| l.contains(NAME)).all(|l| l.contains(never)), "{never}");
     }
@@ -207,6 +212,39 @@ async fn a_kind_that_isn_t_offered_is_refused_or_doesn_t_start_is_followed_by_th
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_whose_start_up_script_left_no_key_that_works_is_deleted_and_followed_by_the_next() {
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(Times { start: Duration::from_secs(8), ..times() }).await;
+    assert_eq!(turn(&st, json!({ "jobs": 1, "kinds": ["no-key", "wrong-key", "small"] })).await, 200);
+    let (code, _, err) = ran(&st, &a, &["--any-computer", "true"]).await;
+    assert!(code == 0 && err.contains("Ran on loft-rent-"), "{err}");
+    assert_eq!(p.asked(), ["no-key", "wrong-key", "small"]);
+    let asked: Vec<String> = p.calls("create").iter().map(|l| l.split(' ').nth(1).unwrap().to_string()).collect();
+    let helper = |n: usize| p.at("homes").join(&asked[n]).join(".local/share/loft-helper/loft").exists();
+    assert_eq!((helper(0), helper(1)), (false, true), "without a key it isn't even installed");
+    gone(&st).await;
+    assert!(p.there().is_empty());
+    end(full);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_of_a_git_repository_comes_back_from_it() {
+    let p = Provider::new();
+    let (st, a, ws, full) = p.loft(times()).await;
+    assert_eq!(turn(&st, json!({ "jobs": 1 })).await, 200);
+    // Also a folder that is one itself, as a bare one is.
+    for (git, make) in [(".git", "mkdir .git; echo x > .git/config"), (".GIT", "mkdir .GIT; echo x > .GIT/config"), ("HEAD", "mkdir objects refs; echo x > HEAD"), ("head", "mkdir objects refs; echo x > head")] {
+        let make = format!("mkdir -p game/out && cd game/out && {{ {make}; echo y > film; }}");
+        let (code, _, err) = ran(&st, &a, &["--any-computer", "--folder", "game", "--bring", "game/out", "sh", "-c", &make]).await;
+        assert!(code == 1 && err.contains(&format!("Nothing was brought back: game/out/{git}")) && err.contains("Loft takes nothing in a .git or named HEAD from a rented computer"), "{err}");
+        assert!(!ws.join("game/out").exists());
+    }
+    let (code, _, err) = ran(&st, &a, &["--any-computer", "--folder", "game", "--bring", "game/out", "sh", "-c", "mkdir -p game/out && echo x > game/out/.gitignore"]).await;
+    assert_eq!((code, text(ws.join("game/out/.gitignore"))), (0, "x\n".into()), "{err}");
+    end(full);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn when_none_can_be_rented_a_job_goes_back_to_the_queue_or_ends_and_says_why() {
     let p = Provider::new();
     let (st, a, _, full) = p.loft(times()).await;
@@ -216,7 +254,7 @@ async fn when_none_can_be_rented_a_job_goes_back_to_the_queue_or_ends_and_says_w
     until("it to wait", 30, || for_rented(&st).len() == 1).await;
     // Without renting it would end at once: no computer has the program.
     let (code, _, err) = ran(&st, &a, &["--any-computer", "no-such-renderer"]).await;
-    let why = "Loft couldn't rent a computer for this job: dear costs $9.00 an hour now, over your highest price; none: no capacity for none; none-too: no capacity for none-too.\n";
+    let why = "Loft couldn't rent a computer for this job: dear costs $9.00 an hour now, over your highest price; none: Brev's tool said: no capacity for none; none-too: Brev's tool said: no capacity for none-too.\n";
     assert_eq!(code, 1);
     assert!(err.starts_with("No computer connected to Loft has all this heavy job needs. It waits for one that Loft rents: place 2 of 2") && err.contains(why), "{err}");
     assert!(err.ends_with(&format!("Not run: {} has no no-such-renderer, and there is no other computer left to try.\n", mac_name())), "{err}");
@@ -247,7 +285,18 @@ async fn one_that_can_t_be_deleted_is_in_needs_you_until_it_is_gone_and_no_other
     let item = items(&st).await[0].clone();
     assert_eq!((&item["title"], &item["text"]), (&json!(format!("{name} may still cost money")), &json!(format!("Brev's tool said: {name} can't be deleted yet"))));
     assert!(item["reason"].as_str().unwrap().starts_with("Loft can't delete this rented computer, and goes on trying."));
-    assert_eq!(view(&st).await["computers"][0]["stuck"], format!("{name} can't be deleted yet"));
+    assert_eq!(view(&st).await["computers"][0]["stuck"], format!("Brev's tool said: {name} can't be deleted yet"));
+    // Loft's own words aren't the tool's.
+    p.set("logged-out", true);
+    let own = "Brev's tool is logged out. Run brev login in this Mac's Terminal";
+    for _ in 0..200 {
+        if items(&st).await[0]["text"] == own {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!((&items(&st).await[0]["text"], &view(&st).await["computers"][0]["stuck"]), (&json!(own), &json!(own)));
+    p.set("logged-out", false);
     let (_, _, err) = ran(&st, &a, &["--any-computer", "no-such-renderer"]).await;
     assert!(err.contains(&format!("{name}, rented before, couldn't be deleted yet.")), "{err}");
     assert_eq!(p.asked().len(), 1);
@@ -344,8 +393,8 @@ async fn the_settings_say_what_is_missing_and_the_page_gets_the_kinds_there_are(
     let kinds = async || st.http.get(url(&st, "/api/heavy-jobs/kinds")).send().await.unwrap().json::<Value>().await.unwrap();
     let all = kinds().await;
     assert_eq!(all["problem"], Value::Null);
-    assert_eq!(all["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["none", "none-too", "slow", "small", "dear"], "the cheapest first, and only x86_64");
-    assert_eq!(all["kinds"][3], json!({ "kind": "small", "gpu": "L4", "gpus": 1.0, "vram_gb": 24.0, "cpus": 8.0, "ram_gb": 32.0, "price": 2.5 }));
+    assert_eq!(all["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["none", "none-too", "slow", "no-key", "wrong-key", "small", "dear"], "the cheapest first, and only x86_64");
+    assert_eq!(all["kinds"][5], json!({ "kind": "small", "gpu": "L4", "gpus": 1.0, "vram_gb": 24.0, "cpus": 8.0, "ram_gb": 32.0, "price": 2.5 }));
     tool(&p.dir.join("bin/brev"), "[ \"$1\" = search ] && echo '[]' && exit\nprintf 'You are currently logged out, would you like to log in? [Y/n]: '; echo EOF >&2; exit 1");
     assert_eq!(kinds().await["problem"], "Brev's tool is logged out. Run brev login in this Mac's Terminal");
 }
