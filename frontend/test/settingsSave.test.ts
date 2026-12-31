@@ -132,6 +132,27 @@ test("a setting put back as it was isn't a change, and an emptied one is sent em
   assert.deepEqual([sent, server.ssh_host, c.unsaved()], [[{ ssh_host: "" }], "", false]);
 });
 
+test("the sweep before an update is off until turned on, stays after a reload, and shows only with automatic updates", async () => {
+  const toggle = (div: Element, label: string) => [...div.querySelectorAll<HTMLElement>("[role=switch]")].find((s) => document.getElementById(s.getAttribute("aria-labelledby")!)!.textContent === label);
+  const on = (div: Element) => toggle(div, "Sweep before restarting")?.getAttribute("aria-checked");
+  const flip = async (div: Element, label: string) => {
+    await act(async () => toggle(div, label)!.click());
+    await flush();
+  };
+  const c = await tab("updates");
+  assert.equal(on(c.div), "false");
+  await flip(c.div, "Sweep before restarting");
+  await c.click("Save");
+  assert.deepEqual([sent, c.unsaved()], [[{ sweep_before_update: true }], false]);
+  assert.equal(on((await tab("updates")).div), "true", "after a reload");
+  // Hidden with automatic updates off, and an unsaved change to it isn't saved unseen.
+  await flip(c.div, "Sweep before restarting");
+  await flip(c.div, "Install updates automatically");
+  assert.equal(on(c.div), undefined);
+  await c.click("Save");
+  assert.deepEqual([sent[1], server.sweep_before_update], [{ auto_update: false }, true]);
+});
+
 test("the token goes only when typed or removed", async () => {
   const c = await tab("accounts");
   await c.type("GitHub token", "ghp_demo");
