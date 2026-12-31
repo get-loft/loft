@@ -33,9 +33,10 @@ A PC with an Intel or AMD processor and Windows 11, or Windows 10 kept up to dat
 [WSL](https://learn.microsoft.com/windows/wsl/), the part of Windows that runs Linux. Choose
 **Windows** and paste the line in PowerShell, as yourself.
 
-It first checks Windows, WSL and the connection, and says what to do when one isn't fine. Then it downloads a Linux of
-Loft's own (Ubuntu, about 400 MB), shows a code to compare, and joins once you press **Allow**. Not allowed, that Linux is
-deleted again.
+It first checks Windows, WSL and the connection, and says what to do when one isn't fine. Without WSL, that is
+`wsl --install --no-distribution` as an administrator and a restart, or a few longer lines on a Windows 10 that refuses it.
+Then it downloads a Linux of Loft's own (Ubuntu, about 400 MB), shows a code to compare, and joins once you press
+**Allow**. Not allowed, that Linux is deleted again.
 
 - **Apart from your files:** jobs run in that Linux, which doesn't have your Windows drives, can't start Windows programs
   and has no root. Your other Linuxes stay as they are. Everything is in `.loft-helper` in your user folder.
@@ -44,6 +45,8 @@ deleted again.
   Linux apps with windows use, the Windows clipboard or the microphone.
 - **Start and sleep:** it starts when you log in to Windows, with no window. The PC doesn't go to sleep by itself during a
   job; closing the lid or choosing Sleep still puts it to sleep.
+- **Memory:** Windows gives all your WSL Linuxes together half of the PC's. For more, put `[wsl2]` and, below it, a line such
+  as `memory=24GB` in the file `.wslconfig` in your user folder, then run `wsl --shutdown`, which stops them all.
 - **Graphics card:** a job can use one that Windows shares with WSL. NVIDIA's normal Windows driver does.
 - **Programs:** agents install what they can without root. For the rest they ask you for a line such as
   `wsl -d Loft -u root apt install -y blender`.
@@ -126,5 +129,5 @@ job starts again on another Mac, or fails if it was only for that one. So nothin
 2. Is Tailscale connected on both Macs? Open your Loft's Tailscale address in a browser on the Helper Mac: if Loft
    doesn't open there, the helper can't reach it either. On the main Mac, `tailscale serve status` should list Loft.
 3. Read the end of its log, on the Helper Mac: `tail ~/Library/Logs/loft-helper.log`. `can't reach` or `doesn't answer`
-   is the connection. `doesn't know this Mac's key` means that Mac must be added again.
+   is the connection, and the line says why. `doesn't know this Mac's key` means that Mac must be added again.
 4. Paste the line from **+ Add a computer** again. It stays the same Helper Mac, with a new key and a fresh helper.
