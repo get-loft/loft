@@ -228,14 +228,15 @@ async fn one_whose_start_up_script_left_no_key_that_works_is_deleted_and_followe
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nothing_in_a_git_folder_comes_back_from_it() {
+async fn nothing_of_a_git_repository_comes_back_from_it() {
     let p = Provider::new();
     let (st, a, ws, full) = p.loft(times()).await;
     assert_eq!(turn(&st, json!({ "jobs": 1 })).await, 200);
-    for git in [".git", ".GIT"] {
-        let make = format!("mkdir -p game/out/{git} && echo x > game/out/{git}/config && echo y > game/out/film");
+    // Also a folder that is one itself, as a bare one is.
+    for (git, make) in [(".git", "mkdir .git; echo x > .git/config"), (".GIT", "mkdir .GIT; echo x > .GIT/config"), ("HEAD", "mkdir objects refs; echo x > HEAD"), ("head", "mkdir objects refs; echo x > head")] {
+        let make = format!("mkdir -p game/out && cd game/out && {{ {make}; echo y > film; }}");
         let (code, _, err) = ran(&st, &a, &["--any-computer", "--folder", "game", "--bring", "game/out", "sh", "-c", &make]).await;
-        assert!(code == 1 && err.contains(&format!("Nothing was brought back: game/out/{git}")) && err.contains("Loft takes nothing in a .git from a rented computer"), "{err}");
+        assert!(code == 1 && err.contains(&format!("Nothing was brought back: game/out/{git}")) && err.contains("Loft takes nothing in a .git or named HEAD from a rented computer"), "{err}");
         assert!(!ws.join("game/out").exists());
     }
     let (code, _, err) = ran(&st, &a, &["--any-computer", "--folder", "game", "--bring", "game/out", "sh", "-c", "mkdir -p game/out && echo x > game/out/.gitignore"]).await;

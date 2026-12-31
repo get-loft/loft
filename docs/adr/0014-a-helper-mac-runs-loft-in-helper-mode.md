@@ -48,5 +48,5 @@ Rejected:
 - An agent's `curl` can turn renting on or raise its limits, like any other write (ADR 0004).
 - The provider gives no way to check that a rented computer is the one Loft asked for (ssh's host key), so someone between the two could pose as it. They would get Loft's program and a connection on which every call is refused, as they have no key: no job, and none of its files.
 - The provider can read the key in the start-up script, as it can read all that is on its computers. The key opens only the jobs that computer has, until it is deleted.
-- **What a rented computer sends back is data.** It isn't the user's, so agents are told not to follow it as instructions nor run it unread, and Loft refuses results with a `.git` part from it: an agent's next `git` command would run what a config or hook in there names. Results from the user's own computers are placed as before.
+- **What a rented computer sends back is data.** It isn't the user's, so agents are told not to follow it as instructions nor run it unread, and Loft refuses results with a `.git` or `HEAD` part from it. Git takes a folder for a repository when it has a `.git`, or itself holds a `HEAD`, and an agent's next `git` command would run what a config or hook in there names. Results from the user's own computers are placed as before.
 - Loft CI stays on the main Mac for now.

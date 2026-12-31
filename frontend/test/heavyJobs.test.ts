@@ -645,6 +645,7 @@ test("a number of jobs or minutes that isn't whole or fits no limit is refused i
       await press(inDialog("Save"));
       assert.ok(dialog()!.textContent!.includes(says), `${name} ${bad}`);
       await put(field(name), good);
+      assert.ok(!dialog()!.textContent!.includes(says), "typing clears it");
     }
   }
   assert.deepEqual(saved, []);

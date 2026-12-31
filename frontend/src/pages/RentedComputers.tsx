@@ -180,7 +180,10 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
                 min={unit === "$" ? 0 : 1}
                 step={unit === "$" ? "any" : 1}
                 value={draft[key]}
-                onChange={(e) => setDraft({ ...draft, [key]: e.target.value })}
+                onChange={(e) => {
+                  save.setError(null);
+                  setDraft({ ...draft, [key]: e.target.value });
+                }}
               />
               {unit !== "$" && unit}
             </span>
