@@ -97,6 +97,8 @@ the main Mac.
 - **Files:** a job gets a copy of the folder its agent named, under `~/.local/share/loft-helper/workspaces`. The
   originals stay on the main Mac, and only the files the agent asked for come back. Files that computer already has in
   another copy of the same agent aren't sent again, also when the folder is new. A copy unused for 2 days is deleted.
+  With Loft on Linux, a program that keeps writing to a file through a memory mapping may leave its times as they were:
+  such a change may not be sent until something else changes the file.
 - **One job folder per project:** a new folder starts without what the program built in the last one. So agents are
   told to keep one per project and refresh it before each job, never while a job that uses it runs or waits:
   `rsync -rlpc --delete --exclude .git --exclude .godot game/ jobs/game/`. What the program builds (here Godot's `.godot`)

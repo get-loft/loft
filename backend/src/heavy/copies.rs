@@ -248,7 +248,7 @@ fn copy(from: &Path, to: &Path, file: &Summed) -> Result<()> {
     }
     std::fs::set_permissions(to, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     let mut f = std::fs::OpenOptions::new().read(true).write(true).open(to)?;
-    ensure!(files::checksum(&mut f)? == file.sum, "it changed");
+    ensure!(files::checksum(&mut f, || true)? == file.sum, "it changed");
     if let Kind::File { mtime, mode, .. } = file.entry.kind {
         files::date(&f, mtime, mode)?;
     }
