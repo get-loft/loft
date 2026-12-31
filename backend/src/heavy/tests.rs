@@ -435,11 +435,43 @@ async fn the_api_lists_what_ended_and_cancels_one_that_waits_or_runs() {
     // Another site's page can't read the commands.
     let other = st.http.get(url(&st, "/api/heavy-jobs")).header("sec-fetch-site", "cross-site").send().await.unwrap();
     assert_eq!(other.status(), 403);
-    // Only the last ones are kept.
-    for _ in 0..KEPT + 2 {
-        Fake::ask(&st, &a, "again").await.ends(&st, &a, 0).await;
+    assert!(j["asked_at"].is_string() && j["ran_at"].is_null(), "on this Mac its command starts at once: {j}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_that_ended_are_kept_for_7_days_and_only_the_latest_are_listed() {
+    let mut st = crate::tasks::tests::state();
+    serve(&mut st).await;
+    let ago = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+    // As a Loft before this one saved them: without `ran_at`.
+    let old = |id: &str, hours: i64| {
+        let job = json!({ "id": id, "agent_id": "a", "agent_name": "Ann", "group": "", "command": id, "mac": "Attic", "helper": "m1", "state": "finished", "asked_at": ago(hours + 2), "started_at": ago(hours + 1), "ended_at": ago(hours), "exit_code": 0, "why": null, "root": null, "file": null });
+        st.db.save_heavy_job(id, "finished", &job.to_string(), &ago(24 * 365)).unwrap();
+    };
+    old("8 days", 8 * 24);
+    old("just over 7 days", 7 * 24 + 1);
+    old("just under 7 days", 7 * 24 - 1);
+    old("a day", 24);
+    let kept = || commands_of(&st.db.ended_heavy_jobs(1000).unwrap());
+    assert_eq!(kept().len(), 4);
+    let a = agent(&st, "Ann", "");
+    let _waits = Fake::ask(&st, &a, "waits").await;
+    assert_eq!(kept(), ["a day", "just under 7 days"]);
+    // What is known of one of them, and what isn't.
+    let j = list(&st).await["finished"][0].clone();
+    assert!(j["asked_at"].is_string() && j["started_at"].is_string() && j["ended_at"].is_string() && j.get("ran_at").is_none() && j.get("root").is_none() && j.get("file").is_none(), "{j}");
+
+    for i in 0..LISTED {
+        old(&format!("n{i}"), 0);
     }
-    assert_eq!(st.db.heavy_jobs().unwrap().len(), KEPT);
+    let v = list(&st).await;
+    assert_eq!((commands(&v["finished"]).len(), commands(&v["finished"])[0]), (LISTED, format!("n{}", LISTED - 1).as_str()));
+    assert_eq!((kept().len(), commands(&v["running"])), (LISTED + 2, vec!["waits"]));
+}
+
+/// The commands of saved jobs.
+fn commands_of(saved: &[String]) -> Vec<String> {
+    saved.iter().map(|d| serde_json::from_str::<Job>(d).unwrap().command).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -755,7 +787,7 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         // One whose PID is another process's by now: that one is left alone.
         let mut other = command("/bin/sleep").arg("45").process_group(0).spawn().unwrap();
         let job = |id: &str, state: &str, root: Option<Root>, file: Option<File>| {
-            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), only: None, any: false, helper: None, state: state.into(), asked_at: now(), started_at: None, ended_at: None, exit_code: None, why: None, root, file };
+            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), only: None, any: false, helper: None, state: state.into(), asked_at: now(), started_at: None, ran_at: None, ended_at: None, exit_code: None, why: None, root, file };
             save(&st, &j);
         };
         // Loft stopped before it was told the process: the file is enough.

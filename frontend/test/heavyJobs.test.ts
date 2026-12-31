@@ -36,7 +36,7 @@ afterEach(async () => {
 });
 
 const ago = (min: number) => new Date(Date.now() - min * 60_000 - 5000).toISOString();
-const job = (id: string, agent_name: string, command: string, more: object) => ({ id, agent_id: agent_name.split(" ")[0].toLowerCase(), agent_name, group: "films", command, mac: "Studio", only: null, helper: null, asked_at: ago(200), started_at: null, ended_at: null, exit_code: null, why: null, ...more });
+const job = (id: string, agent_name: string, command: string, more: object) => ({ id, agent_id: agent_name.split(" ")[0].toLowerCase(), agent_name, group: "films", command, mac: "Studio", only: null, helper: null, asked_at: ago(200.5), started_at: null, ended_at: null, exit_code: null, why: null, ...more });
 const RUNS = job("r1", "Kiln Dev", "blender -b shot_04.blend -a", { state: "running", started_at: ago(41) });
 const WAITS = [
   job("w1", "Fern", "blender -b shot_05.blend -a", { state: "waiting", asked_at: ago(3) }),
@@ -79,15 +79,17 @@ async function render(at = "/settings/heavy") {
     await flush();
   };
   const heads = () => [...jobs().querySelectorAll(".eyebrow")].map((e) => e.textContent);
-  /** Each row: its lead, agent, command, chips and time. */
+  /** Each row: its lead, agent, command, chips and times. */
   const rows = () =>
     [...jobs().querySelectorAll("li")].map((li) => {
       const [name, command] = [...li.querySelector(".flex-1")!.children];
-      return [li.firstElementChild!.textContent, name.firstChild!.textContent, command.textContent, [...li.querySelectorAll(".chip")].map((c) => c.textContent).join(", "), li.querySelector(".min-w-16")!.textContent];
+      return [li.firstElementChild!.textContent, name.firstChild!.textContent, command.textContent, [...li.querySelectorAll(".chip")].map((c) => c.textContent).join(", "), timesOf(li)];
     });
   const cancel = (who: string, n = 0) => [...jobs().querySelectorAll<HTMLButtonElement>(`button[aria-label="Cancel ${who}'s heavy job"]`)][n];
   return { div, macs, jobs, input, type, enter, leave, heads, rows, cancel };
 }
+/** A row's times, as "waited 3m · ran 4m". */
+const timesOf = (li: Element) => [...li.querySelector(".flex-1 > div > .font-mono")!.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").replaceAll("\u00a0", " ").replace(/^ · /, "");
 /** The server says the heavy jobs changed. */
 const moved = async () => {
   const { announce } = await vite.ssrLoadModule("/src/lib/events.ts");
@@ -163,32 +165,58 @@ test("saving another setting never sends the number of heavy jobs", async () => 
   assert.equal("heavy_jobs" in saved[0], false);
 });
 
-test("the jobs that run, wait in their order and ended show their agent, command, Mac, time and result", async () => {
+test("the jobs that run, wait in their order and ended show their agent, command, Mac, times and result", async () => {
   serve(queue({ running: [RUNS], waiting: WAITS, finished: ENDED }));
   const c = await render();
   assert.deepEqual(c.heads(), ["Running · 1", "Waiting · 2", "Finished"]);
   assert.deepEqual(c.rows(), [
-    ["Running", "Kiln Dev", "blender -b shot_04.blend -a", "Studio", "41m"],
+    ["Running", "Kiln Dev", "blender -b shot_04.blend -a", "Studio", "waited 2h 39m · running 41m"],
     ["Place 1", "Fern", "blender -b shot_05.blend -a", "Any Mac", "waited 3m"],
     ["Place 2", "Kiln Dev", "godot --headless --path game", "Any Mac", "waited 9m"],
-    ["", "Moss", "ffmpeg -i ok.mov", "Studio, Done", "1h 12m"],
-    ["", "Moss", "ffmpeg -i bad.mov", "Studio, Failed", "4m"],
-    ["", "Moss", "ffmpeg -i off.mov", "Studio, Cancelled", "18m"],
-    ["", "Moss", "ffmpeg -i cut.mov", "Studio, Interrupted", "9m"],
-    ["", "Moss", "ffmpeg -i never.mov", "Cancelled", ""],
+    ["", "Moss", "ffmpeg -i ok.mov", "Studio, Done", "waited 28m · ran 1h 12m"],
+    ["", "Moss", "ffmpeg -i bad.mov", "Studio, Failed", "waited 1h 36m · ran 4m"],
+    ["", "Moss", "ffmpeg -i off.mov", "Studio, Cancelled", "waited 1h 22m · ran 18m"],
+    ["", "Moss", "ffmpeg -i cut.mov", "Studio, Interrupted", "waited 1h 31m · ran 9m"],
+    ["", "Moss", "ffmpeg -i never.mov", "Cancelled", "waited 1h 40m"],
   ]);
   const tones = [...c.jobs().querySelectorAll("li .chip:last-of-type")].slice(-5).map((e) => e.className.match(/text-(good|bad|warn|fg-2)/)![1]);
   assert.deepEqual(tones, ["good", "bad", "fg-2", "warn", "fg-2"]);
   assert.equal(c.jobs().querySelector("[title^=blender]")!.getAttribute("title"), RUNS.command, "the whole command as its title");
   // An agent Loft still has opens from its sticker; one deleted keeps its name.
   assert.deepEqual([...c.jobs().querySelectorAll("li a")].map((a) => a.getAttribute("href")), ["/agents/kiln", "/agents/kiln"]);
-  // On a phone the Mac and the time are beside the name.
-  assert.equal(c.jobs().querySelector("li .sm\\:hidden")!.textContent, " · Studio · 41m");
+  // On a phone the Mac is there too, and each time stays in one piece with its dot.
+  assert.equal(c.jobs().querySelector("li .sm\\:hidden")!.textContent, " ·\u00a0Studio");
+  assert.equal(c.jobs().querySelector("li .flex-1 > div")!.textContent, "Kiln Dev ·\u00a0Studio ·\u00a0waited\u00a02h\u00a039m ·\u00a0running\u00a041m");
   // Only the latest 10 that ended.
   line = queue({ finished: Array.from({ length: 12 }, (_, i) => ended(`n${i}`, 2, { state: "finished", exit_code: 0 })) });
   await moved();
   assert.deepEqual(c.rows().map((r) => r[2]), Array.from({ length: 10 }, (_, i) => `ffmpeg -i n${i}.mov`));
   assert.deepEqual(c.heads(), ["Finished"], "a heading with no rows isn't shown");
+});
+
+test("a job says how long it waited, its helper computer got ready and its command ran, and no part it didn't have", async () => {
+  const { jobTimes } = await vite.ssrLoadModule("/src/lib/heavyJobs.ts");
+  const T = Date.parse("2026-12-31T12:00:00Z");
+  const at = (secs: number) => new Date(T + secs * 1000).toISOString();
+  // Asked for at 0; `now` is 20 minutes later.
+  const times = (more: object) => jobTimes({ ...job("j", "Moss", "x", {}), asked_at: at(0), ...more }, T + 1200_000).join(" · ");
+  const there = { helper: "m1", started_at: at(180) };
+  const here = { started_at: at(180), ran_at: null };
+  const done = { state: "finished", exit_code: 0, ended_at: at(1080) };
+
+  assert.equal(times({ ...there, ...done, ran_at: at(480) }), "waited 3m · got ready 5m · ran 10m");
+  assert.equal(times({ ...there, state: "running", ran_at: null }), "waited 3m · getting ready 17m");
+  assert.equal(times({ ...there, state: "running", ran_at: at(480) }), "waited 3m · got ready 5m · running 12m");
+  assert.equal(times({ ...here, ...done }), "waited 3m · ran 15m", "the main Mac has nothing to get ready");
+  assert.equal(times({ ...here, state: "running" }), "waited 3m · running 17m");
+  assert.equal(times({ ...here, ...done, started_at: at(0.4) }), "ran 17m", "one that waited no time");
+  assert.equal(times({ ...there, ...done, started_at: at(0.4), ran_at: at(0.9) }), "ran 17m", "nor took any to get ready");
+  assert.equal(times({ state: "waiting" }), "waited 20m");
+  assert.equal(times({ ...there, ...done, state: "cancelled", ran_at: null }), "waited 3m · got ready 15m", "one that ended before its command started");
+  assert.equal(times({ state: "cancelled", ended_at: at(240) }), "waited 4m", "one that never started");
+  // Saved before Loft kept when a command starts there.
+  assert.equal(times({ ...there, ...done }), "waited 3m · took 15m");
+  assert.equal(times({ started_at: at(180), ...done }), "waited 3m · ran 15m");
 });
 
 test("the page follows the server while open: one ends and the next starts", async () => {
@@ -227,6 +255,11 @@ test("Cancel takes a waiting job out at once, and asks first for one that runs",
   await flush();
   assert.equal(dialog(), null);
   assert.deepEqual(c.heads(), ["Waiting · 1"]);
+
+  line = queue({ running: [{ ...RUNS, mac: "Attic MacBook", helper: "m1", ran_at: null }] });
+  await moved();
+  await press(c.cancel("Kiln Dev"));
+  assert.match(dialog()!.textContent!, /Kiln Dev's job has been getting ready for 41m on Attic MacBook\. It stops now/);
 });
 
 test("a Cancel that fails says why in the card and changes nothing", async () => {

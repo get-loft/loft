@@ -1,5 +1,5 @@
 import { parseSlots } from "./loftCi.ts";
-import { relTime } from "./time.ts";
+import { fmtSpan, relTime } from "./time.ts";
 
 /** A heavy job, as `GET /api/heavy-jobs` lists it. */
 export type HeavyJob = {
@@ -20,6 +20,8 @@ export type HeavyJob = {
   asked_at: string;
   /** Null for one that never ran. */
   started_at: string | null;
+  /** On a helper computer, when its command started: until then that computer gets ready. Missing on a job saved before Loft kept it. */
+  ran_at?: string | null;
   ended_at: string | null;
   exit_code: number | null;
 };
@@ -103,6 +105,24 @@ export function rentRefused(jobs: string, minutes: string): string | null {
   const whole = (typed: string, most: number) => (parseSlots(typed) ?? Infinity) <= most;
   if (!whole(jobs, 100)) return "Jobs to wait for must be a whole number from 1 to 100";
   return whole(minutes, 1440) ? null : "The longest wait must be a whole number of minutes from 1 to 1440";
+}
+
+/** How long a job waited, a helper computer got ready for it, and its command ran, each as in "waited 3m": only those it had,
+ *  up to `now` for the one it is in. */
+export function jobTimes(j: HeavyJob, now: number): string[] {
+  const end = j.ended_at ? Date.parse(j.ended_at) : now;
+  const part = (word: string, from: string, to: number) => `${word} ${fmtSpan((to - Date.parse(from)) / 1000)}`;
+  /** One under a second isn't worth a word. */
+  const long = (word: string, from: string, to: number) => (to - Date.parse(from) < 1000 ? [] : [part(word, from, to)]);
+  if (!j.started_at) return long("waited", j.asked_at, end);
+  const live = j.state === "running";
+  const waited = long("waited", j.asked_at, Date.parse(j.started_at));
+  // On this Mac its command starts at once.
+  if (!j.helper) return [...waited, part(live ? "running" : "ran", j.started_at, end)];
+  if (j.ran_at) return [...waited, ...long("got ready", j.started_at, Date.parse(j.ran_at)), part(live ? "running" : "ran", j.ran_at, end)];
+  if (live) return [...waited, part("getting ready", j.started_at, end)];
+  // Both together, for one saved without `ran_at`.
+  return [...waited, part(j.ran_at === undefined ? "took" : "got ready", j.started_at, end)];
 }
 
 /** How many of the jobs that ended the page shows. */
