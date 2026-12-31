@@ -161,7 +161,14 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
         ) : offered ? (
           <select className={cx("input max-sm:h-11", FOCUS)} aria-label="Add a kind of computer" value="" onChange={(e) => setKinds([...kinds, e.target.value])}>
             <option value="">Add a kind…</option>
-            {offered.kinds.filter((k) => k.price <= most && !kinds.includes(k.kind)).map((k) => <option key={k.kind} value={k.kind}>{`${dollars(k.price)} · ${kindText(k)} · ${k.kind}`}</option>)}
+            {[false, true].map((card) => {
+              const some = offered.kinds.filter((k) => k.gpus > 0 === card && k.price <= most && !kinds.includes(k.kind));
+              return some.length > 0 && (
+                <optgroup key={String(card)} label={card ? "With a graphics card" : "Without a graphics card"}>
+                  {some.map((k) => <option key={k.kind} value={k.kind}>{`${dollars(k.price)} · ${kindText(k, "")} · ${k.kind}`}</option>)}
+                </optgroup>
+              );
+            })}
           </select>
         ) : (
           <div className="skeleton h-10 rounded-lg" aria-busy="true" aria-label="Loading what can be rented" />

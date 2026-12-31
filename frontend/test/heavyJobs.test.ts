@@ -590,7 +590,12 @@ test("renting is off, and turning it on first asks which computers in which orde
   assert.deepEqual([field("Jobs to wait for").value, field("Longest wait").value, field("Highest price").value, field("Monthly limit").value], ["5", "15", "", ""]);
   await put(field("Highest price"), "3");
   const add = () => dialog()!.querySelector("select")!;
-  assert.deepEqual([...add().options].map((o) => o.textContent), ["Add a kind…", "$0.06 · No graphics card · 1 CPU · 4 GB · n1-standard-1", "$0.54 · No graphics card · 16 CPUs · 64 GB · n2d-standard-16", "$1.10 · L4 24 GB · 8 CPUs · 32 GB · g2-standard-8", "$2.50 · 2 × A10 24 GB · 30 CPUs · 200 GB · a10-large"], "none over the price");
+  const groups = () => [...add().querySelectorAll("optgroup")].map((g) => [g.label, ...[...g.children].map((o) => o.textContent)]);
+  const without = ["Without a graphics card", "$0.06 · 1 CPU · 4 GB · n1-standard-1", "$0.54 · 16 CPUs · 64 GB · n2d-standard-16"];
+  await put(field("Highest price"), "1");
+  assert.deepEqual(groups(), [without], "a group with no kind is left out");
+  await put(field("Highest price"), "3");
+  assert.deepEqual(groups(), [without, ["With a graphics card", "$1.10 · L4 24 GB · 8 CPUs · 32 GB · g2-standard-8", "$2.50 · 2 × A10 24 GB · 30 CPUs · 200 GB · a10-large"]], "none over the price");
   await put(add(), "g2-standard-8");
   await put(add(), "a10-large");
   await press(dialog()!.querySelector<HTMLElement>("[aria-label='Move a10-large up']")!);
