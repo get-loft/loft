@@ -950,7 +950,7 @@ pub fn mcp_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "project_settings",
-            "description": "Read the Project settings of one of your projects: each setting's value, its choices, Loft's default, and who changed it and when.",
+            "description": "Read the Project settings of one of your projects: each setting's value, its choices, Loft's default, and who changed it and when. Also the LoftFlow the project runs: each step's kind, roles, labels and whether it's on.",
             "inputSchema": { "type": "object", "properties": {
                 "project": { "type": "string", "description": "The project; your main project when omitted." }
             } }
@@ -980,8 +980,8 @@ pub(crate) fn project_arg(me: &Agent, args: &Value) -> Result<String, String> {
 }
 
 /// The settings as tool text: one line each, with its value, Loft's default, its choices and who last changed it, then
-/// the CI mode they make, as the user's settings page shows it.
-async fn tool_text(state: &AppState, project: &str) -> String {
+/// the CI mode they make, as the user's settings page shows it, and the project's LoftFlow.
+async fn tool_text(state: &AppState, me: &Agent, project: &str) -> String {
     let ci = ci_view(state, project).await;
     let saved = state.db.project_settings(project).unwrap_or_default();
     let lines: Vec<String> = DEFS
@@ -1033,14 +1033,14 @@ async fn tool_text(state: &AppState, project: &str) -> String {
         Some(false) => "it has no CI recipe on its base branch",
         None => "Loft couldn't tell whether it has a CI recipe",
     };
-    format!("Project settings of {project}:\n{}\nCI mode, as the user's settings page shows it: {mode}; {recipe}.", lines.join("\n"))
+    format!("Project settings of {project}:\n{}\nCI mode, as the user's settings page shows it: {mode}; {recipe}.\n{}", lines.join("\n"), crate::loftflow::tool_text(state, me, project))
 }
 
 /// Handle the Project settings tools. None when `name` isn't one of them.
 pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) -> Option<Result<String, String>> {
     match name {
         "project_settings" => Some(match project_arg(me, args) {
-            Ok(p) => Ok(tool_text(state, &p).await),
+            Ok(p) => Ok(tool_text(state, me, &p).await),
             Err(e) => Err(e),
         }),
         "set_project_setting" => Some(set_tool(state, me, args).await),
@@ -1051,7 +1051,7 @@ pub async fn mcp_call(state: &AppState, me: &Agent, name: &str, args: &Value) ->
 /// `set_project_setting`: the project's Lead changes one setting, or its Designer turns DESIGN.md off.
 async fn set_tool(state: &AppState, me: &Agent, args: &Value) -> Result<String, String> {
     let project = if me.role == "designer" { designer_change(state, me, args).await? } else { lead_change(state, me, args).await? };
-    Ok(format!("Saved, as changed by you now.\n{}", tool_text(state, &project).await))
+    Ok(format!("Saved, as changed by you now.\n{}", tool_text(state, me, &project).await))
 }
 
 /// The CI mode the user answered in `me`'s grill, saved when its spec is published, with `me` as who changed it:
