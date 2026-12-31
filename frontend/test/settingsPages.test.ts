@@ -159,7 +159,7 @@ test("General's toggles, Show Simulator only where the server offers it; Updates
   unmount();
 
   ({ div, unmount } = await render("/settings/updates"));
-  assert.deepEqual(switches(div), ["Install updates automatically"]);
+  assert.deepEqual(switches(div), ["Install updates automatically", "Sweep before restarting"]);
   assert.equal(div.querySelector("#updates [role=switch]")!.getAttribute("aria-checked"), "true");
   unmount();
   features = [];
