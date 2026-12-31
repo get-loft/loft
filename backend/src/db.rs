@@ -1668,6 +1668,13 @@ CREATE TABLE IF NOT EXISTS pending_fyis (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pending_fyis_agent ON pending_fyis(agent_id, id);
+-- The messages waiting for a busy agent, in order (agents::save_waiting): the next start delivers them after a crash.
+CREATE TABLE IF NOT EXISTS waiting_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS waiting_messages_agent ON waiting_messages(agent_id, id);
 -- The All-time spend: one row, added to at every run end and never lowered.
 CREATE TABLE IF NOT EXISTS all_time_spend (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -2430,6 +2437,31 @@ impl Db {
         Ok(())
     }
 
+    /// Replaces what waits for the agent, in order.
+    pub fn set_waiting(&self, agent_id: &str, rows: &[String]) -> Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM waiting_messages WHERE agent_id = ?1", [agent_id])?;
+        for data in rows {
+            tx.execute("INSERT INTO waiting_messages (agent_id, data) VALUES (?1, ?2)", params![agent_id, data])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What waits for every agent, as (agent id, data), each agent's in order.
+    pub fn waiting(&self) -> Result<Vec<(String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT agent_id, data FROM waiting_messages ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn clear_waiting(&self) -> Result<()> {
+        self.0.lock().unwrap().execute("DELETE FROM waiting_messages", [])?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn count_pending_fyis(&self, agent_id: &str) -> Result<usize> {
         let c = self.0.lock().unwrap();
@@ -2461,6 +2493,7 @@ impl Db {
         c.execute("DELETE FROM permissions WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pull_requests WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pending_fyis WHERE agent_id = ?1", [id])?;
+        c.execute("DELETE FROM waiting_messages WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM port_ranges WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM heartbeats WHERE agent_id = ?1", [id])?;
         // Its device's row stays until the device is gone, so Loft knows it for an orphan (simulator::tidy).
