@@ -348,7 +348,7 @@ fn pasted(address: Option<&str>, os: &str, arch: &str, systemd: bool) -> (std::p
     use std::os::unix::fs::PermissionsExt;
     let home = crate::testdir::TempDir::new("helper-home");
     let bin = crate::testdir::TempDir::new("helper-bin");
-    for (name, body) in [("uname", format!("[ \"$1\" = -s ] && echo {os} || echo {arch}")), ("systemctl", format!("{systemd}")), ("loginctl", "false".into()), ("sleep", "exec /bin/sleep 0.01".into()), ("sysctl", format!("[ {arch} = arm64 ] && echo 1 || echo 0"))] {
+    for (name, body) in [("uname", format!("[ \"$1\" = -s ] && echo {os} || echo {arch}")), ("systemctl", format!("{systemd}")), ("loginctl", "false".into()), ("id", "[ \"$1\" = -un ] && echo loft-test-nobody || exec /usr/bin/id \"$@\"".into()), ("sleep", "exec /bin/sleep 0.01".into()), ("sysctl", format!("[ {arch} = arm64 ] && echo 1 || echo 0"))] {
         std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -366,14 +366,14 @@ async fn a_linux_computer_whose_helper_does_not_reach_loft_is_told_so_and_how_to
     std::fs::write(dir.join("loft"), "#!/bin/sh\n").unwrap();
     gives(&l.st, &dir.join("loft"));
     let url = l.base.clone();
-    // Its systemd starts nothing, so nobody calls, and it doesn't let the user linger.
+    // Its systemd starts nothing, so nobody calls, and it doesn't let the user linger: a made-up one, as this computer's may.
     let pasted = tokio::task::spawn_blocking(move || pasted(Some(&url), "Linux", "x86_64", true));
     l.ends("waiting").await;
     assert_eq!(l.answer("x86_64", true).await, 200);
     let (out, empty) = pasted.await.unwrap();
     let (said, why) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.code() == Some(21) && !empty && why.contains("Loft's helper is installed, but it hasn't reached Loft yet"), "{out:?}");
-    assert!(said.contains("To have it start with this computer, run: sudo loginctl enable-linger ") && !said.contains("now runs heavy jobs"), "{out:?}");
+    assert!(said.contains("To have it start with this computer, run: sudo loginctl enable-linger loft-test-nobody\n") && !said.contains("now runs heavy jobs"), "{out:?}");
 }
 
 #[cfg(unix)]
