@@ -15,9 +15,9 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::digest;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 /// A file, folder or link, by its path from the agent's workspace.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -231,10 +231,10 @@ impl Sums {
 
 /// The checksum of what is left to read of `f`.
 pub fn checksum(f: &mut fs::File) -> std::io::Result<Sum> {
-    let (mut sum, mut buf) = (Sha256::new(), vec![0; CHUNK]);
+    let (mut sum, mut buf) = (digest::Context::new(&digest::SHA256), vec![0; CHUNK]);
     loop {
         match f.read(&mut buf)? {
-            0 => return Ok(sum.finalize().into()),
+            0 => return Ok(sum.finish().as_ref().try_into().expect("a SHA-256 has 32 bytes")),
             n => sum.update(&buf[..n]),
         }
     }
@@ -535,7 +535,7 @@ mod tests {
             fs::write(root.join("f"), text).unwrap();
             date(&fs::File::options().write(true).open(root.join("f")).unwrap(), 1_000_000_000, 0o644).unwrap();
         };
-        let sum = |text: &str| -> Sum { Sha256::digest(text).into() };
+        let sum = |text: &str| -> Sum { <sha2::Sha256 as sha2::Digest>::digest(text).into() };
         let sums = Sums::default();
         let of = |later: u64| sums.of(&root, "f", SystemTime::now() + Duration::from_secs(later)).unwrap().sum;
 
