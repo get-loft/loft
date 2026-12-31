@@ -425,12 +425,16 @@ pub async fn watcher(state: AppState) {
     }
 }
 
+fn save_last_call(state: &AppState, id: &str, seen: &Seen) {
+    if seen.called && let Err(e) = state.db.helper_mac_seen(id, &seen.at) {
+        tracing::warn!("Helper Mac {id}: not saved: {e}");
+    }
+}
+
 fn look(state: &AppState, now: Instant) {
     let gone: Vec<(String, Seen)> = state.helpers.lock().online.extract_if(|_, s| s.until <= now).collect();
     for (id, s) in &gone {
-        if let Err(e) = state.db.helper_mac_seen(id, &s.at) {
-            tracing::warn!("Helper Mac {id}: not saved: {e}");
-        }
+        save_last_call(state, id, s);
     }
     if !gone.is_empty() {
         crate::heavy::remote::lost(state, &gone.into_iter().map(|(id, _)| id).collect::<Vec<_>>(), now);
@@ -472,7 +476,7 @@ pub fn waiting(state: &AppState) -> Vec<Waiting> {
 }
 
 /// For `GET /api/heavy-jobs`: the Helper Macs (`system` is `mac`, `linux` or `windows`; `state` is `online`, `offline`, `joining`: allowed, but it hasn't
-/// called yet, or `updating`: another version than this Loft's, with why its last update failed; and whether it is `paused`), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
+/// called yet, or `updating`: another version than this Loft's, with why its last update failed; whether it is `paused`; and `last_seen_at`, null when it never called), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
 pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
     let mut macs = state.db.helper_macs()?;
     // Those are listed on their own (helpers/rent.rs).
@@ -486,7 +490,7 @@ pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
             let seen = h.online.get(&m.id);
             let is = seen.map_or("offline", |s| if !s.called { "joining" } else if s.version == h.version { "online" } else { "updating" });
             let failed = seen.filter(|_| is == "updating").and_then(|s| s.failed.as_ref().or(h.linux.failed.as_ref().filter(|_| m.system != MAC)));
-            json!({ "id": m.id, "name": m.name, "system": m.system, "state": is, "paused": m.paused, "at_once": m.at_once, "running": running, "update_error": failed.map(|(why, _)| why), "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
+            json!({ "id": m.id, "name": m.name, "system": m.system, "state": is, "paused": m.paused, "at_once": m.at_once, "running": running, "update_error": failed.map(|(why, _)| why), "last_seen_at": seen.filter(|s| s.called).map(|s| &s.at).or(m.last_seen_at.as_ref()) })
         })
         .collect();
     let asks = h
@@ -536,7 +540,10 @@ pub async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
         }
         // The user may have put right why it wasn't built.
         h.linux.failed = None;
-        h.online.insert(mac, Seen { until: Instant::now() + INSTALLS, at: now(), saved: Instant::now(), version, called: false, failed: None });
+        let before = h.online.insert(mac.clone(), Seen { until: Instant::now() + INSTALLS, at: now(), saved: Instant::now(), version, called: false, failed: None });
+        if let Some(s) = before {
+            save_last_call(&state, &mac, &s);
+        }
     }
     changed(&state);
     Ok(Json(json!({ "ok": true })))

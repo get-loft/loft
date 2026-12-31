@@ -271,6 +271,14 @@ fn url(st: &AppState, path: &str) -> String {
     format!("http://127.0.0.1:{}{path}", st.cfg.port)
 }
 
+/// The priority (`nice`) of a job these tests start. They may run in a heavy job themselves, at a low one already.
+#[cfg(unix)]
+fn low() -> String {
+    // SAFETY: no pointers.
+    let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    (own + helper::NICE).min(if cfg!(target_os = "macos") { 20 } else { 19 }).to_string()
+}
+
 /// A heavy job with no process: the request `loft-heavy` makes, and what Loft told it. Dropped, its command is gone.
 pub(crate) struct Fake {
     answer: reqwest::Response,
@@ -540,6 +548,21 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn it_and_what_it_starts_run_at_low_priority_and_one_inside_it_no_lower() {
+        let mut st = crate::tasks::tests::state();
+        serve(&mut st).await;
+        let a = agent(&st, "Ann", "");
+        let says = "ps -o nice= -p $$";
+        let inside = format!("{says}; sh -c '{says}; exit'; '{}' {ARG} sh -c '{says}; exit'", loft_exe().unwrap().display());
+        let out = heavy(&st, &a, &inside).wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>(), [low(), low(), low()], "{out:?}");
+        // Outside Loft it only runs the command, at the priority it was started with.
+        let own = command("sh").args(["-c", says]).output().unwrap();
+        let outside = command(loft_exe().unwrap()).args([ARG, "sh", "-c", says]).env_remove(URL_VAR).output().unwrap();
+        assert_eq!(outside.stdout, own.stdout);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_waiting_job_says_its_place_and_starts_by_itself() {
         let mut st = crate::tasks::tests::state();
         serve(&mut st).await;
@@ -693,6 +716,26 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         assert!(err.contains("Stopped on Mini after ") && err.contains("Loft stopped or restarted, run it again."), "{err}");
         assert_eq!(c.wait().unwrap().code(), Some(143));
         assert!(pids.iter().all(|p| !alive(*p)));
+    }
+
+    /// Linux gives a new file the inode of one that is gone, so the next job's mark can have the last one's.
+    #[test]
+    fn ending_a_job_leaves_the_next_one_whose_mark_has_the_same_inode() {
+        use super::super::os;
+        let dir = crate::testdir::TempDir::new("mark");
+        let path = dir.join("mark");
+        let last = os::make_mark(&path);
+        // The same file changed later stands in for a new one with its inode, which not every system gives.
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1)).unwrap();
+        let mut c = command("/bin/sleep");
+        let next = os::mark(c.arg("45"), "j2", &path);
+        assert!(last.is_some() && next.is_some());
+        let mut c = c.spawn().unwrap();
+        os::end_tree(None, last, "j1");
+        assert!(c.try_wait().unwrap().is_none());
+        let reaped = std::thread::spawn(move || c.wait().unwrap());
+        os::end_tree(None, next, "j2");
+        assert!(!reaped.join().unwrap().success());
     }
 
     /// Both gone: the next Loft ends what is left, and its records say so.

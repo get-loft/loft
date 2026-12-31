@@ -258,6 +258,34 @@ async fn a_helper_mac_shows_whether_it_is_online_and_runs_1_job_at_once_until_ch
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_helper_mac_was_last_seen_when_it_last_called_not_when_it_was_allowed() {
+    let l = loft(LONG).await;
+    // As a Loft that just started, too: all it knows is what the last one saved.
+    let shown = async || {
+        let mac = l.get("/heavy-jobs").await["helpers"][0].clone();
+        assert_eq!(json!(l.st.db.helper_macs().unwrap()[0].last_seen_at), mac["last_seen_at"], "saved");
+        (mac["state"].as_str().unwrap().to_string(), mac["last_seen_at"].clone())
+    };
+    let key = l.add("Attic", "").await;
+    assert_eq!(shown().await, ("joining".into(), Value::Null));
+    later(&l.st, INSTALLS);
+    assert_eq!(shown().await, ("offline".into(), Value::Null));
+    let key = l.add("Attic", &key).await;
+    later(&l.st, INSTALLS);
+    assert_eq!(shown().await, ("offline".into(), Value::Null), "allowed twice, it still never called");
+
+    // The first call is saved at once, the next ones only now and then.
+    assert_eq!(l.hello(Some(&key), BUILT_FROM).await, 200);
+    assert_eq!(l.hello(Some(&key), BUILT_FROM).await, 200);
+    let called = l.get("/heavy-jobs").await["helpers"][0]["last_seen_at"].clone();
+    // Allowed again while it is online, and it never calls with its new key.
+    l.add("Attic", &key).await;
+    assert_eq!(shown().await, ("joining".into(), called.clone()));
+    later(&l.st, INSTALLS);
+    assert_eq!(shown().await, ("offline".into(), called));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_helper_mac_with_another_version_is_told_to_update_between_jobs_and_again_later_when_it_failed() {
     let l = loft(LONG).await;
     let key = l.add("Attic", "").await;
