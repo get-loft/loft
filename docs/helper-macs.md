@@ -33,9 +33,10 @@ A PC with an Intel or AMD processor and Windows 11, or Windows 10 kept up to dat
 [WSL](https://learn.microsoft.com/windows/wsl/), the part of Windows that runs Linux. Choose
 **Windows** and paste the line in PowerShell, as yourself.
 
-It first checks Windows, WSL and the connection, and says what to do when one isn't fine. Then it downloads a Linux of
-Loft's own (Ubuntu, about 400 MB), shows a code to compare, and joins once you press **Allow**. Not allowed, that Linux is
-deleted again.
+It first checks Windows, WSL and the connection, and says what to do when one isn't fine. Without WSL, that is
+`wsl --install --no-distribution` as an administrator and a restart, or a few longer lines on a Windows 10 that refuses it.
+Then it downloads a Linux of Loft's own (Ubuntu, about 400 MB), shows a code to compare, and joins once you press
+**Allow**. Not allowed, that Linux is deleted again.
 
 - **Apart from your files:** jobs run in that Linux, which doesn't have your Windows drives, can't start Windows programs
   and has no root. Your other Linuxes stay as they are. Everything is in `.loft-helper` in your user folder.

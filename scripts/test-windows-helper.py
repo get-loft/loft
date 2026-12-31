@@ -147,6 +147,7 @@ CASES = [
     ("an old Windows", None, "This Windows is too old for Loft. Update it"),
     ("WSL turned off by policy", "function Get-ItemProperty { [pscustomobject]@{ AllowWSL = 0 } }", "Whoever manages this PC turned WSL off"),
     ("no WSL", "function Get-Service { }", "wsl --install --no-distribution"),
+    ("no WSL, on a Windows 10 that refuses that line", "function Get-Service { }", "    wsl --update --web-download"),
     ("no Virtual Machine Platform", "function Get-Service { 1 }", "wsl --install --no-distribution"),
     ("an old WSL", "function wsl.exe { 'WSL-Version: 2.4.13.0' }", "    wsl --update"),
     ("a WSL from before versions", "function wsl.exe { 'Invalid command line option: --version' }", "    wsl --update"),

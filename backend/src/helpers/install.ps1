@@ -42,7 +42,7 @@
     if ($policy -and $policy.AllowWSL -eq 0) { Fail 'Whoever manages this PC turned WSL off, the part of Windows that runs Linux. Ask them to allow it, then paste the line again. Nothing was installed.' }
     # wsl.exe is there without WSL too, and then waits for a key: its services tell. vmcompute and hns come with the Virtual Machine Platform.
     if (@(Get-Service WSLService, vmcompute, hns -ErrorAction SilentlyContinue).Count -lt 3) {
-      Fail "WSL, the part of Windows that runs Linux, isn't installed or not whole. Right-click Start, open Terminal (Admin) or PowerShell (Admin), and run:`n`n    wsl --install --no-distribution`n`nRestart Windows, then paste Loft's line again. Nothing was installed."
+      Fail "WSL, the part of Windows that runs Linux, isn't installed or not whole. Right-click Start, open Terminal (Admin) or PowerShell (Admin), and run:`n`n    wsl --install --no-distribution`n`nRestart Windows, then paste Loft's line again.`n`nAn older Windows 10 may refuse that and ask for a distribution. Then run these two there instead, and restart Windows:`n`n    dism /online /enable-feature /featurename:Microsoft-Windows-Subsystem-Linux /all /norestart`n    dism /online /enable-feature /featurename:VirtualMachinePlatform /all /norestart`n`nAfter the restart, run this, then paste Loft's line again:`n`n    wsl --update --web-download`n`nNothing was installed."
     }
     # The first number, whatever the language of the words before it.
     $said = (wsl.exe --version | Out-String)
