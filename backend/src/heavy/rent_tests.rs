@@ -137,7 +137,7 @@ async fn a_pile_of_jobs_runs_on_one_rented_computer_which_is_then_deleted() {
     let v = view(&st).await;
     let c = &v["computers"][0];
     assert_eq!((&c["name"], &c["kind"], &c["price"], &c["state"], &c["stuck"]), (&json!(name), &json!("small"), &json!(2.5), &json!("running"), &Value::Null));
-    assert!(v["spent"].as_f64().unwrap() > 0.0 && c["created_at"].is_string(), "{v}");
+    assert!(c["created_at"].is_string(), "{v}");
     assert_eq!(list(&st).await["helpers"], json!([]), "it isn't one of the user's");
 
     // What it was given: Loft's own files, and the user's ssh agent stays here.
@@ -158,6 +158,7 @@ async fn a_pile_of_jobs_runs_on_one_rented_computer_which_is_then_deleted() {
     gone(&st).await;
     assert_eq!((p.asked(), p.there().len(), p.at("there/mine").exists()), (vec!["small".to_string()], 0, true));
     assert_eq!(st.http.post(url(&st, "/helper/hello")).bearer_auth(&key).json(&json!({ "version": "x" })).send().await.unwrap().status(), 410, "its key stopped working");
+    // Its cost counts whole seconds: more than one passed only now, however fast the jobs were.
     assert!(view(&st).await["spent"].as_f64().unwrap() > 0.0, "it still counts this month");
     assert_eq!(list(&st).await["waiting"].as_array().unwrap().len(), 1);
     end(mac_only);
