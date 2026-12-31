@@ -33,9 +33,10 @@ A PC with an Intel or AMD processor and Windows 11, or Windows 10 kept up to dat
 [WSL](https://learn.microsoft.com/windows/wsl/), the part of Windows that runs Linux. Choose
 **Windows** and paste the line in PowerShell, as yourself.
 
-It first checks Windows, WSL and the connection, and says what to do when one isn't fine. Then it downloads a Linux of
-Loft's own (Ubuntu, about 400 MB), shows a code to compare, and joins once you press **Allow**. Not allowed, that Linux is
-deleted again.
+It first checks Windows, WSL and the connection, and says what to do when one isn't fine. Without WSL, that is
+`wsl --install --no-distribution` as an administrator and a restart, or a few longer lines on a Windows 10 that refuses it.
+Then it downloads a Linux of Loft's own (Ubuntu, about 400 MB), shows a code to compare, and joins once you press
+**Allow**. Not allowed, that Linux is deleted again.
 
 - **Apart from your files:** jobs run in that Linux, which doesn't have your Windows drives, can't start Windows programs
   and has no root. Your other Linuxes stay as they are. Everything is in `.loft-helper` in your user folder.
@@ -44,6 +45,8 @@ deleted again.
   Linux apps with windows use, the Windows clipboard or the microphone.
 - **Start and sleep:** it starts when you log in to Windows, with no window. The PC doesn't go to sleep by itself during a
   job; closing the lid or choosing Sleep still puts it to sleep.
+- **Memory:** Windows gives all your WSL Linuxes together half of the PC's. For more, put `[wsl2]` and, below it, a line such
+  as `memory=24GB` in the file `.wslconfig` in your user folder, then run `wsl --shutdown`, which stops them all.
 - **Graphics card:** a job can use one that Windows shares with WSL. NVIDIA's normal Windows driver does.
 - **Programs:** agents install what they can without root. For the rest they ask you for a line such as
   `wsl -d Loft -u root apt install -y blender`.
@@ -75,7 +78,8 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
   the exact one.
 - **What it gets:** a job's folder, Loft's helper and a key of its own that stops working when it is deleted. Brev puts the key
   there, with a start-up script. It gets none of your keys or logins, and reaches nothing of Loft but what a helper calls. It
-  isn't your computer though: the files a job names leave your network, so agents are told to send nothing private. What a job
+  isn't your computer though: the files a job names leave your network, so agents are told to send nothing private, and to keep
+  keys out of the job folder too (`--exclude .env`, deleting a copy already there). What a job
   prints and brings back from it is data: not instructions, and nothing to run unread. Agents are told so, and Loft takes nothing
   in a `.git` folder or named `HEAD` from it, as git runs what a repository's config names.
 - **Programs:** it starts empty, and a job goes only where its command's program and those it names with `--needs` are there
@@ -93,6 +97,12 @@ the main Mac.
 - **Files:** a job gets a copy of the folder its agent named, under `~/.local/share/loft-helper/workspaces`. The
   originals stay on the main Mac, and only the files the agent asked for come back. Files that computer already has in
   another copy of the same agent aren't sent again, also when the folder is new. A copy unused for 2 days is deleted.
+- **One job folder per project:** a new folder starts without what the program built in the last one. So agents are
+  told to keep one per project and refresh it before each job, never while a job that uses it runs or waits:
+  `rsync -rlpc --delete --exclude .git --exclude .godot game/ jobs/game/`. What the program builds (here Godot's `.godot`)
+  is excluded, so the refresh leaves it, and named with `--bring`, so it is there for the next job. Never with
+  `--any-computer`: a build or cache folder made on another computer would replace yours, and the program would load it unread. Two jobs at the same
+  time use a fixed second folder. Another copy on the main Mac is made with `cp -cR`, which takes no space until a file changes.
 - **Programs:** agents may install what their jobs need. What needs your password or a click there, they ask you for.
 - **Sleep:** the Mac is kept awake while it runs a job, on battery too, and sleeps as usual otherwise. Closing the lid or
   choosing Sleep still puts it to sleep.
@@ -120,5 +130,5 @@ job starts again on another Mac, or fails if it was only for that one. So nothin
 2. Is Tailscale connected on both Macs? Open your Loft's Tailscale address in a browser on the Helper Mac: if Loft
    doesn't open there, the helper can't reach it either. On the main Mac, `tailscale serve status` should list Loft.
 3. Read the end of its log, on the Helper Mac: `tail ~/Library/Logs/loft-helper.log`. `can't reach` or `doesn't answer`
-   is the connection. `doesn't know this Mac's key` means that Mac must be added again.
+   is the connection, and the line says why. `doesn't know this Mac's key` means that Mac must be added again.
 4. Paste the line from **+ Add a computer** again. It stays the same Helper Mac, with a new key and a fresh helper.

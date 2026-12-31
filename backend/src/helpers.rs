@@ -471,8 +471,8 @@ pub fn waiting(state: &AppState) -> Vec<Waiting> {
     state.helpers.lock().asks.iter().filter(|a| a.state == "waiting").map(one).collect()
 }
 
-/// For `GET /api/heavy-jobs`: the Helper Macs (`system` is `mac`, `linux` or `windows`; `state` is `online`, `offline` or `updating`: another version than this
-/// Loft's, with why its last update failed; and whether it is `paused`), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
+/// For `GET /api/heavy-jobs`: the Helper Macs (`system` is `mac`, `linux` or `windows`; `state` is `online`, `offline`, `joining`: allowed, but it hasn't
+/// called yet, or `updating`: another version than this Loft's, with why its last update failed; and whether it is `paused`), and the Macs that asked in the last minutes, oldest first, with their code while they wait.
 pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
     let mut macs = state.db.helper_macs()?;
     // Those are listed on their own (helpers/rent.rs).
@@ -484,7 +484,7 @@ pub fn lists(state: &AppState) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
         .zip(running)
         .map(|(m, running)| {
             let seen = h.online.get(&m.id);
-            let is = seen.map_or("offline", |s| if s.version == h.version { "online" } else { "updating" });
+            let is = seen.map_or("offline", |s| if !s.called { "joining" } else if s.version == h.version { "online" } else { "updating" });
             let failed = seen.filter(|_| is == "updating").and_then(|s| s.failed.as_ref().or(h.linux.failed.as_ref().filter(|_| m.system != MAC)));
             json!({ "id": m.id, "name": m.name, "system": m.system, "state": is, "paused": m.paused, "at_once": m.at_once, "running": running, "update_error": failed.map(|(why, _)| why), "last_seen_at": seen.map_or(&m.last_seen_at, |s| &s.at) })
         })

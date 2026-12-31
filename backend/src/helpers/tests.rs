@@ -139,7 +139,7 @@ async fn both_sides_show_the_same_code_and_allow_gives_that_mac_a_key_loft_keeps
     let view = l.get("/heavy-jobs").await;
     assert!(!view.to_string().contains(&key) && !view.to_string().contains(&hash(&key)), "never shown");
     assert_eq!((view["asks"][0]["state"].clone(), view["asks"][0]["code"].clone()), (json!("allowed"), Value::Null));
-    assert_eq!(l.macs().await, [("Attic MacBook".to_string(), "online".to_string())]);
+    assert_eq!(l.macs().await, [("Attic MacBook".to_string(), "joining".to_string())], "online only once it calls");
     assert!(l.items().await.is_empty(), "answered in one place, it goes from the other");
     assert_eq!(l.answer("Attic MacBook", false).await, 409, "answered once");
 }
@@ -339,17 +339,41 @@ fn a_mac_s_name_is_one_short_line() {
 /// empty home: its exit code, what it says, and whether it left no file or folder of Loft's in the home.
 #[cfg(unix)]
 fn paste(address: Option<&str>, os: &str, arch: &str, systemd: bool) -> (i32, String, bool) {
+    let (out, empty) = pasted(address, os, arch, systemd);
+    (out.status.code().unwrap(), String::from_utf8_lossy(&out.stderr).trim().to_string(), empty)
+}
+
+#[cfg(unix)]
+fn pasted(address: Option<&str>, os: &str, arch: &str, systemd: bool) -> (std::process::Output, bool) {
     use std::os::unix::fs::PermissionsExt;
     let home = crate::testdir::TempDir::new("helper-home");
     let bin = crate::testdir::TempDir::new("helper-bin");
-    for (name, body) in [("uname", format!("[ \"$1\" = -s ] && echo {os} || echo {arch}")), ("systemctl", format!("{systemd}")), ("sysctl", format!("[ {arch} = arm64 ] && echo 1 || echo 0"))] {
+    for (name, body) in [("uname", format!("[ \"$1\" = -s ] && echo {os} || echo {arch}")), ("systemctl", format!("{systemd}")), ("loginctl", "false".into()), ("id", "[ \"$1\" = -un ] && echo loft-test-nobody || exec /usr/bin/id \"$@\"".into()), ("sleep", "exec /bin/sleep 0.01".into()), ("sysctl", format!("[ {arch} = arm64 ] && echo 1 || echo 0"))] {
         std::fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(bin.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     let path = format!("{}:/usr/bin:/bin:/usr/sbin", bin.display());
     let out = crate::sys::command("sh").arg("-c").arg(script(address.map(String::from))).env("HOME", &*home).env("PATH", path).output().unwrap();
     let left = crate::sys::command("find").arg(&*home).args(["-mindepth", "1", "!", "-name", ".local", "!", "-name", "share"]).output().unwrap();
-    (out.status.code().unwrap(), String::from_utf8_lossy(&out.stderr).trim().to_string(), left.status.success() && left.stdout.is_empty())
+    (out, left.status.success() && left.stdout.is_empty())
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linux_computer_whose_helper_does_not_reach_loft_is_told_so_and_how_to_have_it_start_with_the_computer() {
+    let l = loft(LONG).await;
+    let dir = crate::testdir::TempDir::new("helper-program");
+    std::fs::write(dir.join("loft"), "#!/bin/sh\n").unwrap();
+    gives(&l.st, &dir.join("loft"));
+    let url = l.base.clone();
+    // Its systemd starts nothing, so nobody calls, and it doesn't let the user linger: a made-up one, as this computer's may.
+    let pasted = tokio::task::spawn_blocking(move || pasted(Some(&url), "Linux", "x86_64", true));
+    l.ends("waiting").await;
+    assert_eq!(l.answer("x86_64", true).await, 200);
+    let (out, empty) = pasted.await.unwrap();
+    let (said, why) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.code() == Some(21) && !empty && why.contains("Loft's helper is installed, but it hasn't reached Loft yet"), "{out:?}");
+    assert!(said.contains("To have it start with this computer, run: sudo loginctl enable-linger loft-test-nobody\n") && !said.contains("now runs heavy jobs"), "{out:?}");
 }
 
 #[cfg(unix)]
