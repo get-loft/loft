@@ -228,6 +228,40 @@ async fn one_whose_start_up_script_left_no_key_that_works_is_deleted_and_followe
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_that_runs_but_hasn_t_joined_is_deleted_at_once_when_its_only_job_is_cancelled() {
+    let p = Provider::new();
+    // Longer than `gone` waits.
+    let (st, a, _, full) = p.loft(Times { start: Duration::from_secs(120), ..times() }).await;
+    assert_eq!(turn(&st, json!({ "jobs": 1, "kinds": ["no-key", "small"] })).await, 200);
+    let mut c = heavy(&st, &a, &["--any-computer", "true"]);
+    let said = listen(&mut c);
+    // It gets its key here once the provider says RUNNING.
+    until("Loft to join it", 30, || !st.db.helper_macs().unwrap().is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((p.there().len(), p.calls("delete").len()), (1, 0), "a job still waits for it");
+    let id = st.heavy.queue().waiting()[0].clone();
+    assert_eq!(st.http.post(url(&st, &format!("/api/heavy-jobs/{id}/cancel"))).json(&json!({})).send().await.unwrap().status(), 200);
+    gone(&st).await;
+    assert!(p.there().is_empty() && st.db.helper_macs().unwrap().is_empty());
+    assert_eq!((p.asked(), &view(&st).await["failed"]), (vec!["no-key".to_string()], &Value::Null), "no other is rented, and nothing failed");
+    ends(c).await;
+    assert!(!said.lock().unwrap().contains("couldn't rent"), "{}", said.lock().unwrap());
+    end(full);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_that_joins_and_takes_the_last_waiting_job_is_kept_until_that_ends() {
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(times()).await;
+    assert_eq!(turn(&st, json!({ "jobs": 1 })).await, 200);
+    // For longer than one with no job is kept.
+    let (code, out, err) = ran(&st, &a, &["--any-computer", "sh", "-c", "sleep 2; pwd -P"]).await;
+    assert!(code == 0 && out.contains(&format!("/homes/{NAME}")) && !err.contains("was deleted"), "{out}{err}");
+    assert_eq!((p.asked().len(), p.calls("delete").len()), (1, 0));
+    end(full);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn nothing_of_a_git_repository_comes_back_from_it() {
     let p = Provider::new();
     let (st, a, ws, full) = p.loft(times()).await;

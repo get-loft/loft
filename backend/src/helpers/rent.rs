@@ -400,9 +400,17 @@ async fn start(state: &AppState, r: &mut Rental) -> Result<Line, String> {
     let program = tokio::fs::read(program).await.map_err(|e| e.to_string())?;
     state.db.save_helper_mac(&r.name, &r.name, linux::LINUX, &super::hash(&key), &now()).map_err(|e| e.to_string())?;
     let mut sent = false;
-    while !super::ready(state).iter().any(|m| m.id == r.name) {
+    loop {
+        // Read before whether it joined: one that did may have taken the last job that waited, and is then in use.
+        let wanted = wanted(state);
+        if super::ready(state).iter().any(|m| m.id == r.name) {
+            break;
+        }
         if let Some(why) = over(state, r) {
             return Err(why);
+        }
+        if !wanted {
+            return Err("no job waits for it any more".into());
         }
         // Again until it answers and has its key: both may take a while after the computer started.
         if !sent {
