@@ -184,6 +184,14 @@ pub struct Delivery {
     /// Changes rounds of the final Code Review of the whole spec PR, and then, once it's ready, of its CI.
     #[serde(default)]
     pub final_rounds: u32,
+    /// Every ticket of the spec closed while its branch was behind the base, so the Dev merges the base in before the final
+    /// Code Review (#1393): the Delivery is in its final fixes (or stalled or paused in them) until it submits the merge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merging_base: bool,
+    /// Since the last of its tickets started, Loft saw the branch level with the base (or can't tell for good): a base
+    /// that moves while the ready step is only retried doesn't ask for another merge. False until every ticket is closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_checked: bool,
     /// After Loft marked the spec PR (or a standalone ticket's PR) ready: "following" while Loft follows its CI,
     /// which must be green before the Delivery is done, and "fixing" while the Dev fixes a red one (the
     /// Delivery is in its final fixes, or stalled, paused or waiting for the user in them). Empty otherwise.
@@ -3149,6 +3157,8 @@ impl Db {
                 current: None,
                 dev: String::new(),
                 final_rounds: 0,
+                merging_base: false,
+                base_checked: false,
                 final_ci: String::new(),
                 final_ci_since: String::new(),
                 final_ci_fix: String::new(),

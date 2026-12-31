@@ -165,6 +165,8 @@ export type IssueDelivery = {
   /** The card's state line as the server words it; null before it started. An older server doesn't send it.
    *  `starts_at`: while its text says when a CI run in line should start, that time (RFC 3339), to count down from. */
   state_line?: { tone: string; text: string; starts_at?: string | null } | null;
+  /** In "final_fixes" (or stalled or paused in them), the Dev merges the base before the final Code Review: nothing was reviewed or sent back yet. An older server doesn't send it. */
+  merging_base?: boolean;
   /** Pause applies: the Delivery is running (its final review and fixes included), and no ticket waits for the user. */
   can_pause?: boolean;
   /** Resume applies: the Delivery is stalled or paused, or a ticket or its final review waits for the user. */

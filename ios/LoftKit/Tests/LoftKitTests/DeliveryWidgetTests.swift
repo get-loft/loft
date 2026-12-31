@@ -86,6 +86,10 @@ final class DeliveryWidgetTests: XCTestCase {
         XCTAssertEqual(status(delivery(1, "merged")).status, .merged)
         XCTAssertEqual(status(delivery(1, "stalled")).status, .stalled)
         XCTAssertEqual(status(delivery(1, "final_fixes")).review, .failed)
+        var merging = delivery(1, "final_fixes")
+        merging.mergingBase = true
+        XCTAssertEqual(status(merging).review, .pending, "the Dev merges the base: no Code Review has happened yet")
+        XCTAssertEqual(status(merging).status, .running)
         var waiting = delivery(1, "running", tickets: [ticket(2, "needs_human")])
         waiting.waitingOnYou = [2]
         XCTAssertEqual(status(waiting).status, .needsYou)
