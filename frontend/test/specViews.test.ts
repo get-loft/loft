@@ -167,7 +167,7 @@ test("a standalone ticket's badge reads the same suffixes as a spec's, Needs you
   assert.equal(badgeText("delivery", one({ state_line: { tone: "ci", text: "Waiting for CI on #5" } })), "Waiting for CI");
   assert.equal(badgeText("delivery", one({ needs_human: true, state_line: { tone: "needs_you", text: "Needs you: a ticket had too many rounds of changes." } })), "In Delivery · Needs you");
   assert.equal(badgeText("delivery", one({ state: "final_fixes" })), "In Delivery · fixing");
-  assert.equal(badgeText("delivery", del({ state: "final_fixes", merging_base: true })), "In Delivery · merging the base", "no review has happened yet");
+  assert.equal(badgeText("delivery", del({ state: "final_fixes", merging_base: true })), "In Delivery · merging base", "no review has happened yet");
   assert.ok(needsMe("delivery", one({ needs_human: true })));
   assert.ok(!needsMe("delivery", one({})));
   assert.equal(badgeText("delivery", del({ needs_human: true })), "In Delivery", "a spec's ticket that needs you shows on the ticket, as before");

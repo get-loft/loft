@@ -68,7 +68,7 @@ export function badgeText(stage: Stage, d: Pick<DeliverySummary, "state" | "merg
   const label = [...STAGES, DROPPED].find((s) => s.key === stage)!.label;
   if (stage !== "delivery") return label;
   if (d?.state_line?.tone === "ci") return d.state_line.text.startsWith("Waiting for Loft CI") ? "Waiting for Loft CI" : "Waiting for CI";
-  const sub = d?.state === "final_review" ? " · final review" : d?.state === "final_fixes" ? (d.merging_base ? " · merging the base" : " · fixing") : waitsForYou(d) ? ` · ${NEEDS_YOU_LABEL}` : "";
+  const sub = d?.state === "final_review" ? " · final review" : d?.state === "final_fixes" ? (d.merging_base ? " · merging base" : " · fixing") : waitsForYou(d) ? ` · ${NEEDS_YOU_LABEL}` : "";
   return label + sub;
 }
 
