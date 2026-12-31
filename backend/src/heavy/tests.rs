@@ -659,6 +659,26 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         assert!(pids.iter().all(|p| !alive(*p)));
     }
 
+    /// Linux gives a new file the inode of one that is gone, so the next job's mark can have the last one's.
+    #[test]
+    fn ending_a_job_leaves_the_next_one_whose_mark_has_the_same_inode() {
+        use super::super::os;
+        let dir = crate::testdir::TempDir::new("mark");
+        let path = dir.join("mark");
+        let last = os::make_mark(&path);
+        // The same file changed later stands in for a new one with its inode, which not every system gives.
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1)).unwrap();
+        let mut c = command("/bin/sleep");
+        let next = os::mark(c.arg("45"), "j2", &path);
+        assert!(last.is_some() && next.is_some());
+        let mut c = c.spawn().unwrap();
+        os::end_tree(None, last, "j1");
+        assert!(c.try_wait().unwrap().is_none());
+        let reaped = std::thread::spawn(move || c.wait().unwrap());
+        os::end_tree(None, next, "j2");
+        assert!(!reaped.join().unwrap().success());
+    }
+
     /// Both gone: the next Loft ends what is left, and its records say so.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_next_loft_ends_what_the_last_one_left_and_shows_it_as_interrupted() {
