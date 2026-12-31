@@ -16,7 +16,8 @@ pub struct HelperMac {
     pub id: String,
     pub name: String,
     pub at_once: u32,
-    pub last_seen_at: String,
+    /// When it last called. None when it never did.
+    pub last_seen_at: Option<String>,
     /// The user keeps it for themselves: it gets no more jobs.
     pub paused: bool,
     /// `mac`, `linux`, or `windows` for a Windows PC, whose helper runs in WSL.
@@ -3343,12 +3344,13 @@ impl Db {
         Ok(rows)
     }
 
-    /// Saves a Helper Mac the user allowed. One allowed before gets the new name and key, and keeps its number.
+    /// Saves a Helper Mac the user allowed. One allowed before gets the new name and key, and
+    /// keeps its number and when it last called: for one that never did, that is when it was first allowed.
     pub fn save_helper_mac(&self, id: &str, name: &str, system: &str, key_hash: &str, at: &str) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(
             "INSERT INTO helper_macs (id, name, key_hash, created_at, last_seen_at, system) VALUES (?1, ?2, ?3, ?4, ?4, ?5)
-             ON CONFLICT (id) DO UPDATE SET name = ?2, key_hash = ?3, last_seen_at = ?4, system = ?5",
+             ON CONFLICT (id) DO UPDATE SET name = ?2, key_hash = ?3, system = ?5",
             params![id, name, key_hash, at, system],
         )?;
         Ok(())
@@ -3357,7 +3359,7 @@ impl Db {
     /// The Helper Macs, in the order they were added.
     pub fn helper_macs(&self) -> Result<Vec<HelperMac>> {
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare("SELECT id, name, at_once, last_seen_at, paused, system FROM helper_macs ORDER BY created_at, rowid")?;
+        let mut st = c.prepare("SELECT id, name, at_once, NULLIF(last_seen_at, created_at), paused, system FROM helper_macs ORDER BY created_at, rowid")?;
         let rows = st.query_map([], helper_mac)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -3365,7 +3367,7 @@ impl Db {
     /// The Helper Mac whose key has this hash.
     pub fn helper_mac_with(&self, key_hash: &str) -> Result<Option<HelperMac>> {
         let c = self.0.lock().unwrap();
-        Ok(c.query_row("SELECT id, name, at_once, last_seen_at, paused, system FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
+        Ok(c.query_row("SELECT id, name, at_once, NULLIF(last_seen_at, created_at), paused, system FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
     }
 
     pub fn helper_mac_seen(&self, id: &str, at: &str) -> Result<()> {
@@ -3388,7 +3390,7 @@ impl Db {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
         tx.execute("INSERT OR REPLACE INTO removed_helper_macs (key_hash, removed_at) SELECT key_hash, ?2 FROM helper_macs WHERE id = ?1", params![id, at])?;
-        let mac = tx.query_row("DELETE FROM helper_macs WHERE id = ?1 RETURNING id, name, at_once, last_seen_at, paused, system", [id], helper_mac).optional()?;
+        let mac = tx.query_row("DELETE FROM helper_macs WHERE id = ?1 RETURNING id, name, at_once, NULLIF(last_seen_at, created_at), paused, system", [id], helper_mac).optional()?;
         tx.commit()?;
         Ok(mac)
     }
