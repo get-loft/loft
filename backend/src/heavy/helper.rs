@@ -227,8 +227,10 @@ impl Helper {
                 Ok(r) if r.status() == StatusCode::GONE => self.removed().await,
                 Ok(r) if r.status() == StatusCode::UNAUTHORIZED => (format!("{} doesn't know this Mac's key", self.url), None),
                 Ok(r) => (format!("{} answered {}", self.url, r.status()), None),
-                Err(e) if e.is_timeout() => (format!("{} doesn't answer", self.url), None),
-                Err(e) => (format!("can't reach {}: {:#}", self.url, anyhow::Error::from(e.without_url())), None),
+                Err(e) => {
+                    let what = if e.is_timeout() { format!("{} doesn't answer", self.url) } else { format!("can't reach {}", self.url) };
+                    (format!("{what}: {:#}", anyhow::Error::from(e.without_url())), None)
+                }
             };
             if say != said {
                 println!("{} {say}", now());

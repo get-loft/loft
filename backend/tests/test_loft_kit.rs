@@ -1226,8 +1226,8 @@ fn a_helper_mac_is_approved_by_its_code_then_runs_loft_in_helper_mode_and_reconn
     assert!(rest.last().unwrap().starts_with("This Mac is now a Helper Mac."), "{rest:?}");
     assert_eq!(view()["helpers"][0]["state"], "online", "it says so once the helper has called");
 
-    // The same program, and a key only its user reads, which Loft doesn't keep.
-    assert_eq!(listing(&folder), ["key", "loft", "url"].map(PathBuf::from));
+    // The same program, and a key only its user reads, which Loft doesn't keep. The helper that called made used.json.
+    assert_eq!(listing(&folder), ["key", "loft", "url", "used.json"].map(PathBuf::from));
     assert_eq!(std::fs::metadata(folder.join("loft")).unwrap().len(), std::fs::metadata(LOFT).unwrap().len());
     assert_eq!(std::fs::metadata(folder.join("key")).unwrap().permissions().mode() & 0o777, 0o600);
     let key = std::fs::read_to_string(folder.join("key")).unwrap().trim().to_string();

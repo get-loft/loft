@@ -45,6 +45,8 @@ Then it downloads a Linux of Loft's own (Ubuntu, about 400 MB), shows a code to 
   Linux apps with windows use, the Windows clipboard or the microphone.
 - **Start and sleep:** it starts when you log in to Windows, with no window. The PC doesn't go to sleep by itself during a
   job; closing the lid or choosing Sleep still puts it to sleep.
+- **Memory:** Windows gives all your WSL Linuxes together half of the PC's. For more, put `[wsl2]` and, below it, a line such
+  as `memory=24GB` in the file `.wslconfig` in your user folder, then run `wsl --shutdown`, which stops them all.
 - **Graphics card:** a job can use one that Windows shares with WSL. NVIDIA's normal Windows driver does.
 - **Programs:** agents install what they can without root. For the rest they ask you for a line such as
   `wsl -d Loft -u root apt install -y blender`.
@@ -120,5 +122,5 @@ job starts again on another Mac, or fails if it was only for that one. So nothin
 2. Is Tailscale connected on both Macs? Open your Loft's Tailscale address in a browser on the Helper Mac: if Loft
    doesn't open there, the helper can't reach it either. On the main Mac, `tailscale serve status` should list Loft.
 3. Read the end of its log, on the Helper Mac: `tail ~/Library/Logs/loft-helper.log`. `can't reach` or `doesn't answer`
-   is the connection. `doesn't know this Mac's key` means that Mac must be added again.
+   is the connection, and the line says why. `doesn't know this Mac's key` means that Mac must be added again.
 4. Paste the line from **+ Add a computer** again. It stays the same Helper Mac, with a new key and a fresh helper.
