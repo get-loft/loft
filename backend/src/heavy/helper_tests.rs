@@ -700,7 +700,7 @@ async fn a_job_there_is_the_user_s_at_low_priority_and_never_more_than_that_mac_
     let mac = attic(&st, "Attic").await;
     let (_, out, err) = ran(&st, &a, &["--folder", "game", "sh", "-c", "id -u; ps -o nice= -p $$"]).await;
     // SAFETY: no arguments.
-    assert_eq!(out.split_whitespace().collect::<Vec<_>>(), [unsafe { libc::getuid() }.to_string().as_str(), "10"], "{err}");
+    assert_eq!(out.split_whitespace().collect::<Vec<_>>(), [unsafe { libc::getuid() }.to_string(), low()], "{err}");
 
     std::fs::create_dir_all(ws.join("film")).unwrap();
     let job = |folder: &str| heavy(&st, &a, &["--mac", "Attic", "--folder", folder, "sh", "-c", "sleep 45"]);

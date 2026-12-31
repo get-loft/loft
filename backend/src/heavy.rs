@@ -12,7 +12,8 @@
 //!
 //! `loft-heavy <command>` is `loft heavy-job <command>` ([`cli`]), in the agent's own shell: it asks Loft for a place
 //! (`POST /heavy/<agent id>`), waits to be told to start, and then runs the command itself. So the folder, the
-//! environment, the output and the exit code are the command's own, and nothing goes through Loft. The kill guard, the
+//! environment, the output and the exit code are the command's own, and nothing goes through Loft. Only its priority is
+//! lower, as on a Helper Mac, so Loft and the user's own programs come first. The kill guard, the
 //! checkout guard and the permission rules read past `loft-heavy` as past `nohup` (kill_guard/lexer.rs, [`unwrapped`],
 //! [`denied`]).
 //!
@@ -803,6 +804,7 @@ mod os {
 
     use serde_json::{Value, json};
 
+    use super::helper::NICE;
     use super::{ANY, COMMAND, File, MARK, Root, URL_VAR, VERSION};
     use crate::ci_usage::MARK_FD;
     use crate::ci_usage::os::{Proc, changed, environ, open_as, related, table};
@@ -990,7 +992,14 @@ Runs a long, heavy command when a Mac has room for it.
         let started = Instant::now();
         // The run and its end, told to Loft. It may be gone, which the lines below tell.
         let tell = |report: Value| drop(crate::processes::post(&format!("{url}/{id}"), &report.to_string()));
-        let file = mark(command.process_group(0), &id, Path::new(&path));
+        // SAFETY: a system call only.
+        unsafe {
+            command.process_group(0).pre_exec(|| {
+                libc::nice(NICE);
+                Ok(())
+            })
+        };
+        let file = mark(&mut command, &id, Path::new(&path));
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {

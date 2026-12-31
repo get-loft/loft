@@ -235,6 +235,14 @@ fn url(st: &AppState, path: &str) -> String {
     format!("http://127.0.0.1:{}{path}", st.cfg.port)
 }
 
+/// The priority (`nice`) of a job these tests start. They may run in a heavy job themselves, at a low one already.
+#[cfg(unix)]
+fn low() -> String {
+    // SAFETY: no pointers.
+    let own = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+    (own + helper::NICE).min(if cfg!(target_os = "macos") { 20 } else { 19 }).to_string()
+}
+
 /// A heavy job with no process: the request `loft-heavy` makes, and what Loft told it. Dropped, its command is gone.
 pub(crate) struct Fake {
     answer: reqwest::Response,
@@ -501,6 +509,21 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         assert_eq!(list(&st).await["finished"][0]["exit_code"], 7);
         assert_eq!(super::super::os::took(std::time::Duration::from_secs(250)), "4 min");
         assert_eq!(super::super::os::took(std::time::Duration::from_secs(3900)), "1 h 5 min");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn it_and_what_it_starts_run_at_low_priority_and_one_inside_it_no_lower() {
+        let mut st = crate::tasks::tests::state();
+        serve(&mut st).await;
+        let a = agent(&st, "Ann", "");
+        let says = "ps -o nice= -p $$";
+        let inside = format!("{says}; sh -c '{says}; exit'; '{}' {ARG} sh -c '{says}; exit'", loft_exe().unwrap().display());
+        let out = heavy(&st, &a, &inside).wait_with_output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).split_whitespace().collect::<Vec<_>>(), [low(), low(), low()], "{out:?}");
+        // Outside Loft it only runs the command, at the priority it was started with.
+        let own = command("sh").args(["-c", says]).output().unwrap();
+        let outside = command(loft_exe().unwrap()).args([ARG, "sh", "-c", says]).env_remove(URL_VAR).output().unwrap();
+        assert_eq!(outside.stdout, own.stdout);
     }
 
     #[tokio::test(flavor = "multi_thread")]
