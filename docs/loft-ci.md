@@ -619,7 +619,9 @@ repo's CI on GitHub, ticket by ticket:
   it. When that commit is behind the PR's base, because the base was merged after it, the run takes the branch's newest
   commit on GitHub instead, since the base's recipe may need files only the merge brought, and the submit's answer says
   so; when GitHub can't say, the run is of the last commit listed. The ticket's commits stay those the Dev listed, and
-  its row says the run was reused only when it is another commit's than the one it was asked for. A reviewer's commits
+  its row says the run was reused only when it is another commit's than the one it was asked for. A spec's ticket is taken
+  in while the whole spec branch is behind, and its run uses the base's recipe as it is now: a branch that still has the
+  recipe it left the base with doesn't change it, so nobody is asked to approve it. A reviewer's commits
   with its verdict get a CI run of their own. Content that already has a green CI run reuses it. These runs can skip a
   check by its paths ([Checks by path](#checks-by-path)); the final Code Review's never does.
 - The ticket closes once its reviewers passed and its CI run is green. When only the CI run is left, the Delivery
@@ -754,7 +756,8 @@ Their briefs change in a project with Loft CI:
 
 - **Dev**: runs only what it needs to build and check its work (the tests its change touches), not the whole suite,
   before each submit, and reads its ticket's CI run when it needs it. A red one comes back in its Change round anyway.
-  The wakes of a Change round and of the final round say it too, and so do the refusal of a branch behind its base and
+  The wakes of a Change round and of the final round say it too, and so do the refusal of a branch behind its base (a
+  standalone ticket's, or the final round's), the wake to merge the base before a spec's final Code Review, and
   the prompt's rule on merging the base (which, for an agent with projects of both kinds, names those with Loft CI). In
   a round for a red CI on the ready PR, it's GitHub's CI that runs the whole suite.
 - **Every reviewer** (QA, Code reviewer, Security, Designer), on a ticket: to know whether a test passes on the commit,
