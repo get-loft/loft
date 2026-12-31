@@ -414,6 +414,11 @@ pub(crate) mod os {
 
     pub use sys::{cpu, environ, free_memory, open_as, table, total_memory};
 
+    /// When a file was last changed, in nanoseconds since 1970.
+    pub fn changed(secs: i64, nanos: i64) -> u64 {
+        (secs * 1_000_000_000 + nanos) as u64
+    }
+
     /// A process, as the system lists it.
     #[derive(Clone, Debug)]
     pub struct Proc {
@@ -444,7 +449,7 @@ pub(crate) mod os {
         let logs = std::fs::metadata(&run.logs).ok().map(|m| (m.dev(), m.ino()));
         // Loft's own git works in the checkout too, but under Loft: by its folder, only a daemon is the run's.
         let marked = |p: &Proc| {
-            (logs.is_some() && sys::open_as(p.pid, MARK_FD) == logs)
+            (logs.is_some() && sys::open_as(p.pid, MARK_FD).map(|(dev, ino, _)| (dev, ino)) == logs)
                 || sys::environ(p.pid).is_some_and(|e| e.windows(mark.len()).any(|w| w == mark.as_bytes()))
                 || (sys::adopts(p.ppid) && crate::processes::cwd_of(p.pid).is_some_and(|d| d.starts_with(&run.dir)))
         };
@@ -620,8 +625,8 @@ pub(crate) mod os {
             Some((Duration::from_nanos((steps as u128 * numer as u128 / denom as u128) as u64), info.ri_phys_footprint))
         }
 
-        /// The file or folder `pid` has open as `fd`: its device and inode.
-        pub fn open_as(pid: i32, fd: i32) -> Option<(u64, u64)> {
+        /// The file or folder `pid` has open as `fd`: its device, its inode, and when it was changed ([`changed`]).
+        pub fn open_as(pid: i32, fd: i32) -> Option<(u64, u64, u64)> {
             /// `vnode_fdinfo`: how it is open (`proc_fileinfo`), and what.
             #[repr(C)]
             struct Open {
@@ -636,7 +641,7 @@ pub(crate) mod os {
             let got = unsafe { libc::proc_pidfdinfo(pid, fd, PROC_PIDFDVNODEINFO, (&raw mut info).cast(), size) };
             let stat = &info.what.vi_stat;
             // The device as std gives it.
-            (got == size).then(|| (stat.vst_dev as i32 as u64, stat.vst_ino))
+            (got == size).then(|| (stat.vst_dev as i32 as u64, stat.vst_ino, super::changed(stat.vst_mtime, stat.vst_mtimensec)))
         }
 
         /// Whether `pid` is the one that takes in the processes whose parent ended.
@@ -727,9 +732,9 @@ pub(crate) mod os {
             Some(f.next()?.saturating_sub(f.next()?))
         }
 
-        /// The file or folder `pid` has open as `fd`, when it is the user's: its device and inode.
-        pub fn open_as(pid: i32, fd: i32) -> Option<(u64, u64)> {
-            std::fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok().map(|m| (m.dev(), m.ino()))
+        /// The file or folder `pid` has open as `fd`, when it is the user's: its device, its inode, and when it was changed ([`changed`]).
+        pub fn open_as(pid: i32, fd: i32) -> Option<(u64, u64, u64)> {
+            std::fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok().map(|m| (m.dev(), m.ino(), super::changed(m.mtime(), m.mtime_nsec())))
         }
 
         /// Whether `pid` is one that takes in the processes whose parent ended: the first, or the user's own systemd.
@@ -775,7 +780,7 @@ pub(crate) mod os {
             None
         }
 
-        pub fn open_as(_: i32, _: i32) -> Option<(u64, u64)> {
+        pub fn open_as(_: i32, _: i32) -> Option<(u64, u64, u64)> {
             None
         }
 
