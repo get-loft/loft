@@ -178,7 +178,8 @@ static SUMS: LazyLock<Sums> = LazyLock::new(Sums::default);
 struct Sums(Mutex<HashMap<(u64, u64), (Stamp, Sum)>>);
 
 /// A file's size, when it was written, and when anything about it last changed, which no program can set back where the
-/// file system [`keeps_changes`]. On Linux a program that writes through a memory mapping may leave them all as they were.
+/// file system [`keeps_changes`]. A program that writes through a memory mapping may leave them all as they were: on a Mac
+/// until it closes the mapping, on Linux also after.
 type Stamp = [i64; 5];
 
 #[cfg(unix)]
@@ -188,7 +189,8 @@ fn stamp(m: &fs::Metadata) -> ((u64, u64), Stamp) {
 }
 
 /// Whether the file system `f` is on says when a file last changed. exFAT and FAT give the time it was written for it,
-/// which a program may set, and a network drive what its server likes: only those known to are trusted.
+/// which a program may set, HFS+ says nothing of a write through a memory mapping, even once that is closed, and a network
+/// drive says what its server likes: only those known to are trusted.
 #[cfg(unix)]
 fn keeps_changes(f: &fs::File) -> bool {
     // SAFETY: a system call that fills `on`, for a file that is open.
@@ -201,7 +203,7 @@ fn keeps_changes(f: &fs::File) -> bool {
     };
     #[cfg(target_os = "macos")]
     // SAFETY: the system ends the name in NUL.
-    return matches!(unsafe { std::ffi::CStr::from_ptr(on.f_fstypename.as_ptr()) }.to_bytes(), b"apfs" | b"hfs");
+    return matches!(unsafe { std::ffi::CStr::from_ptr(on.f_fstypename.as_ptr()) }.to_bytes(), b"apfs");
     // ext4 (and ext2 and ext3), btrfs and XFS.
     #[cfg(not(target_os = "macos"))]
     return matches!(on.f_type as i64, 0xef53 | 0x9123_683e | 0x5846_5342);
@@ -275,21 +277,20 @@ pub fn summed(root: &Path, path: &str) -> std::io::Result<Summed> {
 /// Gives `send` a line with each of `paths` that is a file in `root`, [`Summed`], until it says no. One that can't be read
 /// is left out: asked for, [`pack`] says why. While a big one is read it gets an empty line now and then.
 pub fn sums(root: &Path, paths: &[String], mut send: impl FnMut(Vec<u8>) -> bool) {
-    let mut said = Instant::now();
+    let (mut said, mut there) = (Instant::now(), true);
     for path in paths {
         let on = || {
             if said.elapsed() < QUIET {
                 return true;
             }
-            let on = send(b"\n".to_vec());
-            if on {
-                said = Instant::now();
-            }
-            on
+            there = send(b"\n".to_vec());
+            said = Instant::now();
+            there
         };
-        if let Ok(file) = SUMS.of(root, path, SystemTime::now(), on)
-            && !send(format!("{}\n", json!(file)).into_bytes())
-        {
+        if let Ok(file) = SUMS.of(root, path, SystemTime::now(), on) {
+            there = send(format!("{}\n", json!(file)).into_bytes());
+        }
+        if !there {
             return;
         }
     }
@@ -600,14 +601,14 @@ mod tests {
         assert_eq!(said, Summed { entry: Entry { path: "f".into(), kind: Kind::File { size: 3, mtime: 1_000_000_000, mode: 0o644 } }, sum: sum("two") });
     }
 
-    /// A folder on a disk that isn't known to say when a file last changed: exFAT on a Mac, memory on Linux.
-    fn unsure() -> PathBuf {
+    /// Folders on disks that aren't known to say when a file last changed: exFAT and HFS+ on a Mac, memory on Linux.
+    fn unsure() -> Vec<PathBuf> {
         #[cfg(target_os = "macos")]
-        {
-            let dir = crate::testdir::for_this_test("exfat").canonicalize().unwrap();
+        return ["ExFAT", "HFS+"].map(|kind| {
+            let dir = crate::testdir::for_this_test(kind).canonicalize().unwrap();
             let (image, at) = (dir.join("disk.dmg"), dir.join("disk"));
             let hdiutil = |args: &[&std::ffi::OsStr]| crate::sys::command("hdiutil").args(args).output().unwrap();
-            let made = hdiutil(&["create".as_ref(), "-size".as_ref(), "8m".as_ref(), "-fs".as_ref(), "ExFAT".as_ref(), "-volname".as_ref(), "loft-test".as_ref(), image.as_ref()]);
+            let made = hdiutil(&["create".as_ref(), "-size".as_ref(), "8m".as_ref(), "-fs".as_ref(), kind.as_ref(), "-volname".as_ref(), "loft-test".as_ref(), image.as_ref()]);
             assert!(made.status.success(), "{made:?}");
             let on = hdiutil(&["attach".as_ref(), "-nobrowse".as_ref(), "-mountpoint".as_ref(), at.as_ref(), image.as_ref()]);
             assert!(on.status.success(), "{on:?}");
@@ -616,7 +617,8 @@ mod tests {
                 let _ = crate::sys::command("hdiutil").args(["detach", "-force"]).arg(mounted).output();
             });
             at
-        }
+        })
+        .into();
         #[cfg(not(target_os = "macos"))]
         {
             let at = PathBuf::from(format!("/dev/shm/loft-unsure-{}", uuid::Uuid::new_v4()));
@@ -625,26 +627,27 @@ mod tests {
             crate::testdir::on_end(move || {
                 let _ = fs::remove_dir_all(made);
             });
-            at
+            vec![at]
         }
     }
 
     #[test]
     fn a_file_is_read_each_time_where_the_disk_may_not_say_that_it_changed() {
-        let root = unsure();
-        let write = |text: &str| {
-            // In its place, as `rsync --inplace` does.
-            let mut f = fs::File::options().write(true).create(true).truncate(false).open(root.join("f")).unwrap();
-            f.write_all(text.as_bytes()).unwrap();
-            date(&f, 1_000_000_000_000_000_000, 0o644).unwrap();
-        };
-        let sums = Sums::default();
-        let of = || sums.of(&root, "f", SystemTime::now() + Duration::from_secs(10), || true).unwrap().sum;
-        write("one");
-        let one = of();
-        write("two");
-        assert_ne!(of(), one);
-        assert!(sums.lock().is_empty());
+        for root in unsure() {
+            let write = |text: &str| {
+                // In its place, as `rsync --inplace` does.
+                let mut f = fs::File::options().write(true).create(true).truncate(false).open(root.join("f")).unwrap();
+                f.write_all(text.as_bytes()).unwrap();
+                date(&f, 1_000_000_000_000_000_000, 0o644).unwrap();
+            };
+            let sums = Sums::default();
+            let of = || sums.of(&root, "f", SystemTime::now() + Duration::from_secs(10), || true).unwrap().sum;
+            write("one");
+            let one = of();
+            write("two");
+            assert_ne!(of(), one);
+            assert!(sums.lock().is_empty(), "{}", root.display());
+        }
     }
 
     #[test]
@@ -664,7 +667,7 @@ mod tests {
         let (file, empty) = all.split_last().unwrap();
         assert!(empty.len() >= 3 && empty[..3].iter().all(|l| l == b"\n"), "one for each part read");
         assert!(serde_json::from_slice::<Summed>(file).is_ok());
-        // The first word finds nobody there; the second file is given up at its first part too.
-        assert!(said(1).iter().all(|l| l == b"\n"));
+        // The first word finds nobody there: the second file isn't even begun.
+        assert_eq!(said(1), [b"\n"]);
     }
 }
