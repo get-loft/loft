@@ -1224,6 +1224,7 @@ fn a_helper_mac_is_approved_by_its_code_then_runs_loft_in_helper_mode_and_reconn
     let rest: Vec<String> = said.collect();
     assert!(terminal.wait().unwrap().success(), "{rest:?}");
     assert!(rest.last().unwrap().starts_with("This Mac is now a Helper Mac."), "{rest:?}");
+    assert_eq!(view()["helpers"][0]["state"], "online", "it says so once the helper has called");
 
     // The same program, and a key only its user reads, which Loft doesn't keep.
     assert_eq!(listing(&folder), ["key", "loft", "url"].map(PathBuf::from));

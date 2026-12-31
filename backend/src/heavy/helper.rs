@@ -125,7 +125,7 @@ pub fn run(url: String, key: String, folder: &Path) -> ! {
         let folder = folder.canonicalize()?;
         end_left(&folder);
         // No limit on a whole call, which may be a big file: only on how long nothing comes.
-        let http = reqwest::Client::builder().read_timeout(Duration::from_secs(60)).connect_timeout(EVERY).build()?;
+        let http = reqwest::Client::builder().read_timeout(Duration::from_secs(60)).connect_timeout(EVERY).dns_resolver(super::dns::Dns).build()?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let copies = Arc::new(Copies::open(&folder));
         anyhow::Ok((rt, Helper { http, url, key, folder, copies, jobs: Default::default(), update: Default::default(), news: Notify::new() }))
@@ -228,7 +228,7 @@ impl Helper {
                 Ok(r) if r.status() == StatusCode::UNAUTHORIZED => (format!("{} doesn't know this Mac's key", self.url), None),
                 Ok(r) => (format!("{} answered {}", self.url, r.status()), None),
                 Err(e) if e.is_timeout() => (format!("{} doesn't answer", self.url), None),
-                Err(_) => (format!("can't reach {}", self.url), None),
+                Err(e) => (format!("can't reach {}: {:#}", self.url, anyhow::Error::from(e.without_url())), None),
             };
             if say != said {
                 println!("{} {say}", now());

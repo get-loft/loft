@@ -271,7 +271,7 @@ const WINDOWS_LINE = "irm https://studio.tail1234.ts.net/helper/windows | iex";
 const add = (c: { macs: () => HTMLElement }) => press([...c.macs().querySelectorAll("button")].find((b) => b.textContent === "+ Add a computer")!);
 
 test("each Helper Mac shows its name, its state in a word, and its own number at once, saved by itself", async () => {
-  serve(queue({ helpers: [helper("m1", "Attic MacBook", { running: 1 }), helper("m2", "Old Mini", { state: "offline", last_seen_at: ago(180), at_once: 3 }), helper("m3", "Travel Air", { state: "updating" }), helper("m4", "Full Mini", { state: "updating", update_error: "couldn't save it: No space left on device (os error 28)" })] }));
+  serve(queue({ helpers: [helper("m1", "Attic MacBook", { running: 1 }), helper("m2", "Old Mini", { state: "offline", last_seen_at: ago(180), at_once: 3 }), helper("m3", "Travel Air", { state: "updating" }), helper("m4", "Full Mini", { state: "updating", update_error: "couldn't save it: No space left on device (os error 28)" }), helper("m5", "New PC", { system: "windows", state: "joining" })] }));
   const c = await render();
   const rows = () => [...c.macs().querySelectorAll("li")];
   assert.deepEqual(rows().map((r) => [r.querySelector(".font-medium > span")!.textContent, [...r.querySelectorAll(".chip")].map((x) => x.textContent).join(""), r.querySelector(".text-fg-3")!.textContent, r.querySelector("input")!.value]), [
@@ -280,8 +280,9 @@ test("each Helper Mac shows its name, its state in a word, and its own number at
     ["Old Mini", "MacOffline", "Last seen 3h ago", "3"],
     ["Travel Air", "MacUpdating", "Gets jobs once it has this Loft's version", "1"],
     ["Full Mini", "MacUpdating", "Couldn't update: couldn't save it: No space left on device (os error 28). Tries again in a few minutes", "1"],
+    ["New PC", "WindowsJoining", "Gets jobs once its helper connects", "1"],
   ]);
-  assert.deepEqual(rows().slice(1).map((r) => r.querySelector(".chip:last-of-type")!.className.match(/text-(good|warn|fg-2)/)![1]), ["good", "warn", "fg-2", "fg-2"]);
+  assert.deepEqual(rows().slice(1).map((r) => r.querySelector(".chip:last-of-type")!.className.match(/text-(good|warn|fg-2)/)![1]), ["good", "warn", "fg-2", "fg-2", "fg-2"]);
   const sent: any[] = [];
   api.saveHelper = async (id: string, n: number) => (sent.push([id, n]), { ok: true });
   const field = rows()[2].querySelector("input")!;

@@ -112,14 +112,14 @@ WATCH
 chmod 755 /usr/local/bin/loft-watch
 '@
 
-  # Joins as a Linux computer does, as its user. 20 when Loft can't be reached from there.
+  # Joins as a Linux computer does, as its user. 20 when Loft can't be reached from there, 21 when only the helper can't yet.
   $join = @'
 cat > /usr/local/bin/loft-join <<'JOIN'
 for n in $(seq 60); do [ -S "/run/user/$(id -u)/bus" ] && break; sleep 1; done
 cd
 for n in $(seq 10); do why=$(curl -fsS --max-time 20 -o install.sh '@URL@/helper/install' 2>&1) && break; sleep 2; done
 [ -z "$why" ] || { rm -f install.sh; echo "$why" >&2; exit 20; }
-LOFT_SYSTEM=windows sh install.sh </dev/null || { rm -f install.sh; exit 1; }
+LOFT_SYSTEM=windows sh install.sh </dev/null || { code=$?; rm -f install.sh; [ $code = 21 ] || code=1; exit $code; }
 rm -f install.sh
 JOIN
 for n in $(seq 60); do [ -S /run/dbus/system_bus_socket ] && break; sleep 1; done
@@ -190,9 +190,13 @@ Unregister-ScheduledTask -TaskName $task -Confirm:$false
     }
     Invoke-Linux root $join
     if ($LASTEXITCODE -eq 20) { Fail "Windows reaches Loft at $url, but the Linux inside it doesn't: it says why above. Run wsl --update, restart Windows, then paste the line again." }
-    if ($LASTEXITCODE -ne 0) { Fail "This PC wasn't added." }
+    $joined = $LASTEXITCODE
+    if ($joined -notin 0, 21) { Fail "This PC wasn't added." }
 
+    # From here on it is kept.
+    $new = $false
     Start-ScheduledTask $task
+    if ($joined -eq 21) { Fail "This PC was added, but it can't run jobs yet: Loft's helper hasn't reached Loft, and says why above. It goes on trying by itself, and Settings > Heavy jobs in Loft shows this PC as Online once it does." }
     Write-Host "This PC now runs heavy jobs for Loft, in a Linux of its own. It starts by itself when you log in to Windows."
     $global:LASTEXITCODE = 0
   } catch {

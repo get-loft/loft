@@ -83,7 +83,22 @@ main() {
   chmod 700 "$dir/loft.new"
   mv -f "$dir/loft.new" "$dir/loft"
   "$dir/loft" helper --version >/dev/null || fail "Loft's helper doesn't run on this computer."
+  if [ "$system" = Darwin ]; then log="$HOME/Library/Logs/loft-helper.log"; else log="$dir/helper.log"; fi
+  before=$(cat "$log" 2>/dev/null | wc -c)
   if [ "$system" = Darwin ]; then mac_service; else linux_service; fi
+}
+
+# Waits for the helper's first call, which its log tells from byte $before on. 21 when there was none: it goes on trying.
+first_call() {
+  tries=0
+  until tail -c +$((before + 1)) "$log" 2>/dev/null | grep -q 'connected to'; do
+    tries=$((tries + 1))
+    if [ $tries -gt 30 ]; then
+      say "Loft's helper is installed, but it hasn't reached Loft yet: $(tail -c +$((before + 1)) "$log" 2>/dev/null | tail -n 1). It goes on trying." >&2
+      exit 21
+    fi
+    sleep 1
+  done
 }
 
 # As a service of the user's launchd.
@@ -111,6 +126,7 @@ PLIST
   while launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 && [ $tries -lt 20 ]; do sleep 0.5; tries=$((tries + 1)); done
   launchctl bootstrap "gui/$(id -u)" "$plist" ||
     fail "Loft's helper is installed, but macOS didn't start it. Log in on this Mac's screen, then paste the line again."
+  first_call
   say "This Mac is now a Helper Mac. Loft's helper runs in the background and starts by itself when you log in."
 }
 
@@ -144,6 +160,7 @@ UNIT
       starts="starts when you log in. To have it start with this computer, run: sudo loginctl enable-linger $me"
     fi
   fi
+  first_call
   # On Windows it starts with what install.ps1 made, which says so.
   [ "$kind" = windows ] || say "This computer now runs heavy jobs for Loft. Its helper runs in the background and $starts"
 }

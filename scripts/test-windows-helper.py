@@ -29,6 +29,7 @@ PORT = 20118
 HELPER = r"""#!/bin/bash
 [ "$2" = --version ] && { echo stand-in; exit; }
 url=$(cat "$2/url")
+echo "connected to $url"
 . /etc/profile
 tries() {
   echo "user $(id -un) $(id -Gn)"
@@ -79,6 +80,7 @@ class Loft(http.server.BaseHTTPRequestHandler):
     asked = None  # what it said it is
     be = "idle"
     hidden = False  # whether the script for Linux is out of reach
+    lost = False  # whether its helper says it can't reach Loft
     tries = None
     last = 0.0
 
@@ -100,7 +102,8 @@ class Loft(http.server.BaseHTTPRequestHandler):
             text = (HELPERS / script).read_text(encoding="utf-8").replace("@URL@", Loft.url)
             self.reply(text, [("Content-Type", "text/plain; charset=utf-8")])
         elif self.path == "/helper/program":
-            self.reply(HELPER, [("x-loft-sha256", hashlib.sha256(HELPER.encode()).hexdigest())])
+            program = HELPER.replace('echo "connected to', 'echo "can\'t reach') if Loft.lost else HELPER
+            self.reply(program, [("x-loft-sha256", hashlib.sha256(program.encode()).hexdigest())])
         elif self.path == "/be":
             Loft.last = time.time()
             self.reply(Loft.be)
@@ -282,8 +285,12 @@ def out_of_reach_from_linux():
 
 
 def allowed():
-    code, _ = paste(True)
-    if code or "system=windows" not in Loft.asked or f"name={os.environ['COMPUTERNAME']}".lower() not in Loft.asked.lower():
+    Loft.lost = True
+    code, said = paste(True)
+    Loft.lost = False
+    if code != 1 or "hasn't reached Loft yet: can't reach http" not in said or "This PC was added, but" not in said or "Loft" not in linuxes():
+        die(f"its helper can't reach Loft, but: exit code {code}, Linuxes {linuxes()}")
+    if "system=windows" not in Loft.asked or f"name={os.environ['COMPUTERNAME']}".lower() not in Loft.asked.lower():
         die(f"exit code {code}, asked {Loft.asked}")
     within(60, lambda: Loft.tries, "the helper calls")
 
@@ -372,7 +379,7 @@ def joined(mine):
     for what, step in [
         ("not allowed: it shows the code, and leaves nothing", not_allowed),
         ("out of reach from its Linux only: it says so, and leaves nothing", out_of_reach_from_linux),
-        ("one line, and it joins as a Windows computer, by the PC's name", allowed),
+        ("one line, and it joins as a Windows computer, by the PC's name, and stays when its helper can't reach Loft yet, which it says", allowed),
         ("a job has no root, no Windows drive, no Windows program and no VSOCK socket, and finds the graphics card's tools", reaches_nothing),
         ("it starts at login, goes on in the background, and comes back when its Linux is stopped", goes_on),
         ("the PC is kept awake during a job only", awake_during_a_job),

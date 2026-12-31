@@ -139,7 +139,7 @@ async fn both_sides_show_the_same_code_and_allow_gives_that_mac_a_key_loft_keeps
     let view = l.get("/heavy-jobs").await;
     assert!(!view.to_string().contains(&key) && !view.to_string().contains(&hash(&key)), "never shown");
     assert_eq!((view["asks"][0]["state"].clone(), view["asks"][0]["code"].clone()), (json!("allowed"), Value::Null));
-    assert_eq!(l.macs().await, [("Attic MacBook".to_string(), "online".to_string())]);
+    assert_eq!(l.macs().await, [("Attic MacBook".to_string(), "joining".to_string())], "online only once it calls");
     assert!(l.items().await.is_empty(), "answered in one place, it goes from the other");
     assert_eq!(l.answer("Attic MacBook", false).await, 409, "answered once");
 }
