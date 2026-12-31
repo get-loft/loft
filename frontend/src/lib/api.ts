@@ -844,6 +844,8 @@ export type Settings = {
   /** Always "" from the server; see SettingsView.github_token_set. */
   github_token: string;
   auto_update: boolean;
+  /** Sweep the workspaces before an update restarts Loft; off by default. Missing from older servers. */
+  sweep_before_update?: boolean;
   /** The branch of origin auto-update follows; "" follows the checkout's own, as before. Saving another switches to it. */
   update_from?: string;
   show_simulator: boolean;

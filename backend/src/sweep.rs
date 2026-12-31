@@ -140,6 +140,9 @@ const SIZE_FOR: Duration = Duration::from_secs(60);
 /// The last run's log, in Loft's data folder next to its database: outside the agents' workspaces, not out of
 /// their reach (they run as the same Mac user).
 const LOG_FILE: &str = "clean-log.json";
+/// When the last full sweep ended (RFC 3339), next to the log. Not read from the log: the next Clean or Sweep at a
+/// ticket's end replaces that.
+const FULL_SWEEP_FILE: &str = "last-full-sweep";
 /// Scratch entries with no closed ticket, and test output in `notes/`, go once unchanged this long.
 const TEST_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// A `*.txt` in `notes/` this big is test output, not a report.
@@ -1298,6 +1301,19 @@ async fn saved_log(state: &AppState) -> Log {
     tokio::fs::read(file).await.ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
+/// When the last full sweep (daily or before an update) ended, also one before Loft restarted.
+pub async fn last_full(state: &AppState) -> Option<DateTime<Local>> {
+    let text = tokio::fs::read_to_string(state.settings.dir().join(FULL_SWEEP_FILE)).await.ok()?;
+    DateTime::parse_from_rfc3339(text.trim()).ok().map(Into::into)
+}
+
+/// Keeps `at` as when the last full sweep ended. Blocking.
+pub(crate) fn save_last_full(state: &AppState, at: DateTime<Local>) {
+    if let Err(e) = std::fs::write(state.settings.dir().join(FULL_SWEEP_FILE), at.to_rfc3339()) {
+        tracing::warn!("sweep: can't save when it ended: {e}");
+    }
+}
+
 /// The last sweep's log, read back after a restart, when it is of the end of one of `tickets`: the Sweep about to run
 /// for them goes on with it ([`Log::after`]). None when that Sweep starts a new log.
 async fn goes_on(state: &AppState, tickets: &[Ended]) -> Option<Log> {
@@ -1397,12 +1413,16 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
                 show(&log);
             }
         }
+        let ended = Local::now();
         log.running = false;
-        log.ended_at = Some(Local::now());
+        log.ended_at = Some(ended);
         log.title = what.into();
         show(&log);
         if !what.is_empty() {
             save(&st, &shown(&log));
+        }
+        if only.is_none() {
+            save_last_full(&st, ended);
         }
         measure_notes(&st);
         forget_removed(&st, &log);
