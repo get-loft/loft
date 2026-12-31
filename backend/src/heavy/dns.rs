@@ -59,7 +59,9 @@ mod tests {
     fn a_lookup_that_fails_is_done_again_for_ipv4_alone() {
         let fails = |_: &str| -> Found { Err(io::Error::other("Try again")) };
         let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        assert_eq!(found("localhost", fails, v4).unwrap(), [local]);
+        // Twice where the hosts file has it for ::1 too.
+        let again = found("localhost", fails, v4).unwrap();
+        assert!(!again.is_empty() && again.iter().all(|a| *a == local), "{again:?}");
         assert_eq!(found("localhost", |_| Ok(vec![]), |_| panic!("one that works isn't")).unwrap(), []);
         assert_eq!(found("no-such-name.invalid", fails, v4).unwrap_err().to_string(), "Try again", "the first says why");
     }
