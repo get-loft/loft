@@ -94,7 +94,8 @@ first_call() {
   until tail -c +$((before + 1)) "$log" 2>/dev/null | grep -q 'connected to'; do
     tries=$((tries + 1))
     if [ $tries -gt 30 ]; then
-      say "Loft's helper is installed, but it hasn't reached Loft yet: $(tail -c +$((before + 1)) "$log" 2>/dev/null | tail -n 1). It goes on trying." >&2
+      why=$(tail -c +$((before + 1)) "$log" 2>/dev/null | tail -n 1)
+      say "Loft's helper is installed, but it hasn't reached Loft yet: ${why:-it said nothing}. It goes on trying." >&2
       exit 21
     fi
     sleep 1
@@ -157,7 +158,8 @@ UNIT
     : > "$dir/linger"
     if ! loginctl enable-linger </dev/null; then
       rm -f "$dir/linger"
-      starts="starts when you log in. To have it start with this computer, run: sudo loginctl enable-linger $me"
+      starts="starts when you log in"
+      [ "$kind" = windows ] || say "To have it start with this computer, run: sudo loginctl enable-linger $me"
     fi
   fi
   first_call
