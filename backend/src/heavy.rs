@@ -12,7 +12,8 @@
 //!
 //! `loft-heavy <command>` is `loft heavy-job <command>` ([`cli`]), in the agent's own shell: it asks Loft for a place
 //! (`POST /heavy/<agent id>`), waits to be told to start, and then runs the command itself. So the folder, the
-//! environment, the output and the exit code are the command's own, and nothing goes through Loft. The kill guard, the
+//! environment, the output and the exit code are the command's own, and nothing goes through Loft. Only its priority is
+//! lower, as on a Helper Mac, so Loft and the user's own programs come first. The kill guard, the
 //! checkout guard and the permission rules read past `loft-heavy` as past `nohup` (kill_guard/lexer.rs, [`unwrapped`],
 //! [`denied`]).
 //!
@@ -118,7 +119,7 @@ struct Root {
     start: u64,
 }
 
-/// A file, by its device and inode.
+/// A file, by its inode and when it was changed: on Linux, a new file can get the inode of one that is gone.
 type File = (u64, u64);
 
 impl Job {
@@ -803,9 +804,10 @@ mod os {
 
     use serde_json::{Value, json};
 
+    use super::helper::NICE;
     use super::{ANY, COMMAND, File, MARK, Root, URL_VAR, VERSION};
     use crate::ci_usage::MARK_FD;
-    use crate::ci_usage::os::{Proc, environ, open_as, related, table};
+    use crate::ci_usage::os::{Proc, changed, environ, open_as, related, table};
 
     /// How long a job's processes get to exit after SIGTERM, before SIGKILL.
     const GRACE: Duration = Duration::from_secs(5);
@@ -990,7 +992,14 @@ Runs a long, heavy command when a Mac has room for it.
         let started = Instant::now();
         // The run and its end, told to Loft. It may be gone, which the lines below tell.
         let tell = |report: Value| drop(crate::processes::post(&format!("{url}/{id}"), &report.to_string()));
-        let file = mark(command.process_group(0), &id, Path::new(&path));
+        // SAFETY: a system call only.
+        unsafe {
+            command.process_group(0).pre_exec(|| {
+                libc::nice(NICE);
+                Ok(())
+            })
+        };
+        let file = mark(&mut command, &id, Path::new(&path));
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
@@ -1130,16 +1139,24 @@ Runs a long, heavy command when a Mac has room for it.
         let f = std::fs::File::open(path).ok()?;
         // Its name isn't needed: it is there for as long as one of them has it open.
         let _ = std::fs::remove_file(path);
-        let m = f.metadata().ok()?;
+        let file = known(&f.metadata().ok()?);
         // SAFETY: dup2 only, on a file the command keeps open.
         unsafe { command.pre_exec(move || if libc::dup2(f.as_raw_fd(), MARK_FD) == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) }) };
-        Some((m.dev(), m.ino()))
+        Some(file)
     }
 
     /// Makes the file that marks a job's processes.
     pub(super) fn make_mark(path: &Path) -> Option<File> {
-        let m = std::fs::File::create_new(path).and_then(|f| f.metadata()).ok()?;
-        Some((m.dev(), m.ino()))
+        std::fs::File::create_new(path).and_then(|f| f.metadata()).ok().map(|m| known(&m))
+    }
+
+    fn known(m: &std::fs::Metadata) -> File {
+        (m.ino(), changed(m.mtime(), m.mtime_nsec()))
+    }
+
+    /// The file that marks `pid`, as [`known`] has it.
+    fn mark_of(pid: i32) -> Option<File> {
+        open_as(pid, MARK_FD).map(|(_, ino, changed)| (ino, changed))
     }
 
     pub(super) fn root(pid: i32) -> Option<Root> {
@@ -1156,7 +1173,7 @@ Runs a long, heavy command when a Mac has room for it.
     fn tree(root: Option<Root>, file: Option<File>, id: &str) -> Vec<Proc> {
         let table = table().unwrap_or_default();
         let env = format!("{MARK}={id}");
-        let marked = |p: &Proc| environ(p.pid).is_some_and(|e| e.split(|b| *b == 0).any(|v| v == env.as_bytes())) || (file.is_some() && open_as(p.pid, MARK_FD) == file);
+        let marked = |p: &Proc| environ(p.pid).is_some_and(|e| e.split(|b| *b == 0).any(|v| v == env.as_bytes())) || (file.is_some() && mark_of(p.pid) == file);
         let mut pids: HashSet<i32> = table.iter().filter(|p| root.is_some_and(|r| p.pgid == r.pid && p.start >= r.start) || marked(p)).map(|p| p.pid).collect();
         // SAFETY: no pointers.
         related(&mut pids, &table, unsafe { libc::getpgrp() });
@@ -1166,7 +1183,7 @@ Runs a long, heavy command when a Mac has room for it.
     /// The processes of the heavy job this process is part of, but itself.
     pub fn own_pids() -> HashSet<i32> {
         let Ok(id) = std::env::var(MARK) else { return HashSet::new() };
-        tree(None, open_as(std::process::id() as i32, MARK_FD), &id).into_iter().map(|p| p.pid).collect()
+        tree(None, mark_of(std::process::id() as i32), &id).into_iter().map(|p| p.pid).collect()
     }
 
     /// Ends every process of job `id` ([`tree`]): SIGTERM, then SIGKILL for those left after [`GRACE`]. Returns once none

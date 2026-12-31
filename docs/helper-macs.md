@@ -4,6 +4,8 @@ A **Helper Mac** is another Mac of yours that runs heavy jobs for your Loft: lon
 as a render or a game test. Your agents, chat and memory stay on the main Mac. Everything here is in **Settings › Heavy
 jobs**. [ADR 0014](adr/0014-a-helper-mac-runs-loft-in-helper-mode.md) says why it works this way.
 
+Heavy jobs run at a low priority, on the main Mac too, so Loft and your own programs come first when the processor is full.
+
 ## Add one
 
 You need a second Mac with the same kind of processor as the main one, both on your [Tailscale](https://tailscale.com)
