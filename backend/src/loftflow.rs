@@ -136,9 +136,10 @@ async fn project_flow_changed(state: &AppState, project: &str, group: &str, desi
     }
 }
 
-/// Whether the flow `project` runs for `group` ends with the final review.
-pub fn has_final_review(state: &AppState, project: &str, group: &str) -> bool {
-    flow(state, project, group).steps.iter().any(|s| s.kind == Kind::FinalReview && s.on)
+/// The roles of the final review the flow `project` runs for `group` ends with, each with the label a ticket of the spec
+/// needs for it. Empty without one.
+pub fn final_roles(state: &AppState, project: &str, group: &str) -> Vec<StepRole> {
+    flow(state, project, group).steps.into_iter().filter(|s| s.kind == Kind::FinalReview && s.on).flat_map(|s| s.roles).collect()
 }
 
 /// A reviewer role of a flow ([`reviewer_roles`]).
@@ -758,7 +759,7 @@ mod tests {
         assert_eq!(checks(&st, "rv", ""), vec![vec![role("security", None), role("code_reviewer", None)]]);
         crate::project_settings::set(&st, "none", "ticket_reviewers", &json!([]), None).unwrap();
         assert!(checks(&st, "none", "").is_empty());
-        assert!(has_final_review(&st, "none", ""));
+        assert!(!final_roles(&st, "none", "").is_empty());
     }
 
     /// #700: one list of a flow's reviewer roles, for a Delivery's checks with no agent and for `list_projects`.
@@ -789,7 +790,7 @@ mod tests {
         let v = put(&st, "loft", mine.clone()).await.ok().unwrap();
         assert_eq!(v["default"], false);
         assert_eq!(v["flow"]["steps"][2]["roles"], json!([{ "role": "security", "label": "backend" }, { "role": "designer" }]), "labels tidied");
-        assert!(!has_final_review(&st, "loft", ""), "the final Code Review was removed");
+        assert!(final_roles(&st, "loft", "").is_empty(), "the final Code Review was removed");
         assert_eq!(checks(&st, "loft", "").len(), 2);
         put(&st, "loft", v["flow"]["steps"].clone()).await.ok().unwrap(); // no change: no line
         let log = get(&st, "loft").await["log"].as_array().unwrap().clone();
@@ -843,7 +844,7 @@ mod tests {
         put(&st, "loft", default_json()).await.ok().unwrap();
         put(&st, "loft", json!([{ "kind": "design", "roles": [{ "role": "designer", "label": "ui" }], "on": true }, b, qa, cr])).await.ok().unwrap();
         put(&st, "loft", json!([b])).await.ok().unwrap();
-        assert!(checks(&st, "loft", "").is_empty() && !has_final_review(&st, "loft", ""));
+        assert!(checks(&st, "loft", "").is_empty() && final_roles(&st, "loft", "").is_empty());
     }
 
     /// #1401: the last step takes QA, Security and the Designer too, each on every spec or only with a label.
@@ -860,7 +861,7 @@ mod tests {
         assert_eq!(got, [("code_reviewer".into(), 0, true, None), ("qa".into(), 0, true, None), ("security".into(), 0, true, Some("api".into())), ("designer".to_string(), 0, true, Some("ui".to_string()))]);
         // Without the Code reviewer too.
         put(&st, "loft", json!([{ "kind": "build", "roles": [{ "role": "dev" }] }, { "kind": "final_review", "roles": [{ "role": "qa" }] }])).await.ok().unwrap();
-        assert!(has_final_review(&st, "loft", ""));
+        assert!(!final_roles(&st, "loft", "").is_empty());
     }
 
     /// #1401: a Lead reads the flow its project runs, its own, its group's or the default, before it proposes one.
@@ -1076,7 +1077,7 @@ mod tests {
         put_group(&st, "Kiln", qa_only()).await.ok().unwrap();
         assert_eq!(checks(&st, "api", "Kiln"), vec![vec![role("qa", None)]]);
         assert_eq!(checks(&st, "web", "Kiln"), vec![vec![role("qa", None)]]);
-        assert!(!has_final_review(&st, "web", "Kiln"));
+        assert!(final_roles(&st, "web", "Kiln").is_empty());
         // A project's own flow wins over its group's.
         put(&st, "web", security_first()).await.ok().unwrap();
         assert_eq!(checks(&st, "web", "Kiln"), vec![vec![role("security", None)], vec![role("qa", None)]]);
@@ -1100,7 +1101,7 @@ mod tests {
         put_group(&st, "Oak", security_first()).await.ok().unwrap();
         assert_eq!(checks(&st, "shared", "Kiln"), vec![vec![role("qa", None)]]);
         assert_eq!(checks(&st, "shared", "Oak"), vec![vec![role("security", None)], vec![role("qa", None)]]);
-        assert!(has_final_review(&st, "shared", "Oak") && !has_final_review(&st, "shared", "Kiln"));
+        assert!(!final_roles(&st, "shared", "Oak").is_empty() && final_roles(&st, "shared", "Kiln").is_empty());
     }
 
     #[tokio::test]
