@@ -191,7 +191,7 @@ pub struct Delivery {
     /// Code Review (#1393): the Delivery is in its final fixes (or stalled or paused in them) until it submits the merge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub merging_base: bool,
-    /// Since the last of its tickets started, Loft saw the branch level with the base (or can't tell for good): a base
+    /// Since the last of its tickets started, Loft saw the branch level with the base: a base
     /// that moves while the ready step is only retried doesn't ask for another merge. False until every ticket is closed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub base_checked: bool,

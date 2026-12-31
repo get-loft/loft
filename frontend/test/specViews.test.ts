@@ -259,6 +259,10 @@ test("the spec panel's badge is the stage, and while In Delivery the Delivery ca
   assert.deepEqual(at(del({ state: "paused", state_line: { tone: "paused", text: "Paused: x." } })), { text: "Paused", tone: "muted", live: false });
   assert.deepEqual(at(del({ state: "needs_human", state_line: { tone: "needs_you", text: "Needs you: x." } })), { text: "Needs you", tone: "warn", live: false });
   assert.deepEqual(at(del({ state: "final_review", state_line: { tone: "final", text: "Final review: x." } })), { text: "Final review", tone: "accent", live: false });
+  const merging = "Every ticket is closed: the Dev is merging the base before the final Code Review.";
+  assert.deepEqual(at(del({ state: "final_fixes", merging_base: true, state_line: { tone: "final", text: merging } })), { text: "Merging base", tone: "accent", live: false }, "as the spec's card says");
+  assert.deepEqual(at(del({ state: "final_fixes", merging_base: false, state_line: { tone: "final", text: "Final review: x." } })), { text: "Final review", tone: "accent", live: false });
+  assert.equal(at(del({ state: "paused", merging_base: true, state_line: { tone: "paused", text: "Paused: x." } })).text, "Paused");
   assert.deepEqual(at(del({ state: "ready", state_line: { tone: "done", text: "Done: x." } })), { text: "Ready to merge", tone: "warn", live: false });
   assert.deepEqual(at(del({ state: "settled" })), { text: "Ready to merge", tone: "warn", live: false });
   assert.deepEqual(at(del({ state: "merged" })), { text: "Done", tone: "good", live: false });

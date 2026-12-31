@@ -4663,6 +4663,7 @@ pub(crate) mod tests {
         }
         fake.route("POST", "/graphql", 200, json!({ "data": { "markPullRequestReadyForReview": { "pullRequest": { "isDraft": false } } } }));
         ci_on(&fake, slug, "spec/40-rounds", json!([]));
+        level(&fake, slug);
         fake.route("GET", &format!("/repos/{slug}/compare/9999abcd...{CI_HEAD}"), 200, json!({ "status": "ahead" }));
 
         // Start delivery wakes the Lead, not a Dev, with the tickets and the Devs.
@@ -5654,6 +5655,7 @@ pub(crate) mod tests {
         fake.route("GET", &format!("/repos/{slug}/issues/41"), 200, gh_ticket(&slug, 41, "open", "## What to build\n\nStore."));
         fake.route("PATCH", &format!("/repos/{slug}/issues/41"), 200, gh_ticket(&slug, 41, "closed", "## What to build\n\nStore."));
         ci_on(fake, &slug, "spec/40-rounds", json!([]));
+        level(fake, &slug);
         (dev, team)
     }
 
@@ -5962,6 +5964,42 @@ pub(crate) mod tests {
             let d = delivery(&st, slug);
             assert_eq!((d.state.as_str(), d.merging_base, d.ready_retry), ("final_fixes", true, false), "{name}");
             assert!(woken(&st, &dev).last().unwrap().contains("so you bring it level before"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_compare_github_refuses_for_good_stalls_the_delivery_and_resume_asks_again() {
+        for (name, roles, status) in [("mb-404", &["code_reviewer"][..], 404), ("mb-422", &[], 422), ("mb-403", &[], 403)] {
+            let st = state();
+            let fake = own_fake(&st);
+            let slug = &format!("octo/{name}");
+            let (dev, team) = building_both(&st, &fake, name, roles).await;
+            let refuse = || fake.route("GET", &format!("/repos/{slug}/compare/main...spec/40-rounds"), status, json!({ "message": "No" }));
+            behind_main(&st, &fake, slug);
+            refuse();
+            let out = tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+            assert!(!out.contains("stalled") && delivery(&st, slug).state == "running", "{name}: a ticket's submit goes through: {out}");
+            let out = tool(&st, &dev, "submit_ticket", json!({ "number": 42, "commits": ["0123abcd"] })).await.unwrap();
+            assert!(out.contains(&format!("Loft couldn't compare `spec/40-rounds` with `main`: GitHub {status}: No, so it can't tell whether the base is merged into it. The Delivery stalled for the user.")), "{out}");
+            let stalled = || {
+                let d = delivery(&st, slug);
+                assert_eq!((d.state.as_str(), d.stall_reason.as_str(), d.base_checked), ("stalled", "no_compare", false), "{name}");
+                assert!(fake.seen("/graphql").is_empty() && team.iter().all(|a| woken(&st, a).is_empty()), "{name}: no final review, and still a draft");
+            };
+            stalled();
+            let item = stalled_items(&st).pop().expect("asked in Needs you");
+            assert!(item["reason"].as_str().is_some_and(|r| r.starts_with("GitHub can't compare its branch with the base of its PR") && r.contains("then Resume")), "{item}");
+            crate::planning::retry_ready(&st, slug, true).await;
+            stalled();
+            // Resumed before it's fixed: asked again, and refused again.
+            crate::delivery::resume(&st, slug, 40).await.unwrap();
+            stalled();
+
+            behind_main(&st, &fake, slug);
+            let out = crate::delivery::resume(&st, slug, 40).await.unwrap();
+            assert!(out.contains("Builder merges it before"), "{out}");
+            let d = delivery(&st, slug);
+            assert_eq!((d.state.as_str(), d.merging_base), ("final_fixes", true), "{name}");
         }
     }
 

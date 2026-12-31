@@ -2034,6 +2034,7 @@ fn stall_why_fixed(reason: &str) -> &'static str {
         "infra" => "its CI failed twice for GitHub's infrastructure, not the code: check GitHub Actions, then Resume, and Loft re-runs the failed jobs",
         "ci_queued" => "its CI sat queued for 30 minutes without starting, with no job running: check GitHub Actions (minutes left, runners), then Resume for 30 more minutes",
         "no_dev" => "nobody can merge the base into its branch, as the team has no Dev and its planner is gone: add a Dev, then Resume",
+        "no_compare" => "GitHub can't compare its branch with the base of its PR: check that both are there and Loft can read them, then Resume",
         "loft_ci" => "Loft CI couldn't run a CI run, for the machine or the CI recipe rather than the code: fix what it says, then Resume, and Loft asks for the CI run again",
         _ => "the run Loft woke for its step ended without its call",
     }
@@ -4198,7 +4199,7 @@ fn recipe_base(d: &Delivery) -> Option<&str> {
 
 /// How far `d`'s branch is behind the base of its PR, by GitHub's compare (Loft runs no git in agents' clones): the
 /// base, and how many commits. Keeps the count on the PR for its card and the Delivery's. None when it isn't behind, or
-/// when Loft can't tell and asking again won't help (no PR, or one of the branches is gone). Err when GitHub didn't answer.
+/// it has no PR yet. Err when GitHub didn't say, for now or for good ([`crate::github::is_lasting`]).
 async fn behind_base(state: &AppState, d: &Delivery) -> Result<Option<(String, i64)>, String> {
     let Some(base) = pr_base(state, d).filter(|_| !d.branch.is_empty()) else { return Ok(None) };
     let v = match crate::github::get(state, &format!("/repos/{}/compare/{base}...{}", d.repo, d.branch)).await {
@@ -4206,7 +4207,7 @@ async fn behind_base(state: &AppState, d: &Delivery) -> Result<Option<(String, i
         Err(e) => {
             let e = format!("couldn't compare `{}` with `{base}`: {e}", d.branch);
             tracing::warn!("delivery {}#{}: {e}", d.repo, d.spec);
-            return if crate::github::is_lasting(&e) { Ok(None) } else { Err(e) };
+            return Err(e);
         }
     };
     let behind = v["behind_by"].as_i64().unwrap_or(0);
@@ -10224,14 +10225,21 @@ fn before_ready(state: &AppState, d: &Delivery) -> String {
 
 /// Every ticket of a spec's Delivery is closed, but its branch is behind the base: asks one Dev, the last that built, to
 /// merge it before the final Code Review (or the ready step, with none), which starts once that merge is submitted
-/// ([`final_submit`]). With nobody to ask, the Delivery stalls for the user. Not again once the branch was level, while the
-/// ready step is only retried. None when the branch is level. Err when GitHub didn't say: asked again on Loft's next poll.
+/// ([`final_submit`]). With nobody to ask, or a compare GitHub refuses for good, the Delivery stalls for the user. Not
+/// again once the branch was level, while the ready step is only retried. None when the branch is level. Err when GitHub
+/// didn't say for now: asked again on Loft's next poll.
 /// The caller holds the repo's publish lock. The line for the reply.
 pub(crate) async fn merge_base_first(state: &AppState, d: &Delivery) -> Result<Option<String>, String> {
     if !taken_behind(d) || d.base_checked {
         return Ok(None);
     }
     let found = behind_base(state, d).await;
+    if let Err(e) = &found
+        && crate::github::is_lasting(e)
+    {
+        stall(state, d, "no_compare", vec![], None, None);
+        return Ok(Some(format!("\nIt was the spec's last open ticket, but Loft {e}, so it can't tell whether the base is merged into it. The Delivery stalled for the user.")));
+    }
     let dev = state.db.get_agent(&d.dev).ok().flatten().or_else(|| builder(state, d, &d.dev));
     let d = update(state, &d.repo, d.spec, |d| match &found {
         Err(_) => d.ready_retry = true,
