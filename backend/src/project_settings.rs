@@ -980,7 +980,7 @@ pub(crate) fn project_arg(me: &Agent, args: &Value) -> Result<String, String> {
 }
 
 /// The settings as tool text: one line each, with its value, Loft's default, its choices and who last changed it, then
-/// the CI mode they make, as the user's settings page shows it, and the project's LoftFlow.
+/// the project's LoftFlow and the CI mode the settings make, as the user's settings page shows it.
 async fn tool_text(state: &AppState, me: &Agent, project: &str) -> String {
     let ci = ci_view(state, project).await;
     let saved = state.db.project_settings(project).unwrap_or_default();
@@ -1033,7 +1033,7 @@ async fn tool_text(state: &AppState, me: &Agent, project: &str) -> String {
         Some(false) => "it has no CI recipe on its base branch",
         None => "Loft couldn't tell whether it has a CI recipe",
     };
-    format!("Project settings of {project}:\n{}\nCI mode, as the user's settings page shows it: {mode}; {recipe}.\n{}", lines.join("\n"), crate::loftflow::tool_text(state, me, project))
+    format!("Project settings of {project}:\n{}\n{}\nCI mode, as the user's settings page shows it: {mode}; {recipe}.", lines.join("\n"), crate::loftflow::tool_text(state, me, project))
 }
 
 /// Handle the Project settings tools. None when `name` isn't one of them.

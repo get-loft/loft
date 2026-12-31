@@ -10256,7 +10256,9 @@ pub(crate) fn final_brief(state: &AppState, d: &Delivery, cr: &crate::db::Agent)
     let done = if d.standalone { format!("ticket #{} passed QA and Security", d.spec) } else { format!("every ticket of spec #{} is closed ({tickets})", d.spec) };
     // It gave a verdict in this review before (a record from before kept no verdicts, but its rounds were its own).
     let before = d.final_checks.reviewers.contains_key(role) || (d.final_checks.reviewers.is_empty() && d.final_rounds > 0 && role == "code_reviewer");
-    let again = if before { "\n- You gave a verdict on it in this review already, and commits were pushed since: look at those first, and whether they fix what was asked, then at what they could have broken. Don't check the whole spec once more." } else { "" };
+    let asked = d.final_rounds > 0 && final_askers(d).iter().any(|r| r == role);
+    let pushed = if asked { "The Dev pushed fixes for your last notes" } else { "You gave a verdict on it in this review already, and commits were pushed since" };
+    let again = if before { format!("\n- {pushed}: look at those first, then at what they could have broken. Don't check the whole spec once more.") } else { String::new() };
     let base = pr_base(state, d);
     // Reopened for new tickets: what came before passed this role's review already.
     let reviewed_to = d.reviewed_by.get(role).or(Some(&d.reviewed_to).filter(|_| d.reviewed_by.is_empty() && role == "code_reviewer")).map(String::as_str).unwrap_or_default();
