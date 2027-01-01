@@ -220,6 +220,8 @@ pub async fn restart(State(state): State<AppState>) -> ApiResult<Value> {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         crate::updater::restart(&st);
+        // It failed: this process runs on, and so does the work it held.
+        crate::agents::hold_runs(&st, false);
     });
     Ok(Json(json!({ "ok": true })))
 }

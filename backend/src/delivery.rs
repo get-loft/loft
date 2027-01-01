@@ -182,6 +182,8 @@ pub fn record_spec(state: &AppState, repo: &str, spec: i64, project: &str, plann
 
 /// Tells the clients showing the Delivery that it changed.
 fn changed(state: &AppState, d: &Delivery) {
+    // A Dev done with its ticket reads the messages about others that waited for it.
+    crate::agents::release_after_ticket(state);
     state.emit(crate::state::Event::Delivery { repo: d.repo.clone(), spec: d.spec });
 }
 
@@ -1533,6 +1535,47 @@ fn none_working(d: &Delivery) -> bool {
 /// Whether Dev `id` is building one of `d`'s tickets: started, and not waiting.
 fn building(d: &Delivery, id: &str) -> bool {
     d.tickets.iter().any(|t| t.building() && builder_id(d, t) == id)
+}
+
+/// What `a`, in a run, is building while a message names another ticket, `ticket`: the message waits for it. None when
+/// it builds nothing, or `ticket` itself. In a Delivery that isn't paused that's a ticket started and not waiting, or the
+/// final fixes. A Dev's last ticket outside one counts until its issue closes or goes to another Dev: only the run's end
+/// tells more.
+pub(crate) fn builds_another(state: &AppState, a: &crate::db::Agent, ticket: &str) -> Option<String> {
+    let short = |key: &str| match (key.rsplit_once('#'), ticket.rsplit_once('#')) {
+        (Some((repo, n)), Some((same, _))) if repo.eq_ignore_ascii_case(same) => format!("#{n}"),
+        _ => key.to_string(),
+    };
+    let all = state.db.all_deliveries().unwrap_or_default();
+    let mut builds = None;
+    for d in all.iter().filter(|d| under_way(d) && d.state != "paused") {
+        for t in d.tickets.iter().filter(|t| t.building() && builder_id(d, t) == a.id) {
+            if names_ticket(d, t, ticket) {
+                return None;
+            }
+            builds.get_or_insert_with(|| if d.local { tag(d, t) } else { short(&ticket_key(d, Some(t.number))) });
+        }
+        if d.step_state() == "final_fixes" && d.dev == a.id && asking(d, None, "dev").is_none() {
+            if d.tickets.iter().any(|t| names_ticket(d, t, ticket)) || ticket.eq_ignore_ascii_case(&format!("{}#{}", d.repo, d.spec)) || ticket == d.spec_id {
+                return None;
+            }
+            builds.get_or_insert_with(|| format!("the final fixes of {}", subject(d)));
+        }
+    }
+    if builds.is_some() {
+        return builds;
+    }
+    let last = a.delivery_ticket.as_deref().filter(|l| a.role == "dev" && !l.eq_ignore_ascii_case(ticket))?;
+    let handled = |d: &Delivery| d.state != "planned" && (ticket_key(d, None) == last || d.tickets.iter().any(|t| t.state != "elsewhere" && names_ticket(d, t, last)));
+    if all.iter().any(handled) {
+        return None;
+    }
+    // A ticket Loft doesn't know is whatever text an agent gave as one: never repeated in Loft's own answer.
+    let Some(t) = crate::tasks::of_key(state, last) else {
+        return Some(last.rsplit_once('#').map_or("another ticket".into(), |(_, n)| format!("#{n}")));
+    };
+    let other_dev = t.agent_id.as_ref().filter(|id| **id != a.id).and_then(|id| state.db.get_agent(id).ok().flatten()).is_some_and(|o| o.role == "dev");
+    (t.state() != "closed" && !other_dev).then(|| if last.contains('#') { short(last) } else { format!("\"{}\"", t.title) })
 }
 
 /// Whether Dev `id` can take a new ticket: it builds none and has at most one in review or waiting.

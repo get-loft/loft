@@ -162,7 +162,7 @@ fn base_tools() -> Value {
                 "agent": { "type": "string", "description": "The recipient's id or name." },
                 "text": { "type": "string", "description": "The message." },
                 "kind": { "type": "string", "enum": ["needs_action", "fyi"], "description": "needs_action: the recipient must act now; it wakes them. fyi: they only need to know; they read it on their next run." },
-                "ticket": { "type": ["string", "integer"], "description": "The ticket this message hands over or is about, as the issue, not its pull request: its issue number (12 or #12), owner/repo#12, its issue link, or a Loft issue id. A PR's number or link is refused. When it isn't the ticket the recipient last worked on, Loft applies the recipient's Fresh context setting before it reads the message; messages about the same ticket keep its context. Leave it out when the message isn't about one ticket. An FYI ignores it." }
+                "ticket": { "type": ["string", "integer"], "description": "The ticket this message hands over or is about, as the issue, not its pull request: its issue number (12 or #12), owner/repo#12, its issue link, or a Loft issue id. A PR's number or link is refused. When it isn't the ticket the recipient last worked on, Loft applies the recipient's Fresh context setting before it reads the message; messages about the same ticket keep its context. When the recipient is in the middle of building another ticket, the message waits until it is done with that one. Leave it out when the message isn't about one ticket. An FYI ignores it." }
             }, "required": ["agent", "text", "kind"] }
         },
         {
@@ -485,6 +485,7 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                 crate::tasks::hand_by_message(state, &from, &to, t);
             }
             text(match agents::message_on_ticket(state, &from, &to, body.trim(), json!({}), ticket.as_deref(), !report) {
+                Some(id) if let Some(on) = agents::waits_after(state, &to.id, id) => format!("Queued: {} is building {on} and reads it after that ticket (message {id}).", to.name),
                 Some(id) => format!("Queued: {} is busy and will read it when its current run ends (message {id}).", to.name),
                 None => format!("Delivered. {} is reading it now.", to.name),
             })
@@ -1448,6 +1449,22 @@ mod tests {
         assert_eq!(key("#12", None).as_deref(), Some("#12"), "a project without a GitHub repo");
         assert_eq!(key("4f9c-loft-issue", Some("o/r")).as_deref(), Some("4f9c-loft-issue"), "a Loft issue id");
         assert_eq!(key("  ", Some("o/r")), None);
+    }
+
+    /// The sender hears which ticket its message waits for (#1404).
+    #[tokio::test]
+    async fn a_message_about_another_ticket_says_which_ticket_it_waits_for() {
+        let st = crate::tasks::tests::state();
+        let (from, to) = (crate::tasks::tests::agent(&st, "Lead"), crate::tasks::tests::agent(&st, "Dev"));
+        st.db.update_agent(&to.id, |a| (a.role, a.delivery_ticket) = ("dev".into(), Some("o/r#189".into()))).unwrap();
+        st.rt.lock().unwrap().running.insert(to.id.clone(), Default::default());
+        let send = async |ticket: Value| said(&message(&st, &from, json!({ "agent": to.id, "text": "Look", "kind": "needs_action", "ticket": ticket })).await).0.to_string();
+        let r = send(json!("o/r#7")).await;
+        assert!(r.starts_with("Queued: Dev is building #189 and reads it after that ticket (message "), "{r}");
+        for same in [json!("o/r#189"), Value::Null] {
+            let r = send(same).await;
+            assert!(r.starts_with("Queued: Dev is busy and will read it when its current run ends"), "{r}");
+        }
     }
 
     /// Messages naming tickets: Fresh context applies between tickets only, as on a Delivery wake (#251).
