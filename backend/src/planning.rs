@@ -1412,6 +1412,28 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
             let (bid, open) = external[&(r.clone(), *bn)];
             links.push((r.clone(), *bn, Some(bid), None, open));
         }
+        let mut blockers = vec![];
+        for (brepo, bn, bid, at, _) in links.iter().cloned() {
+            blockers.push(shown(&brepo, bn));
+            let dk = format!("{n}/{}", seen_from(repo, &brepo, bn));
+            if matches!(state.db.published_issue(repo, "blocked_by", &dk), Ok(Some(_))) {
+                continue;
+            }
+            let bid = issue_id(state, &brepo, bn, bid).await.map_err(|e| format!("{e} {retry}"))?;
+            if let Some(b) = at {
+                made[b] = Some((brepo.clone(), bn, Some(bid)));
+            }
+            let path = format!("/repos/{repo}/issues/{n}/dependencies/blocked_by");
+            if let Err(e) = crate::github::request(state, reqwest::Method::POST, &path, Some(json!({ "issue_id": bid }))).await {
+                // Linked before but never recorded: GitHub turns the second link down, which is fine.
+                let have = crate::github::get(state, &format!("{path}?per_page=100")).await.unwrap_or(Value::Null);
+                if !have.as_array().into_iter().flatten().any(|d| d["number"].as_i64() == Some(bn) && same_repo(&repo_of(d, repo), &brepo)) {
+                    return Err(format!("Couldn't mark {} as blocked by {}: {e}. {retry}", shown(repo, n), shown(&brepo, bn)));
+                }
+            }
+            state.db.record_published_issue(repo, "blocked_by", &dk, bn).map_err(|e| e.to_string())?;
+        }
+        // Only once its links are on GitHub: the Delivery reads them there, so a ticket whose link failed would look free.
         // The Delivery builds the tickets in the spec's repo; one in another repo is published and linked only.
         // A blocker outside the spec's repo, or outside these tickets, is waited on until it closes.
         match spec {
@@ -1436,27 +1458,6 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
                     crate::delivery::mark_needs_design(state, &slug, n, n);
                 }
             }
-        }
-        let mut blockers = vec![];
-        for (brepo, bn, bid, at, _) in links {
-            blockers.push(shown(&brepo, bn));
-            let dk = format!("{n}/{}", seen_from(repo, &brepo, bn));
-            if matches!(state.db.published_issue(repo, "blocked_by", &dk), Ok(Some(_))) {
-                continue;
-            }
-            let bid = issue_id(state, &brepo, bn, bid).await.map_err(|e| format!("{e} {retry}"))?;
-            if let Some(b) = at {
-                made[b] = Some((brepo.clone(), bn, Some(bid)));
-            }
-            let path = format!("/repos/{repo}/issues/{n}/dependencies/blocked_by");
-            if let Err(e) = crate::github::request(state, reqwest::Method::POST, &path, Some(json!({ "issue_id": bid }))).await {
-                // Linked before but never recorded: GitHub turns the second link down, which is fine.
-                let have = crate::github::get(state, &format!("{path}?per_page=100")).await.unwrap_or(Value::Null);
-                if !have.as_array().into_iter().flatten().any(|d| d["number"].as_i64() == Some(bn) && same_repo(&repo_of(d, repo), &brepo)) {
-                    return Err(format!("Couldn't mark {} as blocked by {}: {e}. {retry}", shown(repo, n), shown(&brepo, bn)));
-                }
-            }
-            state.db.record_published_issue(repo, "blocked_by", &dk, bn).map_err(|e| e.to_string())?;
         }
         made[i] = Some((repo.to_string(), n, id));
         let by = if blockers.is_empty() { String::new() } else { format!(", blocked by {}", blockers.join(", ")) };
@@ -4487,6 +4488,35 @@ pub(crate) mod tests {
         crate::delivery::retry(&st, slug).await;
         assert_eq!(woken(&st, &lead).len(), wakes + 1);
         tool(&st, &lead, "assign_ticket", json!({ "ticket": 42, "dev": "Two" })).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_blocker_couldnt_be_linked_joins_its_delivery_once_published_again() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dl-unlinked";
+        let (a, m) = planned(&st, &fake, "dl-unlinked", vec![ticket("Store", &[])]).await;
+        let dev = busy(&st, "Builder", "dl-unlinked", "dev");
+        press(&st, &a, &m).await.unwrap();
+        // #42 is published while #41 is built, and GitHub turns its link down: it has none there.
+        tickets_repo(&fake, slug, 40, &[42]);
+        read_issue(&fake, slug, 41, "open");
+        let links = format!("/repos/{slug}/issues/42/dependencies/blocked_by");
+        fake.route("POST", &links, 502, json!({ "message": "Server Error" }));
+        blocked_on(&fake, slug, 42, &[]);
+        let both = || vec![ticket("Store", &[]), ticket("API", &["Store"])];
+        let err = publish_tickets(&st, &a, Some(40), both()).await.unwrap_err();
+        assert!(err.starts_with("Couldn't mark #42 as blocked by #41: GitHub 502"), "{err}");
+        crate::delivery::retry(&st, slug).await;
+        assert_eq!(delivery(&st, slug).tickets.iter().map(|t| t.number).collect::<Vec<_>>(), [41], "never handed out without its blocker");
+
+        fake.route("POST", &links, 201, json!({}));
+        blocked_on(&fake, slug, 42, &[(slug, 41)]);
+        publish_tickets(&st, &a, Some(40), both()).await.unwrap();
+        crate::delivery::retry(&st, slug).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.tickets[1].number, d.tickets[1].state.as_str(), d.tickets[1].blocked_by.clone()), (42, "open", vec![41]));
+        assert_eq!(woken(&st, &dev).len(), 1, "only #41");
     }
 
     #[tokio::test]
