@@ -203,8 +203,8 @@ pub struct Runtime {
     pub delivery_queued: HashMap<String, Vec<(crate::delivery::Wake, Option<String>)>>,
     /// agent id -> the Delivery steps its current run was woken for, checked when it ends (delivery::run_ended)
     pub delivery_running: HashMap<String, Vec<crate::delivery::Wake>>,
-    /// The Deliveries (repo, spec) with tickets to hand out and no Dev free at the last poll: their Lead is woken once one
-    /// is (delivery::move_on)
+    /// The Deliveries (repo, spec) with tickets to hand out and no Dev free when last looked: their Lead is woken once
+    /// one is (delivery::move_on)
     pub waits_for_dev: std::collections::HashSet<(String, i64)>,
     /// Needs you item ids that became news at this start-up (Deliveries stalled by the restart): the pusher's
     /// first look pushes them, unlike the items already waiting

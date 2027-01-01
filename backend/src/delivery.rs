@@ -673,6 +673,12 @@ pub fn stall_lost_runs(state: &AppState) -> Vec<(String, i64)> {
     for d in ENDS_WITH_PR.iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
         settle_if_pr_ended(state, &d, &prs);
     }
+    // Whose Lead was still to be woken for a free Dev was lost too: each with a ticket to hand out asks again.
+    for d in ["stalled", "running"].iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
+        if lead_of(state, &d).is_some() && !ready_tickets(state, &d).is_empty() {
+            state.rt.lock().unwrap().waits_for_dev.insert((d.repo, d.spec));
+        }
+    }
     // The quiet stalls left by the last start first, so the ones made here aren't read again.
     for s in ["stalled", "running", "final_review", "final_fixes"] {
         for d in state.db.deliveries_in_state(s).unwrap_or_default() {
@@ -1682,6 +1688,20 @@ fn free_dev(state: &AppState, d: &Delivery) -> Option<crate::db::Agent> {
     agents.iter().find(|a| is_team_dev(&agents, d, a) && load(state, a, d, None).free()).cloned()
 }
 
+/// Whether no Dev of `d`'s team is free for its ready tickets. Remembered until one is and the Lead is woken with them
+/// ([`move_on`]).
+fn no_free_dev(state: &AppState, d: &Delivery) -> bool {
+    let none = free_dev(state, d).is_none();
+    let key = (d.repo.clone(), d.spec);
+    let mut rt = state.rt.lock().unwrap();
+    if none {
+        rt.waits_for_dev.insert(key);
+    } else {
+        rt.waits_for_dev.remove(&key);
+    }
+    none
+}
+
 /// Who takes ticket #n of `d` when no Lead hands it out: [`builder`], or another Dev of the team when that one isn't free.
 /// Err says why nobody can now.
 fn next_builder(state: &AppState, d: &Delivery, fallback: &str, n: i64) -> Result<crate::db::Agent, String> {
@@ -1700,23 +1720,36 @@ fn woken_for(rt: &crate::state::Runtime, agent: &str, is: impl Fn(&Wake) -> bool
         || rt.held.iter().any(|h| h.agent_id == agent && h.delivery.as_ref().is_some_and(&is))
 }
 
+/// What agent `id` is building or will build, by its wakes: the last one its run took (it went on from the ones before),
+/// and those queued behind it or held by an update. `Agent::delivery_ticket` can't tell: it changes as a wake is queued.
+fn build_wakes(state: &AppState, id: &str) -> Vec<Wake> {
+    let rt = state.rt.lock().unwrap();
+    let build = |w: &&Wake| matches!(w.step, Step::Build { .. } | Step::FinalFixes { .. });
+    let now = rt.delivery_running.get(id).filter(|_| rt.running.contains_key(id)).and_then(|ws| ws.iter().rev().find(build));
+    let queued = rt.delivery_queued.get(id).into_iter().flatten().map(|(w, _)| w);
+    let held = rt.held.iter().filter(|h| h.agent_id == id).filter_map(|h| h.delivery.as_ref());
+    now.into_iter().chain(queued.chain(held).filter(build)).cloned().collect()
+}
+
+/// Whether wake `w` is for building ticket #n of `d`.
+fn builds_ticket(w: &Wake, d: &Delivery, n: i64) -> bool {
+    w.repo == d.repo && w.spec == d.spec && matches!(w.step, Step::Build { ticket, .. } if ticket == n)
+}
+
 /// The tickets of running `d` being built that their Dev isn't working on any more: its run ended, or it went on to
 /// another ticket in the same run. One whose Dev asked the user waits for the answer.
 fn left_behind(state: &AppState, d: &Delivery) -> Vec<DeliveryTicket> {
     if d.state != "running" {
         return vec![];
     }
-    let at_work = |t: &DeliveryTicket| {
-        let dev = builder_id(d, t);
-        let on_it = state.db.get_agent(dev).ok().flatten().and_then(|a| a.delivery_ticket).is_some_and(|k| names_ticket(d, t, &k));
-        on_it && woken_for(&state.rt.lock().unwrap(), dev, |w| w.repo == d.repo && w.spec == d.spec && matches!(w.step, Step::Build { ticket, .. } if ticket == t.number))
-    };
+    let at_work = |t: &DeliveryTicket| build_wakes(state, builder_id(d, t)).iter().any(|w| builds_ticket(w, d, t.number));
     d.tickets.iter().filter(|t| t.building() && asking(d, Some(t.number), "dev").is_none() && !at_work(t)).cloned().collect()
 }
 
-/// A running Delivery of a team with a Lead that has tickets to hand out and nothing in flight: it waits on the Lead.
+/// A running Delivery of a team with a Lead that has tickets to hand out, a Dev free and nothing in flight: it waits on the
+/// Lead. With no Dev free it waits for one ([`move_on`]).
 fn waits_on_lead(state: &AppState, d: &Delivery) -> bool {
-    d.state == "running" && none_working(d) && !ready_tickets(state, d).is_empty() && lead_of(state, d).is_some()
+    d.state == "running" && none_working(d) && !ready_tickets(state, d).is_empty() && lead_of(state, d).is_some() && free_dev(state, d).is_some()
 }
 
 /// The tickets ready to hand out: open, with every blocker closed, nobody on them, and not waiting for the design.
@@ -2916,7 +2949,7 @@ fn recipe_step_brief(state: &AppState, d: &Delivery) -> String {
 fn wake_lead(state: &AppState, d: &Delivery, lead: &crate::db::Agent, why: &str) {
     let key = format!("{}#{}/lead", d.repo, d.spec);
     let step = Step::Assign;
-    state.rt.lock().unwrap().waits_for_dev.remove(&(d.repo.clone(), d.spec));
+    no_free_dev(state, d);
     crate::agents::wake_on_ticket(state, &lead.id, &key, false, lead_brief(state, d, why), wake_for(d, step));
 }
 
@@ -3164,7 +3197,7 @@ pub(crate) async fn advance(state: &AppState, repo: &str, spec: i64) -> String {
         if ready.is_empty() {
             return format!("{out}\nThe {} has no ticket ready to hand out.", subject(&d));
         }
-        if free_dev(state, &d).is_none() {
+        if no_free_dev(state, &d) {
             return out;
         }
         wake_lead(state, &d, &lead, &format!("Ready to hand out now: {}.", ready.join(", ")));
@@ -8272,12 +8305,11 @@ pub(crate) async fn retry(state: &AppState, repo: &str) {
 /// the Lead's wake to hand the ready ones out. Nothing else says so: what the Dev was on may be of another Delivery, or of
 /// none. The caller holds the repo's publish lock.
 async fn move_on(state: &AppState, d: &Delivery) {
-    let waits = |s: &str| d.tickets.iter().any(|t| t.state == s);
     let fix_due = d.tickets.iter().any(|t| t.state == "changes" && busy_with(state, d, builder_id(d, t), t.number).is_none());
     let due = fix_due || match lead_of(state, d) {
         Some(_) if ready_tickets(state, d).is_empty() => false,
         Some(_) if free_dev(state, d).is_none() => {
-            state.rt.lock().unwrap().waits_for_dev.insert((d.repo.clone(), d.spec));
+            no_free_dev(state, d);
             false
         }
         Some(lead) => {
@@ -8285,8 +8317,9 @@ async fn move_on(state: &AppState, d: &Delivery) {
             (none_working(d) || rt.waits_for_dev.contains(&(d.repo.clone(), d.spec))) && !woken_for(&rt, &lead.id, |w| w.step == Step::Assign)
         }
         None => {
-            let in_review = d.tickets.iter().filter(|t| t.state == "review").count();
-            !waits("started") && !waits("needs_human") && in_review <= 1 && next_ticket(state, d).is_some_and(|t| next_builder(state, d, &d.dev, t.number).is_ok())
+            // As [`advance`] has it: a waiting ticket counts as one in review.
+            let in_review = d.tickets.iter().filter(|t| t.state == "review" || !t.wait_for.is_empty()).count();
+            !d.tickets.iter().any(|t| t.building() || t.state == "needs_human") && in_review <= 1 && next_ticket(state, d).is_some_and(|t| next_builder(state, d, &d.dev, t.number).is_ok())
         }
     };
     if due {
@@ -8906,13 +8939,13 @@ async fn resume_loft_ci(state: &AppState, d: Delivery) -> Result<String, String>
     Ok(format!("Resumed {}.{}", subject(&saved), lines.replace('\n', " ").trim_end()))
 }
 
-/// What Dev `dev`'s run is on, when that's something else it builds than ticket #n of `d`.
+/// What Dev `dev` is at work on, when that's something else than ticket #n of `d`: a step of a Delivery it was woken for
+/// that still waits on it, or in its run, a ticket outside one.
 fn at_work_on(state: &AppState, dev: &crate::db::Agent, d: &Delivery, n: i64) -> Option<String> {
-    let now = dev.delivery_ticket.as_deref().filter(|k| d.ticket(n).is_none_or(|t| !names_ticket(d, t, k)))?;
-    if !state.rt.lock().unwrap().running.contains_key(&dev.id) || !builds(state, &state.db.all_deliveries().ok()?, dev, now, true).iter().any(|b| b.same) {
-        return None;
-    }
-    busy_with(state, d, &dev.id, n)
+    let waiting = |w: &Wake| !builds_ticket(w, d, n) && state.db.get_delivery(&w.repo, w.spec).ok().flatten().is_some_and(|o| w.step.waiting(state, &o));
+    let running = state.rt.lock().unwrap().running.contains_key(&dev.id);
+    let outside = || running && builds(state, &state.db.all_deliveries().unwrap_or_default(), dev, "", true).iter().any(|b| b.of.is_none() && b.known);
+    (build_wakes(state, &dev.id).iter().any(waiting) || outside()).then(|| busy_with(state, d, &dev.id, n)).flatten()
 }
 
 /// Resume on one ticket of a stalled or paused Delivery that was in flight, or of a running one left behind: wakes whoever its step waits on.
