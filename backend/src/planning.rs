@@ -12714,6 +12714,45 @@ pub(crate) mod tests {
         assert_eq!(still_wait(&st, name), vec![52]);
     }
 
+    /// A Loft issue's link names its ticket in the user's own words, or as the issue attached: in a quote or code it's what
+    /// they pasted, often an agent's. A comment names the issue it's on, and those in its text.
+    #[tokio::test]
+    async fn a_loft_issue_link_in_a_quote_or_code_ends_no_wait_and_a_comment_names_the_tickets_in_its_text() {
+        let st = state();
+        let name = "wait-link";
+        let (dev, api) = two_waits(&st, name);
+        let slug = "octo/wait-link";
+        let (mut t, _) = crate::mirror::bring_in(&st, name, slug, &gh_ticket(slug, 51, "open", "Field.")).unwrap();
+        let (other, _) = crate::mirror::bring_in(&st, name, slug, &gh_ticket(slug, 60, "open", "Another.")).unwrap();
+        let link = format!("http://loft.test/issues/{}", t.id);
+
+        let pasted = [format!("> see {link}\nHm."), format!("`{link}`"), format!("```\n{link}\n```"), format!("> [it](/issues/{})", t.id), format!("`loft://task/{}`", t.id)];
+        for text in &pasted {
+            user_says(&st, &dev, text).await;
+            assert_eq!(still_wait(&st, name), vec![51, 52], "{text}");
+        }
+        user_says(&st, &dev, &format!("Use it, {link}")).await;
+        assert_eq!(still_wait(&st, name), vec![52]);
+        waits_again(&st, name, &api.id);
+        let body = serde_json::from_value(json!({ "text": "Use it.", "meta": { "task_id": t.id } })).unwrap();
+        crate::api::send_message(State(st.clone()), Path(dev.id.clone()), Json(body)).await.map_err(|e| e.1).unwrap();
+        assert_eq!(still_wait(&st, name), vec![52], "attached");
+
+        let comment = |id: &str, text: &str| {
+            let (st, id, body) = (st.clone(), id.to_string(), serde_json::from_value(json!({ "text": text, "github": false })).unwrap());
+            async move { crate::tasks::add_comment(State(st), Path(id), Json(body)).await.map_err(|e| e.1).unwrap() }
+        };
+        for x in [&mut t, &mut other.clone()] {
+            (x.agent_id, x.status) = (Some(dev.id.clone()), "in_progress".into());
+            st.db.save_task(x).unwrap();
+        }
+        waits_again(&st, name, &api.id);
+        comment(&other.id, "> #51\n#52 is unblocked").await;
+        assert_eq!(still_wait(&st, name), vec![51]);
+        comment(&t.id, "Go on.").await;
+        assert!(still_wait(&st, name).is_empty());
+    }
+
     /// The Dev isn't running: the one run the user's message starts is on the ticket, and Loft checks it when it ends.
     #[tokio::test]
     async fn the_users_message_starts_one_run_on_the_ticket_it_names() {

@@ -949,10 +949,10 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
             crate::mirror::write_through(&state, &before, &t).await;
         }
     }
-    // A comment on a ticket names it: it goes on, if whoever gets the comment reported it as waiting.
-    let ticket = [crate::tags::key(&t)];
+    // A comment names the ticket it's on, and those in its text: they go on, if whoever gets it reported them as waiting.
+    let tickets = crate::tags::tickets(&state, text, Some(&t.id));
     for a in who.iter().filter(|a| !deliver || t.agent_id.as_ref() != Some(&a.id)) {
-        crate::delivery::user_wrote(&state, a, &ticket, false, || deliver_mentions(&state, &t, &c, std::slice::from_ref(a), None)).await;
+        crate::delivery::user_wrote(&state, a, &tickets, false, || deliver_mentions(&state, &t, &c, std::slice::from_ref(a), None)).await;
     }
     if let (true, Some(a)) = (deliver, &agent) {
         queued = is_running(&state, &a.id);
@@ -960,7 +960,7 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
             agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
             agents::wake_for_user(&state, &a.id, prompt);
         };
-        crate::delivery::user_wrote(&state, a, &ticket, false, send).await;
+        crate::delivery::user_wrote(&state, a, &tickets, false, send).await;
     }
     Ok((StatusCode::CREATED, Json(json!({ "comment": c, "queued": queued, "delivered_to": deliver.then(|| t.agent_id.clone()).flatten() }))))
 }

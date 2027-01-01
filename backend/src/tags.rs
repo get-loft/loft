@@ -73,17 +73,18 @@ fn parse(text: &str) -> Vec<(String, Target)> {
 }
 
 /// The tickets the user's `text` names, outside quotes and code, as [`crate::agents::message_ticket_key`] names them: by a
-/// tag (`#12` stays as it is, on the repo of whoever reads it), an issue's link on GitHub, or Loft issues `refs`.
-pub fn tickets(state: &AppState, text: &str, refs: &[String]) -> Vec<String> {
+/// tag (`#12` stays as it is, on the repo of whoever reads it) or an issue's link, on GitHub or in Loft. And Loft issue
+/// `on`, the one the text is attached to or a comment on.
+pub fn tickets(state: &AppState, text: &str, on: Option<&str>) -> Vec<String> {
+    let own = own_text(text);
     let mut out = vec![];
-    let mut loft = refs.to_vec();
+    let mut loft = crate::tasks::references(state, on, &own);
     for (_, target) in parse(text) {
         match target {
             Target::Number(slug, n) => out.push(format!("{}#{n}", slug.unwrap_or_default())),
             Target::Loft(id) => loft.push(id),
         }
     }
-    let own = own_text(text);
     let links = own.split(|c: char| c.is_whitespace() || "()[]<>\"',".contains(c)).filter(|w| w.contains("github.com/"));
     out.extend(links.filter_map(|w| crate::agents::message_ticket_key(w.trim_end_matches(['.', ':', ';', '!', '?']), None).ok().flatten()));
     out.extend(loft.iter().filter_map(|id| state.db.get_task(id).ok().flatten()).map(|t| key(&t)));
@@ -91,7 +92,7 @@ pub fn tickets(state: &AppState, text: &str, refs: &[String]) -> Vec<String> {
 }
 
 /// How a message names the ticket Loft issue `t` is: `owner/repo#N`, or its id when it's kept in Loft.
-pub fn key(t: &crate::db::Task) -> String {
+fn key(t: &crate::db::Task) -> String {
     t.github.as_ref().map_or_else(|| t.id.clone(), |g| format!("{}#{}", g.repo, g.number))
 }
 

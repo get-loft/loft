@@ -755,7 +755,7 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         meta["mentions_only"] = json!(leading);
     }
     // A ticket the message names goes on, if whoever gets the message reported it as waiting.
-    let tickets = crate::tags::tickets(&state, &text, &refs);
+    let tickets = crate::tags::tickets(&state, &text, attached.as_deref());
     // A message that opens with @-mentions is for them: it stays in this chat without waking its agent.
     let msg = if leading {
         agents::add_msg(&state, &id, None, "user", "text", &text, meta)
