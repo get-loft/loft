@@ -712,7 +712,7 @@ You are **{name}** ({role}), an autonomous agent living inside Loft — the user
 - Write git commands, and every `cd` before a change (a git command, a build, an install), with the literal absolute path: no shell variables, `cd` chains or `$(…)` in them.
 - Name the program you run literally (a path or a command name), never a variable like `$BIN` or `$A` as the command: the checkout guard refuses those in your workspace, and asks the user anywhere else.
 - Before each new branch, `git fetch origin` and create it from the remote: `git switch -c <branch> origin/<base>`, where `<base>` is the branch named in the ticket's `## Branch` section, or otherwise the default branch (`origin/HEAD`, whether it's `main` or `master`). Before each build or review round, `git fetch origin` and `git pull --ff-only` on your branch. Never build a ticket on a local default branch you haven't fetched.
-- Before you submit a ticket, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, {merge_tests}, then push. Loft refuses a submission whose branch is behind its base.
+- Before you submit a standalone ticket or a PR's fixes, mark a PR ready or start a review round, `git fetch origin` and `git merge origin/<base>` into your branch (merge, not rebase, so nobody force-pushes), resolve any conflicts, {merge_tests}, then push. Loft refuses such a submission while its branch is behind its base. Not before each ticket of a spec on GitHub: Loft takes those in while their branch is behind, and asks one Dev to merge the base once every ticket is closed.
 - If your clone's `origin` isn't the project's GitHub remote (`git remote get-url origin`), `git remote set-url origin <the project's GitHub URL>` before fetching.
 - Leave the project's `pr-assets` branch (images for PRs) out of every clone: clone with `git clone --single-branch <url> <clone>` (a plain clone would download it all), then, in the next command, `git -C <clone> config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'`, `git -C <clone> config --add remote.origin.fetch '^refs/heads/pr-assets'` and `git -C <clone> fetch origin`. In a clone you already have whose `git -C <clone> config --get-all remote.origin.fetch` lacks `^refs/heads/pr-assets`, add it the same way, then `git -C <clone> update-ref -d refs/remotes/origin/pr-assets`. Never fetch, check out or push `pr-assets` from a clone.
 - Images for a PR (screenshots, recordings) go on the project's `pr-assets` branch through GitHub's contents API, never through a clone: one new file each, in a folder per PR (`pr<N>/`), with `base64 < <image> | tr -d '\n' > <image>.b64` and `gh api -X PUT repos/<owner>/<repo>/contents/pr<N>/<name> -f branch=pr-assets -f message='<what>' -F content=@<image>.b64`, then link `https://github.com/<owner>/<repo>/blob/pr-assets/pr<N>/<name>?raw=true`. Loft creates that branch when a Delivery starts; never create it, or any other ref through GitHub's API, yourself. If it isn't there, post no image and don't ask for one: describe in your verdict or your submit (or in your reply, outside a Delivery) what the user should check by hand, and carry on: a missing image never holds a ticket.
@@ -1223,6 +1223,7 @@ fn start_with(state: &AppState, agent_id: &str, text: Option<String>, trigger: &
             rt.held.push(HeldRun { agent_id: agent_id.to_string(), prompt, trigger: trigger.to_string(), for_user, fresh, delivery, msg, throwaway, mark });
             // Counted under the lock, so two holds at once can't leave the older count.
             crate::updater::set_held_runs(state, rt.held.len());
+            save_waiting(state, &rt, agent_id);
             drop(rt);
             if idle {
                 set_status_text(state, agent_id, HELD_STATUS);
@@ -1272,11 +1273,14 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
                     rt.queued_messages.entry(agent_id.to_string()).or_default().push((id, prompt));
                 }
             }
+            save_waiting(state, &rt, agent_id);
             if let Some(w) = rt.waiting.get(agent_id) {
                 w.notify_one();
             }
             return;
         }
+        // A held run that starts now no longer waits.
+        save_waiting(state, &rt, agent_id);
         let kill = Arc::new(Notify::new());
         rt.running.insert(agent_id.to_string(), kill.clone());
         if throwaway {
@@ -1363,55 +1367,13 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             let (next, push) = {
                 let mut rt = state.rt.lock().unwrap();
                 let drew = rt.redrawing.remove(&agent_id);
-                // A slash command in a longer queue runs on its own first (a sent-now `/goal clear` put back, say);
-                // the rest waits for the run after it.
-                let command = rt.queued.get(&agent_id).filter(|q| q.len() > 1).and_then(|q| q.iter().find(|p| is_command(p)).cloned());
-                let (delivered, next) = if let Some(cmd) = command {
-                    let id = rt.queued_messages.get(&agent_id).and_then(|q| q.iter().find(|(_, p)| *p == cmd)).map(|(i, _)| *i);
-                    let mine = id.is_some_and(|i| users_message(&state, &agent_id, i));
-                    match id {
-                        Some(i) => {
-                            unqueue(&state, &mut rt, &agent_id, i);
-                        }
-                        None => {
-                            let q = rt.queued.get_mut(&agent_id).unwrap();
-                            if let Some(at) = q.iter().position(|p| *p == cmd) {
-                                q.remove(at);
-                            }
-                        }
-                    }
-                    (id.is_some(), Some((cmd, "user", mine, false)))
-                } else {
-                    // The run that takes the queue delivers its agent messages.
-                    let delivered = rt.queued_messages.remove(&agent_id).is_some();
-                    let next = match (rt.queued.remove(&agent_id), rt.grill_queued.remove(&agent_id)) {
-                        (Some(q), g) if !q.is_empty() => {
-                            // User work first; grill follow-ups wait for the run after it.
-                            if let Some(g) = g {
-                                rt.grill_queued.insert(agent_id.clone(), g);
-                            }
-                            let u = rt.queued_for_user.remove(&agent_id);
-                            take_delivery_queue(&mut rt, &agent_id);
-                            // Heartbeat prompts alone keep their heartbeat trigger: the run can end quietly, and logs its beat.
-                            let beats = rt.queued_heartbeats.remove(&agent_id).unwrap_or_default();
-                            let t = if q.iter().all(|p| beats.contains(p)) { "schedule" } else { "user" };
-                            Some((q.join("\n\n"), t, u, false))
-                        }
-                        (_, Some(g)) if !g.is_empty() => Some((g.join("\n\n"), "grill", false, false)),
-                        // A Redraw waits for everything else.
-                        _ if rt.redraw_queued.remove(&agent_id) => {
-                            rt.redrawing.insert(agent_id.clone());
-                            Some((REDRAW_PROMPT.to_string(), "avatar", false, true))
-                        }
-                        _ => {
-                            // Saved before the run stops counting as running, so a restart keeps the idle time.
-                            let _ = state.db.update_agent(&agent_id, |a| a.last_run_ended_at = Some(chrono::Utc::now().to_rfc3339()));
-                            rt.running.remove(&agent_id);
-                            None
-                        }
-                    };
-                    (delivered, next)
-                };
+                let (delivered, next) = next_queued(&state, &mut rt, &agent_id);
+                if next.is_none() {
+                    // Saved before the run stops counting as running, so a restart keeps the idle time.
+                    let _ = state.db.update_agent(&agent_id, |a| a.last_run_ended_at = Some(chrono::Utc::now().to_rfc3339()));
+                    rt.running.remove(&agent_id);
+                }
+                save_waiting(&state, &rt, &agent_id);
                 let push = delivered || (drew && next.is_some());
                 (next, push)
             };
@@ -1444,6 +1406,131 @@ fn start_now(state: &AppState, agent_id: &str, prompt: String, trigger: &'static
             emit_agent(&state, &a);
         }
     });
+}
+
+/// A run's prompt, its trigger, whether it answers the user, and whether it's a Redraw on a throwaway session.
+type NextRun = (String, &'static str, bool, bool);
+
+/// Takes the agent's next run out of its queue, and says whether tracked messages left the queue with it.
+fn next_queued(state: &AppState, rt: &mut crate::state::Runtime, agent_id: &str) -> (bool, Option<NextRun>) {
+    // A slash command in a longer queue runs on its own first (a sent-now `/goal clear` put back, say);
+    // the rest waits for the run after it.
+    let command = rt.queued.get(agent_id).filter(|q| q.len() > 1).and_then(|q| q.iter().find(|p| is_command(p)).cloned());
+    if let Some(cmd) = command {
+        let id = rt.queued_messages.get(agent_id).and_then(|q| q.iter().find(|(_, p)| *p == cmd)).map(|(i, _)| *i);
+        let mine = id.is_some_and(|i| users_message(state, agent_id, i));
+        match id {
+            Some(i) => {
+                unqueue(state, rt, agent_id, i);
+            }
+            None => {
+                let q = rt.queued.get_mut(agent_id).unwrap();
+                if let Some(at) = q.iter().position(|p| *p == cmd) {
+                    q.remove(at);
+                }
+            }
+        }
+        return (id.is_some(), Some((cmd, "user", mine, false)));
+    }
+    // The run that takes the queue delivers its agent messages.
+    let delivered = rt.queued_messages.remove(agent_id).is_some();
+    let next = match (rt.queued.remove(agent_id), rt.grill_queued.remove(agent_id)) {
+        (Some(q), g) if !q.is_empty() => {
+            // User work first; grill follow-ups wait for the run after it.
+            if let Some(g) = g {
+                rt.grill_queued.insert(agent_id.to_string(), g);
+            }
+            let u = rt.queued_for_user.remove(agent_id);
+            take_delivery_queue(rt, agent_id);
+            // Heartbeat prompts alone keep their heartbeat trigger: the run can end quietly, and logs its beat.
+            let beats = rt.queued_heartbeats.remove(agent_id).unwrap_or_default();
+            let t = if q.iter().all(|p| beats.contains(p)) { "schedule" } else { "user" };
+            Some((q.join("\n\n"), t, u, false))
+        }
+        (_, Some(g)) if !g.is_empty() => Some((g.join("\n\n"), "grill", false, false)),
+        // A Redraw waits for everything else.
+        _ if rt.redraw_queued.remove(agent_id) => {
+            rt.redrawing.insert(agent_id.to_string());
+            Some((REDRAW_PROMPT.to_string(), "avatar", false, true))
+        }
+        _ => None,
+    };
+    (delivered, next)
+}
+
+/// Work waiting for an agent, as the database keeps it in case Loft ends without a planned restart (#1402).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Waiting {
+    /// The prompt, cut at each image marker's start (`uploads::mark`): the token is never written while it is live,
+    /// since agents can read the database, and the next process joins the parts with its own.
+    prompt: Vec<String>,
+    for_user: bool,
+    msg: Option<i64>,
+}
+
+/// Saves what waits for `agent_id` now, in order, in place of what was saved before. Called under the lock wherever
+/// that changes, so a message a run took, or a cancelled one, never comes back after a crash. Left out: Delivery wakes
+/// (the Delivery resumes the runs it lost), heartbeats, and Loft's own quiet runs (grill, avatar, compact).
+fn save_waiting(state: &AppState, rt: &crate::state::Runtime, agent_id: &str) {
+    let waiting = |prompt: &str, for_user: bool, msg: Option<i64>| Waiting { prompt: prompt.split(crate::uploads::mark()).map(String::from).collect(), for_user, msg };
+    let for_user = rt.queued_for_user.contains(agent_id);
+    let steps: Vec<&String> = rt.delivery_queued.get(agent_id).into_iter().flatten().filter_map(|(_, p)| p.as_ref()).collect();
+    let beats = rt.queued_heartbeats.get(agent_id).map_or(&[][..], |b| b);
+    let mut messages: Vec<&(i64, String)> = rt.queued_messages.get(agent_id).into_iter().flatten().collect();
+    let mut all: Vec<Waiting> = vec![];
+    for p in rt.queued.get(agent_id).into_iter().flatten().filter(|p| !steps.contains(p) && !beats.contains(p)) {
+        let msg = messages.iter().position(|(_, m)| m == p).map(|i| messages.remove(i).0);
+        all.push(waiting(p, for_user, msg));
+    }
+    let held = rt.held.iter().filter(|h| h.agent_id == agent_id && h.delivery.is_none() && !matches!(h.trigger.as_str(), "schedule" | "grill" | "avatar" | "compact"));
+    all.extend(held.map(|h| waiting(&h.prompt, h.for_user, h.msg)));
+    let rows: Vec<String> = all.iter().filter_map(|w| serde_json::to_string(w).ok()).collect();
+    if let Err(e) = state.db.set_waiting(agent_id, &rows) {
+        tracing::error!("agent {agent_id}: saving its waiting messages: {e}");
+    }
+}
+
+/// At start-up, before any run: puts what still waited when the last process crashed back in the agents' queues, where
+/// the chat shows it as queued and it can be cancelled, until `start_waiting`. Returned too, as held runs. A planned
+/// restart leaves none (`save_held`). A context clear that waited with a message isn't kept: the run before it was cut
+/// off, and its context is what the agent picks up from.
+pub fn take_waiting(state: &AppState) -> Vec<HeldRun> {
+    let rows = state.db.waiting().unwrap_or_else(|e| {
+        tracing::error!("reading the waiting messages: {e}");
+        vec![]
+    });
+    let mark = crate::uploads::mark();
+    let mut taken = vec![];
+    let mut rt = state.rt.lock().unwrap();
+    for (agent_id, data) in rows {
+        let Ok(w) = serde_json::from_str::<Waiting>(&data) else {
+            tracing::warn!("agent {agent_id}: dropped a waiting message that can't be read");
+            continue;
+        };
+        let prompt = w.prompt.join(mark);
+        rt.queued.entry(agent_id.clone()).or_default().push(prompt.clone());
+        if let Some(id) = w.msg {
+            rt.queued_messages.entry(agent_id.clone()).or_default().push((id, prompt.clone()));
+        }
+        if w.for_user {
+            rt.queued_for_user.insert(agent_id.clone());
+        }
+        taken.push(HeldRun { agent_id, prompt, trigger: "user".into(), for_user: w.for_user, fresh: false, delivery: None, msg: w.msg, throwaway: false, mark: mark.to_string() });
+    }
+    taken
+}
+
+/// Once agents can run, before anything else starts one: each agent with work `take_waiting` put back starts on it, as
+/// at the end of the run it waited for. A Delivery's resumed run then waits behind it.
+pub fn start_waiting(state: &AppState) {
+    let ids: Vec<String> = state.rt.lock().unwrap().queued.keys().cloned().collect();
+    for id in ids {
+        let next = next_queued(state, &mut state.rt.lock().unwrap(), &id).1;
+        if let Some((prompt, trigger, for_user, throwaway)) = next {
+            tracing::info!("agent {id}: starting on the messages that waited when Loft ended");
+            start_now(state, &id, prompt, trigger, for_user, false, None, None, throwaway);
+        }
+    }
 }
 
 /// The status of an idle agent whose new work waits for Loft's restart.
@@ -1531,8 +1618,14 @@ pub fn save_held(state: &AppState) -> std::sync::MutexGuard<'_, crate::state::Ru
     // Written also when empty: it tells the next process it restarted on purpose, which the Delivery's resume
     // brakes don't count (delivery::stall_lost_runs).
     let kept: Vec<&HeldRun> = rt.held.iter().filter(|h| h.delivery.is_none()).collect();
-    if let Err(e) = write_held(&held_path(state), &serde_json::to_vec(&kept).unwrap_or_default()) {
-        tracing::warn!("saving the held runs: {e}");
+    match write_held(&held_path(state), &serde_json::to_vec(&kept).unwrap_or_default()) {
+        // The file has them now: kept in the database too, they would be delivered twice.
+        Ok(()) => {
+            if let Err(e) = state.db.clear_waiting() {
+                tracing::error!("clearing the waiting messages: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("saving the held runs: {e}"),
     }
     rt
 }
@@ -1544,7 +1637,7 @@ fn write_held(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::io::Write::write_all(&mut crate::owner_only::options().write(true).create_new(true).open(path)?, bytes)
 }
 
-/// The restart failed: this process starts its held runs itself.
+/// The restart failed: this process starts its held runs itself (`hold_runs`), which saves again what still waits.
 pub fn unsave_held(state: &AppState) {
     let _ = std::fs::remove_file(held_path(state));
 }
@@ -1683,6 +1776,7 @@ pub fn cancel_queued(state: &AppState, agent_id: &str, id: i64) -> Result<bool> 
         }
         // The ticket and context clear a hand-over set are left as they are: the worst case is one context clear
         // the agent didn't need on its next run.
+        save_waiting(state, &rt, agent_id);
         // Counted under the lock, as start_with does, so a hold meanwhile can't leave this older count.
         if rt.update_hold {
             crate::updater::set_held_runs(state, rt.held.len());
@@ -1756,6 +1850,7 @@ pub fn send_now(state: &AppState, agent_id: &str, id: i64) -> Result<bool> {
             return Ok(false);
         }
         unqueue(state, &mut rt, agent_id, id);
+        save_waiting(state, &rt, agent_id);
         let info = rt.runs.get_mut(agent_id).unwrap();
         info.sent.push((id, prompt));
         // The user's message makes the run answer them: its reply is an Unread reply.
@@ -1795,7 +1890,7 @@ fn take_queue_for_waiting_run(state: &AppState, agent_id: &str) -> Option<Handed
         }
         // A heartbeat handed in runs as a turn of this run, whatever its trigger.
         let heartbeats = rt.queued_heartbeats.remove(agent_id).unwrap_or_default();
-        match rt.queued.remove(agent_id).filter(|q| !q.is_empty()) {
+        let taken = match rt.queued.remove(agent_id).filter(|q| !q.is_empty()) {
             // Its agent messages and Delivery steps too, as the run after it would have taken them.
             Some(queue) => Handed {
                 prompt: String::new(),
@@ -1817,7 +1912,9 @@ fn take_queue_for_waiting_run(state: &AppState, agent_id: &str) -> Option<Handed
                 fyis: vec![],
                 heartbeats,
             },
-        }
+        };
+        save_waiting(state, &rt, agent_id);
+        taken
     };
     let joined = h.queue.join("\n\n");
     h.prompt = if h.grill {
@@ -1865,6 +1962,7 @@ fn put_back(state: &AppState, agent_id: &str, h: Handed) {
     if h.for_user {
         rt.queued_for_user.insert(id);
     }
+    save_waiting(state, &rt, agent_id);
 }
 
 /// Send now for each of the user's messages in `agent_id`'s queue, in order, as when a goal or Stop hook blocks.
@@ -1943,6 +2041,9 @@ pub(crate) fn end_run_info(state: &AppState, agent_id: &str) -> Option<crate::st
             if users_message(state, agent_id, *id) {
                 rt.queued_for_user.insert(agent_id.to_string());
             }
+        }
+        if !info.sent.is_empty() {
+            save_waiting(state, &rt, agent_id);
         }
         info
     };
@@ -3404,6 +3505,8 @@ pub(crate) mod tests {
         for key in ["`git merge origin/<base>`", "merge, not rebase", "re-run the tests", "`git remote set-url origin <the project's GitHub URL>`"] {
             assert!(p.contains(key), "{key}");
         }
+        // Not before each ticket of a spec (#1393).
+        assert!(p.contains("Not before each ticket of a spec on GitHub: Loft takes those in while their branch is behind"));
         // After the merge: prune, then a safe delete only.
         for key in ["`git fetch --prune origin`", "`git branch -d <branch>`", "`git worktree remove <path>` without `--force`"] {
             assert!(p.contains(key), "{key}");
@@ -3415,7 +3518,7 @@ pub(crate) mod tests {
     async fn the_prompts_merge_rule_runs_only_the_tests_a_change_touches_in_projects_with_loft_ci() {
         let st = crate::tasks::tests::state();
         let mut a = crate::tasks::tests::agent(&st, "Worker");
-        let rule = |a: &Agent| system_prompt(&st, a).lines().find(|l| l.starts_with("- Before you submit a ticket,")).unwrap().to_string();
+        let rule = |a: &Agent| system_prompt(&st, a).lines().find(|l| l.starts_with("- Before you submit a standalone ticket ")).unwrap().to_string();
         let today = "resolve any conflicts, re-run the tests, then push. Loft refuses";
         let touched = "resolve any conflicts, run the tests your change touches (Loft CI runs the whole suite), then push. Loft refuses";
         // No project, one Loft hasn't read yet, and one without a recipe: as before Loft CI.
@@ -6611,6 +6714,136 @@ esac
         let content = &line["message"]["content"];
         assert_eq!(content[0]["text"], json!(format!("look\n[Image attached: uploads/{img}]")), "{content}");
         assert_eq!(content[1]["type"], json!("image"), "{content}");
+    }
+
+    /// Loft ends without a planned restart: what it had in memory is gone, and the next process reads the database.
+    fn crash(st: &AppState) {
+        *st.rt.lock().unwrap() = crate::state::Runtime::default();
+    }
+
+    fn busy(st: &AppState, id: &str) {
+        st.rt.lock().unwrap().running.insert(id.to_string(), Arc::new(Notify::new()));
+    }
+
+    fn waiting_rows(st: &AppState) -> usize {
+        st.db.waiting().unwrap().len()
+    }
+
+    /// The messages waiting for a busy agent are back in its queue after a crash, in order, shown as queued and
+    /// cancellable; a cancelled one isn't, nor a Delivery's wake (the Delivery resumes it) or a heartbeat (#1402).
+    #[test]
+    fn messages_waiting_for_a_busy_agent_survive_a_crash() {
+        let st = crate::tasks::tests::state();
+        let (from, a) = (crate::tasks::tests::agent(&st, "Lead"), crate::tasks::tests::agent(&st, "Worker"));
+        busy(&st, &a.id);
+        let ticket = message_on_ticket(&st, &from, &a, "build it", json!({}), Some("o/r#2"), true).unwrap();
+        let image = enqueue_chat(&st, &a.id, "look".into(), json!({ "images": ["x.png"] })).unwrap().id;
+        let dropped = enqueue_chat(&st, &a.id, "never mind".into(), json!({})).unwrap().id;
+        wake_for_user(&st, &a.id, "a comment on the task".into());
+        heartbeat_wake(&st, &a.id, "check in".into());
+        let w = crate::delivery::Wake { repo: "o/r".into(), spec: 1, step: crate::delivery::Step::Build { ticket: 2, round: 0 } };
+        wake_on_ticket(&st, &a.id, "o/r#2", true, "build #2".into(), w);
+        assert!(cancel_queued(&st, &a.id, dropped).unwrap());
+        // The live token of the image markers stays out of the database: agents can read it.
+        assert!(st.db.waiting().unwrap().iter().all(|(_, d)| !d.contains(crate::uploads::mark())));
+
+        crash(&st);
+        assert_eq!(take_waiting(&st).len(), 3);
+        let queued = st.rt.lock().unwrap().queued[&a.id].clone();
+        assert_eq!(queued.len(), 3, "{queued:?}");
+        assert!(queued[0].starts_with("[Message from agent Lead") && queued[0].contains("report back to Lead") && queued[0].contains("ticket \"o/r#2\""), "{}", queued[0]);
+        assert_eq!(queued[1..], [format!("look{}", crate::uploads::marker("x.png")), "a comment on the task".to_string()]);
+        assert!(st.rt.lock().unwrap().queued_for_user.contains(&a.id), "its reply is an Unread reply");
+        let mut v = json!({});
+        run_fields(&st, &a.id, &mut v);
+        assert_eq!(v["queued_messages"], json!([ticket, image]));
+
+        // Cancelled after the start, it doesn't come back at the next one either.
+        assert!(cancel_queued(&st, &a.id, ticket).unwrap());
+        crash(&st);
+        take_waiting(&st);
+        assert_eq!(st.rt.lock().unwrap().queued[&a.id].len(), 2);
+    }
+
+    /// The text that waits can't make itself an image marker: only what Loft marked is one after the crash.
+    #[test]
+    fn a_waiting_message_that_looks_like_a_saved_marker_stays_text() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        busy(&st, &a.id);
+        let text = r#"[loft-image-0ld:a.png] ","[loft-image: b.png]"#;
+        enqueue_chat(&st, &a.id, text.into(), json!({})).unwrap();
+        crash(&st);
+        take_waiting(&st);
+        assert_eq!(st.rt.lock().unwrap().queued[&a.id], [text]);
+    }
+
+    /// A message handed to a run doesn't wait any more, however it was handed; one that went back to the queue does.
+    #[test]
+    fn a_message_a_run_took_is_not_saved_until_it_goes_back() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        busy(&st, &a.id);
+        let id = enqueue_chat(&st, &a.id, "hello".into(), json!({})).unwrap().id;
+        let h = take_queue_for_waiting_run(&st, &a.id).unwrap();
+        assert_eq!(waiting_rows(&st), 0, "handed to the waiting run");
+        put_back(&st, &a.id, h);
+        assert_eq!(waiting_rows(&st), 1);
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        st.rt.lock().unwrap().runs.insert(a.id.clone(), crate::state::RunInfo { send_now: Some(tx), ..Default::default() });
+        assert!(send_now(&st, &a.id, id).unwrap());
+        assert_eq!(waiting_rows(&st), 0, "sent now");
+        end_run_info(&st, &a.id);
+        assert_eq!(waiting_rows(&st), 1, "claude never took it");
+
+        st.db.delete_agent(&a.id).unwrap();
+        assert_eq!(waiting_rows(&st), 0);
+    }
+
+    /// Work held for an update survives a crash before the restart; the restart itself hands it over in its file only.
+    #[test]
+    fn held_messages_survive_a_crash_and_a_planned_restart_delivers_them_once() {
+        let st = crate::tasks::tests::state();
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        hold_runs(&st, true);
+        enqueue_chat(&st, &a.id, "hello".into(), json!({})).unwrap();
+        compact(&st, &a.id, "");
+        crash(&st);
+        assert!(take_held(&st).is_empty());
+        assert_eq!(take_waiting(&st).iter().map(|h| h.prompt.as_str()).collect::<Vec<_>>(), ["hello"]);
+
+        crash(&st);
+        st.db.clear_waiting().unwrap();
+        hold_runs(&st, true);
+        enqueue_chat(&st, &a.id, "again".into(), json!({})).unwrap();
+        drop(save_held(&st));
+        crash(&st);
+        assert_eq!((take_held(&st).len(), take_waiting(&st).len()), (1, 0));
+    }
+
+    /// After the crash one run takes what waited, once; a Delivery's resumed wake waits behind it instead of starting
+    /// a second run, and what the run took counts as given even if Loft ends again during it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn waiting_messages_are_delivered_once_after_a_crash() {
+        let (st, a) = fake_claude_state();
+        busy(&st, &a.id);
+        for t in ["first", "second"] {
+            enqueue_chat(&st, &a.id, t.into(), json!({})).unwrap();
+        }
+        crash(&st);
+        take_waiting(&st);
+        assert_eq!(waiting_rows(&st), 2, "kept until a run takes them");
+        start_waiting(&st);
+        assert_eq!(waiting_rows(&st), 0, "given");
+        let w = crate::delivery::Wake { repo: "o/r".into(), spec: 1, step: crate::delivery::Step::Build { ticket: 2, round: 0 } };
+        resume_on_ticket(&st, &a.id, "o/r#2", "resume #2".into(), w);
+        assert_eq!(st.rt.lock().unwrap().queued[&a.id], ["resume #2"], "it waits for the run");
+        until("the first prompt", 60, || prompts(&st, &a.id).contains("second")).await;
+        assert!(prompts(&st, &a.id).starts_with("first\n\nsecond"), "{}", prompts(&st, &a.id));
+        idle(&st, &a.id).await;
+        assert_eq!(prompts(&st, &a.id).matches("second").count(), 1);
     }
 
     /// A held Delivery wake on a new ticket isn't saved (the Delivery resumes it as the same ticket): its agent's

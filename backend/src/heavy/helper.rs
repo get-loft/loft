@@ -51,7 +51,7 @@ const AGAIN: Duration = Duration::from_secs(1);
 const FILES: usize = 1000;
 
 /// How much lower than the user's own programs a job's priority is (`nice`).
-const NICE: i32 = 10;
+pub(super) const NICE: i32 = 10;
 
 /// How much of a command's output is kept while Loft doesn't take it, in bytes: past it the command waits, as in a full
 /// pipe. And how much of it goes in one call.
