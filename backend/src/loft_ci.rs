@@ -1574,14 +1574,16 @@ pub async fn request_in(state: &AppState, project: &str, sha: &str, on_github: O
     let mut read = read_base(state, project, None, first.filter(|t| !t.is_empty()), base).await?;
     let project = crate::repos::project_name(project).map_err(Refusal::Bad)?;
     let (commit, tree, own) = commit_of(state, &read, sha).await?;
-    let changed = commit_recipe(&read, own);
+    // A commit from before the base branch changed its recipe doesn't change it: merged, the base's stays (#1393).
+    let behind = only_behind(state, &read, &commit, own.as_deref()).await;
+    let changed = if behind { None } else { commit_recipe(&read, own) };
     if let Some(c) = changed.as_ref().filter(|c| c.problem.is_none() && approved.contains(&c.version())) {
         // Checked when it was seen: a valid recipe.
         read.recipe = parse(&c.text).map_err(|e| Refusal::Invalid(format!("{RECIPE_FILE} on `{}` isn't a valid CI recipe: {e}", short(&commit))))?;
         (read.text, read.approved) = (c.text.clone(), true);
     }
     // A branch whose recipe isn't the base branch's runs every check, whichever of the two the run uses.
-    if !whole && changed.is_none() {
+    if !whole && !behind && changed.is_none() {
         read.skip = untouched(state, &read, &commit).await;
     }
     let repo = on_github.map(str::to_string).or_else(|| read.remote.slug.clone());
@@ -1619,14 +1621,34 @@ async fn untouched(state: &AppState, read: &Read, commit: &str) -> Vec<String> {
 async fn branch_files(state: &AppState, read: &Read, commit: &str) -> Result<Vec<String>, String> {
     let lock = state.ci.checkout_lock(&read.dir);
     let _git = lock.lock().await;
-    let bases = git(&read.dir, &read.remote, &["merge-base", "--all", &read.base, commit]).await.map_err(|e| if e.is_empty() { "they share no history".into() } else { e })?;
-    let from = match bases.lines().collect::<Vec<_>>()[..] {
-        [one] if one == commit => return Err("it is on the base branch already".into()),
-        [one] => one.to_string(),
-        _ => return Err("they share more than one last commit".into()),
-    };
+    let from = left_base_at(read, commit).await?;
+    if from == commit {
+        return Err("it is on the base branch already".into());
+    }
     let out = git_raw(&read.dir, &["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--ignore-submodules=none", &from, commit]).await?;
     Ok(out.split(|b| *b == 0).filter(|f| !f.is_empty()).map(|f| String::from_utf8_lossy(f).into_owned()).collect())
+}
+
+/// The commit where `commit`'s branch left the base branch, or last merged it. Err when there's no such one commit. The
+/// caller holds the checkout's lock.
+async fn left_base_at(read: &Read, commit: &str) -> Result<String, String> {
+    let bases = git(&read.dir, &read.remote, &["merge-base", "--all", &read.base, commit]).await.map_err(|e| if e.is_empty() { "they share no history".into() } else { e })?;
+    match bases.lines().collect::<Vec<_>>()[..] {
+        [one] => Ok(one.to_string()),
+        _ => Err("they share more than one last commit".into()),
+    }
+}
+
+/// Whether `commit`'s recipe (`own`, None without one) differs from the base branch's only because the base branch changed
+/// it since `commit`'s branch left it: the branch still has the one it got there. No when Loft can't tell.
+async fn only_behind(state: &AppState, read: &Read, commit: &str, own: Option<&[u8]>) -> bool {
+    if !read.on_base || own == Some(read.text.as_bytes()) {
+        return false;
+    }
+    let lock = state.ci.checkout_lock(&read.dir);
+    let _git = lock.lock().await;
+    let Ok(from) = left_base_at(read, commit).await else { return false };
+    git_raw(&read.dir, &["cat-file", "blob", &format!("{from}:{RECIPE_FILE}")]).await.ok().as_deref() == own
 }
 
 /// Commit `sha` fetched into `read`'s checkout: its full SHA, its tree and its own recipe's bytes (None without one).

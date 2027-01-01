@@ -1074,6 +1074,7 @@ async fn into_spec(state: &AppState, lead: &crate::db::Agent, t: Task, title: &s
             Box::pin(crate::delivery::build_again(state, &d)).await.map_or_else(|| "Its Delivery builds it as its other tickets.".into(), |l| l.trim().to_string())
         }
         "final_fixes" if d.final_ci == "fixing" => format!("Spec PR #{pr} is ready and the Dev is fixing its red CI: once that fix is in, the Delivery builds this ticket before the PR can be merged, and the PR goes back to draft when it starts."),
+        "final_fixes" if d.merging_base => "The Dev is merging the base into the spec branch: once that's in, the Delivery builds this ticket, before its final Code Review.".into(),
         "final_review" | "final_fixes" => "Its Delivery is in its final Code Review: once the Code reviewer passes the spec PR, the Delivery builds this ticket before the PR is marked ready.".into(),
         "planned" => "Its Delivery hasn't started: it builds it with the other tickets once the user starts it.".into(),
         s => format!("Its Delivery builds it once it carries on (it's {s} now)."),

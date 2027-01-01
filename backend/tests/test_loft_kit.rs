@@ -231,6 +231,57 @@ fn a_test_loft_comes_up_in_its_folder_talks_to_the_fakes_and_goes_down_with_no_p
     assert_eq!(listing(&machine), before);
 }
 
+/// Loft is killed while messages wait for a busy agent: started again, it delivers each once, in order, and neither the
+/// one the agent already had nor the cancelled one (#1402).
+#[test]
+fn messages_waiting_for_a_busy_agent_are_delivered_after_loft_is_killed() {
+    let machine = testdir::TempDir::new("kit-machine-crash");
+    let scratch = testdir::TempDir::new("kit-crash");
+    let up = Up::new(&machine, scratch.join("1402"));
+    let (port, folder) = (up.port, up.folder.clone());
+    let handover = serde_json::json!({ "agent": "Dev", "kind": "needs_action", "ticket": "octo/demo#1", "text": "Message two" });
+    let replies = serde_json::json!([
+        { "when": "Stay busy", "reply": "Done", "sleep": 20 },
+        { "when": "Tell the Dev", "reply": "Told", "tools": [{ "name": "message_agent", "arguments": handover }] },
+    ]);
+    std::fs::write(folder.join("claude/replies.json"), replies.to_string()).unwrap();
+    let dev = agents(port).iter().find(|a| a["name"] == "Dev").expect("the Dev")["id"].as_str().unwrap().to_string();
+    let send = |id: &str, text: &str| json(port, "POST", &format!("/api/agents/{id}/messages"), Some(serde_json::json!({ "text": text })))["message"]["id"].clone();
+    // Every prompt the Dev's Claude got, oldest first.
+    let prompts = || {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(folder.join("claude/prompts")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        files.sort();
+        files.iter().map(|f| std::fs::read_to_string(f).unwrap()).filter(|p| p.starts_with("Dev\n")).collect::<Vec<_>>()
+    };
+    let queued = || json(port, "GET", &format!("/api/agents/{dev}"), None)["queued_messages"].as_array().unwrap().len();
+
+    send(&dev, "Stay busy");
+    wait_for("the Dev's run", || prompts().iter().any(|p| p.contains("Stay busy")));
+    send(&dev, "Message one");
+    send("loft", "Tell the Dev");
+    wait_for("the hand-over to wait", || queued() == 2);
+    send(&dev, "Message three");
+    let cancelled = send(&dev, "Message four");
+    assert_eq!(json(port, "POST", &format!("/api/agents/{dev}/messages/{cancelled}/cancel"), None)["ok"], true);
+    assert_eq!(queued(), 3);
+
+    let loft = std::fs::read_to_string(folder.join("pids/loft")).unwrap().lines().next().unwrap().to_string();
+    assert!(Command::new("kill").args(["-9", &loft]).status().unwrap().success());
+    // The fake GitHub outlives it: `down` stops it, for `up` to start both again.
+    up.down();
+    let up = Up::on(&machine, folder.clone(), || port);
+    wait_for("the waiting messages", || prompts().iter().any(|p| p.contains("Message three")));
+    let all = prompts().join("\n=====\n");
+    let at = |t: &str| all.find(t).unwrap_or_else(|| panic!("no {t}: {all}"));
+    assert!(at("Message one") < at("Message two") && at("Message two") < at("Message three"), "{all}");
+    assert!(all.contains("ticket \"octo/demo#1\""), "{all}");
+    for t in ["Stay busy", "Message one", "Message two", "Message three"] {
+        assert_eq!(all.matches(t).count(), 1, "{t}: {all}");
+    }
+    assert!(!all.contains("Message four"), "{all}");
+    up.down();
+}
+
 /// Runs `check` with the port of the kit's fake GitHub, started alone on its own seed, and stops it after.
 fn with_github(check: impl FnOnce(u16) + std::panic::UnwindSafe) {
     let scratch = testdir::TempDir::new("kit-github");

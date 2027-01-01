@@ -25,6 +25,7 @@ public struct DeliveryWidgetSnapshot: Equatable {
             case "stalled": self = .stalled
             case "paused": self = .paused
             case "needs_human": self = .needsYou
+            case "final_fixes" where d.mergingBase == true: self = .running
             case "final_review", "final_fixes": self = .finalReview
             case "ready", "settled": self = .done
             case "merged": self = .merged
@@ -106,7 +107,7 @@ public struct DeliveryWidgetSnapshot: Equatable {
         }
         review = switch d.state {
         case "ready", "settled", "merged": .passed
-        case "final_fixes": .failed
+        case "final_fixes": d.mergingBase == true ? .pending : .failed
         default: .pending
         }
         // Not the spec PR's labels: a ticket's pass labels stay on it for the tickets after. A ticket keeps each

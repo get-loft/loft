@@ -33,8 +33,8 @@ export const systemName = (s: System) => SYSTEMS.find(([v]) => v === s)![1];
 export const helperTerm = (s: System) => (s === "mac" ? "Helper Mac" : "helper computer");
 
 /** Another computer of the user that runs heavy jobs for this Loft. `joining`: allowed, but its helper hasn't called yet. `updating`: it has another version than this Loft,
- *  and gets this one's by itself; `update_error`: why its last try failed. `paused`: it gets no jobs until resumed, whatever its state. */
-export type HelperMac = { id: string; name: string; system: System; state: "online" | "offline" | "joining" | "updating"; paused: boolean; at_once: number; running: number; update_error: string | null; last_seen_at: string };
+ *  and gets this one's by itself; `update_error`: why its last try failed. `paused`: it gets no jobs until resumed, whatever its state. `last_seen_at`: null when its helper never called. */
+export type HelperMac = { id: string; name: string; system: System; state: "online" | "offline" | "joining" | "updating"; paused: boolean; at_once: number; running: number; update_error: string | null; last_seen_at: string | null };
 
 /** A computer that asked to be a helper in the last minutes. While it waits it has its code, and how many seconds that
  *  can still be allowed; `left`: its terminal stopped waiting. */
@@ -82,7 +82,7 @@ export const CODE_SECONDS = 120;
 export function helperState(m: HelperMac): { word: string; text: string; dot: string; sub: string } {
   if (m.paused)
     return { word: "Paused", text: "text-fg-2", dot: "bg-fg-3", sub: m.running ? `Finishing ${m.running} job${m.running === 1 ? "" : "s"}, then gets no more until you resume it` : "Gets no jobs until you resume it" };
-  if (m.state === "offline") return { word: "Offline", text: "text-warn", dot: "bg-warn", sub: `Last seen ${relTime(m.last_seen_at)}` };
+  if (m.state === "offline") return { word: "Offline", text: "text-warn", dot: "bg-warn", sub: m.last_seen_at ? `Last seen ${relTime(m.last_seen_at)}` : "Never connected" };
   if (m.state === "joining") return { word: "Joining", text: "text-fg-2", dot: "bg-fg-3", sub: "Gets jobs once its helper connects" };
   if (m.state === "updating") return { word: "Updating", text: "text-fg-2", dot: "bg-fg-3", sub: m.update_error ? `Couldn't update: ${m.update_error}. Tries again in a few minutes` : "Gets jobs once it has this Loft's version" };
   return { word: "Online", text: "text-good", dot: "bg-good", sub: runningLine(m.running) };

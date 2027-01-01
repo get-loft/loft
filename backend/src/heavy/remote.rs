@@ -1,9 +1,10 @@
 //! Loft's side of the heavy jobs that run on a Helper Mac (its own side is helper.rs).
 //!
 //! The Helper Mac calls, always (ADR 0014). `POST /helper/hello` says which jobs it has, and its answer which to start and
-//! to stop ([`orders`]). For each job it then asks what to run ([`job_route`]) and the files it lacks ([`files_route`]),
-//! and sends the output ([`say_route`]), the results ([`results_route`]) and how it ended ([`end_route`]). What it sends is
-//! numbered, so a call it had to make twice counts once.
+//! to stop ([`orders`]). For each job it then asks what to run ([`job_route`]), the checksums of the files it may have
+//! ([`sums_route`]) and the files it lacks ([`files_route`]), and sends the output ([`say_route`]), the results
+//! ([`results_route`]) and how it ended ([`end_route`]). What it sends is numbered, so a call it had to make twice counts
+//! once.
 //!
 //! When its calls stop, its jobs go on there and Loft waits ([`lost`]): what it couldn't send comes once it calls again.
 //! After [`WAITS`] a job starts again on another Mac, or any computer that [`super::fits`] it ([`give_up`]), and the one there is stopped if that Mac returns. When the
@@ -109,6 +110,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/jobs/{id}", get(job_route))
         .route("/jobs/{id}/files", post(files_route))
+        .route("/jobs/{id}/sums", post(sums_route))
         .route("/jobs/{id}/say/{n}", post(say_route))
         .route("/jobs/{id}/results/{n}", post(results_route))
         .route("/jobs/{id}/end/{n}", post(end_route))
@@ -302,20 +304,35 @@ async fn job_route(State(state): State<AppState>, Extension(mac): Extension<Help
     Ok(Json(Order { agent, command: want.command, cwd: want.cwd, folder: want.folder, bring: want.bring, needs: want.needs, entries, error }))
 }
 
-/// `POST /helper/jobs/{id}/files [path, ...]`: those files of the job's folder, as [`files::pack`] sends them.
-async fn files_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath(id): UrlPath<String>, Json(paths): Json<Vec<String>>) -> Result<Body, ApiError> {
-    let (ws, _, want) = wants(&state, &mac, &id)?;
+/// The agent's workspace, for a Helper Mac that asks about `paths`: all must be in the folder job `id` sends.
+fn sends(state: &AppState, mac: &HelperMac, id: &str, paths: &[String]) -> Result<PathBuf, ApiError> {
+    let (ws, _, want) = wants(state, mac, id)?;
     let Some(folder) = want.folder else { return Err(ApiError(StatusCode::FORBIDDEN, "This job sends no folder.".into())) };
     if let Some(p) = paths.iter().find(|p| !files::under(p, &folder) || files::blocked(&ws, p).is_some()) {
         return Err(ApiError(StatusCode::FORBIDDEN, format!("{p} isn't in the folder this job sends.")));
     }
+    Ok(ws)
+}
+
+/// An answer with what `write` gives its `send`, as it comes.
+fn streamed(write: impl FnOnce(&dyn Fn(Vec<u8>) -> bool) + Send + 'static) -> Body {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::convert::Infallible>>(8);
-    tokio::task::spawn_blocking(move || {
-        // What each one is now is read as it is sent.
-        let entries: Vec<Entry> = paths.into_iter().map(|path| Entry { path, kind: Kind::File { size: 0, mtime: 0, mode: 0 } }).collect();
-        files::pack(&ws, &entries, |bytes| tx.blocking_send(Ok(bytes)).is_ok());
-    });
-    Ok(Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)))
+    tokio::task::spawn_blocking(move || write(&|bytes| tx.blocking_send(Ok(bytes)).is_ok()));
+    Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx))
+}
+
+/// `POST /helper/jobs/{id}/files [path, ...]`: those files of the job's folder, as [`files::pack`] sends them.
+async fn files_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath(id): UrlPath<String>, Json(paths): Json<Vec<String>>) -> Result<Body, ApiError> {
+    let ws = sends(&state, &mac, &id, &paths)?;
+    // What each one is now is read as it is sent.
+    let entries: Vec<Entry> = paths.into_iter().map(|path| Entry { path, kind: Kind::File { size: 0, mtime: 0, mode: 0 } }).collect();
+    Ok(streamed(move |send| files::pack(&ws, &entries, send)))
+}
+
+/// `POST /helper/jobs/{id}/sums [path, ...]`: those files with their checksums, as [`files::sums`] gives them.
+async fn sums_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath(id): UrlPath<String>, Json(paths): Json<Vec<String>>) -> Result<Body, ApiError> {
+    let ws = sends(&state, &mac, &id, &paths)?;
+    Ok(streamed(move |send| files::sums(&ws, &paths, send)))
 }
 
 /// Does the `work` of a call to its end, also when the connection closes meanwhile: that call is made again, and must find
