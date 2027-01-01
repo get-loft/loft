@@ -292,6 +292,14 @@ test("under the CI modes, what the next Delivery will really wait for follows th
   assert.equal(said().getAttribute("data-will-run"), "warning");
   assert.equal(said().textContent, "No CI will run, as far as Loft can see.No CI recipe, and the workflow Tests is turned off on GitHub.");
 
+  // Loft CI waiting for its recipe says it in its own block, the only one.
+  const will_run = { warning: "No CI will run until a CI recipe applies, as far as Loft can see.", text: "No CI recipe, and the workflow `Tests` is turned off on GitHub." };
+  const waiting = await render("/projects/harbor/settings/delivery", ciView({ mode: "loft_ci", loft_ci: true, has_recipe: false, waiting_for_recipe: true, will_run }));
+  assert.equal(waiting.querySelector("[data-will-run]"), null);
+  const block = waiting.querySelector("[data-waiting-for-recipe]")!.textContent!;
+  assert.ok(block.startsWith("On, waiting for the CI recipe.No CI recipe, and the workflow Tests is turned off on GitHub."), block);
+  assert.doesNotMatch(block, /tickets wait for GitHub's CI/);
+
   // A project with no GitHub repo has nothing to say.
   const local = await render("/projects/harbor/settings/delivery", ciView({ will_run: null }));
   assert.equal(local.querySelector("[data-will-run]"), null);
