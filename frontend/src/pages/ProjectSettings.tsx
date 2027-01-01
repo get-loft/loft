@@ -255,8 +255,8 @@ function WillRun({ says }: { says: NonNullable<CiModeView["will_run"]> }) {
   if (!says.warning) return <p className="mt-2.5 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]" data-will-run>{text}</p>;
   return (
     <div className="mt-2.5 rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]" data-will-run="warning">
-      <p className="flex items-center gap-2 text-fg">
-        <span className="size-2 shrink-0 rounded-full border-[1.5px] border-warn" aria-hidden />
+      <p className="flex items-start gap-2 text-fg">
+        <span className="mt-[5px] size-2 shrink-0 rounded-full border-[1.5px] border-warn" aria-hidden />
         {says.warning}
       </p>
       <p className="mt-0.5">{text}</p>
