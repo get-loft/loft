@@ -556,16 +556,18 @@ test("Heavy jobs is right after This Mac, and off a Mac it isn't listed and its 
 
 const RENT = { on: false, kinds: [], price: 0, month: 0, jobs: 5, minutes: 15 };
 const KINDS = [
+  { kind: "n1-standard-1", gpu: "-", gpus: 0, vram_gb: 0, cpus: 1, ram_gb: 3.75, price: 0.06 },
+  { kind: "n2d-standard-16", gpu: "-", gpus: 0, vram_gb: 0, cpus: 16, ram_gb: 64, price: 0.54 },
   { kind: "g2-standard-8", gpu: "L4", gpus: 1, vram_gb: 24, cpus: 8, ram_gb: 32, price: 1.1 },
   { kind: "a10-large", gpu: "A10", gpus: 2, vram_gb: 24, cpus: 30, ram_gb: 200, price: 2.5 },
   { kind: "h100-big", gpu: "H100", gpus: 1, vram_gb: 80, cpus: 26, ram_gb: 225, price: 9 },
 ];
 /** A server that rents computers: what is saved. */
-function rents(settings: object, more: object = {}, problem: string | null = null) {
+function rents(settings: object, more: object = {}, problem: string | null = null, partial = false) {
   const saved: any[] = [];
   const now = (s: object) => serve(queue({ rent: { settings: { ...RENT, ...s }, spent: 0, computers: [], failed: null, ...more } }));
   now(settings);
-  api.rentKinds = async () => ({ kinds: KINDS, problem });
+  api.rentKinds = async () => ({ kinds: KINDS, partial, problem });
   api.saveRent = async (s: any) => (saved.push(s), now(s));
   return saved;
 }
@@ -589,7 +591,12 @@ test("renting is off, and turning it on first asks which computers in which orde
   assert.deepEqual([field("Jobs to wait for").value, field("Longest wait").value, field("Highest price").value, field("Monthly limit").value], ["5", "15", "", ""]);
   await put(field("Highest price"), "3");
   const add = () => dialog()!.querySelector("select")!;
-  assert.deepEqual([...add().options].map((o) => o.textContent), ["Add a kind…", "$1.10 · L4 24 GB · 8 CPUs · 32 GB · g2-standard-8", "$2.50 · 2 × A10 24 GB · 30 CPUs · 200 GB · a10-large"], "none over the price");
+  const groups = () => [...add().querySelectorAll("optgroup")].map((g) => [g.label, ...[...g.children].map((o) => o.textContent)]);
+  const without = ["Without a graphics card", "$0.06 · 1 CPU · 4 GB · n1-standard-1", "$0.54 · 16 CPUs · 64 GB · n2d-standard-16"];
+  await put(field("Highest price"), "1");
+  assert.deepEqual(groups(), [without], "a group with no kind is left out");
+  await put(field("Highest price"), "3");
+  assert.deepEqual(groups(), [without, ["With a graphics card", "$1.10 · L4 24 GB · 8 CPUs · 32 GB · g2-standard-8", "$2.50 · 2 × A10 24 GB · 30 CPUs · 200 GB · a10-large"]], "none over the price");
   await put(add(), "g2-standard-8");
   await put(add(), "a10-large");
   await press(dialog()!.querySelector<HTMLElement>("[aria-label='Move a10-large up']")!);
@@ -616,6 +623,18 @@ test("a rented computer shows its state, price, time and cost, and one that can'
   ]);
   assert.match(card(c.div).textContent!, /Loft couldn't rent a computer the last time: a10-large: no capacity\./);
   assert.match(card(c.div).textContent!, /Spent this month: \$7\.46 of \$40\.00/);
+});
+
+test("when one list of kinds can't be read the others can be chosen, and a chosen one that's missing isn't called not offered", async () => {
+  const problem = "Loft couldn't read the kinds with a graphics card: Brev's tool didn't answer";
+  const saved = rents({ on: true, kinds: ["a100", "n2d-standard-16"], price: 3, month: 40 }, {}, problem, true);
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
+  assert.equal(dialog()!.querySelector("[role=alert]")!.textContent, `${problem}.`);
+  assert.deepEqual([...dialog()!.querySelectorAll("li .flex-1")].map((e) => e.textContent), ["a100", "No graphics card · 16 CPUs · 64 GBn2d-standard-16 · $0.54 an hour"]);
+  await put(dialog()!.querySelector("select")!, "n1-standard-1");
+  await press(inDialog("Save"));
+  assert.deepEqual(saved[0].kinds, ["a100", "n2d-standard-16", "n1-standard-1"], "those chosen before stay, in their order");
 });
 
 test("the dialog says what keeps Loft from renting, which kinds aren't offered or cost too much, and why a save failed", async () => {

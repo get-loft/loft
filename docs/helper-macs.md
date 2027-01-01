@@ -59,7 +59,7 @@ It gets the same jobs as a Linux computer. Its log: `wsl -d Loft tail /home/loft
 
 ### A rented computer
 
-Loft can rent a computer with a strong graphics card for a pile of jobs, and delete it when they are done. This is off
+Loft can rent a computer, with or without a graphics card, for a pile of jobs, and delete it when they are done. This is off
 until you turn it on, and it costs you money. It uses [NVIDIA Brev](https://brev.nvidia.com): make an account there,
 install its command line tool on the main Mac and log in with `brev login`. The main Mac also needs `rustup`, as for a
 Linux computer.
@@ -69,6 +69,9 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
 
 - **Which jobs:** those that wait and may run on any computer (`loft-heavy --any-computer`). While there is room on your own
   computers they run there, and nothing is rented. One is rented at a time.
+- **Which kind:** one without a graphics card suits tests and builds, which need processors, and usually costs less. Choose
+  one with a graphics card for renders and other jobs that use it.
+- **Jobs at once:** one for every 8 CPUs it has, and at least one: a computer with 32 CPUs runs 4.
 - **Which computer:** the first kind on your list. When it isn't offered, costs more than you allow or isn't ready within
   15 minutes, Loft deletes it and tries the next. When none works, the jobs go back to the queue, or end when no computer of yours
   has the programs they need. Both say why.
