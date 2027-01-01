@@ -3800,6 +3800,21 @@ pub(crate) mod tests {
 
     #[test]
     fn a_relative_storage_folder_still_gives_git_an_absolute_ceiling() {
+        // In a process of its own, run from a temp folder: the agent's files are written under the folder it runs in.
+        const CHILD: &str = "LOFT_TEST_RELATIVE_STORAGE";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = crate::testdir::TempDir::new("relative-storage");
+            let out = crate::sys::command(std::env::current_exe().unwrap())
+                .args(["--exact", "agents::tests::a_relative_storage_folder_still_gives_git_an_absolute_ceiling", "--test-threads=1", "--nocapture"])
+                .env(CHILD, "1")
+                .current_dir(&*dir)
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}{}", String::from_utf8_lossy(&out.stderr));
+            assert!(dir.join("agent-local-storage").is_dir(), "its files went elsewhere");
+            return;
+        }
         let st = crate::tasks::tests::state();
         let a = crate::tasks::tests::agent(&st, "Worker");
         let cfg = crate::state::Config { port: 0, storage_dir: "agent-local-storage".into(), xcrun: st.cfg.xcrun.clone(), xcode: st.cfg.xcode.clone(), root: st.cfg.root.clone(), derived_data: st.cfg.derived_data.clone(), simulator: st.cfg.simulator, transcripts: st.cfg.transcripts.clone(), lofts: st.cfg.lofts.clone() };
