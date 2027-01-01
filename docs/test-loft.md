@@ -119,7 +119,8 @@ come from its remote in `remotes/` first, so a file pushed there is what GitHub 
 }
 ```
 
-Each repo needs a sample project of the same name (below). Issues and pull requests share their numbers, as on
+A repo may also have `"workflows": [{ "name": "Tests", "state": "disabled_manually" }]` (none by default): what Project settings
+reads to say which CI can run. Each repo needs a sample project of the same name (below). Issues and pull requests share their numbers, as on
 GitHub; what Loft creates gets the next one. As on GitHub, the comments, labels and assignees calls of an issue
 (`/repos/<owner>/<name>/issues/<n>/comments`, `/labels`, `/assignees`) take a pull request's number too, and what they
 change is kept on the pull request.

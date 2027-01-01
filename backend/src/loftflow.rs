@@ -607,6 +607,16 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
     Ok(format!("Proposed. It waits in the user's Needs you; {name}'s LoftFlow stays as it is unless the user approves it."))
 }
 
+/// Whose saved LoftFlow `project` runs for `me`'s group, "its own" or "the kiln group's": None on Loft's default, the only
+/// one the Ticket reviewers shape.
+pub(crate) fn saved_for(state: &AppState, me: &Agent, project: &str) -> Option<String> {
+    let group = me.team();
+    if saved(state, project).is_some() {
+        return Some("its own".into());
+    }
+    (!group.is_empty() && saved(state, &group_key(group)).is_some()).then(|| format!("the {group} group's"))
+}
+
 /// The LoftFlow `project` runs for `me`'s group as `project_settings` shows it, its steps as `propose_loftflow` takes
 /// them, and where it comes from. When it's the project's own, the group's follows, since a Lead can propose that too.
 pub(crate) fn tool_text(state: &AppState, me: &Agent, project: &str) -> String {

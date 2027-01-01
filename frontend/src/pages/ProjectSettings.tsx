@@ -235,6 +235,7 @@ function CiModeRow({ project, setting: s, ci, onSaved }: { project: string; sett
         >
           {options.map((o) => <CiModeChoice key={o.value} option={o} ci={ci} busy={save.busy} onChoose={() => choose(o.value)} />)}
         </div>
+        {ci.will_run && <WillRun says={ci.will_run} />}
         {ignored && (
           <p className="mt-2.5 text-[12.5px] text-fg-3" data-recipe-ignored>
             {codeParts(ignored).map((t, n) => (n % 2 ? <span key={n} className="font-mono text-fg-2">{t}</span> : t))}
@@ -244,6 +245,21 @@ function CiModeRow({ project, setting: s, ci, onSaved }: { project: string; sett
         <p className="mt-2.5 text-[12.5px] text-fg-3">{APPLIES_NEXT}</p>
         {save.error && <p role="alert" className="mt-1.5 text-[12.5px] text-bad [overflow-wrap:anywhere]">{saveFailed(save.error)}</p>}
       </div>
+    </div>
+  );
+}
+
+/** What the next Delivery will really wait for, under the CI modes: a line, or the warn block when no CI can run. */
+function WillRun({ says }: { says: NonNullable<CiModeView["will_run"]> }) {
+  const text = codeParts(says.text).map((t, n) => (n % 2 ? <span key={n} className="font-mono text-fg">{t}</span> : t));
+  if (!says.warning) return <p className="mt-2.5 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]" data-will-run>{text}</p>;
+  return (
+    <div className="mt-2.5 rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]" data-will-run="warning">
+      <p className="flex items-center gap-2 text-fg">
+        <span className="size-2 shrink-0 rounded-full border-[1.5px] border-warn" aria-hidden />
+        {says.warning}
+      </p>
+      <p className="mt-0.5">{text}</p>
     </div>
   );
 }

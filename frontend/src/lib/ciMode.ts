@@ -20,6 +20,9 @@ export type CiModeView = {
   waiting_for_recipe: boolean;
   /** Waiting, the Lead to ask for one now; null without a Lead. */
   ask_lead?: RecipeAsk | null;
+  /** What the next Delivery's tickets and ready PR will really wait for, as the server words it, names between
+   *  backticks; `warning` when nothing can run. Null for a project with no GitHub repo. */
+  will_run?: { warning: string | null; text: string } | null;
 };
 
 /** The settings the CI mode is made of: one row on the page. */

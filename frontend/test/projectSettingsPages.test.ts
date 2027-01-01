@@ -277,3 +277,22 @@ test("without a recipe the Loft CI modes say they need one; chosen, Loft CI wait
   assert.match(lonely.textContent ?? "", /Add loft-ci\.toml to the base branch: docs\/loft-ci\.md has its format\./);
   assert.equal(lonely.querySelector("[data-ask-lead-recipe]"), null);
 });
+
+test("under the CI modes, what the next Delivery will really wait for follows the mode, as a warning when no CI can run", async () => {
+  const text = "No CI recipe. Each ticket and the ready PR wait for GitHub's CI, where `Builds` can run.";
+  const div = await render("/projects/harbor/settings/delivery", ciView({ has_recipe: false, will_run: { warning: null, text } }));
+  const said = () => div.querySelector("[data-will-run]")!;
+  assert.equal(said().textContent, text.replaceAll("`", ""));
+  assert.equal(said().querySelector(".font-mono")!.textContent, "Builds", "a workflow's name in mono");
+  assert.equal(said().getAttribute("data-will-run"), "true", "a plain line");
+
+  answerCiMode = (view) => Promise.resolve({ ...view, ci: { ...view.ci, will_run: { warning: "No CI will run, as far as Loft can see.", text: "No CI recipe, and the workflow `Tests` is turned off on GitHub." } } });
+  await act(async () => div.querySelector<HTMLElement>('[data-ci-mode="at_the_end"] [role="radio"]')!.click());
+  answerCiMode = (view) => Promise.resolve(view);
+  assert.equal(said().getAttribute("data-will-run"), "warning");
+  assert.equal(said().textContent, "No CI will run, as far as Loft can see.No CI recipe, and the workflow Tests is turned off on GitHub.");
+
+  // A project with no GitHub repo has nothing to say.
+  const local = await render("/projects/harbor/settings/delivery", ciView({ will_run: null }));
+  assert.equal(local.querySelector("[data-will-run]"), null);
+});

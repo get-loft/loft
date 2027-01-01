@@ -319,7 +319,8 @@ class Handler(BaseHTTPRequestHandler):
             if rest == "/actions/runs":
                 return False, (200, {"total_count": 0, "workflow_runs": []})
             if rest == "/actions/workflows":
-                return False, (200, {"total_count": 0, "workflows": []})
+                workflows = r.get("workflows", [])
+                return False, (200, {"total_count": len(workflows), "workflows": workflows})
             if rest == "/labels":
                 return False, (200, [{"name": l} for l in r["labels"]])
             # Lists Loft reads that this fake keeps empty (commits, events, reviews, files, ...).

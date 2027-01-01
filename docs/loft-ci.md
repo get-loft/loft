@@ -19,7 +19,10 @@ and `ci_mode`: `loft_ci` (Loft CI on, GitHub CI with Loft CI off), `loft_ci_and_
 `waiting_for_recipe` (on without a recipe) and `ask_lead`; `PUT /api/project-settings` with `ci_mode` and one of the
 four saves the settings it's made of (`per_ticket` and `at_the_end` turn Loft CI off). The page shows the four as one row
 of radios (#803), each with what it does and its cost; a chosen Loft CI mode without a recipe shows it waits for one,
-with **Ask <Lead> now**.
+with **Ask <Lead> now**. Under them, `ci.will_run` says what the next Delivery's tickets and ready PR will really wait for
+(#1414), from the CI mode, the recipe and the states of the repo's workflows on GitHub, naming those turned off: a
+`text`, with a `warning` when nothing can run. It never says which workflow runs the tests, since Loft can't know.
+The agents' `project_settings` says the same.
 
 A Delivery keeps the CI mode it started with (#801): its Start records `ci_mode` on the Delivery (`loft_ci` as saved,
 else whether the base branch has a recipe; `github_too`; `at_the_end`), and its submits, the mark, the Dev's brief and
