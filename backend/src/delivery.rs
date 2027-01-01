@@ -433,8 +433,8 @@ pub async fn run_ended_with(state: &AppState, agent_id: &str, error: Option<&str
         let ended = rt.delivery_running.remove(agent_id).unwrap_or_default();
         if let Some(q) = rt.delivery_queued.get_mut(agent_id).filter(|q| !q.is_empty()) {
             // The run that takes the queue carries on: it checks these steps too when it ends, whichever
-            // Delivery its own wake is for.
-            q.extend(ended.into_iter().map(|w| (w, None)));
+            // Delivery its own wake is for. In front: the last one is what that run is on ([`build_wakes`]).
+            q.splice(0..0, ended.into_iter().map(|w| (w, None)));
             return;
         }
         ended
@@ -1594,7 +1594,8 @@ fn builds(state: &AppState, all: &[Delivery], a: &crate::db::Agent, ticket: &str
             if t.state() == "closed" || other_dev {
                 return out;
             }
-            if last.contains('#') { short(last) } else { format!("\"{}\"", t.title) }
+            // Any agent can have written the title: on one line, it stays one name in the Lead's wake.
+            if last.contains('#') { short(last) } else { format!("\"{}\"", crate::agents::card_line(&t.title, 80)) }
         }
     };
     out.push(Build { name, of: None, same: last.eq_ignore_ascii_case(ticket), known });
