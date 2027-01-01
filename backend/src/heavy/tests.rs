@@ -182,7 +182,7 @@ fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
         assert!(mac.contains(says), "{says}");
     }
     // One job folder per project, refreshed, wherever the job runs. What a Helper Mac does with it only where one may be used.
-    let keep = ["keep one job folder per project", &format!("`{REFRESH}`"), "delete a key file copied earlier by hand", "If git fails or a clone above `game` ignores it, nothing was copied", "Never refresh a folder while a job that uses it runs or waits", "keep a fixed second folder", "`cp -cR jobs/game jobs/game-2`"];
+    let keep = ["keep one job folder per project", &format!("`{REFRESH}`"), "Key files in a submodule are still copied, as git doesn't list them: give each an `--exclude`", "delete a key file copied earlier by hand", "If git fails, nothing was copied", "exit code 1 and no message: a clone above `game` ignores it, so work on a clone of the project", "Never refresh a folder while a job that uses it runs or waits", "keep a fixed second folder", "`cp -cR jobs/game jobs/game-2`"];
     let sent = ["only the files it doesn't have yet from your earlier jobs are sent", "`--bring jobs/game/.godot`), but never with `--any-computer`, nor from a computer that isn't the user's: a build or cache folder"];
     for says in keep.iter().chain(&sent) {
         assert!(mac.contains(says), "{says}");
@@ -238,7 +238,8 @@ fn the_advised_refresh_leaves_out_what_git_ignores_and_keeps_what_the_job_made()
     assert!(!sh(REFRESH).status.success());
     assert_eq!(there(&["top.key", "gone"]), [false, true]);
     assert!(sh("git init -q . && echo /game/ > .gitignore").status.success());
-    assert!(!sh(REFRESH).status.success());
+    let ignored = sh(REFRESH);
+    assert_eq!((ignored.status.code(), ignored.stderr.as_slice()), (Some(1), b"".as_slice()), "as agents are told");
     assert_eq!(there(&["top.key", "gone"]), [false, true]);
 
     let project = ["keep.cfg", "tracked.key", "sub/top.txt", "app/[id]/page", "new/code"];

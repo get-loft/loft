@@ -295,6 +295,14 @@ async fn one_without_a_graphics_card_runs_a_job_for_every_8_cpus_but_never_two_o
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
     }
     assert_eq!(p.asked(), ["cpu-16"]);
+    // Each has times of its own: its command's alone, however many ran beside it.
+    let ended = st.db.ended_heavy_jobs(9).unwrap();
+    assert_eq!(ended.len(), 4);
+    for j in ended.iter().map(|j| serde_json::from_str::<Job>(j).unwrap()) {
+        let at = |t: &Option<String>| chrono::DateTime::parse_from_rfc3339(t.as_ref().unwrap()).unwrap();
+        assert!(at(&Some(j.asked_at.clone())) < at(&j.started_at) && at(&j.started_at) <= at(&j.ran_at), "{j:?}");
+        assert!(at(&j.ended_at) - at(&j.ran_at) >= chrono::Duration::seconds(2), "about its 4 seconds: {j:?}");
+    }
     gone(&st).await;
     assert!(p.there().is_empty());
     end(full);
