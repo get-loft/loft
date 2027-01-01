@@ -525,7 +525,7 @@ struct ApprovalCard: View {
                         Button { decide("allow_once") } label: { Text(request.remembersAllow ? "Allow" : "Allow once").frame(maxWidth: .infinity) }
                             .buttonStyle(.accent)
                     }
-                    // A kill with no program to name, a change to the checkout and a probe have no rule to save.
+                    // Some have no rule to save, such as a kill with no program to name or a change to the checkout.
                     if request.canAlwaysAllow {
                         confirmingAlways {
                             if request.canAllowOnce {

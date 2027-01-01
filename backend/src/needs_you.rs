@@ -507,6 +507,42 @@ pub(crate) fn collect(state: &AppState) -> Result<Vec<Item>, String> {
         });
     }
 
+    for (name, since, why) in crate::helpers::rent::undeleted(state) {
+        items.push(undeleted_item(state, &name, since, &why));
+    }
+    // Another computer asks to be a helper: the code is the item's text, shown whole on every client beside Allow.
+    for crate::helpers::Waiting { id, title, reason, code, at } in crate::helpers::waiting(state) {
+        let base = format!("/api/helper-macs/asks/{id}");
+        let page = "/settings/heavy";
+        let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| page.to_string(), |web| format!("{web}{page}"));
+        items.push(Item {
+            id: format!("{}:{id}", crate::helpers::ITEM),
+            kind: crate::helpers::ITEM,
+            urgency: 2,
+            title: text(&title, MAX_TITLE),
+            reason: reason.into(),
+            text: code,
+            agent: None,
+            task_id: None,
+            created_at: at,
+            links: vec![],
+            actions: vec![
+                action("approve", "Allow", "POST", base.clone(), json!({ "allow": true })),
+                action("deny", "Deny", "POST", base, json!({ "allow": false })),
+                json!({ "kind": "open", "label": "Open Heavy jobs", "target": { "url": url } }),
+            ],
+            push: (title, "Compare its code in Needs you".into()),
+            project: None,
+            pr: None,
+            loftflow: None,
+            command: None,
+            tool: None,
+            severity: None,
+            diff: None,
+            branches: None,
+        });
+    }
+
     // A Lead's proposed LoftFlow: it changes nothing until you approve it (ADR 0009).
     for p in state.db.loftflow_proposals().map_err(e)? {
         let who = who_name(&p.agent_id);
@@ -2022,6 +2058,39 @@ Backups folder: {}", err.message, backup.dir.display()), MAX_TEXT),
     Ok(items)
 }
 
+/// The item for a rented computer that Loft can't delete: only the provider's own page is left.
+fn undeleted_item(state: &AppState, name: &str, since: String, why: &str) -> Item {
+    use crate::helpers::rent::ITEM;
+    let title = format!("{name} may still cost money");
+    let reason = "Loft can't delete this rented computer, and goes on trying. Look for it in Brev, and delete it there if it is still running.";
+    let page = "/settings/heavy#heavy-rent";
+    let url = crate::tailnet::web_url(state.cfg.port).map_or_else(|| page.to_string(), |web| format!("{web}{page}"));
+    let id = format!("{ITEM}:{name}");
+    let actions = vec![json!({ "kind": "open", "label": "Open Brev", "target": { "url": "https://brev.nvidia.com" } }), json!({ "kind": "open", "label": "Open Heavy jobs", "target": { "url": url } }), dismiss(&id)];
+    Item {
+        kind: ITEM,
+        urgency: 2,
+        agent: None,
+        task_id: None,
+        push: (title.clone(), "Loft can't delete this rented computer".into()),
+        title,
+        reason: reason.into(),
+        text: text(why, MAX_TEXT),
+        created_at: since,
+        links: vec![],
+        actions,
+        project: None,
+        pr: None,
+        loftflow: None,
+        command: None,
+        tool: None,
+        severity: None,
+        diff: None,
+        branches: None,
+        id,
+    }
+}
+
 /// The item for a drive that would last under 5 years: the projection, the rate it is of and what the drive says.
 fn ssd_wear_item(state: &AppState) -> Option<Item> {
     use crate::disk_writes::{WARN_YEARS, WEAR_ITEM, years_text};
@@ -2164,6 +2233,7 @@ pub(crate) fn to_push(i: &Item) -> PushItem {
             "mac_access" => "stuck",
             // A Follow-up waits for the user to decide what happens to it.
             "follow_up" => "task_approval",
+            crate::helpers::ITEM | crate::helpers::rent::ITEM => "task_approval",
             "actions_quota" | "pr_workflows" | "push_workflows" | "delivery_design" | "delivery_checks" | "ci_recipe" => "delivery_stalled",
             k => k,
         },
@@ -2287,9 +2357,9 @@ fn without_recipe_approval(list: &mut Value) {
 
 /// `POST /api/needs-you/{id}/dismiss`: hide an item until it changes (a changed item gets a new id).
 /// Permission prompts and open grill rounds can't be dismissed: they block an agent until answered. Nor can a LoftFlow
-/// proposal: Reject is how it goes.
+/// proposal, nor a Mac that asks to be a Helper Mac: Reject and Deny are how they go.
 pub async fn dismiss_item(State(state): State<AppState>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    if id.starts_with("permission:") || id.starts_with("grill:") || id.starts_with("loftflow:") {
+    if id.starts_with("permission:") || id.starts_with("grill:") || id.starts_with("loftflow:") || id.starts_with("helper_mac:") {
         return Err(ApiError(StatusCode::BAD_REQUEST, "This one needs an answer; it can't be dismissed.".into()));
     }
     if id == "workspaces_not_moved" {
@@ -2546,7 +2616,7 @@ mod tests {
     async fn a_kill_with_no_rule_a_change_to_a_checkout_or_a_probe_offers_no_always_allow() {
         let st = state();
         let dev = agent(&st, "Dev");
-        for (id, tool, rule) in [("k1", "Kill", "Kill(/d/*/App)"), ("k2", "Kill", ""), ("c1", "Checkout", ""), ("c2", "Checkout", "Checkout(/d/loft)"), ("p1", crate::heartbeat::PROBE_TOOL, "")] {
+        for (id, tool, rule) in [("k1", "Kill", "Kill(/d/*/App)"), ("k2", "Kill", ""), ("c1", "Checkout", ""), ("c2", "Checkout", "Checkout(/d/loft)"), ("p1", crate::heartbeat::PROBE_TOOL, ""), ("b1", "Bash", "Bash(pkill *)"), ("b2", "Bash", "")] {
             st.db.save_permission(&PermissionRequest {
                 id: id.into(), agent_id: dev.id.clone(), source: "prompt".into(), tool_name: tool.into(), input: json!({ "command": "pkill sleep" }),
                 reason: String::new(), said: String::new(), rule: rule.into(), status: "pending".into(), created_at: now(),
@@ -2559,6 +2629,14 @@ mod tests {
         assert_eq!(kinds("c1"), vec!["approve", "deny", "open"]);
         assert_eq!(kinds("c2"), vec!["approve", "deny", "open"]);
         assert_eq!(kinds("p1"), vec!["approve", "deny", "open"]);
+        assert!(kinds("b1").contains(&"approve_always"));
+        assert_eq!(kinds("b2"), vec!["approve", "deny", "open"]);
+        // Loft refuses one all the same, also with a rule posted, and the request still waits.
+        for rule in [None, Some("Bash".to_string())] {
+            assert!(crate::agents::decide(&st, "b2", "allow_always", rule, None, None).is_err());
+        }
+        assert!(!st.db.get_agent(&dev.id).unwrap().unwrap().allowed_tools.contains(&"Bash".to_string()));
+        crate::agents::decide(&st, "b2", "allow_once", None, None, None).unwrap();
         let p1 = items.iter().find(|i| i.id == "permission:p1").unwrap();
         assert!(p1.text.starts_with("$ pkill sleep"), "the exact command shows: {}", p1.text);
     }

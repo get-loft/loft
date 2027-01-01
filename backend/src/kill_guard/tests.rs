@@ -27,6 +27,11 @@ fn kills_by_name_run_through_loft_without_asking() {
         "env FOO=1 pkill x",
         "nohup killall x >/dev/null 2>&1 &",
         "timeout 5 kill 12",
+        "loft-heavy kill 12",
+        "loft-heavy timeout 5 pkill x",
+        "loft-heavy --folder game --mac Attic kill 12",
+        "loft-heavy --needs ffmpeg kill 12",
+        "loft-heavy --any-computer kill 12",
         "nice -n 5 kill 12",
         "exec kill 12",
         "find . -name x -exec kill {} \\;",
@@ -56,6 +61,16 @@ fn kills_that_skip_loft_are_refused() {
         "command kill 12",
         "builtin kill 12",
         "nohup /bin/kill 12 &",
+        "loft-heavy /bin/kill 12",
+        "loft-heavy sudo kill 12",
+        "loft-heavy --folder game --bring game/out sudo kill 12",
+        "loft-heavy --folder=game --mac Attic -- /bin/kill 12",
+        "loft-heavy --needs ffmpeg --mac Attic /bin/kill 12",
+        "loft-heavy --any-computer /bin/kill 12",
+        "loft-heavy --any-computer --folder game sudo kill 12",
+        "loft-heavy sh -c 'kill 12'",
+        "loft-heavy timeout 5 bash -c 'kill 12'",
+        "PATH=/bin loft-heavy kill 12",
         "pgrep x | xargs /bin/kill",
         "find . -exec /bin/kill {} \\;",
         "sh -c 'kill 12'",
@@ -3269,4 +3284,30 @@ async fn loft_says_the_program_is_in_a_variable_and_hints_to_write_it_literally(
         let said = if decision == "deny" { &v["message"] } else { &v["hint"] };
         assert_eq!(said.as_str().is_some_and(|s| s.contains("write the program literally")), variable, "{v}");
     }
+}
+
+/// A heavy job (heavy.rs) changes the user's checkout as its command does, and asks as it does.
+#[cfg(unix)]
+#[test]
+fn a_heavy_job_changes_what_its_command_changes() {
+    let ceiling = [PathBuf::from(STORAGE)];
+    let at = |command: &str, cwd: &str| checkout_changes(command, Path::new(cwd), &ceiling).into_iter().map(|c| (c.folder, c.command)).collect::<Vec<_>>();
+    for (command, cwd) in [
+        ("git reset --hard", USER),
+        ("git -C /nowhere/dev/loft commit -m x", CLONE),
+        ("env GIT_DIR=/nowhere/dev/loft/.git git reset --hard", CLONE),
+        ("sh -c 'cd /nowhere/dev/loft && git checkout main'", CLONE),
+        ("cargo build", USER),
+        ("timeout 60 pnpm --dir /nowhere/dev/loft install", CLONE),
+        ("$T commit", CLONE),
+        ("$T commit", USER),
+        ("git status", USER),
+        ("git commit -m x", CLONE),
+    ] {
+        for heavy in ["loft-heavy", "loft-heavy --folder game --bring game/out --mac=Attic", "loft-heavy --any-computer --folder game"] {
+            assert_eq!(at(&format!("{heavy} {command}"), cwd), at(command, cwd), "{heavy} {command} in {cwd}");
+        }
+    }
+    assert!(!at("loft-heavy git reset --hard", USER).is_empty());
+    assert!(!at("cd /nowhere/dev/loft && loft-heavy git reset --hard", CLONE).is_empty());
 }

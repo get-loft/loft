@@ -45,7 +45,8 @@ def sha_of(*parts):
 
 class Store:
     """The state file: {"user": login, "repos": {"owner/name": repo}}; each repo holds "default_branch",
-    "issues" and "pulls" (by number, as strings), "refs" ({branch: sha}), "files" ({path: text}), "labels"."""
+    "issues" and "pulls" (by number, as strings), "refs" ({branch: sha}), "files" ({path: text}), "labels",
+    "workflows" ({name, state})."""
 
     def __init__(self, dir, seed):
         self.path = os.path.join(dir, "state.json")
@@ -60,7 +61,7 @@ class Store:
             branch = r.get("default_branch", "main")
             repo = {"default_branch": branch, "private": r.get("private", True), "issues": {}, "pulls": {},
                     "refs": dict({branch: sha_of(slug, branch)}, **r.get("refs", {})), "files": r.get("files", {}),
-                    "labels": r.get("labels", []), "next": 1}
+                    "labels": r.get("labels", []), "workflows": r.get("workflows", []), "next": 1}
             for i in r.get("issues", []):
                 repo["issues"][str(i["number"])] = issue_of(slug, i, state["user"])
             for p in r.get("pulls", []):
@@ -319,7 +320,8 @@ class Handler(BaseHTTPRequestHandler):
             if rest == "/actions/runs":
                 return False, (200, {"total_count": 0, "workflow_runs": []})
             if rest == "/actions/workflows":
-                return False, (200, {"total_count": 0, "workflows": []})
+                workflows = r.get("workflows", [])
+                return False, (200, {"total_count": len(workflows), "workflows": workflows})
             if rest == "/labels":
                 return False, (200, [{"name": l} for l in r["labels"]])
             # Lists Loft reads that this fake keeps empty (commits, events, reviews, files, ...).

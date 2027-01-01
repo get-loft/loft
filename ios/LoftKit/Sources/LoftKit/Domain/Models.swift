@@ -302,12 +302,12 @@ public struct PermissionRequest: Codable, Identifiable, Hashable {
     /// The permission to ask those questions, or the questions themselves: either way, the questions are what's asked.
     public var asksQuestions: Bool { isQuestions || toolName == "AskUserQuestion" }
 
-    /// Whether Always allow can save something. A Kill's rule is only ever one Loft made for a program it can
-    /// name (the backend checks it), so an empty rule means none.
+    /// Whether Always allow can save something. No rule means there is none to save (a Kill with no program Loft
+    /// can name, a heavy job whose command it can't read), and the backend refuses one.
     public var canAlwaysAllow: Bool {
         // A change to the user's checkout, a new heartbeat probe or watch command, and a CI recipe a Lead tries, are only
         // ever allowed once.
-        !["Checkout", "Probe", "LoftCiTry"].contains(toolName) && (toolName != "Kill" || !(rule ?? "").isEmpty)
+        !["Checkout", "Probe", "LoftCiTry"].contains(toolName) && !(rule ?? "").isEmpty
     }
 
     /// Whether it can be allowed this once. An agent's own request (`request_permission`) asks for the rule itself:

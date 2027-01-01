@@ -19,7 +19,11 @@ and `ci_mode`: `loft_ci` (Loft CI on, GitHub CI with Loft CI off), `loft_ci_and_
 `waiting_for_recipe` (on without a recipe) and `ask_lead`; `PUT /api/project-settings` with `ci_mode` and one of the
 four saves the settings it's made of (`per_ticket` and `at_the_end` turn Loft CI off). The page shows the four as one row
 of radios (#803), each with what it does and its cost; a chosen Loft CI mode without a recipe shows it waits for one,
-with **Ask <Lead> now**.
+with **Ask <Lead> now**. Under them, `ci.will_run` says what the next Delivery's tickets and ready PR will really wait for
+(#1414), from the CI mode, the recipe and the states of the repo's workflows on GitHub, naming those turned off: a
+`text`, with a `warning` when nothing can run. It never says which workflow runs the tests, since Loft can't know.
+Loft CI waiting for its recipe shows the `text` in its own block.
+The agents' `project_settings` says the same.
 
 A Delivery keeps the CI mode it started with (#801): its Start records `ci_mode` on the Delivery (`loft_ci` as saved,
 else whether the base branch has a recipe; `github_too`; `at_the_end`), and its submits, the mark, the Dev's brief and
@@ -160,11 +164,14 @@ paths = ["backend/**", "Cargo.lock"]
   merged into the branch or not, doesn't.
 - **What always runs:** the prepare commands, and a check without `paths`. Every check runs when the branch changed
   `loft-ci.toml` (or has another one than its base), when Loft couldn't compare the branch with its base, and in a
-  Delivery with no final Code Review, since nothing would run the skipped checks after it.
+  Delivery with no final review, since nothing would run the skipped checks after it.
 - **When the final Code Review goes away meanwhile** (the Code reviewer left the team, or the LoftFlow lost the step) and
   a ticket's CI run skipped a check, Loft CI runs the whole recipe on the PR's last commit, and the PR stays a draft until
   it's green. Red, it's a final round for the Dev; one this machine couldn't run stalls the Delivery, and Resume asks for
-  it again.
+  it again. The same happens with no final Code Review when a spec's last commit came after its tickets' CI runs, as the
+  merge of the base does.
+- **When the final review has more than the Code reviewer, or no Code reviewer**, the PR stays a draft in the same way
+  after everyone in it passed, until every check is green on its last commit.
 - **The final review runs the whole recipe**, a standalone ticket's too, even when a ticket's green run has the same
   content: a list of paths can miss one. So does a run asked for through the API, and a recipe the Lead tries.
 - **A green run that skipped a check** closes its ticket like any other, but never counts as a run of the whole recipe,
@@ -619,7 +626,9 @@ repo's CI on GitHub, ticket by ticket:
   it. When that commit is behind the PR's base, because the base was merged after it, the run takes the branch's newest
   commit on GitHub instead, since the base's recipe may need files only the merge brought, and the submit's answer says
   so; when GitHub can't say, the run is of the last commit listed. The ticket's commits stay those the Dev listed, and
-  its row says the run was reused only when it is another commit's than the one it was asked for. A reviewer's commits
+  its row says the run was reused only when it is another commit's than the one it was asked for. A spec's ticket is taken
+  in while the whole spec branch is behind, and its run uses the base's recipe as it is now: a branch that still has the
+  recipe it left the base with doesn't change it, so nobody is asked to approve it. A reviewer's commits
   with its verdict get a CI run of their own. Content that already has a green CI run reuses it. These runs can skip a
   check by its paths ([Checks by path](#checks-by-path)); the final Code Review's never does.
 - The ticket closes once its reviewers passed and its CI run is green. When only the CI run is left, the Delivery
@@ -754,7 +763,8 @@ Their briefs change in a project with Loft CI:
 
 - **Dev**: runs only what it needs to build and check its work (the tests its change touches), not the whole suite,
   before each submit, and reads its ticket's CI run when it needs it. A red one comes back in its Change round anyway.
-  The wakes of a Change round and of the final round say it too, and so do the refusal of a branch behind its base and
+  The wakes of a Change round and of the final round say it too, and so do the refusal of a branch behind its base (a
+  standalone ticket's, or the final round's), the wake to merge the base before a spec's final Code Review, and
   the prompt's rule on merging the base (which, for an agent with projects of both kinds, names those with Loft CI). In
   a round for a red CI on the ready PR, it's GitHub's CI that runs the whole suite.
 - **Every reviewer** (QA, Code reviewer, Security, Designer), on a ticket: to know whether a test passes on the commit,

@@ -5,8 +5,9 @@ import { applyPick, createPayload, currentPick, EMPTY_FORM, refillTemplate, role
 import { RoleField } from "./RolePicker";
 import { INTERVALS, PROJECTS_SUB, roleHint } from "./Inspector";
 import { useFreshRepos } from "../../hooks/lists";
-import { harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
+import { harnessIn, modelIn, useHarnesses, versionNote } from "../../hooks/useHarnesses";
 import type { HarnessId } from "../../lib/api";
+import { ModelOptions } from "./ModelOptions";
 import { GroupInput, ProjectsField } from "./ProjectsField";
 import { teamOf, withTyped } from "../../lib/team";
 import { codexWarning } from "../../lib/permissionModes";
@@ -143,9 +144,9 @@ export function NewAgentDialog({ groups, projects, onClose, onImport, onCreated 
               setModelPicked(true);
               set("model", e.target.value);
             }}>
-              {modelsWith(harness, model).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+              <ModelOptions harness={harness} current={model} />
             </select>
-            <span className="block text-[11.5px] text-fg-3">{modelIn(harness, model).description}</span>
+            <span className="block text-[11.5px] text-fg-3">{[modelIn(harness, model).description, versionNote(harness, model)].filter(Boolean).join(" · ")}</span>
           </label>
         </div>
         {/* A new agent starts on Auto, which on Codex runs without asking. */}

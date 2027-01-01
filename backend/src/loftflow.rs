@@ -34,11 +34,12 @@ pub enum Kind {
     Build,
     /// Reviewers check each ticket.
     Check,
-    /// The Code reviewer reviews the whole spec PR once every ticket is closed.
+    /// The final review: its reviewers check the whole spec PR once every ticket is closed, all at once (#1401).
     FinalReview,
 }
 
-/// A role in a step, and the label a ticket needs for it to apply (none: every ticket).
+/// A role in a step, and the label a ticket needs for it to apply (none: every ticket). In the final review, the label
+/// at least one ticket of the spec needs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRole {
     pub role: String,
@@ -135,22 +136,25 @@ async fn project_flow_changed(state: &AppState, project: &str, group: &str, desi
     }
 }
 
-/// Whether the flow `project` runs for `group` ends with the final Code Review.
-pub fn has_final_review(state: &AppState, project: &str, group: &str) -> bool {
-    flow(state, project, group).steps.iter().any(|s| s.kind == Kind::FinalReview && s.on)
+/// The roles of the final review the flow `project` runs for `group` ends with, each with the label a ticket of the spec
+/// needs for it. Empty without one.
+pub fn final_roles(state: &AppState, project: &str, group: &str) -> Vec<StepRole> {
+    flow(state, project, group).steps.into_iter().filter(|s| s.kind == Kind::FinalReview && s.on).flat_map(|s| s.roles).collect()
 }
 
 /// A reviewer role of a flow ([`reviewer_roles`]).
 pub struct Reviewer {
     pub role: String,
-    /// The label each of its check steps needs (None: every ticket); empty when it only does the final Code Review.
+    /// The label each of its check steps needs (None: every ticket); empty when it's only in the final review.
     pub labels: Vec<Option<String>>,
-    /// The Code reviewer of the flow's final Code Review.
+    /// Whether it's in the flow's final review.
     pub final_review: bool,
+    /// The label a ticket of the spec needs for it to be in that final review (None: every spec).
+    pub final_label: Option<String>,
 }
 
 /// The reviewer roles of the flow `project` runs for `group`, each once in flow order: the roles of its check steps,
-/// then the Code reviewer when the flow ends with the final Code Review and no check step has it. A Delivery's checks
+/// then those only its final review has. A Delivery's checks
 /// with no agent and `list_projects`' both go by it (#700). The Design step isn't one.
 pub fn reviewer_roles(state: &AppState, project: &str, group: &str) -> Vec<Reviewer> {
     let f = flow(state, project, group);
@@ -158,13 +162,13 @@ pub fn reviewer_roles(state: &AppState, project: &str, group: &str) -> Vec<Revie
     for r in f.steps.iter().filter(|s| s.kind == Kind::Check && s.on).flat_map(|s| &s.roles) {
         match out.iter_mut().find(|o| o.role == r.role) {
             Some(o) => o.labels.push(r.label.clone()),
-            None => out.push(Reviewer { role: r.role.clone(), labels: vec![r.label.clone()], final_review: false }),
+            None => out.push(Reviewer { role: r.role.clone(), labels: vec![r.label.clone()], final_review: false, final_label: None }),
         }
     }
-    if f.steps.iter().any(|s| s.kind == Kind::FinalReview && s.on) {
-        match out.iter_mut().find(|o| o.role == "code_reviewer") {
-            Some(o) => o.final_review = true,
-            None => out.push(Reviewer { role: "code_reviewer".into(), labels: vec![], final_review: true }),
+    for r in f.steps.iter().filter(|s| s.kind == Kind::FinalReview && s.on).flat_map(|s| &s.roles) {
+        match out.iter_mut().find(|o| o.role == r.role) {
+            Some(o) => (o.final_review, o.final_label) = (true, r.label.clone()),
+            None => out.push(Reviewer { role: r.role.clone(), labels: vec![], final_review: true, final_label: r.label.clone() }),
         }
     }
     out
@@ -176,7 +180,7 @@ fn group_flow(state: &AppState, group: &str) -> LoftFlow {
 }
 
 /// Checks a flow the user sent and tidies its labels (trimmed; an empty one is none). The shape is fixed: an
-/// optional Design step first, the Build, the check steps, and an optional final Code Review last.
+/// optional Design step first, the Build, the check steps, and an optional final review last.
 fn valid(mut f: LoftFlow) -> Result<LoftFlow, String> {
     if f.steps.len() > MAX_STEPS {
         return Err(format!("A LoftFlow has at most {MAX_STEPS} steps."));
@@ -200,18 +204,19 @@ fn valid(mut f: LoftFlow) -> Result<LoftFlow, String> {
             Kind::Build if !only("dev", None) => return Err("The Build step has the Dev alone, on every ticket.".into()),
             Kind::Check if i < build => return Err("Check steps come after the Build.".into()),
             Kind::Check if s.roles.is_empty() => return Err("A check step has at least one role.".into()),
-            Kind::FinalReview if i != f.steps.len() - 1 => return Err("The final Code Review is the last step.".into()),
-            Kind::FinalReview if !only("code_reviewer", None) => return Err("The final Code Review has the Code reviewer alone.".into()),
+            Kind::FinalReview if i != f.steps.len() - 1 => return Err("The final review is the last step.".into()),
+            Kind::FinalReview if s.roles.is_empty() => return Err("The final review has at least one role: remove the step instead.".into()),
             _ => {}
         }
         if !s.on && s.kind != Kind::Design {
             return Err("Only the Design step can be off: remove another step instead.".into());
         }
-        if s.kind == Kind::Check {
+        if matches!(s.kind, Kind::Check | Kind::FinalReview) {
             for (j, r) in s.roles.iter().enumerate() {
                 if !crate::project_settings::REVIEWER_ROLES.iter().any(|(k, _)| *k == r.role) {
                     let roles = crate::project_settings::REVIEWER_ROLES.iter().map(|(k, _)| format!("`{k}`")).collect::<Vec<_>>().join(", ");
-                    return Err(format!("`{}` can't check tickets: a check step takes {roles}.", r.role));
+                    let what = if s.kind == Kind::Check { "check tickets: a check step" } else { "check a finished spec: the final review" };
+                    return Err(format!("`{}` can't {what} takes {roles}.", r.role));
                 }
                 if s.roles[..j].iter().any(|o| o.role == r.role) {
                     return Err(format!("`{}` is twice in one step.", r.role));
@@ -529,7 +534,7 @@ fn draft_prompt(state: &AppState, project: &str, group: &str, text: &str) -> Str
 pub fn mcp_tools() -> Vec<Value> {
     vec![json!({
         "name": "propose_loftflow",
-        "description": "As a Lead: propose a whole new LoftFlow for one of your projects, or for your own group (`group`: the flow its projects follow unless they have their own), with a short title and your reason. It changes nothing: it waits in the user's Needs you, showing the flow now and the one you propose, and applies only if the user approves it. A new proposal replaces the one the project (or the group) had waiting. Read the current flow first: `steps` is the whole list, in order, each `{ kind, roles: [{ role, label? }], on }`. `kind` is `design` (optional, first: the Designer only on `ui`, `on` true or false), `build` (exactly one: the Dev), `check` (after the build: one or more of `qa`, `security`, `designer`, `code_reviewer`, each on every ticket or only on tickets with its `label`, all running together) or `final_review` (optional, last: the Code reviewer).",
+        "description": "As a Lead: propose a whole new LoftFlow for one of your projects, or for your own group (`group`: the flow its projects follow unless they have their own), with a short title and your reason. It changes nothing: it waits in the user's Needs you, showing the flow now and the one you propose, and applies only if the user approves it. A new proposal replaces the one the project (or the group) had waiting. Read the current flow first with `project_settings`: `steps` is the whole list, in order, each `{ kind, roles: [{ role, label? }], on }`. `kind` is `design` (optional, first: the Designer only on `ui`, `on` true or false), `build` (exactly one: the Dev), `check` (after the build: one or more of `qa`, `security`, `designer`, `code_reviewer`, each on every ticket or only on tickets with its `label`, all running together) or `final_review` (optional, last: one or more of the same roles as a check step, all checking the whole spec PR at the same time once the spec's last ticket closes, each on every spec or only on specs with at least one ticket that has its `label`; the PR goes ready once all of them passed it).",
         "inputSchema": { "type": "object", "properties": {
             "project": { "type": "string", "description": "The project; your main project when omitted." },
             "group": { "type": "string", "description": "Your own group's name, to propose its flow instead of a project's." },
@@ -600,6 +605,35 @@ fn propose(state: &AppState, me: &Agent, args: &Value) -> Result<String, String>
         })
         .map_err(|e| e.to_string())?;
     Ok(format!("Proposed. It waits in the user's Needs you; {name}'s LoftFlow stays as it is unless the user approves it."))
+}
+
+/// Whose saved LoftFlow `project` runs for `me`'s group, "its own" or "the kiln group's": None on Loft's default, the only
+/// one the Ticket reviewers shape.
+pub(crate) fn saved_for(state: &AppState, me: &Agent, project: &str) -> Option<String> {
+    let group = me.team();
+    if saved(state, project).is_some() {
+        return Some("its own".into());
+    }
+    (!group.is_empty() && saved(state, &group_key(group)).is_some()).then(|| format!("the {group} group's"))
+}
+
+/// The LoftFlow `project` runs for `me`'s group as `project_settings` shows it, its steps as `propose_loftflow` takes
+/// them, and where it comes from. When it's the project's own, the group's follows, since a Lead can propose that too.
+pub(crate) fn tool_text(state: &AppState, me: &Agent, project: &str) -> String {
+    let steps = |f: &LoftFlow| serde_json::to_string(&f.steps).unwrap_or_default();
+    let group = me.team();
+    let groups = (!group.is_empty()).then(|| saved(state, &group_key(group))).flatten();
+    let own = saved(state, project).is_some();
+    let from = match (own, &groups) {
+        (true, _) => "its own".to_string(),
+        (false, Some(_)) => format!("it follows the {group} group's"),
+        (false, None) => "Loft's default".to_string(),
+    };
+    let mut out = format!("LoftFlow of {project} ({from}), its steps in order: {}", steps(&flow(state, project, group)));
+    if let (true, Some(g)) = (own, &groups) {
+        out += &format!("\nLoftFlow of the {group} group, for its projects without their own: {}", steps(g));
+    }
+    out
 }
 
 /// The group of the Lead that sent proposal `p`: the project's flow it compares with is the one the project runs for
@@ -735,7 +769,7 @@ mod tests {
         assert_eq!(checks(&st, "rv", ""), vec![vec![role("security", None), role("code_reviewer", None)]]);
         crate::project_settings::set(&st, "none", "ticket_reviewers", &json!([]), None).unwrap();
         assert!(checks(&st, "none", "").is_empty());
-        assert!(has_final_review(&st, "none", ""));
+        assert!(!final_roles(&st, "none", "").is_empty());
     }
 
     /// #700: one list of a flow's reviewer roles, for a Delivery's checks with no agent and for `list_projects`.
@@ -766,7 +800,7 @@ mod tests {
         let v = put(&st, "loft", mine.clone()).await.ok().unwrap();
         assert_eq!(v["default"], false);
         assert_eq!(v["flow"]["steps"][2]["roles"], json!([{ "role": "security", "label": "backend" }, { "role": "designer" }]), "labels tidied");
-        assert!(!has_final_review(&st, "loft", ""), "the final Code Review was removed");
+        assert!(final_roles(&st, "loft", "").is_empty(), "the final Code Review was removed");
         assert_eq!(checks(&st, "loft", "").len(), 2);
         put(&st, "loft", v["flow"]["steps"].clone()).await.ok().unwrap(); // no change: no line
         let log = get(&st, "loft").await["log"].as_array().unwrap().clone();
@@ -803,7 +837,10 @@ mod tests {
             json!([b, { "kind": "check", "roles": [{ "role": "qa", "label": "x".repeat(51) }] }]),
             json!([{ "kind": "build", "roles": [{ "role": "qa" }] }]),
             json!([{ "kind": "design", "roles": [{ "role": "designer" }] }, b]),
-            json!([b, { "kind": "final_review", "roles": [{ "role": "qa" }] }]),
+            json!([b, { "kind": "final_review", "roles": [] }]),
+            json!([b, { "kind": "final_review", "roles": [{ "role": "dev" }] }]),
+            json!([b, { "kind": "final_review", "roles": [{ "role": "qa" }, { "role": "qa", "label": "ui" }] }]),
+            json!([b, { "kind": "final_review", "roles": [{ "role": "qa" }], "on": false }]),
             json!([b, { "kind": "lead", "roles": [{ "role": "lead" }] }]),
             json!("build"),
             json!(std::iter::once(b.clone()).chain(std::iter::repeat_n(qa.clone(), MAX_STEPS)).collect::<Vec<_>>()),
@@ -817,7 +854,43 @@ mod tests {
         put(&st, "loft", default_json()).await.ok().unwrap();
         put(&st, "loft", json!([{ "kind": "design", "roles": [{ "role": "designer", "label": "ui" }], "on": true }, b, qa, cr])).await.ok().unwrap();
         put(&st, "loft", json!([b])).await.ok().unwrap();
-        assert!(checks(&st, "loft", "").is_empty() && !has_final_review(&st, "loft", ""));
+        assert!(checks(&st, "loft", "").is_empty() && final_roles(&st, "loft", "").is_empty());
+    }
+
+    /// #1401: the last step takes QA, Security and the Designer too, each on every spec or only with a label.
+    #[tokio::test]
+    async fn the_final_review_takes_one_or_more_reviewers_with_their_labels() {
+        let st = crate::tasks::tests::state();
+        let steps = json!([
+            { "kind": "build", "roles": [{ "role": "dev" }], "on": true },
+            { "kind": "final_review", "roles": [{ "role": "code_reviewer" }, { "role": "qa" }, { "role": "security", "label": "api" }, { "role": "designer", "label": "ui" }], "on": true },
+        ]);
+        let v = put(&st, "loft", steps.clone()).await.ok().unwrap();
+        assert_eq!(v["flow"]["steps"], steps);
+        let got: Vec<_> = reviewer_roles(&st, "loft", "").into_iter().map(|r| (r.role, r.labels.len(), r.final_review, r.final_label)).collect();
+        assert_eq!(got, [("code_reviewer".into(), 0, true, None), ("qa".into(), 0, true, None), ("security".into(), 0, true, Some("api".into())), ("designer".to_string(), 0, true, Some("ui".to_string()))]);
+        // Without the Code reviewer too.
+        put(&st, "loft", json!([{ "kind": "build", "roles": [{ "role": "dev" }] }, { "kind": "final_review", "roles": [{ "role": "qa" }] }])).await.ok().unwrap();
+        assert!(!final_roles(&st, "loft", "").is_empty());
+    }
+
+    /// #1401: a Lead reads the flow its project runs, its own, its group's or the default, before it proposes one.
+    #[tokio::test]
+    async fn project_settings_shows_the_lead_the_flow_its_project_runs() {
+        let st = crate::tasks::tests::state();
+        let lead = in_group(&st, "Kiln Lead", "lead", "Kiln", &["kiln"]);
+        let read = async || crate::project_settings::mcp_call(&st, &lead, "project_settings", &json!({ "project": "kiln" })).await.unwrap().unwrap();
+        let text = read().await;
+        assert!(text.contains(&format!("LoftFlow of kiln (Loft's default), its steps in order: {}", serde_json::to_string(&default_flow(&st, "kiln").steps).unwrap())), "{text}");
+        let _ = put_group(&st, "Kiln", qa_only()).await.ok().unwrap();
+        let text = read().await;
+        assert!(text.contains("LoftFlow of kiln (it follows the Kiln group's), its steps in order: "), "{text}");
+        assert!(!text.contains("LoftFlow of the Kiln group"), "said once: {text}");
+        let mine = json!([{ "kind": "build", "roles": [{ "role": "dev" }] }, { "kind": "final_review", "roles": [{ "role": "designer", "label": "ui" }] }]);
+        put(&st, "kiln", mine).await.ok().unwrap();
+        let text = read().await;
+        assert!(text.contains(r#"LoftFlow of kiln (its own), its steps in order: [{"kind":"build","roles":[{"role":"dev"}],"on":true},{"kind":"final_review","roles":[{"role":"designer","label":"ui"}],"on":true}]"#), "{text}");
+        assert!(text.contains("LoftFlow of the Kiln group, for its projects without their own: "), "{text}");
     }
 
     #[tokio::test]
@@ -833,7 +906,8 @@ mod tests {
         let tools = crate::mcp::tools(&crate::tasks::tests::state());
         for t in tools.as_array().unwrap() {
             let text = t.to_string().to_lowercase();
-            assert!(t["name"] == "propose_loftflow" || !text.contains("loftflow"), "{}", t["name"]);
+            // `propose_loftflow` waits for the user, and `project_settings` only reads it.
+            assert!(["propose_loftflow", "project_settings"].iter().any(|n| t["name"] == *n) || !text.contains("loftflow"), "{}", t["name"]);
         }
     }
 
@@ -1013,7 +1087,7 @@ mod tests {
         put_group(&st, "Kiln", qa_only()).await.ok().unwrap();
         assert_eq!(checks(&st, "api", "Kiln"), vec![vec![role("qa", None)]]);
         assert_eq!(checks(&st, "web", "Kiln"), vec![vec![role("qa", None)]]);
-        assert!(!has_final_review(&st, "web", "Kiln"));
+        assert!(final_roles(&st, "web", "Kiln").is_empty());
         // A project's own flow wins over its group's.
         put(&st, "web", security_first()).await.ok().unwrap();
         assert_eq!(checks(&st, "web", "Kiln"), vec![vec![role("security", None)], vec![role("qa", None)]]);
@@ -1037,7 +1111,7 @@ mod tests {
         put_group(&st, "Oak", security_first()).await.ok().unwrap();
         assert_eq!(checks(&st, "shared", "Kiln"), vec![vec![role("qa", None)]]);
         assert_eq!(checks(&st, "shared", "Oak"), vec![vec![role("security", None)], vec![role("qa", None)]]);
-        assert!(has_final_review(&st, "shared", "Oak") && !has_final_review(&st, "shared", "Kiln"));
+        assert!(!final_roles(&st, "shared", "Oak").is_empty() && final_roles(&st, "shared", "Kiln").is_empty());
     }
 
     #[tokio::test]

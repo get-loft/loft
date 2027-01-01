@@ -4,7 +4,7 @@ import { MAC_ONLY, machine, offered, onMac, simulatorPage } from "../src/lib/pla
 import { fixedShortcuts, shortcutAction } from "../src/lib/shortcuts.ts";
 
 // What /api/info answers on each system (the rest of its features trimmed).
-const mac = { platform: "macos", features: ["tasks", "reply", "simulator", "voice", "mac_access", "terminal_login", "herdr"] };
+const mac = { platform: "macos", features: ["tasks", "reply", "simulator", "voice", "mac_access", "terminal_login", "herdr", "heavy_jobs"] };
 const linux = { platform: "linux", features: ["tasks", "reply"] };
 
 // Whether the page was built on a Mac (vite.config.ts): what it goes by until /api/info names the platform.

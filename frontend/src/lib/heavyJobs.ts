@@ -1,0 +1,139 @@
+import { parseSlots } from "./loftCi.ts";
+import { fmtSpan, relTime } from "./time.ts";
+
+/** A heavy job, as `GET /api/heavy-jobs` lists it. */
+export type HeavyJob = {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  command: string;
+  /** The Mac it runs on, or ran on. */
+  mac: string;
+  /** The Mac it asked for, if it did. */
+  only: string | null;
+  /** It may run on any computer, a Linux one too. */
+  any?: boolean;
+  /** The Helper Mac it runs on, or ran on: null for this Mac. */
+  helper: string | null;
+  /** `finished`: its command ended, with `exit_code`. */
+  state: "waiting" | "running" | "finished" | "cancelled" | "interrupted";
+  asked_at: string;
+  /** Null for one that never ran. */
+  started_at: string | null;
+  /** On a helper computer, when its command started: until then that computer gets ready. Missing on a job saved before Loft kept it. */
+  ran_at?: string | null;
+  ended_at: string | null;
+  exit_code: number | null;
+};
+
+/** A computer's kind. */
+export type System = "mac" | "linux" | "windows";
+export const SYSTEMS: readonly (readonly [System, string])[] = [["mac", "Mac"], ["windows", "Windows"], ["linux", "Linux"]];
+export const systemName = (s: System) => SYSTEMS.find(([v]) => v === s)![1];
+
+/** What the user calls a helper of that kind (GLOSSARY.md): only a Mac is a Helper Mac. */
+export const helperTerm = (s: System) => (s === "mac" ? "Helper Mac" : "helper computer");
+
+/** Another computer of the user that runs heavy jobs for this Loft. `joining`: allowed, but its helper hasn't called yet. `updating`: it has another version than this Loft,
+ *  and gets this one's by itself; `update_error`: why its last try failed. `paused`: it gets no jobs until resumed, whatever its state. `last_seen_at`: null when its helper never called. */
+export type HelperMac = { id: string; name: string; system: System; state: "online" | "offline" | "joining" | "updating"; paused: boolean; at_once: number; running: number; update_error: string | null; last_seen_at: string | null };
+
+/** A computer that asked to be a helper in the last minutes. While it waits it has its code, and how many seconds that
+ *  can still be allowed; `left`: its terminal stopped waiting. */
+export type HelperAsk = { id: string; name: string; system: System; state: "waiting" | "allowed" | "denied" | "expired" | "left"; code: string | null; expires_in: number | null };
+
+/** This Mac's name, how many heavy jobs it runs at once, and the jobs: those waiting in the order they start, those that
+ *  ended the latest first. Then the Helper Macs, and the Macs that ask to be one, oldest first; and the line that takes Loft's helper off a Mac. */
+export type HeavyJobsView = { mac: string; at_once: number; running: HeavyJob[]; waiting: HeavyJob[]; finished: HeavyJob[]; helpers: HelperMac[]; asks: HelperAsk[]; remove_line: string; rent?: Rent };
+
+/** Whether Loft rents a computer for heavy jobs that wait, and which: the `kinds` allowed, the preferred one first, the highest
+ *  `price` per hour and the most in a `month`, in dollars (0: not chosen yet), and how many `jobs` it waits for, or `minutes`. */
+export type RentSettings = { on: boolean; kinds: string[]; price: number; month: number; jobs: number; minutes: number };
+
+/** A computer Loft rents. `stuck`: why it can't be deleted, once that takes too long. */
+export type Rented = { name: string; kind: string; price: number; created_at: string; state: "starting" | "running" | "deleting"; stuck: string | null };
+
+/** What was `spent` this month up to now, what Loft rents, and why it couldn't rent any the last time. */
+export type Rent = { settings: RentSettings; spent: number; computers: Rented[]; failed: string | null };
+
+/** A kind of computer that can be rented now, and its price an hour. */
+export type RentKind = { kind: string; gpu: string; gpus: number; vram_gb: number; cpus: number; ram_gb: number; price: number };
+
+export const dollars = (n: number) => `$${n.toFixed(2)}`;
+
+/** "2 × L4 24 GB · 8 CPUs · 32 GB", or "8 CPUs · 32 GB" after `none` for a kind without a graphics card. */
+export function kindText(k: RentKind, none = "No graphics card · "): string {
+  const card = k.gpus > 0 ? `${k.gpus > 1 ? `${k.gpus} × ` : ""}${k.gpu}${k.vram_gb ? ` ${Math.round(k.vram_gb)} GB` : ""} · ` : none;
+  return `${card}${k.cpus} ${k.cpus === 1 ? "CPU" : "CPUs"} · ${Math.round(k.ram_gb)} GB`;
+}
+
+/** A rented computer's state in a word, with its colours. */
+export function rentedState(r: Rented): { word: string; text: string; dot: string } {
+  if (r.stuck) return { word: "Can't delete", text: "text-bad", dot: "bg-bad" };
+  if (r.state === "running") return { word: "Running", text: "text-good", dot: "bg-good" };
+  return { word: r.state === "starting" ? "Starting" : "Deleting", text: "text-fg-2", dot: "bg-fg-3" };
+}
+
+/** The line that takes Loft's helper off a Windows PC, in its PowerShell: its Linux, at which the rest goes by itself. */
+export const REMOVE_ON_WINDOWS = "wsl --unregister Loft";
+
+/** How long a Helper Mac's code can be allowed (`CODE_LASTS` in helpers.rs). */
+export const CODE_SECONDS = 120;
+
+/** A Helper Mac's state in a word, with its colours, and the line under its name. */
+export function helperState(m: HelperMac): { word: string; text: string; dot: string; sub: string } {
+  if (m.paused)
+    return { word: "Paused", text: "text-fg-2", dot: "bg-fg-3", sub: m.running ? `Finishing ${m.running} job${m.running === 1 ? "" : "s"}, then gets no more until you resume it` : "Gets no jobs until you resume it" };
+  if (m.state === "offline") return { word: "Offline", text: "text-warn", dot: "bg-warn", sub: m.last_seen_at ? `Last seen ${relTime(m.last_seen_at)}` : "Never connected" };
+  if (m.state === "joining") return { word: "Joining", text: "text-fg-2", dot: "bg-fg-3", sub: "Gets jobs once its helper connects" };
+  if (m.state === "updating") return { word: "Updating", text: "text-fg-2", dot: "bg-fg-3", sub: m.update_error ? `Couldn't update: ${m.update_error}. Tries again in a few minutes` : "Gets jobs once it has this Loft's version" };
+  return { word: "Online", text: "text-good", dot: "bg-good", sub: runningLine(m.running) };
+}
+
+/** Whether a job that waits asked for a Mac that is paused. Another Mac of that name may still take it. */
+export function waitsForPaused(j: HeavyJob, helpers: HelperMac[]): boolean {
+  const asked = helpers.filter((m) => m.name === j.only);
+  return j.state === "waiting" && asked.length > 0 && asked.every((m) => m.paused);
+}
+
+/** "2 running", or "Nothing running". */
+export const runningLine = (n: number) => (n ? `${n} running` : "Nothing running");
+
+/** The most heavy jobs a Mac runs at once. */
+export const MAX_AT_ONCE = 16;
+export const AT_ONCE_REFUSED = `Jobs at once must be a whole number from 1 to ${MAX_AT_ONCE}`;
+
+/** Why these limits of rented computers, as typed, can't be saved, as the server says it (settings.rs). */
+export function rentRefused(jobs: string, minutes: string): string | null {
+  const whole = (typed: string, most: number) => (parseSlots(typed) ?? Infinity) <= most;
+  if (!whole(jobs, 100)) return "Jobs to wait for must be a whole number from 1 to 100";
+  return whole(minutes, 1440) ? null : "The longest wait must be a whole number of minutes from 1 to 1440";
+}
+
+/** How long a job waited, a helper computer got ready for it, and its command ran, each as in "waited 3m": only those it had,
+ *  up to `now` for the one it is in. */
+export function jobTimes(j: HeavyJob, now: number): string[] {
+  const end = j.ended_at ? Date.parse(j.ended_at) : now;
+  const part = (word: string, from: string, to: number) => `${word} ${fmtSpan((to - Date.parse(from)) / 1000)}`;
+  /** One under a second isn't worth a word. */
+  const long = (word: string, from: string, to: number) => (to - Date.parse(from) < 1000 ? [] : [part(word, from, to)]);
+  if (!j.started_at) return long("waited", j.asked_at, end);
+  const live = j.state === "running";
+  const waited = long("waited", j.asked_at, Date.parse(j.started_at));
+  // On this Mac its command starts at once.
+  if (!j.helper) return [...waited, part(live ? "running" : "ran", j.started_at, end)];
+  if (j.ran_at) return [...waited, ...long("got ready", j.started_at, Date.parse(j.ran_at)), part(live ? "running" : "ran", j.ran_at, end)];
+  if (live) return [...waited, part("getting ready", j.started_at, end)];
+  // Both together, for one saved without `ran_at`.
+  return [...waited, ...long(j.ran_at === undefined ? "took" : "got ready", j.started_at, end)];
+}
+
+/** How many of the jobs that ended the page shows. */
+export const FINISHED_SHOWN = 10;
+
+/** How a job that ended did, in a word, with its colours. */
+export function jobResult(j: HeavyJob): { word: string; text: string; dot: string } {
+  if (j.state === "cancelled") return { word: "Cancelled", text: "text-fg-2", dot: "bg-fg-3" };
+  if (j.state === "interrupted") return { word: "Interrupted", text: "text-warn", dot: "bg-warn" };
+  return j.exit_code === 0 ? { word: "Done", text: "text-good", dot: "bg-good" } : { word: "Failed", text: "text-bad", dot: "bg-bad" };
+}

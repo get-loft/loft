@@ -23,7 +23,7 @@ pub const CLAUDE: &str = "claude";
 pub const CODEX: &str = "codex";
 pub const HARNESSES: [&str; 2] = [CLAUDE, CODEX];
 
-/// Claude Code's efforts, the same for each of its models.
+/// Claude Code's efforts, for a model whose own it hasn't said.
 const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 /// Claude Code's model aliases, each following the newest model of its family, and how they read until Claude Code has
 /// said which version each is ([`ClaudeModels`]).
@@ -52,7 +52,10 @@ pub struct Harness {
     /// Its CLI is on this machine.
     pub installed: bool,
     pub models: Vec<Model>,
-    /// The names of models it knows but doesn't offer, by full model name: for an agent whose model was set by hand.
+    /// The older versions Claude Code lists, by full model name: an agent on one stays on it. In the order of `models`'
+    /// families, newest first in each. Empty on Codex, and until Claude Code has said.
+    pub older: Vec<Model>,
+    /// The names of all the models it knows by full name, for an agent whose model was set by hand.
     pub names: BTreeMap<String, String>,
 }
 
@@ -69,6 +72,8 @@ struct Named {
     resolved: String,
     label: String,
     description: String,
+    /// The efforts it takes; None when this Claude Code says no model's.
+    efforts: Option<Vec<String>>,
 }
 
 pub fn label(harness: &str) -> &'static str {
@@ -111,7 +116,7 @@ fn codex_models() -> Vec<Model> {
     vec![Model { id: String::new(), label: "Codex default".into(), description: "The model in Codex's own config".into(), efforts: CODEX_FALLBACK.map(String::from).to_vec() }]
 }
 
-/// The models `harness` offers.
+/// The models `harness` offers, not counting Claude Code's older versions.
 pub fn models(harness: &str) -> Vec<Model> {
     if harness == CODEX {
         return codex_models();
@@ -122,10 +127,20 @@ pub fn models(harness: &str) -> Vec<Model> {
         .collect()
 }
 
+/// The models `harness` offers, Claude Code's older versions among them, each with the efforts it takes.
+fn all_models(state: &AppState, harness: &str) -> Vec<Model> {
+    if harness == CODEX {
+        return codex_models();
+    }
+    let (mut all, older, _) = name_claude(models(harness), &state.claude_models.0.lock().unwrap());
+    all.extend(older);
+    all
+}
+
 /// The efforts `model` takes on `harness`, lightest first. For a model it doesn't list, Claude Code's, or on Codex those
 /// of its first model (an agent with no model set runs Codex's default).
-pub fn efforts(harness: &str, model: &str) -> Vec<String> {
-    efforts_in(models(harness), harness, model)
+pub fn efforts(state: &AppState, harness: &str, model: &str) -> Vec<String> {
+    efforts_in(all_models(state, harness), harness, model)
 }
 
 fn efforts_in(ms: Vec<Model>, harness: &str, model: &str) -> Vec<String> {
@@ -140,11 +155,11 @@ pub fn default_model(harness: &str) -> String {
 
 /// Whether `model` (and `effort`, unless empty: the model's own default) can run on `harness`. A Claude model
 /// Loft doesn't list (a full model name, set before there was a list) still runs: Claude Code checks it.
-pub fn check(harness: &str, model: &str, effort: &str) -> Result<(), String> {
+pub fn check(state: &AppState, harness: &str, model: &str, effort: &str) -> Result<(), String> {
     if !HARNESSES.contains(&harness) {
         return Err(format!("harness is one of {}", HARNESSES.join(", ")));
     }
-    let ms = models(harness);
+    let ms = all_models(state, harness);
     let found = ms.iter().find(|m| m.id == model);
     if harness == CODEX && found.is_none() && !(model.is_empty() && ms.iter().any(|m| m.id.is_empty())) {
         let names: Vec<_> = ms.iter().map(|m| m.id.as_str()).collect();
@@ -152,8 +167,12 @@ pub fn check(harness: &str, model: &str, effort: &str) -> Result<(), String> {
     }
     if !effort.is_empty() {
         let efforts = found.map(|m| m.efforts.clone()).unwrap_or_else(|| CLAUDE_EFFORTS.map(String::from).to_vec());
+        let what = if model.is_empty() { "this model" } else { model };
+        if efforts.is_empty() {
+            return Err(format!("{what} takes no effort, only default"));
+        }
         if !efforts.iter().any(|e| e == effort) {
-            return Err(format!("effort for {} is one of {}, or default", if model.is_empty() { "this model" } else { model }, efforts.join(", ")));
+            return Err(format!("effort for {what} is one of {}, or default", efforts.join(", ")));
         }
     }
     Ok(())
@@ -170,22 +189,38 @@ pub fn list(state: &AppState) -> Vec<Harness> {
     HARNESSES
         .iter()
         .map(|h| {
-            let (models, names) = if *h == CLAUDE { name_claude(models(h), &named) } else { (models(h), BTreeMap::new()) };
-            Harness { id: h, label: label(h), installed: installed(state, h), models, names }
+            let (models, older, names) = if *h == CLAUDE { name_claude(models(h), &named) } else { (models(h), vec![], BTreeMap::new()) };
+            Harness { id: h, label: label(h), installed: installed(state, h), models, older, names }
         })
         .collect()
 }
 
-/// `models` with Claude Code's own names and descriptions, and the names of every model it knows by full name.
-fn name_claude(mut models: Vec<Model>, named: &[Named]) -> (Vec<Model>, BTreeMap<String, String>) {
+/// `models` with Claude Code's own names, descriptions and efforts, the older versions it lists, and the names of every
+/// model it knows by full name.
+fn name_claude(mut models: Vec<Model>, named: &[Named]) -> (Vec<Model>, Vec<Model>, BTreeMap<String, String>) {
+    let efforts = |n: &Named| n.efforts.clone().unwrap_or_else(|| CLAUDE_EFFORTS.map(String::from).to_vec());
+    // The versions the aliases are now: not older ones.
+    let mut listed = vec![];
     for m in &mut models {
         if let Some(n) = named.iter().find(|n| n.value == m.id) {
             m.label = n.label.clone();
             if !n.description.is_empty() {
                 m.description = n.description.clone();
             }
+            m.efforts = efforts(n);
+            listed.push(&n.resolved);
         }
     }
+    let mut older = vec![];
+    for n in named {
+        // Only a full model name stays on its version: another alias would follow the newest.
+        if n.value == n.resolved && !listed.contains(&&n.resolved) {
+            listed.push(&n.resolved);
+            older.push(Model { id: n.value.clone(), label: n.label.clone(), description: n.description.clone(), efforts: efforts(n) });
+        }
+    }
+    // Claude Code lists each family's newest first; the sort keeps that order.
+    older.sort_by_key(|o| models.iter().position(|m| o.id.split('-').any(|part| part == m.id)).unwrap_or(models.len()));
     let mut names = BTreeMap::new();
     for n in named {
         for id in [&n.value, &n.resolved] {
@@ -194,15 +229,17 @@ fn name_claude(mut models: Vec<Model>, named: &[Named]) -> (Vec<Model>, BTreeMap
             }
         }
     }
-    (models, names)
+    (models, older, names)
 }
 
 /// The models in what Claude Code printed for [`ask`]; None when it isn't an answer Loft can read.
 fn claude_models_in(out: &str) -> Option<Vec<Named>> {
     let answer = out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).find(|v| v["type"] == "control_response")?;
     let text = |m: &Value, k: &str| m[k].as_str().unwrap_or_default().trim().to_string();
-    let named: Vec<Named> = answer["response"]["response"]["models"]
-        .as_array()?
+    let models = answer["response"]["response"]["models"].as_array()?;
+    // One that says the efforts of some models leaves them out for a model that takes none.
+    let says_efforts = models.iter().any(|m| m["supportedEffortLevels"].is_array());
+    let named: Vec<Named> = models
         .iter()
         .filter_map(|m| {
             let (value, name, description) = (text(m, "value"), text(m, "displayName"), text(m, "description"));
@@ -216,7 +253,8 @@ fn claude_models_in(out: &str) -> Option<Vec<Named>> {
             let first = parts.next().unwrap_or_default();
             let versioned = first.strip_prefix(name.as_str()).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_digit()));
             let (label, description) = if versioned { (first, parts.next().unwrap_or_default()) } else { (name.as_str(), first) };
-            Some(Named { resolved: text(m, "resolvedModel"), label: label.to_string(), description: description.to_string(), value })
+            let efforts = says_efforts.then(|| m["supportedEffortLevels"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect());
+            Some(Named { efforts, resolved: text(m, "resolvedModel"), label: label.to_string(), description: description.to_string(), value })
         })
         .collect();
     (!named.is_empty()).then_some(named)
@@ -352,7 +390,7 @@ pub async fn get(State(state): State<AppState>) -> ApiResult<Vec<Harness>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -372,10 +410,11 @@ mod tests {
 
     #[test]
     fn claude_checks_its_efforts_and_keeps_full_model_names() {
-        assert!(check(CLAUDE, "opus", "max").is_ok());
-        assert!(check(CLAUDE, "claude-opus-5-5", "").is_ok());
-        assert!(check(CLAUDE, "opus", "ultra").is_err());
-        assert!(check("gemini", "x", "").is_err());
+        let st = crate::tasks::tests::state();
+        assert!(check(&st, CLAUDE, "opus", "max").is_ok());
+        assert!(check(&st, CLAUDE, "claude-opus-5-5", "").is_ok());
+        assert!(check(&st, CLAUDE, "opus", "ultra").is_err());
+        assert!(check(&st, "gemini", "x", "").is_err());
     }
 
     /// What Claude Code answers, with `models` as its list.
@@ -396,11 +435,53 @@ mod tests {
             { "value": "claude-opus-9-1", "resolvedModel": "claude-opus-9-1", "displayName": "Opus 9.1", "description": "For complex work", "overflow": true },
             { "value": "broken", "displayName": 7 }, "text",
         ])));
-        let (ms, names) = name_claude(models(CLAUDE), &claude_models_in(&out).unwrap());
+        let (ms, older, names) = name_claude(models(CLAUDE), &claude_models_in(&out).unwrap());
         let shown: Vec<_> = ms.iter().map(|m| (m.id.as_str(), m.label.as_str(), m.description.as_str())).collect();
         assert_eq!(shown, [("sonnet", "Sonnet", "Balanced"), ("opus", "Opus 9.2", "For complex work"), ("fable", "Fable", "Frontier"), ("haiku", "Haiku 9", "Fastest")], "the aliases stay; one it doesn't list keeps its name");
         let names: Vec<_> = names.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        assert_eq!(names, [("claude-haiku-9", "Haiku 9"), ("claude-opus-9-1", "Opus 9.1"), ("claude-opus-9-2", "Opus 9.2")], "older models are named, not offered");
+        assert_eq!(names, [("claude-haiku-9", "Haiku 9"), ("claude-opus-9-1", "Opus 9.1"), ("claude-opus-9-2", "Opus 9.2")]);
+        assert_eq!(older, [Model { id: "claude-opus-9-1".into(), label: "Opus 9.1".into(), description: "For complex work".into(), efforts: CLAUDE_EFFORTS.map(String::from).to_vec() }], "with every effort: this one says no model's");
+    }
+
+    /// Older versions as Claude Code lists them, by the date they came out, some with fewer efforts or none.
+    pub(crate) fn with_older() -> Value {
+        let all = json!(["low", "medium", "high", "xhigh", "max"]);
+        json!([
+            { "value": "opus", "resolvedModel": "claude-opus-9-2", "displayName": "Opus 9.2", "supportedEffortLevels": all },
+            { "value": "sonnet", "resolvedModel": "claude-sonnet-9", "displayName": "Sonnet 9", "supportedEffortLevels": all },
+            { "value": "opus[1m]", "resolvedModel": "claude-opus-9-2[1m]", "displayName": "Opus 9.2 (1M context)", "supportedEffortLevels": all },
+            { "value": "claude-opus-9-2", "resolvedModel": "claude-opus-9-2", "displayName": "Opus 9.2", "supportedEffortLevels": all },
+            { "value": "claude-opus-9-1", "resolvedModel": "claude-opus-9-1", "displayName": "Opus 9.1", "supportedEffortLevels": ["low", "high"] },
+            { "value": "claude-haiku-8-20260101", "resolvedModel": "claude-haiku-8-20260101", "displayName": "Haiku 8" },
+            { "value": "claude-verse-1", "resolvedModel": "claude-verse-1", "displayName": "Verse 1", "supportedEffortLevels": all },
+            { "value": "claude-sonnet-8", "resolvedModel": "claude-sonnet-8", "displayName": "Sonnet 8", "supportedEffortLevels": all },
+            { "value": "claude-opus-9", "resolvedModel": "claude-opus-9", "displayName": "Opus 9", "supportedEffortLevels": all },
+            { "value": "claude-opus-9-1", "resolvedModel": "claude-opus-9-1", "displayName": "Opus 9.1 again", "supportedEffortLevels": all },
+        ])
+    }
+
+    /// Makes `models` what Claude Code last said it has.
+    pub(crate) fn said(st: &AppState, models: Value) {
+        *st.claude_models.0.lock().unwrap() = claude_models_in(&answer(models)).unwrap();
+    }
+
+    #[test]
+    fn older_versions_are_offered_by_family_each_once_with_the_efforts_it_takes() {
+        let st = crate::tasks::tests::state();
+        assert!(list(&st)[0].older.is_empty(), "until Claude Code says");
+        said(&st, with_older());
+        let hs = list(&st);
+        let older: Vec<_> = hs[0].older.iter().map(|m| (m.id.as_str(), m.label.as_str(), m.efforts.len())).collect();
+        assert_eq!(older, [("claude-sonnet-8", "Sonnet 8", 5), ("claude-opus-9-1", "Opus 9.1", 2), ("claude-opus-9", "Opus 9", 5), ("claude-haiku-8-20260101", "Haiku 8", 0), ("claude-verse-1", "Verse 1", 5)]);
+        assert_eq!(hs[0].models.len(), 4, "the aliases stay as they are");
+        assert!(hs[1].older.is_empty(), "Codex has none");
+
+        assert!(check(&st, CLAUDE, "claude-opus-9-1", "high").is_ok());
+        assert_eq!(check(&st, CLAUDE, "claude-opus-9-1", "max").unwrap_err(), "effort for claude-opus-9-1 is one of low, high, or default");
+        assert_eq!(check(&st, CLAUDE, "claude-haiku-8-20260101", "low").unwrap_err(), "claude-haiku-8-20260101 takes no effort, only default");
+        assert!(check(&st, CLAUDE, "claude-haiku-8-20260101", "").is_ok());
+        assert!(check(&st, CLAUDE, "claude-gone-1", "max").is_ok(), "one it stopped listing still runs");
+        assert_eq!(efforts(&st, CLAUDE, "claude-opus-9-1"), ["low", "high"]);
     }
 
     /// Without a subscription (an API key), Claude Code puts the version in the description.

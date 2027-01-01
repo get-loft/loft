@@ -165,6 +165,8 @@ export type IssueDelivery = {
   /** The card's state line as the server words it; null before it started. An older server doesn't send it.
    *  `starts_at`: while its text says when a CI run in line should start, that time (RFC 3339), to count down from. */
   state_line?: { tone: string; text: string; starts_at?: string | null } | null;
+  /** In "final_fixes" (or stalled or paused in them), the Dev merges the base before the final Code Review: nothing was reviewed or sent back yet. An older server doesn't send it. */
+  merging_base?: boolean;
   /** Pause applies: the Delivery is running (its final review and fixes included), and no ticket waits for the user. */
   can_pause?: boolean;
   /** Resume applies: the Delivery is stalled or paused, or a ticket or its final review waits for the user. */
@@ -822,10 +824,12 @@ export type UpdateStatus = {
   why: string | null;
   /** A voice rebuild: when its build, then its restart, began. */
   since?: string | null;
-  /** The sweep, clean, agent runs or CI runs the restart waits for, with its build on disk, and since when. */
-  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs" | "ci_runs"; since: string } | null;
+  /** The sweep, clean, agent runs, heavy jobs or CI runs the restart waits for, with its build on disk, and since when. */
+  before_restart?: { what: "sweeping" | "sweep" | "clean" | "runs" | "ci_runs" | "heavy_jobs"; since: string } | null;
   /** The CI runs under way the restart waits for, once no agent runs (older servers omit it). */
   ci_runs?: number;
+  /** The heavy jobs the restart waits for, once no agent runs (older servers omit it). */
+  heavy_jobs?: number;
   /** For "updating": the step it is on ("Pulling develop", "Building backend") and since when (older servers omit them). */
   step?: string | null;
   step_since?: string | null;
@@ -842,6 +846,8 @@ export type Settings = {
   /** Always "" from the server; see SettingsView.github_token_set. */
   github_token: string;
   auto_update: boolean;
+  /** Sweep the workspaces before an update restarts Loft; off by default. Missing from older servers. */
+  sweep_before_update?: boolean;
   /** The branch of origin auto-update follows; "" follows the checkout's own, as before. Saving another switches to it. */
   update_from?: string;
   show_simulator: boolean;
@@ -868,6 +874,10 @@ export type Settings = {
   ci_slots?: number;
   /** When the CI slots last changed, null if never. The server's own: what a client sends is ignored. Missing from older servers. */
   ci_slots_changed_at?: string | null;
+  /** How many heavy jobs run at once on this Mac: a whole number from 1 to 16, 2 by default. Missing from older servers. */
+  heavy_jobs?: number;
+  /** The computers Loft may rent for heavy jobs. Missing from older servers. */
+  rent?: import("./heavyJobs").RentSettings;
   /** How many agents Loft can have before agents can't create more; the user always can: a whole number from 1 to 1000, 60 by default. Missing from older servers. */
   max_agents?: number;
   /** Hosted, in an org: the highest risk of a teammate's hand-off that runs without asking. */
@@ -1196,9 +1206,10 @@ export type HarnessId = "claude" | "codex";
 /** A model a harness offers, and the efforts it takes (lightest first; none: it takes none). */
 export type HarnessModel = { id: string; label: string; description: string; efforts: string[] };
 
-/** A CLI an agent's runs can go through, whether it's on this machine, and its models. `names`: what it calls models it
- *  doesn't offer, by full model name (missing from older servers). */
-export type Harness = { id: HarnessId; label: string; installed: boolean; models: HarnessModel[]; names?: Record<string, string> };
+/** A CLI an agent's runs can go through, whether it's on this machine, and its models. `older`: the older versions of
+ *  them it lists, by full model name. `names`: what it calls every model it knows, by full name. Older servers send
+ *  neither. */
+export type Harness = { id: HarnessId; label: string; installed: boolean; models: HarnessModel[]; older?: HarnessModel[]; names?: Record<string, string> };
 
 /** The agent's harness: Claude Code unless it says Codex (older servers say nothing). */
 export const harnessOf = (a: Pick<Agent, "harness">): HarnessId => (a.harness === "codex" ? "codex" : "claude");
@@ -1282,8 +1293,8 @@ export const api = {
   settings: () => req<SettingsView>("GET", "/settings"),
   /** The Component registry, for Settings → Components. */
   components: () => req<RegistryComponent[]>("GET", "/components"),
-  /** github_token: undefined keeps the saved token, "" removes it. */
-  saveSettings: (s: Omit<Settings, "github_token" | "backup_dir"> & { github_token?: string; backup_dir?: string }) => req<SettingsView>("PUT", "/settings", s),
+  /** Only the settings in `s`: the server keeps the ones left out. An empty github_token removes the saved one. */
+  saveSettings: (s: Partial<Settings>) => req<SettingsView>("PUT", "/settings", s),
   /** The project's option "the Lead can start and resume Deliveries", its limits and the log of changes. */
   leadDelivery: (project: string) => req<LeadDeliveryView>("GET", `/projects/lead-delivery?project=${encodeURIComponent(project)}`),
   saveLeadDelivery: (project: string, change: Partial<LeadDeliveryOptions>) => req<LeadDeliveryView>("PUT", "/projects/lead-delivery", { project, ...change }),
@@ -1484,6 +1495,26 @@ export const api = {
   loftCiQueue: () => req<import("./loftCi").CiQueueView>("GET", "/loft-ci/queue"),
   /** The CI slots alone, saved at once. */
   saveCiSlots: (ci_slots: number) => req<SettingsView>("PUT", "/settings", { ci_slots }),
+  /** This Mac's heavy jobs: how many run at once, and those that run, wait and ended; and the Helper Macs. */
+  heavyJobs: () => req<import("./heavyJobs").HeavyJobsView>("GET", "/heavy-jobs"),
+  /** How many heavy jobs run at once on this Mac, saved at once. */
+  saveHeavyJobs: (heavy_jobs: number) => req<SettingsView>("PUT", "/settings", { heavy_jobs }),
+  /** What Loft may rent for heavy jobs, saved at once. */
+  saveRent: (rent: import("./heavyJobs").RentSettings) => req<SettingsView>("PUT", "/settings", { rent }),
+  /** The kinds of computer Loft can rent now, and what keeps it from renting any. */
+  rentKinds: () => req<{ kinds: import("./heavyJobs").RentKind[]; partial?: boolean; problem: string | null }>("GET", "/heavy-jobs/kinds"),
+  /** The line that makes another Mac or a Linux computer a helper, and the one for a Windows PC: null when Loft has no Tailscale https address. */
+  helperLine: () => req<{ line: string | null; windows: string | null }>("GET", "/helper-macs/line"),
+  /** Allows or denies a computer that asks to be a helper. */
+  answerHelper: (id: string, allow: boolean) => req<{ ok: boolean }>("POST", `/helper-macs/asks/${encodeURIComponent(id)}`, { allow }),
+  /** How many heavy jobs a Helper Mac runs at once. */
+  saveHelper: (id: string, at_once: number) => req<{ ok: boolean }>("PUT", `/helper-macs/${encodeURIComponent(id)}`, { at_once }),
+  /** Whether a Helper Mac gets no more jobs until resumed. */
+  pauseHelper: (id: string, paused: boolean) => req<{ ok: boolean }>("PUT", `/helper-macs/${encodeURIComponent(id)}`, { paused }),
+  /** Removes a Helper Mac, which then deletes what Loft put there. */
+  removeHelper: (id: string) => req<{ ok: boolean }>("DELETE", `/helper-macs/${encodeURIComponent(id)}`),
+  /** Cancels a heavy job that waits or runs; the answer comes once it ended. */
+  cancelHeavyJob: (id: string) => req<{ ok: boolean }>("POST", `/heavy-jobs/${encodeURIComponent(id)}/cancel`, {}),
   /** Whether a project has Loft CI, and the CI recipe on its base branch. */
   loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
   /** A project's CI runs of the last 30 days: the time lost, its flaky checks and each command's usual time. */

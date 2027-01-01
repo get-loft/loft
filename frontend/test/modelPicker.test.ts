@@ -19,6 +19,16 @@ const claude = (opus: string) => ({
     { id: "opus", label: opus, description: "For complex work", efforts: EFFORTS },
   ],
 });
+/** Claude Code with older versions: one with fewer efforts, one with none. */
+const withOlder = (opus = "Opus 9.2") => ({
+  ...claude(opus),
+  names: { "claude-opus-9-2": opus, "claude-sonnet-8": "Sonnet 8", "claude-opus-9-1": "Opus 9.1", "claude-haiku-8": "Haiku 8" },
+  older: [
+    { id: "claude-sonnet-8", label: "Sonnet 8", description: "For simpler tasks", efforts: EFFORTS },
+    { id: "claude-opus-9-1", label: "Opus 9.1", description: "For complex work", efforts: ["low", "medium", "max"] },
+    { id: "claude-haiku-8", label: "Haiku 8", description: "Fast", efforts: [] },
+  ],
+});
 const codex = (installed: boolean) => ({
   id: "codex", label: "Codex", installed, names: {},
   models: [{ id: "gpt-a", label: "GPT A", description: "", efforts: ["low", "high"] }, { id: "gpt-b", label: "GPT B", description: "", efforts: [] }],
@@ -333,4 +343,146 @@ test("under Subagent model there's no description, and a name Loft doesn't know 
   assert.equal(await hint({ subagent_model: long }, "Subagent model"), long);
   assert.equal(await hint({ model: long }, "Model"), long);
   assert.equal(await hint({}, "Model"), "For complex work");
+});
+
+const rows = (m: Element) => [...m.querySelectorAll("[data-models] button")].map((b) => b.querySelector(".block")?.textContent ?? b.textContent);
+const toggle = (m: Element) => m.querySelector<HTMLElement>("[data-models] [aria-expanded]")!;
+
+test("older versions open in the same panel, and picking one saves its full name", async () => {
+  harnesses = [withOlder(), codex(true)];
+  const { button, menu } = await chat({ effort: "" });
+  act(() => button.click());
+  assert.deepEqual(rows(menu()!), ["Sonnet 9.2", "Opus 9.2", "Older versions"]);
+  assert.equal(toggle(menu()!).getAttribute("aria-expanded"), "false");
+  act(() => toggle(menu()!).click());
+  assert.equal(toggle(menu()!).getAttribute("aria-expanded"), "true");
+  assert.deepEqual(rows(menu()!), ["Sonnet 9.2", "Opus 9.2", "Older versions", "Sonnet 8", "Opus 9.1", "Haiku 8"]);
+  assert.match(menu()!.querySelector('[role="group"][aria-label="Older versions"]')!.textContent!, /^The agent stays on the version you pick here\. The ones above follow the newest\./);
+  const pick = (name: string) => act(() => [...menu()!.querySelectorAll<HTMLElement>("[data-models] button")].find((b) => b.textContent!.startsWith(name))!.click());
+  pick("Opus 9.1");
+  assert.deepEqual(rows(menu()!), ["Sonnet 9.2", "Opus 9.2", "Older versions", "Sonnet 8", "Opus 9.1", "Haiku 8"], "picked where it is, not listed twice");
+  assert.deepEqual(checked(menu()!), ["Claude Code", "Opus 9.1", "Default"]);
+  pick("Opus 9.2");
+  await settle();
+  assert.deepEqual(saved, [{ model: "claude-opus-9-1" }, { model: "opus" }], "the newest by its alias");
+});
+
+test("an agent on an older version shows it picked with nothing opened, and only the efforts it takes", async () => {
+  harnesses = [withOlder(), codex(true)];
+  const { button, menu } = await chat({ model: "claude-opus-9-1", effort: "xhigh" });
+  assert.equal(button.textContent, "Opus 9.1", "an effort it doesn't take isn't shown");
+  act(() => button.click());
+  assert.deepEqual(rows(menu()!), ["Sonnet 9.2", "Opus 9.2", "Opus 9.1", "Older versions"]);
+  assert.match(focused()!, /^Opus 9\.1Stays on this version$/);
+  assert.deepEqual([...menu()!.querySelectorAll('[aria-label="Effort"] button')].map((b) => b.textContent), ["Default", "Low", "Medium", "Max"]);
+  // The newest moves on; the agent doesn't.
+  act(() => stream.onmessage?.({ data: JSON.stringify({ type: "harnesses", harnesses: [withOlder("Opus 9.3"), codex(true)] }) }));
+  assert.deepEqual([button.textContent, rows(menu()!)[1]], ["Opus 9.1", "Opus 9.3"]);
+  // A Claude Code that stops listing it: still the agent's, with every effort as Loft can't tell.
+  act(() => stream.onmessage?.({ data: JSON.stringify({ type: "harnesses", harnesses: [claude("Opus 9.3"), codex(true)] }) }));
+  assert.deepEqual(rows(menu()!), ["Sonnet 9.2", "Opus 9.3", "Opus 9.1"], "and no empty Older versions");
+});
+
+test("a model the pickers don't offer says what a newer version does to it, in the panel and in the settings", async () => {
+  const seen = async (model: string, hs: object[]) => {
+    harnesses = hs;
+    const { button, menu } = await chat({ model, effort: "" });
+    act(() => button.click());
+    const panel = menu()!.querySelector('[data-models] [aria-checked="true"] .block + .block')?.textContent;
+    unmount();
+    const div = await mount(h(mods.Inspector, { agent: { ...agent, model, effort: "" }, groups: [], projects: [], perms: [], lastOfTeam: false, onCleared: () => {} }));
+    const label = [...div.querySelectorAll("label")].find((l) => l.querySelector(".eyebrow")?.textContent === "Model")!;
+    const settings = label.querySelector("select ~ span")?.textContent;
+    unmount();
+    return [panel, settings];
+  };
+  const FOLLOWS = "Follows the newest version", STAYS = "Stays on this version";
+  const base = withOlder();
+  const named = { ...base, names: { ...base.names, "opus[1m]": "Opus 9.2 (1M context)" } };
+  assert.deepEqual(await seen("opus[1m]", [named]), [FOLLOWS, `opus[1m] · ${FOLLOWS}`]);
+  assert.deepEqual(await seen("opus[1m]", [base]), [FOLLOWS, `opus[1m] · ${FOLLOWS}`], "one Claude Code doesn't name");
+  assert.deepEqual(await seen("claude-opus-9-1", [base]), [STAYS, `For complex work · ${STAYS}`], "listed");
+  assert.deepEqual(await seen("claude-opus-4-1", [base]), [STAYS, `claude-opus-4-1 · ${STAYS}`], "not listed");
+  assert.deepEqual(await seen("claude-opus-9-2[1m]", [base]), [STAYS, `claude-opus-9-2[1m] · ${STAYS}`], "a full name with a suffix");
+  // As before: nothing on the default model, nor where there are no older versions.
+  assert.deepEqual(await seen("", [base]), [undefined, undefined]);
+  assert.deepEqual(await seen("claude-opus-9-1", [claude("Opus 9.2")]), ["claude-opus-9-1", "claude-opus-9-1"]);
+});
+
+test("a version with no effort shows no effort row", async () => {
+  harnesses = [withOlder()];
+  const { button, menu } = await chat({ model: "claude-haiku-8" });
+  assert.equal(button.getAttribute("aria-label"), "Model: Haiku 8, Claude Code");
+  act(() => button.click());
+  assert.equal(menu()!.querySelector('[aria-label="Effort"]'), null);
+});
+
+test("the older versions work by keyboard alone, and start closed the next time", async () => {
+  harnesses = [withOlder()];
+  const { box, menu } = await chat({ effort: "" });
+  box.focus();
+  altM();
+  press("ArrowDown");
+  assert.equal(focused(), "Older versions");
+  press("Enter");
+  press("ArrowDown");
+  press("ArrowDown");
+  assert.equal(focused(), "Opus 9.1");
+  press("Enter");
+  assert.equal(focused(), "Opus 9.1", "the focus stays for the next pick");
+  press("ArrowDown");
+  press("ArrowDown");
+  assert.equal(focused(), "Default", "on to the efforts");
+  press("Escape");
+  assert.ok(document.activeElement === box);
+  await settle();
+  assert.deepEqual(saved, [{ model: "claude-opus-9-1" }]);
+  altM();
+  assert.equal(toggle(menu()!).getAttribute("aria-expanded"), "false");
+});
+
+test("Codex has no older versions", async () => {
+  harnesses = [withOlder(), codex(true)];
+  const { button, menu } = await chat({ harness: "codex", model: "gpt-a", effort: "" });
+  act(() => button.click());
+  assert.deepEqual(rows(menu()!), ["GPT A", "GPT B"]);
+});
+
+test("the settings and New agent list the older versions in a group, and say which follow the newest", async () => {
+  harnesses = [withOlder(), codex(true)];
+  const div = await mount(h(mods.Inspector, { agent: { ...agent, effort: "xhigh", subagent_model: "claude-sonnet-8" }, groups: [], projects: [], perms: [], lastOfTeam: false, onCleared: () => {} }));
+  const field = (at: Element, name: string) => {
+    const label = [...at.querySelectorAll("label")].find((l) => l.querySelector(".eyebrow")?.textContent === name)!;
+    const select = label.querySelector("select")!;
+    const group = select.querySelector("optgroup");
+    return {
+      select,
+      newest: [...select.children].filter((o) => o.tagName === "OPTION").map((o) => o.textContent),
+      older: group && [group.label, ...[...group.children].map((o) => o.textContent)],
+      hint: label.querySelector("select ~ span")?.textContent,
+    };
+  };
+  const pick = (select: HTMLSelectElement, v: string) =>
+    act(() => {
+      Object.getOwnPropertyDescriptor(dom.window.HTMLSelectElement.prototype, "value")!.set!.call(select, v);
+      select.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    });
+  const OLDER = ["Older versions", "Sonnet 8", "Opus 9.1", "Haiku 8"];
+  const model = () => field(div, "Model");
+  assert.deepEqual([model().newest, model().older, model().hint], [["Sonnet 9.2", "Opus 9.2"], OLDER, "For complex work · Follows the newest version"]);
+  const sub = field(div, "Subagent model");
+  assert.deepEqual([sub.newest, sub.older, sub.select.value, sub.hint], [["Default", "Sonnet 9.2", "Opus 9.2"], OLDER, "claude-sonnet-8", "Stays on this version"]);
+  pick(sub.select, "");
+  assert.equal(field(div, "Subagent model").hint, undefined, "nothing on the default");
+  pick(model().select, "claude-opus-9-1");
+  assert.deepEqual([model().hint, field(div, "Effort").select.value], ["For complex work · Stays on this version", ""], "an effort it doesn't take goes back to Default");
+  assert.deepEqual([...field(div, "Effort").select.options].map((o) => o.text), ["Default", "Low", "Medium", "Max"]);
+  unmount();
+
+  const { NewAgentDialog } = await vite.ssrLoadModule("/src/pages/agents/NewAgentDialog.tsx");
+  await mount(h(NewAgentDialog, { groups: [], projects: [], agents: [], onClose: () => {}, onCreated: () => {}, onImport: () => {} }));
+  const fresh = () => field(document.body, "Model");
+  assert.deepEqual([fresh().newest, fresh().older, fresh().hint], [["Sonnet 9.2", "Opus 9.2"], OLDER, "For simpler tasks · Follows the newest version"]);
+  pick(fresh().select, "claude-haiku-8");
+  assert.equal(fresh().hint, "Fast · Stays on this version");
 });

@@ -75,6 +75,10 @@ tailscale serve --bg 7420
 
 The `ios/` folder has a native iPhone app for status, approvals, tasks and chat. See [ios/README.md](ios/README.md).
 
+### Use another Mac for heavy work
+
+On a Mac, agents hand loft their long commands, such as a render or a game test, and loft runs only a few at once. Another Mac of yours can run them too, as a Helper Mac: add it in Settings › Heavy jobs. See [docs/helper-macs.md](docs/helper-macs.md).
+
 ## How agents run
 
 Each agent runs headless Claude Code or Codex in its own folder under `~/.local/share/loft/`, outside any repo. Agents clone your repos instead of editing them in place, and your personal Claude Code settings, hooks and MCP servers aren't passed to them. loft gives agents a small set of tools of its own (memory, status, permissions, messaging) through a local MCP server.

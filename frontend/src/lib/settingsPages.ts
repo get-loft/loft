@@ -1,9 +1,11 @@
-/** Settings' seven pages, in list order, each with the cards it holds (each card's id is its `#hash`). */
+/** Settings' pages, in list order, each with the cards it holds (each card's id is its `#hash`). Heavy jobs is listed only
+ *  where the server offers them, on a Mac. */
 export const SETTINGS_PAGES = [
   { id: "general", label: "General", about: "Where Loft finds your work and how its agents behave.", cards: ["general", "agents", "chat", "handoffs", "top-bar"] },
   { id: "updates", label: "Updates & backups", about: "How Loft updates itself, and where its backups go.", cards: ["updates", "backups"] },
   { id: "accounts", label: "Accounts", about: "The logins Loft runs on: Claude and GitHub, and what they cost.", cards: ["claude-login", "github", "spend"] },
   { id: "mac", label: "This Mac", about: "Disk, Loft CI, voice and macOS permissions on the Mac that runs Loft.", cards: ["workspaces", "loft-ci", "voice", "mac-access"] },
+  { id: "heavy", label: "Heavy jobs", about: "Long commands your agents give to Loft, such as a render or a game test, and the computers that run them.", cards: ["heavy-macs", "heavy-rent", "heavy-jobs"] },
   { id: "devices", label: "Other devices", about: "Reaching Loft from your iPhone, another browser or a terminal.", cards: ["https", "push", "herdr"] },
   { id: "shortcuts", label: "Shortcuts", about: "Keyboard shortcuts in this browser.", cards: ["shortcuts"] },
   { id: "components", label: "Components", about: "What agents can show in their replies. An agent places one with the show tool.", cards: [] },

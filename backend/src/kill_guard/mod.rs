@@ -178,6 +178,14 @@ pub fn unscoped(command: &str) -> bool {
     f.unscoped || (f.kill && f.path)
 }
 
+/// What `words`, a command, run once their wrappers (`timeout 5`, `nohup`, `env X=1`) are peeled off.
+pub fn past_wrappers(words: &[String]) -> Vec<String> {
+    match unwrap(words, &mut false) {
+        Run::Words(words) => words.to_vec(),
+        Run::Text(text, _) => vec![text],
+    }
+}
+
 /// The program from `UNWATCHED` that `command` runs (`powershell -Command "Stop-Process ..."`, `cmd //c tskill 12`),
 /// through the same wrappers, shells and cmd lines as a kill: Loft asks the user before it runs.
 pub fn unwatched(command: &str) -> Option<&'static str> {

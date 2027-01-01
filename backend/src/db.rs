@@ -10,6 +10,49 @@ use serde_json::Value;
 
 use crate::avatar::Avatar;
 
+/// Another Mac of the user that runs heavy jobs for this Loft (helpers.rs). Its key's hash stays in the db.
+#[derive(Clone, Debug)]
+pub struct HelperMac {
+    pub id: String,
+    pub name: String,
+    pub at_once: u32,
+    /// When it last called. None when it never did.
+    pub last_seen_at: Option<String>,
+    /// The user keeps it for themselves: it gets no more jobs.
+    pub paused: bool,
+    /// `mac`, `linux`, or `windows` for a Windows PC, whose helper runs in WSL.
+    pub system: String,
+}
+
+impl HelperMac {
+    /// Whether Loft rented it (helpers/rent.rs), so it isn't the user's.
+    pub fn rented(&self) -> bool {
+        self.id.starts_with(crate::helpers::rent::NAME)
+    }
+}
+
+/// A computer Loft rented (helpers/rent.rs). Saved before it is asked for, so one is never forgotten.
+#[derive(Clone, Debug)]
+pub struct Rental {
+    /// Its name at the provider, and its id and name as a helper.
+    pub name: String,
+    /// The provider's organisation it is in.
+    pub org: String,
+    pub kind: String,
+    /// Dollars an hour.
+    pub price: f64,
+    pub created_at: String,
+    /// `starting`, `running`, `deleting`, then `gone`.
+    pub state: String,
+    /// The provider listed it: one that never was cost nothing.
+    pub seen: bool,
+    pub gone_at: Option<String>,
+}
+
+fn helper_mac(r: &rusqlite::Row) -> rusqlite::Result<HelperMac> {
+    Ok(HelperMac { id: r.get(0)?, name: r.get(1)?, at_once: r.get(2)?, last_seen_at: r.get(3)?, paused: r.get(4)?, system: r.get(5)? })
+}
+
 #[derive(Clone)]
 pub struct Db(Arc<Mutex<Connection>>);
 
@@ -38,7 +81,7 @@ pub struct Delivery {
     #[serde(default)]
     pub pr: Option<i64>,
     /// "planned" (published, not started), "running" (building tickets), "final_review" (every ticket
-    /// closed, the Code reviewer reviews the spec PR), "final_fixes" (the Dev fixes what it found),
+    /// closed, the LoftFlow's last step checks the spec PR), "final_fixes" (the Dev fixes what it found),
     /// "needs_human" (too many final rounds), "stalled" (the run woken for its step ended without the
     /// step's call: see `resume_to`), "paused" (the user paused it: see `resume_to`), "ready" (Loft marked the spec PR ready; a plan kept in Loft waits for
     /// Merge), "merged" (a plan kept in Loft, merged) or "settled" (the PR was found ready, merged or closed).
@@ -141,6 +184,18 @@ pub struct Delivery {
     /// Changes rounds of the final Code Review of the whole spec PR, and then, once it's ready, of its CI.
     #[serde(default)]
     pub final_rounds: u32,
+    /// Who checks the finished spec in its final review, and each one's verdict (#1401). Fixed when the review begins and
+    /// at each submit of fixes. Empty in a record from before: its final review is the Code reviewer's alone.
+    #[serde(default, skip_serializing_if = "FinalChecks::is_none")]
+    pub final_checks: FinalChecks,
+    /// Every ticket of the spec closed while its branch was behind the base, so the Dev merges the base in before the final
+    /// Code Review (#1393): the Delivery is in its final fixes (or stalled or paused in them) until it submits the merge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merging_base: bool,
+    /// Since the last of its tickets started, Loft saw the branch level with the base: a base
+    /// that moves while the ready step is only retried doesn't ask for another merge. False until every ticket is closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_checked: bool,
     /// After Loft marked the spec PR (or a standalone ticket's PR) ready: "following" while Loft follows its CI,
     /// which must be green before the Delivery is done, and "fixing" while the Dev fixes a red one (the
     /// Delivery is in its final fixes, or stalled, paused or waiting for the user in them). Empty otherwise.
@@ -171,6 +226,11 @@ pub struct Delivery {
     /// after. Empty before any reopen.
     #[serde(default)]
     pub reviewed_to: String,
+    /// The commit each role's own passed final review covers up to, like `reviewed_to`: a role that wasn't in the final
+    /// review before the reopen has none, so it checks the whole spec. Empty in a record from before: `reviewed_to` is
+    /// then the Code reviewer's.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reviewed_by: std::collections::BTreeMap<String, String>,
     /// A ticket started while its spec PR was ready for review: whether Loft put the PR back to draft, and the
     /// card's line saying so (or why GitHub refused). Cleared when the PR is marked ready again or reopened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -299,6 +359,42 @@ pub struct Design {
     /// the DESIGN.md there, not on the base branch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub branch_made: bool,
+}
+
+/// See [`Delivery::final_checks`]: a ticket's `verdicts`, `asks` and `recheck`, for the finished spec.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FinalChecks {
+    /// This round's verdict per role: "pending", "pass" or "changes".
+    #[serde(default)]
+    pub verdicts: std::collections::BTreeMap<String, String>,
+    /// The notes of this round's changes verdicts by role, until every role gave its verdict.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asks: std::collections::BTreeMap<String, String>,
+    /// The roles that check the next submit again, whatever it changes: a reviewer committed to product code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recheck: Vec<String>,
+    /// Who Loft asked last for each role's verdict, and the branch's last commit then. A record from before keeps none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asked: std::collections::BTreeMap<String, FinalAsk>,
+    /// The agent that gave each role's last verdict of this review (role → agent id).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reviewers: std::collections::BTreeMap<String, String>,
+}
+
+/// See [`FinalChecks::asked`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FinalAsk {
+    /// The agent's id: only it gives the verdict, while it's still of the role on the team.
+    pub agent: String,
+    /// Empty when Loft couldn't read it (and in a plan kept in Loft).
+    #[serde(default)]
+    pub head: String,
+}
+
+impl FinalChecks {
+    fn is_none(&self) -> bool {
+        *self == FinalChecks::default()
+    }
 }
 
 impl Delivery {
@@ -1626,6 +1722,13 @@ CREATE TABLE IF NOT EXISTS pending_fyis (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pending_fyis_agent ON pending_fyis(agent_id, id);
+-- The messages waiting for a busy agent, in order (agents::save_waiting): the next start delivers them after a crash.
+CREATE TABLE IF NOT EXISTS waiting_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS waiting_messages_agent ON waiting_messages(agent_id, id);
 -- The All-time spend: one row, added to at every run end and never lowered.
 CREATE TABLE IF NOT EXISTS all_time_spend (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1758,6 +1861,42 @@ CREATE INDEX IF NOT EXISTS ci_runs_content ON ci_runs (project, content, state);
 -- By date, for a project's usual times and history and for the queue's last days: records are never deleted.
 CREATE INDEX IF NOT EXISTS ci_runs_project_created ON ci_runs (project, created_at);
 CREATE INDEX IF NOT EXISTS ci_runs_created ON ci_runs (created_at);
+-- The heavy jobs (heavy.rs), as JSON: those that wait or run, and those that ended in the last days. `state` is the job's.
+CREATE TABLE IF NOT EXISTS heavy_jobs (
+    id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS heavy_jobs_ended ON heavy_jobs(json_extract(data, '$.ended_at'));
+-- The user's Helper Macs and other helper computers (helpers.rs). `key_hash`: the SHA-256 of the key only that one has.
+-- `system`: `mac`, `linux` or `windows`.
+CREATE TABLE IF NOT EXISTS helper_macs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    at_once INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    paused INTEGER NOT NULL DEFAULT 0,
+    system TEXT NOT NULL DEFAULT 'mac'
+);
+-- The keys, as hashes, of the Helper Macs the user removed: one that calls with it is told so, and cleans itself up.
+CREATE TABLE IF NOT EXISTS removed_helper_macs (
+    key_hash TEXT PRIMARY KEY,
+    removed_at TEXT NOT NULL
+);
+-- The computers Loft rented (helpers/rent.rs). `created_at`: just before it was asked for. `gone_at`: when the provider
+-- no longer had it. What was spent in a month comes from these.
+CREATE TABLE IF NOT EXISTS rentals (
+    name TEXT PRIMARY KEY,
+    org TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    price REAL NOT NULL,
+    created_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0,
+    gone_at TEXT
+);
 -- The "Loft CI" commit status Loft CI shows on GitHub for each commit it was asked about (loft_ci.rs): the CI run it
 -- shows, what GitHub was last told (`posted`, "<state> <description>"), and the last try's `error`, so a status GitHub
 -- refused is tried again from `next_at`. `settled` once the run's end was posted. Loft never reads the status back.
@@ -2086,6 +2225,11 @@ impl Db {
         if !has_components {
             conn.execute("ALTER TABLE saved_items ADD COLUMN components TEXT NOT NULL DEFAULT '[]'", [])?;
         }
+        // Helpers added before Linux computers could be were Macs.
+        let has_system: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('helper_macs') WHERE name = 'system'", [], |r| r.get(0))?;
+        if !has_system {
+            conn.execute("ALTER TABLE helper_macs ADD COLUMN system TEXT NOT NULL DEFAULT 'mac'", [])?;
+        }
         // Agent devices made before Loft erased them have no erase time.
         let has_erased: bool = conn.query_row("SELECT COUNT(*) FROM pragma_table_info('agent_devices') WHERE name = 'erased_at'", [], |r| r.get(0))?;
         if !has_erased {
@@ -2348,6 +2492,31 @@ impl Db {
         Ok(())
     }
 
+    /// Replaces what waits for the agent, in order.
+    pub fn set_waiting(&self, agent_id: &str, rows: &[String]) -> Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM waiting_messages WHERE agent_id = ?1", [agent_id])?;
+        for data in rows {
+            tx.execute("INSERT INTO waiting_messages (agent_id, data) VALUES (?1, ?2)", params![agent_id, data])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What waits for every agent, as (agent id, data), each agent's in order.
+    pub fn waiting(&self) -> Result<Vec<(String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT agent_id, data FROM waiting_messages ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn clear_waiting(&self) -> Result<()> {
+        self.0.lock().unwrap().execute("DELETE FROM waiting_messages", [])?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn count_pending_fyis(&self, agent_id: &str) -> Result<usize> {
         let c = self.0.lock().unwrap();
@@ -2379,6 +2548,7 @@ impl Db {
         c.execute("DELETE FROM permissions WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pull_requests WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pending_fyis WHERE agent_id = ?1", [id])?;
+        c.execute("DELETE FROM waiting_messages WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM port_ranges WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM heartbeats WHERE agent_id = ?1", [id])?;
         // Its device's row stays until the device is gone, so Loft knows it for an orphan (simulator::tidy).
@@ -3033,6 +3203,10 @@ impl Db {
                 current: None,
                 dev: String::new(),
                 final_rounds: 0,
+                final_checks: Default::default(),
+                reviewed_by: Default::default(),
+                merging_base: false,
+                base_checked: false,
                 final_ci: String::new(),
                 final_ci_since: String::new(),
                 final_ci_fix: String::new(),
@@ -3238,6 +3412,105 @@ impl Db {
         let c = self.0.lock().unwrap();
         c.execute("INSERT OR REPLACE INTO ci_runs (id, project, content, state, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![id, project, content, state, created_at, data])?;
         Ok(())
+    }
+
+    /// Saves heavy job `id`, and forgets those that ended before `since`.
+    pub fn save_heavy_job(&self, id: &str, state: &str, data: &str, since: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        // Replaced, so its rowid says when it was last saved.
+        c.execute("INSERT OR REPLACE INTO heavy_jobs (id, state, data) VALUES (?1, ?2, ?3)", params![id, state, data])?;
+        c.execute("DELETE FROM heavy_jobs WHERE json_extract(data, '$.ended_at') < ?1", [since])?;
+        Ok(())
+    }
+
+    /// The heavy jobs saved as waiting or running, as JSON.
+    pub fn live_heavy_jobs(&self) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM heavy_jobs WHERE state IN ('waiting', 'running') ORDER BY rowid DESC")?;
+        let rows = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// The last `n` heavy jobs that ended, as JSON, latest first.
+    pub fn ended_heavy_jobs(&self, n: usize) -> Result<Vec<String>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT data FROM heavy_jobs WHERE state NOT IN ('waiting', 'running') ORDER BY rowid DESC LIMIT ?1")?;
+        let rows = st.query_map([n as i64], |r| r.get(0))?.collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(rows)
+    }
+
+    /// Saves a Helper Mac the user allowed. One allowed before gets the new name and key, and
+    /// keeps its number and when it last called: for one that never did, that is when it was first allowed.
+    pub fn save_helper_mac(&self, id: &str, name: &str, system: &str, key_hash: &str, at: &str) -> Result<()> {
+        let c = self.0.lock().unwrap();
+        c.execute(
+            "INSERT INTO helper_macs (id, name, key_hash, created_at, last_seen_at, system) VALUES (?1, ?2, ?3, ?4, ?4, ?5)
+             ON CONFLICT (id) DO UPDATE SET name = ?2, key_hash = ?3, system = ?5",
+            params![id, name, key_hash, at, system],
+        )?;
+        Ok(())
+    }
+
+    /// The Helper Macs, in the order they were added.
+    pub fn helper_macs(&self) -> Result<Vec<HelperMac>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT id, name, at_once, NULLIF(last_seen_at, created_at), paused, system FROM helper_macs ORDER BY created_at, rowid")?;
+        let rows = st.query_map([], helper_mac)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The Helper Mac whose key has this hash.
+    pub fn helper_mac_with(&self, key_hash: &str) -> Result<Option<HelperMac>> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT id, name, at_once, NULLIF(last_seen_at, created_at), paused, system FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
+    }
+
+    pub fn helper_mac_seen(&self, id: &str, at: &str) -> Result<()> {
+        self.0.lock().unwrap().execute("UPDATE helper_macs SET last_seen_at = ?2 WHERE id = ?1", params![id, at])?;
+        Ok(())
+    }
+
+    /// False when there's no such Helper Mac.
+    pub fn set_helper_mac_at_once(&self, id: &str, n: u32) -> Result<bool> {
+        Ok(self.0.lock().unwrap().execute("UPDATE helper_macs SET at_once = ?2 WHERE id = ?1", params![id, n])? > 0)
+    }
+
+    /// False when there's no such Helper Mac.
+    pub fn set_helper_mac_paused(&self, id: &str, paused: bool) -> Result<bool> {
+        Ok(self.0.lock().unwrap().execute("UPDATE helper_macs SET paused = ?2 WHERE id = ?1", params![id, paused])? > 0)
+    }
+
+    /// Takes Helper Mac `id` off, keeping its key's hash as a removed one's: what it was, None when there's no such one.
+    pub fn remove_helper_mac(&self, id: &str, at: &str) -> Result<Option<HelperMac>> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("INSERT OR REPLACE INTO removed_helper_macs (key_hash, removed_at) SELECT key_hash, ?2 FROM helper_macs WHERE id = ?1", params![id, at])?;
+        let mac = tx.query_row("DELETE FROM helper_macs WHERE id = ?1 RETURNING id, name, at_once, NULLIF(last_seen_at, created_at), paused, system", [id], helper_mac).optional()?;
+        tx.commit()?;
+        Ok(mac)
+    }
+
+    /// Whether the key with this hash was a Helper Mac's that the user removed.
+    pub fn helper_mac_removed(&self, key_hash: &str) -> Result<bool> {
+        let c = self.0.lock().unwrap();
+        Ok(c.query_row("SELECT EXISTS (SELECT 1 FROM removed_helper_macs WHERE key_hash = ?1)", [key_hash], |r| r.get(0))?)
+    }
+
+    pub fn save_rental(&self, r: &Rental) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO rentals (name, org, kind, price, created_at, state, seen, gone_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![r.name, r.org, r.kind, r.price, r.created_at, r.state, r.seen, r.gone_at],
+        )?;
+        Ok(())
+    }
+
+    /// The rented computers that aren't gone, and those that went at `since` (RFC 3339, UTC) or later, oldest first.
+    pub fn rentals(&self, since: &str) -> Result<Vec<Rental>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT name, org, kind, price, created_at, state, seen, gone_at FROM rentals WHERE gone_at IS NULL OR gone_at >= ?1 ORDER BY created_at")?;
+        let row = |r: &rusqlite::Row| Ok(Rental { name: r.get(0)?, org: r.get(1)?, kind: r.get(2)?, price: r.get(3)?, created_at: r.get(4)?, state: r.get(5)?, seen: r.get(6)?, gone_at: r.get(7)? });
+        let rows = st.query_map([since], row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// CI run `id`, as JSON.

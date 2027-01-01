@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.104"
+# The one rustls has already, for checksums of big files: it uses the processor's own SHA-256, 4 times as fast as sha2 on a Mac.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4.45", features = ["serde"] }

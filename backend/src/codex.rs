@@ -172,6 +172,7 @@ fn build_command(state: &AppState, a: &Agent, resume: Option<&str>, throwaway: b
         .env_remove("LOFT_RESTART_BY_EXIT")
         .env("PORT", ports.start().to_string())
         .env(crate::ports::RANGE_VAR, crate::ports::describe(&ports))
+        .env(crate::heavy::URL_VAR, format!("http://127.0.0.1:{}/heavy/{}", state.cfg.port, a.id))
         .env("GIT_CEILING_DIRECTORIES", std::path::absolute(&state.cfg.storage_dir).unwrap_or_else(|_| state.cfg.storage_dir.clone()))
         .envs(crate::skip_checks::agent_env(state))
         .env("__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS", crate::tailnet::host().unwrap_or_default())
@@ -183,6 +184,13 @@ fn build_command(state: &AppState, a: &Agent, resume: Option<&str>, throwaway: b
         crate::sccache::apply(&mut cmd, state.settings.dir());
     } else {
         crate::sccache::remove(&mut cmd);
+    }
+    // On a Mac, `loft-heavy` (heavy.rs) is in the folder of Loft's commands. Its `kill`, `pkill` and `killall` are the
+    // system's own here, with no LOFT_KILL_URL.
+    if crate::api::ON_MAC {
+        let shims = crate::processes::write_shims(&state.cfg.storage_dir, &crate::agents::loft_exe()?, true)?;
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        cmd.env("PATH", std::env::join_paths(std::iter::once(shims).chain(std::env::split_paths(&path)))?);
     }
     #[cfg(unix)]
     unsafe {

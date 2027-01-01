@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link, Navigate, useLocation, useParams } from "react-router";
-import { Blocks, CircleUser, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Blocks, CircleUser, Cpu, Download, Keyboard, Monitor, RotateCw, SlidersHorizontal, Smartphone, TriangleAlert, type LucideIcon } from "lucide-react";
 import { api, type ActionsAccount, type ActionsAccounts, type AgentsSummary, type BackupStatus, type GithubBudget, type Settings, type SettingsView } from "../lib/api";
 import { ESTIMATE_COMMAND, limitLine, monthName, parseMinutes, planLabel, percentText, resetLine, usageLine, usagePercent, usageTone, type PlanName } from "../lib/includedUsage";
 import { exactDollars } from "../lib/usage";
@@ -25,11 +25,13 @@ import { ElasticPill } from "../components/ElasticPill";
 import { parseTypes } from "../lib/video";
 import { ClaudeLoginSection } from "./ClaudeLogin";
 import { HerdrSetup } from "./HerdrSetup";
+import { AgentLimit } from "./AgentLimit";
 import { LeadDeliveryOption } from "./LeadDeliveryOption";
 import { OlderBuildNotice, UpdateFrom } from "./UpdateFrom";
-import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, MAX_AGENTS, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, diskWritesDayGbError, idleCloneDaysError, loftWarnGbError, maxAgentsError, notesWarnMbError, transcriptDaysError } from "../lib/format";
-import { DaysInput, DiskSettings } from "./DiskSettings";
+import { BUILD_OUTPUT_DAYS, IDLE_CLONE_DAYS, LOFT_WARN_GB, NOTES_WARN_MB, TRANSCRIPT_DAYS, buildOutputDaysError, cx, diskWritesDayGbError, idleCloneDaysError, loftWarnGbError, notesWarnMbError, transcriptDaysError } from "../lib/format";
+import { DiskSettings } from "./DiskSettings";
 import { LoftCiSettings } from "./LoftCiSettings";
+import { HeavyJobs } from "./HeavyJobs";
 import { fmtClock, fmtDateTime, relTime } from "../lib/time";
 import { comboFromEvent, comboTaken, fixedShortcuts, formatCombo, isReserved, loadCombos, loadCombo, normalizeCombo, REBINDABLE, recording, saveCombo, SHORTCUTS_CHANGED, type Rebindable } from "../lib/shortcuts";
 import { Keys } from "../components/Shortcuts";
@@ -42,9 +44,9 @@ import { ComponentsGallery } from "./ComponentsGallery";
 
 const LABELS: Record<string, string> = { projects_dir: "Projects folder" };
 
-/** The settings the page's Save sends: the CI slots (and when they changed, which the server says) are saved by their own
- *  card, so a draft from before never puts an older number back, nor counts as changed. */
-const inDraft = (s: Settings): Settings => ({ ...s, ci_slots: undefined, ci_slots_changed_at: undefined });
+/** The `edits` that differ from what's saved. A number field left empty (NaN) always does: JSON would call it null. */
+const unsaved = (edits: Partial<Settings>, saved: Settings): Partial<Settings> =>
+  Object.fromEntries(Object.entries(edits).filter(([k, v]) => Number.isNaN(v) || JSON.stringify(v) !== JSON.stringify(saved[k as keyof Settings])));
 
 /** Window event fired after a save, with the saved Settings as detail, so the navbar can follow. */
 export const SETTINGS_SAVED = "loft:settings-saved";
@@ -477,7 +479,7 @@ function Readings({ inBar, onChange }: { inBar: boolean; onChange: (inBar: boole
   );
 }
 
-const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, devices: Smartphone, shortcuts: Keyboard, components: Blocks };
+const ICONS: Record<SettingsPageId, LucideIcon> = { general: SlidersHorizontal, updates: Download, accounts: CircleUser, mac: Monitor, heavy: Cpu, devices: Smartphone, shortcuts: Keyboard, components: Blocks };
 
 /** Under the list: where the settings Loft keeps per project and per agent live. */
 function Elsewhere() {
@@ -502,19 +504,28 @@ export function OldSettings() {
   return <Navigate to={{ pathname: settingsHref(settingsPageOf(hash.slice(1))), search, hash }} replace />;
 }
 
-/** `/settings/:page`: one of Settings' seven pages. The draft and its Save bar span the pages, so a change on one is
- *  kept while another is open. A page it doesn't know opens General. */
+/** `/settings/:page`: one of Settings' pages. The draft and its Save bar span the pages, so a change on one is
+ *  kept while another is open. A page it doesn't know, or Heavy jobs off a Mac, opens General. */
 export default function SettingsPage() {
   const offers = useOffered();
   const mac = useMachine();
-  const olderBuild = useInfo()?.older_build;
+  const info = useInfo();
+  const olderBuild = info?.older_build;
   const { page: id } = useParams();
   const page = SETTINGS_PAGES.find((p) => p.id === id);
   const [view, setView] = useState<SettingsView | null>(null);
-  const [draft, setDraft] = useState<Settings | null>(null);
+  // Only what the user changed here, over what's saved: a page open since before never sends an older value back.
+  const [edits, setEdits] = useState<Partial<Settings>>({});
+  const changed = view ? unsaved(edits, view.settings) : {};
+  const draft = view && { ...view.settings, ...changed };
   // Write-only: undefined keeps the saved token, "" clears it.
   const [token, setToken] = useState<string | undefined>(undefined);
   const save = useAction();
+  // An edit that matches what's saved is dropped, or it would come back once another tab saves something else. Not
+  // while a save runs: what's saved is about to change.
+  useEffect(() => {
+    if (view && !save.busy) setEdits((e) => unsaved(e, view.settings));
+  }, [view, save.busy]);
   const [err, setErr] = useState<string | null>(null);
   const [folderErr, setFolderErr] = useState<string | null>(null);
   const [typesErr, setTypesErr] = useState<string | null>(null);
@@ -533,7 +544,7 @@ export default function SettingsPage() {
     return v;
   }), []);
   useEffect(() => {
-    load().then((v) => setDraft(v.settings)).catch((e) => setErr(errorText(e)));
+    load().catch((e) => setErr(errorText(e)));
   }, [load]);
   // Keep the running-agents count fresh; it gates the restart.
   useServerEvents(
@@ -542,14 +553,18 @@ export default function SettingsPage() {
     }, [load]),
   );
 
-  if (!page) return <Navigate to={settingsHref()} replace />;
+  // Until the server says what it offers, Heavy jobs waits instead of leaving for General.
+  if (!page || (page.id === "heavy" && info && !offers.heavy_jobs)) return <Navigate to={settingsHref()} replace />;
   const named = (s: string) => s.replace("Mac", mac);
 
   const body = () => {
     // A gallery to read: it doesn't wait for the settings.
     if (page.id === "components") return <ComponentsGallery />;
+    // It reads its own.
+    if (page.id === "heavy") return offers.heavy_jobs && <HeavyJobs />;
     if (!view || !draft) return err ? <ErrorLine error={err} /> : <div className="skeleton h-96 rounded-2xl" />;
-    const set = <K extends keyof Settings>(k: K, v: Settings[K]) => setDraft({ ...draft, [k]: v });
+    const edit = (change: (e: Partial<Settings>) => Partial<Settings>) => setEdits((e) => (save.busy ? change(e) : unsaved(change(e), view.settings)));
+    const set = <K extends keyof Settings>(k: K, v: Settings[K]) => edit((e) => ({ ...e, [k]: v }));
     switch (page.id) {
       case "general":
         return (
@@ -581,11 +596,7 @@ export default function SettingsPage() {
                     end
                   />
                 </div>
-                <div className="py-3">
-                  <Field label="Agent limit" hint="With this many agents in Loft, agents can't create more. You can always create one from the dashboard.">
-                    {(id) => <DaysInput id={id} days={draft.max_agents ?? MAX_AGENTS.default} range={MAX_AGENTS} error={maxAgentsError(draft.max_agents ?? MAX_AGENTS.default)} onDays={(v) => set("max_agents", v)} />}
-                  </Field>
-                </div>
+                <AgentLimit saved={view.settings.max_agents} onSaved={setView} />
                 <LeadDeliveryOption />
               </div>
             </SettingsCard>
@@ -621,12 +632,21 @@ export default function SettingsPage() {
                 {olderBuild && <OlderBuildNotice build={olderBuild} />}
                 <Toggle
                   on={draft.auto_update}
-                  // Off hides Update from, so a branch typed there goes back to the saved one: none is saved unseen.
-                  onChange={(v) => setDraft({ ...draft, auto_update: v, update_from: v ? draft.update_from : view.settings.update_from })}
+                  // Off hides the settings below, so a change there goes back to the saved one: none is saved unseen.
+                  onChange={(v) => edit(({ update_from: _, sweep_before_update: __, ...e }) => ({ ...e, auto_update: v }))}
                   label="Install updates automatically"
                   help="Checks for new commits every minute. Installs once no agent is running, then restarts once the CI runs under way end."
                   end
                 />
+                {draft.auto_update && (
+                  <Toggle
+                    on={!!draft.sweep_before_update}
+                    onChange={(v) => set("sweep_before_update", v)}
+                    label="Sweep before restarting"
+                    help="Frees disk space first, so the update takes longer."
+                    end
+                  />
+                )}
                 {draft.auto_update && <UpdateFrom value={draft.update_from ?? ""} saved={view.settings.update_from ?? ""} onChange={(v) => set("update_from", v)} />}
               </div>
             </SettingsCard>
@@ -707,42 +727,35 @@ export default function SettingsPage() {
     }
   };
 
-  const dirty = !!view && !!draft && (JSON.stringify(inDraft(draft)) !== JSON.stringify(inDraft(view.settings)) || token !== undefined);
+  const dirty = Object.keys(changed).length > 0 || token !== undefined;
   const restartFields = (view?.restart_fields ?? []) as string[];
-  const dirtyRestart = !view || !draft ? [] : restartFields.filter((f) => JSON.stringify(draft[f as keyof Settings]) !== JSON.stringify(view.settings[f as keyof Settings]));
+  const dirtyRestart = restartFields.filter((f) => f in changed);
+
+  /** Saves `part`, which is then no longer an edit, unless it was changed again meanwhile. */
+  const send = async (part: Partial<Settings>) => {
+    const v = await api.saveSettings(part);
+    setView(v);
+    setEdits((e) => Object.fromEntries(Object.entries(e).filter(([k, x]) => !(k in part) || x !== part[k as keyof Settings])));
+    window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: v.settings }));
+  };
 
   const saveAll = () => {
     if (!draft) return;
     setErr(null);
     setFolderErr(null);
     setTypesErr(null);
-    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default) ?? diskWritesDayGbError(draft.disk_writes_day_gb ?? null) ?? maxAgentsError(draft.max_agents ?? MAX_AGENTS.default);
+    const daysErr = buildOutputDaysError(draft.build_output_days ?? BUILD_OUTPUT_DAYS.default) ?? idleCloneDaysError(draft.idle_clone_days ?? IDLE_CLONE_DAYS.default) ?? transcriptDaysError(draft.transcript_days ?? TRANSCRIPT_DAYS.default) ?? notesWarnMbError(draft.notes_warn_mb ?? NOTES_WARN_MB.default) ?? loftWarnGbError(draft.loft_warn_gb ?? LOFT_WARN_GB.default) ?? diskWritesDayGbError(draft.disk_writes_day_gb ?? null);
     if (daysErr) return setErr(daysErr);
     save.run(async () => {
       // The file types and the backups folder go on their own, after the rest: a list or a folder the server refuses
       // fails only that field, and says why only there.
-      let v = await api.saveSettings({ ...inDraft(draft), github_token: token, backup_dir: undefined, upload_types: undefined });
-      let typesRefused = false;
-      if (draft.upload_types && JSON.stringify(draft.upload_types) !== JSON.stringify(v.settings.upload_types)) {
-        try {
-          v = await api.saveSettings({ ...inDraft(v.settings), github_token: undefined, upload_types: draft.upload_types });
-        } catch (e) {
-          typesRefused = true;
-          setTypesErr(errorText(e));
-        }
-      }
-      if (draft.backup_dir !== v.settings.backup_dir) {
-        try {
-          // No github_token: the view's is blank, and blank would clear it.
-          v = await api.saveSettings({ ...inDraft(v.settings), github_token: undefined, backup_dir: draft.backup_dir });
-        } catch (e) {
-          setFolderErr(errorText(e));
-        }
-      }
-      setView(v);
-      setDraft({ ...v.settings, backup_dir: draft.backup_dir, upload_types: typesRefused ? draft.upload_types : v.settings.upload_types });
-      setToken(undefined);
-      window.dispatchEvent(new CustomEvent(SETTINGS_SAVED, { detail: v.settings }));
+      const { upload_types, backup_dir, ...rest } = changed;
+      if (token !== undefined) rest.github_token = token;
+      if (Object.keys(rest).length > 0) await send(rest);
+      // One typed while this one was saving stays.
+      setToken((t) => (t === token ? undefined : t));
+      if (upload_types) await send({ upload_types }).catch((e) => setTypesErr(errorText(e)));
+      if (backup_dir !== undefined) await send({ backup_dir }).catch((e) => setFolderErr(errorText(e)));
     });
   };
 
@@ -773,7 +786,7 @@ export default function SettingsPage() {
       <div className="mx-auto max-w-5xl px-5 pb-28 max-md:px-4">
         <PageHeader title="Settings" subtitle="How Loft runs on this Mac. Each project and each agent keeps its own settings." />
         <div className="grid grid-cols-1 items-start gap-8 max-md:gap-4 md:grid-cols-[210px_minmax(0,1fr)]">
-          <SettingsNav label="Settings" items={SETTINGS_PAGES.map((p) => ({ to: settingsHref(p.id), label: named(p.label), icon: ICONS[p.id] }))} footer={<Elsewhere />} />
+          <SettingsNav label="Settings" items={SETTINGS_PAGES.filter((p) => p.id !== "heavy" || offers.heavy_jobs).map((p) => ({ to: settingsHref(p.id), label: named(p.label), icon: ICONS[p.id] }))} footer={<Elsewhere />} />
           <section className="min-w-0" aria-labelledby="settings-page">
             <h2 id="settings-page" className="text-[16px] font-medium tracking-[-0.01em]">{named(page.label)}</h2>
             <p className="mt-0.5 text-[13px] text-fg-2">{named(page.about)}</p>
@@ -814,7 +827,7 @@ export default function SettingsPage() {
             )}
             {dirty && view && (
               <>
-                <button className="btn-ghost" onClick={() => { setDraft(view.settings); setToken(undefined); setErr(null); setTypesErr(null); save.setError(null); }}>
+                <button className="btn-ghost" onClick={() => { setEdits({}); setToken(undefined); setErr(null); setTypesErr(null); save.setError(null); }}>
                   Discard
                 </button>
                 <ActionButton pending={save.busy} pendingLabel="Saving…" onClick={saveAll}>

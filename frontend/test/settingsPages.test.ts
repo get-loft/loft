@@ -89,16 +89,16 @@ test("/settings opens General, an old #card link the page holding it, and the cl
   }
 });
 
-test("every card of the old page is on exactly one of the six pages, in the list's order, Elsewhere under the list", async () => {
+test("every card of the old page is on exactly one page, in the list's order, Elsewhere under the list", async () => {
   const { reloadInfo } = await vite.ssrLoadModule("/src/hooks/useOffered.ts");
   const { refreshOrg } = await vite.ssrLoadModule("/src/lib/org.ts");
-  features = ["simulator", "voice", "mac_access", "herdr"];
+  features = ["simulator", "voice", "mac_access", "herdr", "heavy_jobs"];
   await act(async () => void (await reloadInfo()));
   api.org = async () => ({ on: true, me: "m", owner: true, members: [], auto_approve: "low", handoffs: [] });
   await act(async () => refreshOrg());
   api.herdrStatus = async () => ({ installed: true, linked: false });
   const seen: Record<string, string[]> = {};
-  const pages = ["general", "updates", "accounts", "mac", "devices", "shortcuts"];
+  const pages = ["general", "updates", "accounts", "mac", "heavy", "devices", "shortcuts"];
   for (const p of pages) {
     const { div, unmount } = await render(`/settings/${p}`);
     seen[p] = cards(div);
@@ -114,7 +114,7 @@ test("every card of the old page is on exactly one of the six pages, in the list
     if (p === "general") {
       assert.deepEqual([...div.querySelectorAll("nav[aria-label=Settings] a")].map((a) => [a.textContent, a.getAttribute("href")]), [
         ["General", "/settings/general"], ["Updates & backups", "/settings/updates"], ["Accounts", "/settings/accounts"],
-        ["This Mac", "/settings/mac"], ["Other devices", "/settings/devices"], ["Shortcuts", "/settings/shortcuts"],
+        ["This Mac", "/settings/mac"], ["Heavy jobs", "/settings/heavy"], ["Other devices", "/settings/devices"], ["Shortcuts", "/settings/shortcuts"],
         ["Components", "/settings/components"],
         ["Project settingsOn each Project page", "/projects"], ["Agent settingsIn each agent's side panel", "/agents"],
       ]);
@@ -126,6 +126,7 @@ test("every card of the old page is on exactly one of the six pages, in the list
     updates: ["updates", "backups"],
     accounts: ["claude-login", "github", "spend"],
     mac: ["workspaces", "loft-ci", "voice", "mac-access"],
+    heavy: ["heavy-macs", "heavy-rent", "heavy-jobs"],
     devices: ["https", "push", "herdr"],
     shortcuts: ["shortcuts"],
   });
@@ -158,7 +159,7 @@ test("General's toggles, Show Simulator only where the server offers it; Updates
   unmount();
 
   ({ div, unmount } = await render("/settings/updates"));
-  assert.deepEqual(switches(div), ["Install updates automatically"]);
+  assert.deepEqual(switches(div), ["Install updates automatically", "Sweep before restarting"]);
   assert.equal(div.querySelector("#updates [role=switch]")!.getAttribute("aria-checked"), "true");
   unmount();
   features = [];
@@ -256,6 +257,7 @@ test("a refused File types list says why under the field, and the card scrolls c
   t.after(unmount);
   assert.equal(div.querySelector<HTMLInputElement>("#chat input")!.value, "log, txt, json");
   const input = await typeTypes(div, "log, png");
+  await act(async () => [...div.querySelectorAll<HTMLElement>("#agents [role=switch]")][0].click());
   await clickSave(div);
   await flush();
   assert.equal(div.querySelector("#upload-types-error")?.textContent, why);
@@ -267,8 +269,7 @@ test("a refused File types list says why under the field, and the card scrolls c
   assert.equal(input.value, "log, png", "what was typed stays");
   // The rest went first, without the types; the types then went on their own.
   assert.equal(sent.length, 2);
-  assert.equal(sent[0].upload_types, undefined);
-  assert.deepEqual(sent[1].upload_types, ["log", "png"]);
+  assert.deepEqual(sent, [{ messaging_rules: true }, { upload_types: ["log", "png"] }]);
   delete (dom.window.HTMLElement.prototype as any).scrollIntoView;
 });
 

@@ -205,7 +205,11 @@ EOF
   # The fake Claude and a gh that refuses: gh would reach github.com.
   printf '#!/bin/sh\nexec python3 "%s" --kit "%s" "$@"\n' "$kit/test-loft/fake_claude.py" "$dir" > "$dir/bin/claude"
   printf '#!/bin/sh\necho "gh: not in a test Loft, which talks to its fake GitHub only" >&2\nexit 1\n' > "$dir/bin/gh"
-  chmod +x "$dir/bin/claude" "$dir/bin/gh"
+  # A provider of rented computers, which costs nothing: its computers are folders here, which run Loft's own program.
+  cp "$kit/test-loft/brev" "$kit/test-loft/ssh" "$dir/bin/"
+  mkdir -p "$dir/brev/there" "$dir/root/scripts"
+  printf 'mkdir -p "$1" && cp "%s" "$1/loft-$2"\n' "$bin" > "$dir/root/scripts/build-linux-helper.sh"
+  chmod +x "$dir"/bin/{claude,gh,brev,ssh}
   [ -z "$replies" ] || cp "$replies" "$dir/claude/replies.json"
 
   if [ ! -f "$dir/root/.loft/settings.json" ]; then
@@ -244,7 +248,7 @@ EOF
     HOME="$dir/home" XDG_DATA_HOME="$dir/data" XDG_CONFIG_HOME="$dir/home/.config" XDG_CACHE_HOME="$dir/home/.cache"
     CLAUDE_CONFIG_DIR="$dir/home/.claude" TMPDIR="$dir/tmp" PATH="$dir/bin:$PATH"
     LOFT_ROOT="$dir/root" LOFT_PORT="$port" LOFT_WEB_PORT="${web:-$port}" LOFT_GITHUB_API_URL="$github"
-    LOFT_GITHUB_GIT_URL="$github_git"
+    LOFT_GITHUB_GIT_URL="$github_git" LOFT_HELPER_URL="http://127.0.0.1:$port"
     LOFT_RELAY_URL=http://127.0.0.1:9 LOFT_APNS_URL=http://127.0.0.1:9 LOFT_APNS_DIR="$dir/data/apns"
     "${embeddings[@]}"
   )

@@ -130,7 +130,7 @@ pub(super) enum Run<'a> {
 }
 
 /// The command a simple command runs: past variable assignments, shell keywords and wrappers that run the
-/// command they're given (`sudo`, `env`, `xargs`, `nohup`, `watch`, ...). `command -v` runs nothing. `bypass` is set
+/// command they're given (`sudo`, `env`, `xargs`, `nohup`, `watch`, `loft-heavy`, ...). `command -v` runs nothing. `bypass` is set
 /// when a wrapper skips the shell's functions or PATH (`sudo`, `doas`, `command`, `builtin`).
 pub(super) fn unwrap<'a>(words: &'a [String], bypass: &mut bool) -> Run<'a> {
     let rest = |i: usize| words.get(i..).unwrap_or_default();
@@ -180,6 +180,7 @@ pub(super) fn unwrap<'a>(words: &'a [String], bypass: &mut bool) -> Run<'a> {
             "arch" => &["-arch", "-e", "-d"],
             "watch" => &["-n", "--interval"],
             "script" => &["-t", "-T", "-E", "-I", "-O", "-B"],
+            crate::heavy::COMMAND => &crate::heavy::OPTIONS,
             "command" | "builtin" | "nohup" | "time" | "chronic" | "repeat" | "noglob" | "nocorrect" | "coproc" | "-" => &[],
             _ => return Run::Words(rest(i)),
         };

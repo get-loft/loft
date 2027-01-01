@@ -20,6 +20,9 @@ export type CiModeView = {
   waiting_for_recipe: boolean;
   /** Waiting, the Lead to ask for one now; null without a Lead. */
   ask_lead?: RecipeAsk | null;
+  /** What the next Delivery's tickets and ready PR will really wait for, as the server words it, names between
+   *  backticks; `warning` when nothing can run. Null for a project with no GitHub repo. */
+  will_run?: { warning: string | null; text: string } | null;
 };
 
 /** The settings the CI mode is made of: one row on the page. */
@@ -92,11 +95,12 @@ export function recipeUnknown(ci: Pick<CiModeView, "has_recipe" | "recipe_error"
 }
 
 /** The warn block of Loft CI waiting for its recipe: its title, its text, and, without a Lead to ask, what to do
- *  instead of the button. */
-export function waitingBlock(lead: string | null | undefined): { title: string; text: string; noLead: string | null } {
+ *  instead of the button. Its text says what the next Delivery will really wait for (`willRun`, the server's) when Loft
+ *  can tell. */
+export function waitingBlock(lead: string | null | undefined, willRun?: string): { title: string; text: string; noLead: string | null } {
   return {
     title: "On, waiting for the CI recipe.",
-    text: `Until it applies, tickets wait for GitHub's CI.${lead ? ` If no one asks first, the next Delivery starts with ${lead} proposing it.` : ""}`,
+    text: `${willRun ?? "Until it applies, tickets wait for GitHub's CI."}${lead ? ` If no one asks first, the next Delivery starts with ${lead} proposing it.` : ""}`,
     noLead: lead ? null : `Add ${RECIPE_FILE} to the base branch: docs/loft-ci.md has its format.`,
   };
 }

@@ -21,7 +21,7 @@ pub struct Body {
 /// Shows or sets one agent setting: its name, its choices, and whether "default" is one (it clears the setting).
 fn setting(state: &AppState, id: &str, (what, choices, allow_default): (&str, &[String], bool), arg: &str, current: String, set: fn(&mut crate::db::Agent, String)) -> Result<String, crate::api::ApiError> {
     let arg = arg.trim().to_lowercase();
-    let list = if allow_default { format!("{}, default", choices.join(", ")) } else { choices.join(", ") };
+    let list = choices.iter().map(String::as_str).chain(allow_default.then_some("default")).collect::<Vec<_>>().join(", ");
     if arg.is_empty() {
         let now = if current.is_empty() { "default".to_string() } else { current };
         return Ok(format!("{what}: {now}. Choices: {list}."));
@@ -88,7 +88,7 @@ pub async fn run(State(state): State<AppState>, Path(id): Path<String>, Json(b):
             let text = setting(&state, &id, (&what, &models, false), &b.arg, a.model, |a, v| a.model = v)?;
             // An effort the new model doesn't take goes back to its default.
             if let Some(x) = state.db.get_agent(&id)?
-                && crate::harness::check(x.harness(), &x.model, &x.effort).is_err()
+                && crate::harness::check(&state, x.harness(), &x.model, &x.effort).is_err()
                 && let Some(x) = state.db.update_agent(&id, |x| x.effort = String::new())?
             {
                 emit_agent(&state, &x);
@@ -96,7 +96,7 @@ pub async fn run(State(state): State<AppState>, Path(id): Path<String>, Json(b):
             text
         }
         "effort" => {
-            let efforts = crate::harness::efforts(a.harness(), &a.model);
+            let efforts = crate::harness::efforts(&state, a.harness(), &a.model);
             setting(&state, &id, ("Effort", &efforts, true), &b.arg, a.effort, |a, v| a.effort = v)?
         }
         "login" if a.harness() == crate::harness::CODEX => crate::login::codex_text(&state.settings.get().codex_bin).await,
@@ -136,6 +136,16 @@ mod tests {
         assert_eq!(st.db.get_agent(&a.id).unwrap().unwrap().effort, "");
         let notices = st.db.list_messages(&a.id, 50, None).unwrap().iter().filter(|m| m.kind == "notice").count();
         assert_eq!(notices, 6, "each answer is a notice in the chat");
+    }
+
+    #[tokio::test]
+    async fn effort_on_a_version_that_takes_none_offers_only_the_default() {
+        let st = crate::tasks::tests::state();
+        crate::harness::tests::said(&st, crate::harness::tests::with_older());
+        let a = crate::tasks::tests::agent(&st, "Worker");
+        st.db.update_agent(&a.id, |a| a.model = "claude-haiku-8-20260101".into()).unwrap();
+        assert_eq!(call(&st, &a.id, "effort", "").await.unwrap(), "Effort: default. Choices: default.");
+        assert_eq!(call(&st, &a.id, "effort", "high").await.unwrap_err(), "Effort is one of default.");
     }
 
     #[tokio::test]

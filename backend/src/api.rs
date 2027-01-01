@@ -63,7 +63,7 @@ const FEATURES: [&str; 21] = ["tasks", "voice", "activity", "idempotent_messages
 
 /// The Mac-only features: the web app hides each one the server doesn't list. Voice isn't one: Windows and Linux
 /// transcribe with whisper.cpp (whisper.rs).
-pub const MAC_ONLY: [&str; 4] = ["simulator", "mac_access", "terminal_login", "herdr"];
+pub const MAC_ONLY: [&str; 5] = ["simulator", "mac_access", "terminal_login", "herdr", "heavy_jobs"];
 
 /// Whether Loft runs on a Mac: the Mac-only features and their background work (Mac access's watcher, the Simulator's
 /// tidier) exist only then.
@@ -135,7 +135,7 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     let Value::Object(mut body) = body else { return Err(bad("settings must be an object")) };
     let token = body.remove("github_token");
     // Checked before the merge, so a fraction or a negative number gets the field's own message, not serde's.
-    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)).or_else(|| body.get("disk_writes_day_gb").and_then(crate::settings::disk_writes_day_gb_refused)).or_else(|| body.get("ci_slots").and_then(crate::settings::ci_slots_refused)).or_else(|| body.get("max_agents").and_then(crate::settings::max_agents_refused)) {
+    if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)).or_else(|| body.get("disk_writes_day_gb").and_then(crate::settings::disk_writes_day_gb_refused)).or_else(|| body.get("ci_slots").and_then(crate::settings::ci_slots_refused)).or_else(|| body.get("max_agents").and_then(crate::settings::max_agents_refused)).or_else(|| body.get("heavy_jobs").and_then(crate::settings::heavy_jobs_refused)) {
         return Err(bad(why));
     }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
@@ -178,6 +178,9 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     } else {
         None
     };
+    if let Some(why) = s.rent.refused() {
+        return Err(bad(why));
+    }
     let wake_updater = s.update_from != state.settings.get().update_from;
     let slots_changed = s.ci_slots != state.settings.get().ci_slots;
     s.github_token = match token {
@@ -195,6 +198,10 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     if slots_changed {
         crate::loft_ci::slots_changed(&state);
     }
+    // The same for heavy jobs.
+    crate::heavy::admit(&state);
+    // What rented computers needed goes once Loft may rent none.
+    crate::helpers::sweep(&state);
     Ok(Json(settings_view(&state)))
 }
 
@@ -213,6 +220,8 @@ pub async fn restart(State(state): State<AppState>) -> ApiResult<Value> {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         crate::updater::restart(&st);
+        // It failed: this process runs on, and so does the work it held.
+        crate::agents::hold_runs(&st, false);
     });
     Ok(Json(json!({ "ok": true })))
 }
@@ -360,10 +369,10 @@ fn apply_patch(state: &AppState, a: &mut Agent, p: &Value) -> Result<(), ApiErro
     if let Some(v) = str_field("model") { a.model = v.trim().to_string(); }
     if let Some(v) = str_field("effort") { a.effort = v.trim().to_lowercase(); }
     if (a.harness().to_string(), a.model.clone(), a.effort.clone()) != was {
-        if p.get("effort").is_none() && crate::harness::check(a.harness(), &a.model, &a.effort).is_err() {
+        if p.get("effort").is_none() && crate::harness::check(state, a.harness(), &a.model, &a.effort).is_err() {
             a.effort = String::new();
         }
-        crate::harness::check(a.harness(), &a.model, &a.effort).map_err(bad)?;
+        crate::harness::check(state, a.harness(), &a.model, &a.effort).map_err(bad)?;
     }
     if a.harness() != was.0 {
         // One harness can't resume the other's session: the next run starts a new one (memory carries over).
@@ -544,6 +553,9 @@ pub fn new_agent(state: &AppState, id: String, p: &Value, created_by: Option<Str
                 _ => a.subagent_model = v,
             }
         }
+    }
+    if crate::harness::check(state, a.harness(), &a.model, &a.effort).is_err() {
+        a.effort = String::new();
     }
     std::fs::create_dir_all(workspace(state, &id)).map_err(anyhow::Error::from)?;
     std::fs::write(
@@ -742,13 +754,17 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         meta["mentions"] = crate::mentions::meta(&mentioned);
         meta["mentions_only"] = json!(leading);
     }
+    // A ticket the message names goes on, if whoever gets the message reported it as waiting.
+    let tickets = crate::tags::tickets(&state, &text, attached.as_deref());
     // A message that opens with @-mentions is for them: it stays in this chat without waking its agent.
     let msg = if leading {
         agents::add_msg(&state, &id, None, "user", "text", &text, meta)
     } else {
-        agents::enqueue_chat(&state, &id, text.clone(), meta)
+        crate::delivery::user_wrote(&state, &agent, &tickets, text.starts_with('/'), || agents::enqueue_chat(&state, &id, text.clone(), meta)).await
     };
-    crate::mentions::deliver(&state, &agent, &mentioned, &text, msg.as_ref().map(|m| m.id));
+    for &to in &mentioned {
+        crate::delivery::user_wrote(&state, to, &tickets, false, || crate::mentions::deliver(&state, &agent, &[to], &text, msg.as_ref().map(|m| m.id))).await;
+    }
     // Any reply the agent gets, a tapped answer or typed, answers its open questions; one for others doesn't.
     if !leading && let Some(m) = &msg {
         crate::ask::answered(&state, &id, Some(m.id));
@@ -834,7 +850,8 @@ pub(crate) async fn restart_run(state: AppState, id: String, by: &'static str) -
         }
         // The next run picks up the same work, so the Delivery steps it was woken for wait for that run's end.
         if let Some(w) = rt.delivery_running.remove(&id) {
-            rt.delivery_queued.entry(id.clone()).or_default().extend(w.into_iter().map(|w| (w, None)));
+            // In front of what is queued, which that run goes on to (delivery::build_wakes).
+            rt.delivery_queued.entry(id.clone()).or_default().splice(0..0, w.into_iter().map(|w| (w, None)));
         }
         rt.restarting.insert(id.clone(), by);
     }
@@ -1822,13 +1839,41 @@ pub(crate) mod tests {
         assert_eq!(a.harness(), "codex");
         assert_eq!(a.model, crate::harness::default_model("codex"));
         assert!(a.session_id.is_none(), "Codex can't resume Claude's session");
-        assert!(crate::harness::check("codex", &a.model, &a.effort).is_ok(), "an effort the model doesn't take goes back to its default");
+        assert!(crate::harness::check(&st, "codex", &a.model, &a.effort).is_ok(), "an effort the model doesn't take goes back to its default");
         // A Claude model on Codex, an unknown harness, and an effort Claude doesn't have are refused.
         assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "model": "opus" })).is_err());
         assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "harness": "gemini" })).is_err());
         assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "harness": "claude", "model": "opus", "effort": "ultra" })).is_err());
         apply_patch(&st, &mut a, &serde_json::json!({ "harness": "claude", "model": "opus", "effort": "high" })).unwrap();
         assert_eq!((a.harness(), a.model.as_str(), a.effort.as_str()), ("claude", "opus", "high"));
+    }
+
+    #[test]
+    fn an_older_version_keeps_its_name_and_only_an_effort_it_takes() {
+        let st = crate::tasks::tests::state();
+        crate::harness::tests::said(&st, crate::harness::tests::with_older());
+        let (mut a, _) = super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Dev", "model": "opus", "effort": "max" }), None).unwrap();
+        apply_patch(&st, &mut a, &serde_json::json!({ "model": "claude-opus-9" })).unwrap();
+        assert_eq!((a.model.as_str(), a.effort.as_str()), ("claude-opus-9", "max"));
+        apply_patch(&st, &mut a, &serde_json::json!({ "model": "claude-opus-9-1" })).unwrap();
+        assert_eq!((a.model.as_str(), a.effort.as_str()), ("claude-opus-9-1", ""), "back to the default");
+        assert!(apply_patch(&st, &mut a.clone(), &serde_json::json!({ "effort": "max" })).is_err());
+        apply_patch(&st, &mut a, &serde_json::json!({ "effort": "high", "subagent_model": "claude-sonnet-8" })).unwrap();
+        assert_eq!((a.effort.as_str(), a.subagent_model.as_str()), ("high", "claude-sonnet-8"));
+    }
+
+    #[test]
+    fn a_team_effort_isnt_given_to_a_version_that_doesnt_take_it() {
+        let st = crate::tasks::tests::state();
+        crate::harness::tests::said(&st, crate::harness::tests::with_older());
+        std::fs::create_dir_all(st.settings.boot().projects_dir.join("web")).unwrap();
+        crate::project_settings::set(&st, "web", "team_effort", &serde_json::json!("high"), None).unwrap();
+        let mut new = |model: &str| super::new_agent(&st, uuid::Uuid::new_v4().to_string(), &serde_json::json!({ "name": "Dev", "project": "web", "model": model }), None).unwrap().0;
+        assert_eq!(new("claude-opus-9-1").effort, "high");
+        assert_eq!(new("claude-haiku-8-20260101").effort, "");
+        crate::project_settings::apply_to_team(&st, "web").unwrap();
+        let efforts: Vec<_> = st.db.list_agents().unwrap().into_iter().filter(|a| a.project == "web").map(|a| (a.model, a.effort)).collect();
+        assert!(efforts.contains(&("claude-haiku-8-20260101".into(), String::new())), "{efforts:?}");
     }
 
     #[test]

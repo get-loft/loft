@@ -148,9 +148,9 @@ public struct NeedsYouItem: Codable, Hashable, Identifiable {
     /// The reason of an item whose approval is of its text, shown above that text where a row shows the text in the
     /// reason's place (the Mac list). A permission: what Loft says it asks, and for a probe or watch that Allow remembers
     /// it. A comment: where Approve posts it. A comment or a hand-off: why it offers no approval when the server couldn't
-    /// show it whole. Nil when there's no text, or nothing to say.
+    /// show it whole. A Mac that asks to be a Helper Mac: what to compare its code with. Nil when there's no text, or nothing to say.
     public func reasonAboveText(_ permissions: [PermissionRequest]) -> String? {
-        guard ["permission", "comment_approval", "handoff"].contains(type), !text.isEmpty, !reason.isEmpty, !asksQuestions(permissions) else { return nil }
+        guard ["permission", "comment_approval", "handoff", "helper_mac"].contains(type), !text.isEmpty, !reason.isEmpty, !asksQuestions(permissions) else { return nil }
         return reason
     }
 

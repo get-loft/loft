@@ -460,6 +460,14 @@ pub fn execute(state: &AppState, id: &str, agent_id: Option<&str>, note: &str, b
     Ok((t, queued))
 }
 
+/// The Loft issue a ticket's key names (`agents::message_ticket_key`): owner/repo#N or a Loft issue id.
+pub(crate) fn of_key(state: &AppState, ticket: &str) -> Option<Task> {
+    match ticket.rsplit_once('#') {
+        Some((repo, n)) if repo.contains('/') => n.parse().ok().and_then(|n| state.db.task_of_issue(repo, n).ok().flatten()),
+        _ => state.db.get_task(ticket).ok().flatten(),
+    }
+}
+
 /// A needs-action message naming `ticket` (owner/repo#N or a Loft issue id) hands its Loft issue to `to` when
 /// nobody has it yet: no agent and no started Delivery. Only a standalone ticket in a project both agents work in:
 /// never a spec, a spec's ticket (its Delivery builds it) or a Follow-up (only the user starts one). The issue takes `to` as its agent and moves to in progress,
@@ -470,11 +478,7 @@ pub fn hand_by_message(state: &AppState, from: &Agent, to: &Agent, ticket: &str)
     if to.role != "dev" {
         return;
     }
-    let t = match ticket.rsplit_once('#') {
-        Some((repo, n)) if repo.contains('/') => n.parse().ok().and_then(|n| state.db.task_of_issue(repo, n).ok().flatten()),
-        _ => state.db.get_task(ticket).ok().flatten(),
-    };
-    let Some(mut t) = t.filter(|t| {
+    let Some(mut t) = of_key(state, ticket).filter(|t| {
         t.agent_id.is_none()
             && matches!(t.status.as_str(), "inbox" | "ready")
             && refuse_spec(t).is_ok()
@@ -945,11 +949,18 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
             crate::mirror::write_through(&state, &before, &t).await;
         }
     }
-    deliver_mentions(&state, &t, &c, &who, deliver.then_some(t.agent_id.as_deref()).flatten());
+    // A comment names the ticket it's on, and those in its text: they go on, if whoever gets it reported them as waiting.
+    let tickets = crate::tags::tickets(&state, text, Some(&t.id));
+    for a in who.iter().filter(|a| !deliver || t.agent_id.as_ref() != Some(&a.id)) {
+        crate::delivery::user_wrote(&state, a, &tickets, false, || deliver_mentions(&state, &t, &c, std::slice::from_ref(a), None)).await;
+    }
     if let (true, Some(a)) = (deliver, &agent) {
         queued = is_running(&state, &a.id);
-        agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
-        agents::wake_for_user(&state, &a.id, prompt);
+        let send = || {
+            agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
+            agents::wake_for_user(&state, &a.id, prompt);
+        };
+        crate::delivery::user_wrote(&state, a, &tickets, false, send).await;
     }
     Ok((StatusCode::CREATED, Json(json!({ "comment": c, "queued": queued, "delivered_to": deliver.then(|| t.agent_id.clone()).flatten() }))))
 }
@@ -1169,7 +1180,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "update_issue",
-            "description": "Report progress on a Loft issue assigned to you (or that you created). `status`: in_progress | blocked | waiting_approval | done | failed. Add a short `note` for progress, a `summary` when done, an `error` when failed or blocked. On the step you're on in a Delivery it asks the user a question: `status` `blocked` with the question in `error`, and nothing else. Loft puts it in Needs you and wakes you on the step with the answer, so end your run after calling it.",
+            "description": "Report progress on a Loft issue assigned to you (or that you created). `status`: in_progress | blocked | waiting_approval | done | failed. Add a short `note` for progress, a `summary` when done, an `error` when failed or blocked. On the step you're on in a Delivery it asks the user a question: `status` `blocked` with the question in `error`, and nothing else. Loft puts it in Needs you and wakes you on the step with the answer, so end your run after calling it. `in_progress` says you go on with a ticket you reported with `wait_ticket`.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": ["string", "integer"], "description": "The Loft issue's id. On a Delivery, what your brief gives: the ticket's GitHub issue number, or the PR's in the final round." },
                 "status": { "type": "string", "enum": AGENT_STATUSES },
@@ -1470,6 +1481,9 @@ pub(crate) mod tests {
             xcode: Arc::new(Default::default()),
             needs_you: Arc::new(Default::default()),
             ci: Arc::new(Default::default()),
+            heavy: Arc::new(Default::default()),
+            helpers: Arc::new(Default::default()),
+            rent: Arc::new(Default::default()),
             claude_models: Arc::new(Default::default()),
         };
         // A test that ends before its CI runs do (a failed assert) leaves none of their commands running.

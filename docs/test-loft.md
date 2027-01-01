@@ -58,7 +58,8 @@ Inside the folder:
 | `remotes/git@github.com/octo/<name>.git` | each project's `origin`: a bare repo here, which git reads as a local path and Loft as the GitHub repo `octo/<name>`; Loft CI fetches it here too (`LOFT_GITHUB_GIT_URL`) |
 | `github/` | the fake GitHub: `state.json`, `requests.log`, `faults.json` |
 | `claude/` | the fake Claude: `prompts/`, `calls.log`, `replies.json` |
-| `bin/` | `claude` (the fake) and a `gh` that refuses, first on Loft's `PATH` |
+| `bin/` | `claude` (the fake), a `gh` that refuses, and a `brev` and an `ssh` that only play renting a computer, first on Loft's `PATH` |
+| `brev/` | the fake provider: `calls`, `there/` (its computers) and `homes/` (what is on them) |
 | `logs/` | `loft.log`, `github.log`, `web.log`, `build.log` |
 | `env` | the environment Loft was started with |
 
@@ -70,6 +71,27 @@ no model, the test Loft runs without one (`LOFT_EMBEDDINGS=off`): recall is keyw
 It talks to nothing outside the machine: GitHub is the fake (`LOFT_GITHUB_API_URL`), every agent's `claude` is the
 fake, `gh` refuses, the projects' remotes are local, git fetches GitHub repos from those remotes instead of
 github.com (`LOFT_GITHUB_GIT_URL`), and the push relay address is one Loft refuses, so nothing is pushed to a phone. It starts with the sample projects, Loft's own agent and a Dev agent on the first project.
+
+Settings › Heavy jobs › Add a computer gives lines with the test Loft's own address (`LOFT_HELPER_URL`), in place of
+the Tailscale https one. Don't paste it as it is: it would install the helper as a service of this Mac's user. Nor the
+line in the Remove dialog, which takes this Mac's own helper off. The test
+`a_helper_mac_is_approved_…` in `backend/tests/test_loft_kit.rs` runs both with a `HOME` of its own and a fake `launchctl`.
+On a throwaway Linux computer, `scripts/test-linux-helper.sh <loft program>` does it with the real systemd, as CI does.
+
+## The fake provider of rented computers
+
+`scripts/test-loft/brev` plays NVIDIA Brev's tool, so Settings › Heavy jobs › Rented computers works and costs nothing. A
+computer is a folder in `brev/homes/`, and `scripts/test-loft/ssh` runs there what Loft sends it, as this user, with
+the test Loft's own program. Its kinds say what they do: `small` starts, `none` and `none-too` are refused, `slow` never
+starts, `no-key` and `wrong-key` start but their start-up script leaves no key or a wrong one, `dear` costs $9 an hour and `arm`
+can't run Loft's helper, so it isn't offered. `cpu-8` and `cpu-16` have no graphics card and start as `small` does; `cpu-arm` is
+their `arm`.
+
+- `touch brev/keeps`: it deletes no computer. `rm` it to have it do so again.
+- `touch brev/down`: it can't say which computers there are.
+- `touch brev/logged-out`: it is logged out.
+- `touch brev/no-gpu-list` or `brev/no-cpu-list`: it can't list the kinds with a graphics card, or those without.
+- `brev/calls` has a line for each time Loft ran it, and `brev/there/<name>` is a computer's state (`RUNNING`).
 
 ## The fake GitHub
 
@@ -97,7 +119,8 @@ come from its remote in `remotes/` first, so a file pushed there is what GitHub 
 }
 ```
 
-Each repo needs a sample project of the same name (below). Issues and pull requests share their numbers, as on
+A repo may also have `"workflows": [{ "name": "Tests", "state": "disabled_manually" }]` (none by default): what Project settings
+reads to say which CI can run. Each repo needs a sample project of the same name (below). Issues and pull requests share their numbers, as on
 GitHub; what Loft creates gets the next one. As on GitHub, the comments, labels and assignees calls of an issue
 (`/repos/<owner>/<name>/issues/<n>/comments`, `/labels`, `/assignees`) take a pull request's number too, and what they
 change is kept on the pull request.

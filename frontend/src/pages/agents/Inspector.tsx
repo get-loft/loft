@@ -5,7 +5,7 @@ import {
   Bot, Brain, Code2, Copy, Download, File, Folder, FolderGit2, Paintbrush, Plus, Save, Server, Shield, SlidersHorizontal, Terminal, Trash2, TriangleAlert, X,
 } from "lucide-react";
 import { api, harnessOf, ROLES, roleLabel, type Agent, type FileEntry, type HarnessId, type HarnessModel, type PermissionRequest } from "../../lib/api";
-import { effortLabel, harnessIn, modelIn, modelsWith, useHarnesses } from "../../hooks/useHarnesses";
+import { effortLabel, harnessIn, modelIn, useHarnesses, versionNote } from "../../hooks/useHarnesses";
 import { pendingClick, redrawBusy, redrawClick, type RedrawClick } from "../../lib/redraw";
 import { cx, fmtBytes } from "../../lib/format";
 import { Sticker } from "../../components/Sticker";
@@ -18,6 +18,7 @@ import { agentFile, agentFileName } from "../../lib/agentFile";
 import { codexWarning, permissionModes } from "../../lib/permissionModes";
 import { AutonomyTab } from "./AutonomyTab";
 import { MemoryTab } from "./MemoryTab";
+import { ModelOptions } from "./ModelOptions";
 import { CommandsPanel } from "./CommandsPanel";
 import { SwitchHarnessDialog } from "./SwitchHarnessDialog";
 import { ActionButton, DANGER } from "../../components/ActionButton";
@@ -264,9 +265,9 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
       {switches && draft.harness === "codex" && <Callout tone="warn" icon={<TriangleAlert />}>{codexWarning(agent.name, draft.permission_mode)}</Callout>}
 
       {/* A field per row: half of the panel cuts a full model name off. */}
-      <Field label="Model" hint={model.description || unknownName(model)}>
+      <Field label="Model" hint={[model.description || unknownName(model), versionNote(harness, model.id)].filter(Boolean).join(" · ")}>
         <select className="input" value={model.id} onChange={(e) => pickModel(e.target.value)}>
-          {modelsWith(harness, model.id).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+          <ModelOptions harness={harness} current={model.id} />
         </select>
       </Field>
 
@@ -281,11 +282,11 @@ function ConfigTab({ agent, groups, projects, lastOfTeam, onCleared }: { agent: 
           <Field
             label="Subagent model"
             sub="Every subagent it spawns, Explore included. A cheaper model here keeps searches and side jobs cheap."
-            hint={unknownName(modelIn(harness, draft.subagent_model))}
+            hint={[unknownName(modelIn(harness, draft.subagent_model)), versionNote(harness, draft.subagent_model)].filter(Boolean).join(" · ")}
           >
             <select className="input" value={draft.subagent_model} onChange={(e) => set("subagent_model", e.target.value)}>
               <option value="">Default</option>
-              {(draft.subagent_model ? modelsWith(harness, draft.subagent_model) : harness.models).map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+              <ModelOptions harness={harness} current={draft.subagent_model || undefined} />
             </select>
           </Field>
           <Field label="Subagents at once" hint="How many can run in parallel. Off removes the Agent tool.">

@@ -35,6 +35,9 @@ pub enum Event {
     Delivery { repo: String, spec: i64 },
     /// Loft CI's queue moved, or its estimates did: `GET /api/loft-ci/queue` has it as it is now (loft_ci.rs).
     LoftCi,
+    /// A heavy job was asked for, started or ended, how many run at once changed, or a Helper Mac did (helpers.rs):
+    /// `GET /api/heavy-jobs` (heavy.rs).
+    HeavyJobs,
     /// The "needs you" list changed: its size, how many are urgent, how many of each the user hasn't seen
     /// (`new`, `new_urgent`: the counter), and the item ids.
     NeedsYou { count: u64, urgent: u64, new: u64, new_urgent: u64, ids: Vec<serde_json::Value> },
@@ -166,6 +169,8 @@ pub struct Runtime {
     /// agent id -> the agent messages (their ids in its chat, with the prompt each added to `queued`) waiting
     /// for the current run to end
     pub queued_messages: HashMap<String, Vec<(i64, String)>>,
+    /// agent id -> agents' messages about another ticket than the one it is building, waiting until it is done with it
+    pub after_ticket: HashMap<String, Vec<crate::agents::AfterTicket>>,
     /// agents whose queued work includes the user's own message or a schedule: the run it starts counts
     /// for an Unread reply
     pub queued_for_user: std::collections::HashSet<String>,
@@ -198,6 +203,9 @@ pub struct Runtime {
     pub delivery_queued: HashMap<String, Vec<(crate::delivery::Wake, Option<String>)>>,
     /// agent id -> the Delivery steps its current run was woken for, checked when it ends (delivery::run_ended)
     pub delivery_running: HashMap<String, Vec<crate::delivery::Wake>>,
+    /// The Deliveries (repo, spec) with tickets to hand out and no Dev free when last looked: their Lead is woken once
+    /// one is (delivery::move_on)
+    pub waits_for_dev: std::collections::HashSet<(String, i64)>,
     /// Needs you item ids that became news at this start-up (Deliveries stalled by the restart): the pusher's
     /// first look pushes them, unlike the items already waiting
     pub news_at_start: std::collections::HashSet<String>,
@@ -288,6 +296,12 @@ pub struct AppState {
     pub needs_you: Arc<crate::needs_you::Watch>,
     /// Loft CI's turn and checkout locks (loft_ci.rs).
     pub ci: Arc<crate::loft_ci::Ci>,
+    /// The heavy jobs that wait or run (heavy.rs).
+    pub heavy: Arc<crate::heavy::Heavy>,
+    /// The Macs that ask to be Helper Macs, and the Helper Macs online (helpers.rs).
+    pub helpers: Arc<crate::helpers::Helpers>,
+    /// The computers Loft rents (helpers/rent.rs).
+    pub rent: Arc<crate::helpers::rent::Rent>,
     /// What Claude Code last said its models are (harness.rs).
     pub claude_models: Arc<crate::harness::ClaudeModels>,
 }

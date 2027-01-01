@@ -10,6 +10,7 @@ import { Branches } from "../components/Branches";
 import { ErrorLine } from "../components/Callout";
 import { ConfirmDialog } from "../components/Dialog";
 import { toast } from "../components/FloatingBar";
+import { HelperCode } from "../components/HelperCode";
 import { LoftFlowProposal } from "../components/LoftFlowProposal";
 import { useMergeConfirm } from "../components/MergeConfirm";
 import { NeedsYouHead, UrgencyDot } from "../components/NeedsYouHead";
@@ -17,8 +18,9 @@ import { Count, PageHeader } from "../components/PageHeader";
 import { useAgents } from "../hooks/lists";
 import { useLiveWork } from "../hooks/useLiveWork";
 import { errorText, useAction } from "../lib/useAction";
-import { answerBody, answerDraft, approvesText, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, savedRule, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 import { doneText } from "../lib/forYou";
+import { CODE_SECONDS } from "../lib/heavyJobs";
+import { answerBody, answerDraft, approvesText, beingLookedAt, callLook, clearAll, clearTitle, closeTarget, escCloses, freshAfter, headline, itemView, opensPrimary, reloadsOn, runningLine, savedRule, unseenIds, type NeedsYouAction, type NeedsYouItem, type NeedsYouList } from "../lib/needsYou";
 import { ThumbScroll } from "../components/ScrollThumb";
 import { DismissDialog, FixDialog } from "./FollowUpPanel";
 import { CodeBlock } from "./agents/Components";
@@ -117,7 +119,8 @@ export function ItemCard({ item, fresh, onDone, onMerge, picked = false }: { ite
           </div>
         )}
         {view.command && item.description && !processes && <p className="whitespace-pre-wrap text-[13px] text-fg-2 [overflow-wrap:anywhere]">{item.description}</p>}
-        {item.text && !view.command && approvesText(item) && (
+        {item.type === "helper_mac" && <HelperCode code={item.text} left={CODE_SECONDS - item.age_seconds} read={item} />}
+        {item.text && !view.command && approvesText(item) && item.type !== "helper_mac" && (
           // What Allow or Approve lets through (a URL, a file, a tool's input, the comment Loft will post): whole and
           // on screen above the buttons, as a command is.
           <div className="whitespace-pre-wrap rounded-lg border border-line bg-white/[0.03] px-3 py-2 text-[12.5px] text-fg [overflow-wrap:anywhere]" data-needs-you-text>
