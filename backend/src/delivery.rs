@@ -817,7 +817,7 @@ pub async fn resume_after_restart(state: &AppState, stalled: Vec<(String, i64)>)
         let planned = state.rt.lock().unwrap().planned_restart;
         let Some(d) = update(state, &repo, spec, |d| d.auto_resumes = d.auto_resumes.iter().filter(kept).cloned().chain((!planned).then(|| now.to_rfc3339())).collect()) else { continue };
         let mut resumed = vec![];
-        match resume_held(state, &repo, spec, d, &mut resumed).await {
+        match Box::pin(resume_held(state, &repo, spec, d, &mut resumed)).await {
             Ok(line) => {
                 tracing::info!("delivery {repo}#{spec}: {line}");
                 if let Some(t) = state.db.get_delivery(&repo, spec).ok().flatten().and_then(|d| delivery_task(state, &d)) {
@@ -4449,7 +4449,7 @@ async fn submit(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     // Follow-ups are checked whole before anything else: one missing a field refuses the submit.
     const AFTER: &str = "Loft took nothing in: call submit_ticket again.";
     let handed = crate::follow_ups::given(args, AFTER)?;
-    if let Some(out) = final_submit(state, me, args, &commits, &handed, AFTER).await {
+    if let Some(out) = Box::pin(final_submit(state, me, args, &commits, &handed, AFTER)).await {
         return out;
     }
     let (slug, n, d, _held) = ticket_of(state, me, args, "submit_ticket").await?;
@@ -5398,7 +5398,7 @@ async fn review(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
     // each ticket too. Another role's is once it names a spec PR in its final review.
     let whole = final_of(state, me, args).await.map(|(_, _, d, _)| d);
     if whole.map_or(me.role == "code_reviewer", |d| d.is_some_and(|d| me.role == "code_reviewer" || d.step_state() == "final_review")) {
-        return final_review(state, me, args, verdict, notes, &handed, AFTER).await;
+        return Box::pin(final_review(state, me, args, verdict, notes, &handed, AFTER)).await;
     }
     let (slug, n, d, _held) = ticket_of(state, me, args, "review_ticket").await?;
     refuse_paused(&d)?;
@@ -8391,7 +8391,7 @@ pub async fn resume(state: &AppState, repo: &str, spec: i64) -> Result<String, S
     } else {
         d
     };
-    resume_held(state, repo, spec, d, &mut vec![]).await.map(|line| line + &claimed)
+    Box::pin(resume_held(state, repo, spec, d, &mut vec![])).await.map(|line| line + &claimed)
 }
 
 /// [`resume`] of `d`, read under the repo's publish lock, which the caller holds. The tickets whose step it woke
@@ -8445,7 +8445,7 @@ async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery, resum
             let d = unstall(&|_| {})?;
             if reviewers.is_empty() && still.is_empty() {
                 // Every verdict is in: on to what they lead to.
-                if d.final_checks.verdicts.values().any(|v| v == "changes") { final_change_round(state, &d).await? } else { final_passed(state, &d).await }
+                if d.final_checks.verdicts.values().any(|v| v == "changes") { Box::pin(final_change_round(state, &d)).await? } else { Box::pin(final_passed(state, &d)).await }
             } else {
                 // Pause cancelled its CI run.
                 start_final_loft_ci(state, &d);
@@ -10691,7 +10691,7 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
     let fu = final_follow_ups(state, &d, me, &made).await;
     if again.is_empty() {
         // Who asked for the changes left the team, and the others' passes stand.
-        let ready = final_passed(state, &d).await;
+        let ready = Box::pin(final_passed(state, &d)).await;
         return Some(Ok(format!("Submitted the fixes for {}: {shas}.{keep}{ready}{fu}", final_tag(&d))));
     }
     start_final_loft_ci(state, &d);
@@ -10844,10 +10844,10 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     }
     let d = if d.state == "stalled" { update(state, &slug, d.spec, Delivery::unstall).unwrap_or(d) } else { d };
     if d.final_checks.verdicts.values().any(|v| v == "changes") {
-        let back = final_change_round(state, &d).await?;
+        let back = Box::pin(final_change_round(state, &d)).await?;
         return Ok(format!("{posted}{fu}{back}"));
     }
-    let ready = final_passed(state, &d).await;
+    let ready = Box::pin(final_passed(state, &d)).await;
     Ok(format!("{posted}{ready}{fu}"))
 }
 
