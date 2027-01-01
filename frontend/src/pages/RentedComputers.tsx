@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, X } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
 import { dollars, kindText, rentedState, rentRefused, type Rent, type RentKind, type RentSettings } from "../lib/heavyJobs";
@@ -11,6 +12,7 @@ import { Dialog } from "../components/Dialog";
 import { SettingsCard } from "../components/SettingsCard";
 import { StateChip } from "../components/StateChip";
 import { Switch } from "../components/Toggle";
+import { RentKindPicker } from "./RentKindPicker";
 
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
@@ -94,10 +96,11 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
     api.rentKinds().then(setOffered, (e) => setFailed(errorText(e)));
   }, []);
   useEffect(load, [load]);
+  const [adding, setAdding] = useState(false);
   const save = useAction();
-  const most = Number(draft.price) || Infinity;
+  const most = Number(draft.price) || null;
   // After a move or a removal the button pressed may be off or gone: the focus goes on in the row the user is at, or to
-  // the menu once none is left.
+  // the button that adds one once none is left.
   const area = useRef<HTMLDivElement>(null);
   const goesTo = useRef<{ row: number; button: number } | null>(null);
   useEffect(() => {
@@ -106,7 +109,7 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
     if (!to) return;
     const buttons = area.current?.querySelectorAll("li")[to.row]?.querySelectorAll("button");
     // Up is off in the first row, Down in the last: then the other of the two.
-    (buttons ? (buttons[to.button].disabled ? buttons[1 - to.button] : buttons[to.button]) : area.current?.querySelector<HTMLElement>("select, button"))?.focus();
+    (buttons ? (buttons[to.button].disabled ? buttons[1 - to.button] : buttons[to.button]) : area.current?.querySelector("button"))?.focus();
   }, [kinds]);
   const move = (i: number, by: number) => {
     goesTo.current = { row: i + by, button: by < 0 ? 0 : 1 };
@@ -145,8 +148,8 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
                   <span className="w-5 shrink-0 text-center font-mono text-[11px] text-fg-3 tabular-nums">{i + 1}</span>
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] [overflow-wrap:anywhere]">{k ? kindText(k) : kind}</div>
-                    <div className="font-mono text-[11.5px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{k ? `${kind} · ${dollars(k.price)} an hour` : offered && !offered.partial && "Not offered now"}</div>
-                    {k && k.price > most && <div className="text-[12px] text-warn">Over your highest price</div>}
+                    <div className="font-mono text-[11.5px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{k ? `${kind} · ${dollars(k.price)} an hour · ${k.at_once} ${k.at_once === 1 ? "job" : "jobs"} at once` : offered && !offered.partial && "Not offered now"}</div>
+                    {k && most && k.price > most && <div className="text-[12px] text-warn">Over your highest price</div>}
                   </div>
                   <button type="button" className={icon} aria-label={`Move ${kind} up`} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp className="size-3.5" /></button>
                   <button type="button" className={icon} aria-label={`Move ${kind} down`} disabled={last} onClick={() => move(i, 1)}><ArrowDown className="size-3.5" /></button>
@@ -159,19 +162,21 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
         {failed ? (
           <ErrorLine error={`Couldn't read what can be rented: ${failed}`} onRetry={load} />
         ) : offered ? (
-          <select className={cx("input max-sm:h-11", FOCUS)} aria-label="Add a kind of computer" value="" onChange={(e) => setKinds([...kinds, e.target.value])}>
-            <option value="">Add a kind…</option>
-            {[false, true].map((card) => {
-              const some = offered.kinds.filter((k) => k.gpus > 0 === card && k.price <= most && !kinds.includes(k.kind));
-              return some.length > 0 && (
-                <optgroup key={String(card)} label={card ? "With a graphics card" : "Without a graphics card"}>
-                  {some.map((k) => <option key={k.kind} value={k.kind}>{`${dollars(k.price)} · ${kindText(k, "")} · ${k.kind}`}</option>)}
-                </optgroup>
-              );
-            })}
-          </select>
+          <button type="button" className={cx("btn max-sm:h-11 max-sm:w-full max-sm:justify-center", FOCUS)} aria-haspopup="dialog" onClick={() => setAdding(true)}><Plus className="size-3.5" /> Add a kind…</button>
         ) : (
           <div className="skeleton h-10 rounded-lg" aria-busy="true" aria-label="Loading what can be rented" />
+        )}
+        {adding && offered && createPortal(
+          <RentKindPicker
+            kinds={offered.kinds.filter((k) => (!most || k.price <= most) && !kinds.includes(k.kind))}
+            most={most}
+            onClose={() => setAdding(false)}
+            onPick={(kind) => {
+              setKinds([...kinds, kind]);
+              setAdding(false);
+            }}
+          />,
+          document.body,
         )}
         <p className="text-[12px] text-fg-3">Loft rents the first one. When it isn't offered or doesn't start, it tries the next.</p>
       </div>

@@ -475,8 +475,8 @@ async fn the_settings_say_what_is_missing_and_the_page_gets_the_kinds_there_are(
     let all = kinds().await;
     assert_eq!((&all["problem"], &all["partial"]), (&Value::Null, &json!(false)));
     assert_eq!(all["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["cpu-8", "cpu-16", "none", "none-too", "slow", "no-key", "wrong-key", "small", "dear"], "the cheapest first, with and without a graphics card, and only x86_64");
-    assert_eq!(all["kinds"][1], json!({ "kind": "cpu-16", "gpu": "-", "gpus": 0.0, "vram_gb": 0.0, "cpus": 16.0, "ram_gb": 64.0, "price": 0.54 }));
-    assert_eq!(all["kinds"][7], json!({ "kind": "small", "gpu": "L4", "gpus": 1.0, "vram_gb": 24.0, "cpus": 8.0, "ram_gb": 32.0, "price": 2.5 }));
+    assert_eq!(all["kinds"][1], json!({ "kind": "cpu-16", "gpu": "-", "gpus": 0.0, "vram_gb": 0.0, "cpus": 16.0, "ram_gb": 64.0, "price": 0.54, "at_once": 2 }));
+    assert_eq!(all["kinds"][7], json!({ "kind": "small", "gpu": "L4", "gpus": 1.0, "vram_gb": 24.0, "cpus": 8.0, "ram_gb": 32.0, "price": 2.5, "at_once": 1 }));
     // One list that can't be read doesn't hide the other.
     for (file, first, n, problem) in [
         ("no-gpu-list", "cpu-8", 2, "Loft couldn't read the kinds with a graphics card: Brev's tool said: no list of graphics cards"),

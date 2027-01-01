@@ -56,15 +56,30 @@ export type Rented = { name: string; kind: string; price: number; created_at: st
 /** What was `spent` this month up to now, what Loft rents, and why it couldn't rent any the last time. */
 export type Rent = { settings: RentSettings; spent: number; computers: Rented[]; failed: string | null };
 
-/** A kind of computer that can be rented now, and its price an hour. */
-export type RentKind = { kind: string; gpu: string; gpus: number; vram_gb: number; cpus: number; ram_gb: number; price: number };
+/** A kind of computer that can be rented now, its price an hour, and how many jobs it runs `at_once`. */
+export type RentKind = { kind: string; gpu: string; gpus: number; vram_gb: number; cpus: number; ram_gb: number; price: number; at_once: number };
 
 export const dollars = (n: number) => `$${n.toFixed(2)}`;
 
-/** "2 × L4 24 GB · 8 CPUs · 32 GB", or "8 CPUs · 32 GB" after `none` for a kind without a graphics card. */
-export function kindText(k: RentKind, none = "No graphics card · "): string {
-  const card = k.gpus > 0 ? `${k.gpus > 1 ? `${k.gpus} × ` : ""}${k.gpu}${k.vram_gb ? ` ${Math.round(k.vram_gb)} GB` : ""} · ` : none;
-  return `${card}${k.cpus} ${k.cpus === 1 ? "CPU" : "CPUs"} · ${Math.round(k.ram_gb)} GB`;
+/** "2 × L4 24 GB · 8 CPUs · 32 GB", or "No graphics card · 8 CPUs · 32 GB". */
+export function kindText(k: RentKind): string {
+  const card = k.gpus > 0 ? `${k.gpus > 1 ? `${k.gpus} × ` : ""}${k.gpu}${k.vram_gb ? ` ${Math.round(k.vram_gb)} GB` : ""}` : "No graphics card";
+  return `${card} · ${k.cpus} ${k.cpus === 1 ? "CPU" : "CPUs"} · ${Math.round(k.ram_gb)} GB`;
+}
+
+/** Which kinds to look among, by their graphics card. */
+export type Card = "all" | "without" | "with";
+export const CARDS: readonly (readonly [Card, string])[] = [["all", "All"], ["without", "Without"], ["with", "With"]];
+
+/** The kinds with at least `cpus` CPUs whose name or text has every word typed. A number with its unit counts as one word and is
+ *  that number: "16 cpu" finds 16 CPUs, not 116, nor 8 CPUs in a kind named "-16". */
+export function findKinds(kinds: RentKind[], typed: string, card: Card, cpus: number): RentKind[] {
+  const words = [...typed.toLowerCase().matchAll(/(\d+)\s*(cpu|gb)s?(?!\S)|\S+/g)].map(([word, n, unit]) => (n ? ` ${n} ${unit}` : word));
+  return kinds.filter((k) => {
+    // The sign for "times" isn't on a keyboard.
+    const text = ` ${k.kind} · ${kindText(k)}`.toLowerCase().replace("×", "x");
+    return k.cpus >= cpus && (card === "all" || (card === "with") === k.gpus > 0) && words.every((w) => text.includes(w));
+  });
 }
 
 /** A rented computer's state in a word, with its colours. */
