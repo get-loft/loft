@@ -36,7 +36,15 @@ impl Loft {
 
     /// A Mac called `name` asks, as the script does.
     async fn ask(&self, name: &str, key: &str) -> reqwest::Response {
-        self.http.post(format!("{}/helper/ask", self.base)).bearer_auth(key).header("content-type", FORM).body(format!("name={}", name.replace(' ', "+"))).send().await.unwrap()
+        self.ask_with(key, format!("name={}", name.replace(' ', "+"))).await
+    }
+
+    /// The same with the whole form.
+    async fn ask_with(&self, key: &str, form: String) -> reqwest::Response {
+        // Its answer stays open, so its connection is never one of `http`'s: that client's pool sometimes gave it to the
+        // next request too, which then waited forever for this answer to end.
+        let own = reqwest::Client::builder().pool_max_idle_per_host(0).build().unwrap();
+        own.post(format!("{}/helper/ask", self.base)).bearer_auth(key).header("content-type", FORM).body(form).send().await.unwrap()
     }
 
     /// The answer to the request of the Mac called `name`: the status.
@@ -438,7 +446,7 @@ async fn a_windows_pc_joins_with_a_line_of_its_own_and_is_shown_as_one_with_the_
     assert!(script.is_ascii() && !script.contains('\r'), "Windows PowerShell and Linux read it the same");
     assert!(windows_script(None).starts_with("Write-Host 'This Loft has no Tailscale https address"));
 
-    let mut open = l.http.post(format!("{}/helper/ask", l.base)).header("content-type", FORM).body("name=DEN&system=windows").send().await.unwrap();
+    let mut open = l.ask_with("", "name=DEN&system=windows".into()).await;
     line(&mut open).await;
     let item = l.items().await.remove(0);
     assert_eq!(item["title"], "DEN (Windows) asks to be a helper computer");
@@ -459,7 +467,7 @@ async fn a_windows_pc_joins_with_a_line_of_its_own_and_is_shown_as_one_with_the_
 async fn a_linux_computer_gets_a_program_built_for_it_for_each_version_of_loft_until_the_last_one_is_removed() {
     let l = loft(LONG).await;
     let mac = l.add("Attic", "").await;
-    let mut open = l.http.post(format!("{}/helper/ask", l.base)).header("content-type", FORM).body("name=tower&system=linux").send().await.unwrap();
+    let mut open = l.ask_with("", "name=tower&system=linux".into()).await;
     line(&mut open).await;
     let item = l.items().await.remove(0);
     assert_eq!(item["title"], "tower (Linux) asks to be a helper computer");
