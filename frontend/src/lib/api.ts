@@ -165,6 +165,8 @@ export type IssueDelivery = {
   /** The card's state line as the server words it; null before it started. An older server doesn't send it.
    *  `starts_at`: while its text says when a CI run in line should start, that time (RFC 3339), to count down from. */
   state_line?: { tone: string; text: string; starts_at?: string | null } | null;
+  /** In "final_fixes" (or stalled or paused in them), the Dev merges the base before the final Code Review: nothing was reviewed or sent back yet. An older server doesn't send it. */
+  merging_base?: boolean;
   /** Pause applies: the Delivery is running (its final review and fixes included), and no ticket waits for the user. */
   can_pause?: boolean;
   /** Resume applies: the Delivery is stalled or paused, or a ticket or its final review waits for the user. */
@@ -1500,7 +1502,7 @@ export const api = {
   /** What Loft may rent for heavy jobs, saved at once. */
   saveRent: (rent: import("./heavyJobs").RentSettings) => req<SettingsView>("PUT", "/settings", { rent }),
   /** The kinds of computer Loft can rent now, and what keeps it from renting any. */
-  rentKinds: () => req<{ kinds: import("./heavyJobs").RentKind[]; problem: string | null }>("GET", "/heavy-jobs/kinds"),
+  rentKinds: () => req<{ kinds: import("./heavyJobs").RentKind[]; partial?: boolean; problem: string | null }>("GET", "/heavy-jobs/kinds"),
   /** The line that makes another Mac or a Linux computer a helper, and the one for a Windows PC: null when Loft has no Tailscale https address. */
   helperLine: () => req<{ line: string | null; windows: string | null }>("GET", "/helper-macs/line"),
   /** Allows or denies a computer that asks to be a helper. */

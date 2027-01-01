@@ -1,12 +1,12 @@
 // Where the agent graph's parts sit on its canvas (#1032), from the canvas width W: the wide layout (W ≥ 700) is the
 // mockup's 1280 frame, the compact one its 390 frame scaled to W. Every box is its centre x, centre y, width, height.
-import { labelWords, type GraphRole, type GraphRow } from "./loftflow.ts";
+import { framed, labelWords, type GraphRole, type GraphRow, type StepKind } from "./loftflow.ts";
 
 export type Box = { x: number; y: number; w: number; h: number };
 /** A role's node. `stacked`: its sticker above its name (narrow); `bare`: too narrow for the line under the name. `tag`:
  *  its label pill on the edge into it, in full words (none in a wrapped frame: its line says the label). */
 export type LaidNode = GraphRole & Box & { stacked: boolean; bare: boolean; tag: Box | null };
-/** A row: a single node, or a check step's frame `[x1, y1, x2, y2]` around its nodes; `wrapped` when they take more
+/** A row: a single node, or a frame (a check step's, or a final review's with more than one agent or a label) `[x1, y1, x2, y2]` around its nodes; `wrapped` when they take more
  *  than one line in it. */
 export type LaidRow = GraphRow & { nodes: LaidNode[]; frame: [number, number, number, number] | null; wrapped?: boolean };
 export type Edge = { d: string; arrow: boolean };
@@ -48,7 +48,7 @@ const FRAME_TOP = 20;
 const INTO_FRAME = 10;
 const TOP = 12;
 /** A label pill's width: Geist Mono 10.5 is about 6.3 px a character, plus its padding and border. */
-const tagWidth = (label: string) => Math.ceil(labelWords(label).length * 6.3 + 16);
+const tagWidth = (label: string, kind: StepKind) => Math.ceil(labelWords(label, kind).length * 6.3 + 16);
 
 const vb = (a: number, b: number, c: number, d: number) => (a === c ? `M${a} ${b}V${d}` : `M${a} ${b}C${a} ${(b + d) / 2} ${c} ${(b + d) / 2} ${c} ${d}`);
 /** The point `t` along `vb(a, b, c, d)`. */
@@ -61,8 +61,10 @@ function along(a: number, b: number, c: number, d: number, t: number) {
 /** The band a label pill gets when it can't sit on the middle of its edge. */
 const TAG_BAND = 24;
 const TAG_ROW = 22;
-/** A check frame's caption on its top border, with its mark pill: Geist Mono 10.5 plus 7 px padding each side. */
-const captionWidth = (row: GraphRow) => (row.roles.length > 1 ? 19 : 5) * 6.3 + 14 + (row.mark ? 64 : 0);
+/** A frame's caption: its step, and that its agents run together. */
+export const caption = (row: GraphRow) => (row.kind === "check" ? "Check" : "Final review") + (row.roles.length > 1 ? " · all at once" : "");
+/** A frame's caption on its top border, with its mark pill: Geist Mono 10.5 plus 7 px padding each side. */
+const captionWidth = (row: GraphRow) => caption(row).length * 6.3 + 14 + (row.mark ? 64 : 0);
 
 /** The band "+ Add a check step" takes under the last check step, and where its pill sits in it. */
 const ADD_BAND = 30;
@@ -84,7 +86,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
   let afterFrame = 0;
   const laid: LaidRow[] = rows.map((row, ri) => {
     const band = add && ri === under + 1 ? ADD_BAND : 0;
-    if (row.kind === "check") {
+    if (framed(row)) {
       let y1 = bottom + (lastFrame ? S.between : S.into) + band;
       const n = row.roles.length;
       const inner = S.fx2 - S.fx1 - 2 * S.nm;
@@ -105,7 +107,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
         const inLine = Math.min(per, n - line * per);
         return { x: S.spine + ((i % per) - (inLine - 1) / 2) * (w + S.ng), line };
       });
-      const tw = row.roles.map((r) => (r.label && !wrapped ? tagWidth(r.label) : 0));
+      const tw = row.roles.map((r) => (r.label && !wrapped ? tagWidth(r.label, row.kind) : 0));
       const clampX = (x: number, pw: number) => Math.min(Math.max(x, pw / 2 + 4), S.col - pw / 2 - 6);
       // Out of a frame into a frame: the edges meet halfway down the gap, then fan again.
       const srcAt = (top: number) => (lastFrame && from.length > 1 ? { x: S.spine, y: (lastFrame[3] + top) / 2 } : from[0]);
@@ -117,9 +119,9 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
         const m = along(src.x, src.y, a.x, y1 + pad, 0.5);
         return { x: clampX(m.x, tw[i]), y: m.y };
       });
-      const caption = { x1: S.fx1 + 14, x2: S.fx1 + 14 + captionWidth(row), y: y1 };
+      const cap = { x1: S.fx1 + 14, x2: S.fx1 + 14 + captionWidth(row), y: y1 };
       const touch = (i: number, j: number) => Math.abs(mid[i].x - mid[j].x) < (tw[i] + tw[j]) / 2 + 4 && Math.abs(mid[i].y - mid[j].y) < 22;
-      const covers = (i: number) => mid[i].x - tw[i] / 2 < caption.x2 + 4 && mid[i].x + tw[i] / 2 > caption.x1 - 4 && Math.abs(mid[i].y - caption.y) < 22;
+      const covers = (i: number) => mid[i].x - tw[i] / 2 < cap.x2 + 4 && mid[i].x + tw[i] / 2 > cap.x1 - 4 && Math.abs(mid[i].y - cap.y) < 22;
       const tagIdx = tw.flatMap((t, i) => (t ? [i] : []));
       // A pill crossing the frame's top border goes to the band too.
       const crosses = (i: number) => mid[i].y + 9 + 2 > y1;
@@ -159,7 +161,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
       }
       lastFrame = [S.fx1, y1, S.fx2, y2];
       bottom = y2;
-      afterFrame = y2;
+      if (row.kind === "check") afterFrame = y2;
       return { ...row, nodes, frame: lastFrame, wrapped };
     }
     const h = row.on ? S.node : S.ghost;
@@ -170,7 +172,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
     const nd: LaidNode = { ...r, x: S.spine, y: top + h / 2, w: S.single, h, stacked: false, bare: false, tag: null };
     for (const f of from) edges.push({ d: vb(f.x, f.y, nd.x, top), arrow: true });
     // The Design step's label, while it's on: plain words on the edge into it.
-    if (designTag && r.label) nd.tag = { x: S.spine, y: (from[0].y + top) / 2, w: tagWidth(r.label), h: 18 };
+    if (designTag && r.label) nd.tag = { x: S.spine, y: (from[0].y + top) / 2, w: tagWidth(r.label, row.kind), h: 18 };
     if (row.kind === "build") afterDev = top + h;
     from = [{ x: nd.x, y: top + h }];
     lastFrame = null;
@@ -181,7 +183,7 @@ export function layout(rows: GraphRow[], width: number, add = false): Layout {
   const end: Box = { x: S.spine, y: endTop + S.pill / 2, w: S.endW, h: S.pill };
   for (const f of from) edges.push({ d: vb(f.x, f.y, end.x, endTop), arrow: true });
 
-  // The fail loop: each check frame from its right side, the Code reviewer from its right side, up into the Dev.
+  // The fail loop: each frame from its right side, the Code reviewer from its right side, up into the Dev.
   const dev = laid.find((r) => r.kind === "build")?.nodes[0];
   const joins = laid.flatMap((r) => (r.frame ? [{ x: r.frame[2], y: Math.round((r.frame[1] + r.frame[3]) / 2) }] : r.kind === "final_review" && r.on ? [{ x: r.nodes[0].x + r.nodes[0].w / 2, y: r.nodes[0].y }] : []));
   const loop: string[] = [];

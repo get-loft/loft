@@ -11,7 +11,7 @@ import {
   proposalChip, proposalFor, proposalReach, proposalRows, removeRole, removeStep, same, setDesign, setLabel, templateOf,
   type FlowRole, type FlowStep, type LoftFlowView, type Mark, type PlainStep, type StepKind, type Template,
 } from "../lib/loftflow";
-import { layout, type Box, type LaidNode, type LaidRow, type Layout } from "../lib/flowLayout";
+import { caption as captionOf, layout, type Box, type LaidNode, type LaidRow, type Layout } from "../lib/flowLayout";
 import type { NeedsYouItem } from "../lib/needsYou";
 import { SettingsCard } from "./SettingsCard";
 import { Sticker } from "./Sticker";
@@ -47,7 +47,10 @@ const MARK: Record<Mark, { word: string; text: string; border: string }> = {
 };
 /** The line under a node's name, by role (the Designer in the Design step draws the mockups). */
 const LINE: Record<string, string> = { dev: "Builds it", qa: "Tests it like a user", security: "Looks for holes", designer: "Reviews the screens", code_reviewer: "Reads the whole change" };
-const lineOf = (kind: StepKind, role: string) => (kind === "design" ? "Draws the mockups" : LINE[role]);
+/** What a role does in the final review, on the whole spec; the Code reviewer's is short enough for a node in a frame. */
+const FINAL_LINE: Record<string, string> = { ...LINE, qa: "Tries the whole spec", security: "Reads the whole diff", code_reviewer: "Reads the code" };
+const lineOf = (row: LaidRow, role: string) =>
+  row.kind === "design" ? "Draws the mockups" : (row.kind === "final_review" && (row.frame || role !== "code_reviewer") ? FINAL_LINE : LINE)[role];
 const DOES: Record<string, string> = {
   qa: "Tries the change like a user would.",
   security: "Looks for ways the change could be misused.",
@@ -55,13 +58,20 @@ const DOES: Record<string, string> = {
   code_reviewer: "Reads the whole change once every check has passed.",
   dev: "Writes the code and opens the pull request.",
 };
+const FINAL_DOES: Record<string, string> = {
+  qa: "Tries the finished spec like a user would, across its tickets.",
+  security: "Reads the whole diff for ways it could be misused.",
+  designer: "Goes through the finished spec's screens.",
+  code_reviewer: DOES.code_reviewer,
+};
 const FAILS = "Back to the Dev. Then every check runs again.";
+const FINAL_FAILS = "Back to the Dev, everyone's notes in one list. Then it's checked again.";
 const SENT = "on this ticket. Every check ran again.";
 // A ticket whose last round went to the user.
 const TO_YOU = <><span className="font-medium text-warn">Too many rounds.</span> Waits for you.</>;
 const DONE = { approve: "LoftFlow updated", reject: "Proposal rejected" };
 
-/** What's tapped: a role's node (`role`) or a check frame's caption (`role` null), by its step's kind and, for a check
+/** What's tapped: a role's node (`role`) or a frame's caption (`role` null), by its step's kind and, for a check
  *  step, which one (`n`), so it follows its step through a move. The ghosts of a Design step or Code Review the flow
  *  doesn't have are their `design` and `final_review`. */
 type Picked = { kind: StepKind; n: number; role: string | null };
@@ -225,7 +235,7 @@ export function LoftFlowCard({ project = "", group }: { project?: string; group?
 
   // A pick whose role or step is gone closes the panel.
   const at = picked ? stepOf(steps, picked) : -1;
-  const open = editable && picked && (picked.kind === "final_review" || picked.kind === "design" || (at >= 0 && (picked.role === null || steps[at].roles.some((r) => r.role === picked.role)))) ? picked : null;
+  const open = editable && picked && (picked.kind === "design" || (picked.kind === "final_review" && at < 0 && picked.role === "code_reviewer") || (at >= 0 && (picked.role === null || steps[at].roles.some((r) => r.role === picked.role)))) ? picked : null;
   useEffect(() => {
     if (picked && !open) setPicked(null);
   }, [picked, open]);
@@ -571,6 +581,8 @@ function Live({ project, steps, role, xl, phone }: { project: string; steps: Flo
   const live = (kind: StepKind, r: string): NodeLive | undefined => {
     // The Designer's sketch before the build isn't a round of the ticket's.
     if (kind === "design") return undefined;
+    // A role in a check step and the final review: a ticket's lines are the check step's.
+    if (kind === "final_review" && steps.some((s) => s.kind === "check" && s.roles.some((x) => x.role === r))) return undefined;
     if (chips) return chips.has(r) ? { chips: chips.get(r) } : undefined;
     return { state: states?.get(r), lit: lit === r };
   };
@@ -713,14 +725,14 @@ function Graph({ laid, role, steps, picked, editable, onPick, onAdd, onAddRole, 
           };
           if (!r.frame) return <li key={i} data-kind={r.kind}>{node(r.nodes[0])}</li>;
           const [x1, y1, x2, y2] = r.frame;
-          const step = stepOf(steps, { kind: "check", n: r.n, role: null });
-          const caption = r.roles.length > 1 ? "Check · all at once" : "Check";
+          const step = stepOf(steps, { kind: r.kind, n: r.n, role: null });
+          const caption = captionOf(r);
           const mark = r.mark && MARK[r.mark];
-          const q = { kind: "check" as const, n: r.n, role: null };
+          const q = { kind: r.kind, n: r.n, role: null };
           return (
             <li key={i} data-kind={r.kind} className={cx("absolute rounded-2xl border border-dashed bg-white/[0.018]", mark ? mark.border : "border-line-strong", r.mark === "removed" && "opacity-55")} style={{ left: x1, top: y1, width: x2 - x1, height: y2 - y1 }}>
               {editable ? (
-                <button type="button" data-pick={pickKey(q)} aria-expanded={!!picked && pickKey(picked) === pickKey(q)} aria-label={`Check step ${r.n + 1} of ${checks}. Change.`} onClick={() => onPick(q)} className="hit-44 absolute left-3.5 top-0 -translate-y-1/2 whitespace-nowrap bg-ink-900 px-[7px] font-mono text-[10.5px] text-fg focus-visible:outline-2 focus-visible:outline-accent">
+                <button type="button" data-pick={pickKey(q)} aria-expanded={!!picked && pickKey(picked) === pickKey(q)} aria-label={r.kind === "check" ? `Check step ${r.n + 1} of ${checks}. Change.` : "Final review. Change."} onClick={() => onPick(q)} className="hit-44 absolute left-3.5 top-0 -translate-y-1/2 whitespace-nowrap bg-ink-900 px-[7px] font-mono text-[10.5px] text-fg focus-visible:outline-2 focus-visible:outline-accent">
                   {caption}
                 </button>
               ) : (
@@ -769,12 +781,12 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live, 
   const ghost = !row.on;
   const nobody = !role.agent;
   const mark = node.mark && MARK[node.mark];
-  const words = node.label ? labelWords(node.label) : "";
+  const words = node.label ? labelWords(node.label, row.kind) : "";
   // In a wrapped frame no edge reaches the node, so its label is its line.
   const asLine = !!row.wrapped && !!words;
   // Skipped never rests on the dimmed look alone: its words show even in a node too narrow for other lines.
   const skipped = !asLine && !ghost && nobody;
-  const line = asLine ? words : ghost ? (row.kind === "design" ? "Off · no mockups" : "Off · final read") : skipped ? (node.stacked ? "Skipped" : "No agent · skipped") : lineOf(row.kind, node.role);
+  const line = asLine ? words : ghost ? (row.kind === "design" ? "Off · no mockups" : "Off · final read") : skipped ? (node.stacked ? "Skipped" : "No agent · skipped") : lineOf(row, node.role);
   const size = node.stacked ? 28 : ghost ? 26 : 32;
   const tone = live?.chips ? "run" : live?.state?.tone;
   const liveLine = live?.chips ? (
@@ -806,7 +818,7 @@ function Node({ node, row, role, origin = { x: 0, y: 0 }, picked, onPick, live, 
   const at = node.tag && { left: node.tag.x - origin.x, top: node.tag.y - node.tag.h / 2 - origin.y };
   const TAG = "absolute -translate-x-1/2 whitespace-nowrap rounded-full border bg-ink-900 px-[7px] font-mono text-[10.5px] leading-4";
   const tag = at && (
-    onPick && row.kind === "check" ? (
+    onPick && row.kind !== "design" ? (
       <button type="button" aria-label={`${role.label} checks ${words}. Change.`} title={words} onClick={() => onPick(true)} className={cx(TAG, "hit-44 border-line-strong text-fg focus-visible:outline-2 focus-visible:outline-accent")} style={at}>
         {words}
       </button>
@@ -894,7 +906,7 @@ function Panel({ steps, picked, role, projects, focusChecks, save, onMove, onClo
   const sub =
     picked.kind === "check" ? (r ? `Check step${others.length ? `, with ${listed(others)}` : ""}` : `Check step ${picked.n + 1} of ${checks}`)
     : { design: "Design step", build: "Build step", final_review: "Final review step" }[picked.kind];
-  const title = r?.label ?? (s && s.roles.length > 1 ? "Check · all at once" : "Check");
+  const title = r?.label ?? `${picked.kind === "check" ? "Check" : "Final review"}${s && s.roles.length > 1 ? " · all at once" : ""}`;
   const here = s?.roles.find((x) => x.role === picked.role);
 
   const row = (label: string, body: ReactNode) => (
@@ -933,6 +945,18 @@ function Panel({ steps, picked, role, projects, focusChecks, save, onMove, onClo
     </span>
   );
 
+  const agents = s && row("Agents", (
+    <span className="flex flex-wrap items-center gap-2">
+      {s.roles.map((x) => <RoleChip key={x.role} role={role(x.role)} label={x.label} />)}
+      <RoleMenuButton roles={missingRoles(s).map(role)} onPick={(x) => save(addRole(steps, i, x))} label="+ Add a check" className="hit-44 rounded-full border border-dashed border-line-strong px-2.5 py-0.5 text-[12.5px] text-fg-2 hover:text-fg" />
+    </span>
+  ));
+  const applies = s && r && (
+    <div ref={checksBox}>
+      <Checks projects={projects} role={r} label={here?.label} final={picked.kind === "final_review"} onPick={(l) => save(setLabel(steps, i, r.role, l))} />
+    </div>
+  );
+
   return (
     <section ref={box} aria-label={title} className="motion-safe:animate-rise">
       <div className="flex items-center gap-3">
@@ -961,18 +985,19 @@ function Panel({ steps, picked, role, projects, focusChecks, save, onMove, onClo
 
       {picked.kind === "final_review" && (
         <>
-          {row("Does", DOES.code_reviewer)}
-          {s && fails}
-          {row("Final review", toggle("Final review", !!s, "Read every change once every check has passed.", s ? removeStep(steps, i) : addFinalReview(steps)))}
+          {r && does(FINAL_DOES[r.role])}
+          {applies}
+          {s && row("If it doesn't pass", <span className="flex items-baseline gap-2"><span className="size-[7px] shrink-0 rounded-full bg-bad" />{FINAL_FAILS}</span>)}
+          {agents}
+          {row("Final review", toggle("Final review", !!s, "Check the whole change once every ticket is done.", s ? removeStep(steps, i) : addFinalReview(steps)))}
+          {s && r && s.roles.length > 1 && remove("Remove from the final review", removeRole(steps, i, r.role), '[data-pick^="final_review:"]')}
         </>
       )}
 
       {picked.kind === "check" && s && r && (
         <>
           {does(DOES[r.role])}
-          <div ref={checksBox}>
-            <Checks projects={projects} role={r} label={here?.label} onPick={(l) => save(setLabel(steps, i, r.role, l))} />
-          </div>
+          {applies}
           {fails}
           {remove("Remove from Check", removeRole(steps, i, r.role), `[data-pick="${pickKey({ kind: "check", n: picked.n, role: null })}"]`)}
         </>
@@ -980,12 +1005,7 @@ function Panel({ steps, picked, role, projects, focusChecks, save, onMove, onClo
 
       {picked.kind === "check" && s && !r && (
         <>
-          {row("Agents", (
-            <span className="flex flex-wrap items-center gap-2">
-              {s.roles.map((x) => <RoleChip key={x.role} role={role(x.role)} label={x.label} />)}
-              <RoleMenuButton roles={missingRoles(s).map(role)} onPick={(x) => save(addRole(steps, i, x))} label="+ Add a check" className="hit-44 rounded-full border border-dashed border-line-strong px-2.5 py-0.5 text-[12.5px] text-fg-2 hover:text-fg" />
-            </span>
-          ))}
+          {agents}
           {checks > 1 && (
             <div className="mt-4 flex flex-wrap gap-2">
               {([["Move earlier", -1], ["Move later", 1]] as const).map(([text, by]) => (
@@ -1000,8 +1020,9 @@ function Panel({ steps, picked, role, projects, focusChecks, save, onMove, onClo
   );
 }
 
-/** Which tickets a role checks: every ticket, or only those with one of the repos' labels. One tap picks. */
-function Checks({ projects, role, label, onPick }: { projects: string[]; role: FlowRole; label?: string; onPick: (l: string | null) => void }) {
+/** Which tickets a role checks: every ticket, or only those with one of the repos' labels; in the `final` review, every
+ *  spec or only those with such a ticket. One tap picks. */
+function Checks({ projects, role, label, final, onPick }: { projects: string[]; role: FlowRole; label?: string; final: boolean; onPick: (l: string | null) => void }) {
   const [labels, setLabels] = useState<{ list: string[] } | { err: string } | null>(null);
   const key = projects.join("\n");
   useEffect(() => {
@@ -1020,8 +1041,8 @@ function Checks({ projects, role, label, onPick }: { projects: string[]; role: F
   return (
     <div className="mt-4" role="radiogroup" aria-label={`${role.label} checks`}>
       <div className="eyebrow mb-[5px]">Checks</div>
-      {radio(!label, "Every ticket", null)}
-      <div className="pt-1 text-[13.5px] text-fg-2">Only tickets labelled</div>
+      {radio(!label, final ? "Every spec" : "Every ticket", null)}
+      <div className="pt-1 text-[13.5px] text-fg-2">{final ? "Only specs with a ticket labelled" : "Only tickets labelled"}</div>
       <div className="max-h-60 overflow-y-auto pl-1">
         {list.map((l) => radio(l === label, <span className="rounded-full border border-line-strong px-[7px] font-mono text-[11px] text-fg">{l}</span>, l))}
         {labels === null && <div className="my-1.5 h-5 w-32 skeleton rounded-lg" />}

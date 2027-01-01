@@ -87,7 +87,7 @@ const FIELDS = [
 function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings; on: boolean; onSaved: () => void; onClose: () => void }) {
   const [kinds, setKinds] = useState(settings.kinds);
   const [draft, setDraft] = useState(() => Object.fromEntries(FIELDS.map(({ key }) => [key, settings[key] ? String(settings[key]) : ""])) as Record<(typeof FIELDS)[number]["key"], string>);
-  const [offered, setOffered] = useState<{ kinds: RentKind[]; problem: string | null } | null>(null);
+  const [offered, setOffered] = useState<{ kinds: RentKind[]; partial?: boolean; problem: string | null } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const load = useCallback(() => {
     setFailed(null);
@@ -145,7 +145,7 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
                   <span className="w-5 shrink-0 text-center font-mono text-[11px] text-fg-3 tabular-nums">{i + 1}</span>
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] [overflow-wrap:anywhere]">{k ? kindText(k) : kind}</div>
-                    <div className="font-mono text-[11.5px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{k ? `${kind} · ${dollars(k.price)} an hour` : offered && "Not offered now"}</div>
+                    <div className="font-mono text-[11.5px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{k ? `${kind} · ${dollars(k.price)} an hour` : offered && !offered.partial && "Not offered now"}</div>
                     {k && k.price > most && <div className="text-[12px] text-warn">Over your highest price</div>}
                   </div>
                   <button type="button" className={icon} aria-label={`Move ${kind} up`} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp className="size-3.5" /></button>
@@ -161,7 +161,14 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
         ) : offered ? (
           <select className={cx("input max-sm:h-11", FOCUS)} aria-label="Add a kind of computer" value="" onChange={(e) => setKinds([...kinds, e.target.value])}>
             <option value="">Add a kind…</option>
-            {offered.kinds.filter((k) => k.price <= most && !kinds.includes(k.kind)).map((k) => <option key={k.kind} value={k.kind}>{`${dollars(k.price)} · ${kindText(k)} · ${k.kind}`}</option>)}
+            {[false, true].map((card) => {
+              const some = offered.kinds.filter((k) => k.gpus > 0 === card && k.price <= most && !kinds.includes(k.kind));
+              return some.length > 0 && (
+                <optgroup key={String(card)} label={card ? "With a graphics card" : "Without a graphics card"}>
+                  {some.map((k) => <option key={k.kind} value={k.kind}>{`${dollars(k.price)} · ${kindText(k, "")} · ${k.kind}`}</option>)}
+                </optgroup>
+              );
+            })}
           </select>
         ) : (
           <div className="skeleton h-10 rounded-lg" aria-busy="true" aria-label="Loading what can be rented" />

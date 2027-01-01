@@ -81,7 +81,7 @@ pub struct Delivery {
     #[serde(default)]
     pub pr: Option<i64>,
     /// "planned" (published, not started), "running" (building tickets), "final_review" (every ticket
-    /// closed, the Code reviewer reviews the spec PR), "final_fixes" (the Dev fixes what it found),
+    /// closed, the LoftFlow's last step checks the spec PR), "final_fixes" (the Dev fixes what it found),
     /// "needs_human" (too many final rounds), "stalled" (the run woken for its step ended without the
     /// step's call: see `resume_to`), "paused" (the user paused it: see `resume_to`), "ready" (Loft marked the spec PR ready; a plan kept in Loft waits for
     /// Merge), "merged" (a plan kept in Loft, merged) or "settled" (the PR was found ready, merged or closed).
@@ -184,6 +184,18 @@ pub struct Delivery {
     /// Changes rounds of the final Code Review of the whole spec PR, and then, once it's ready, of its CI.
     #[serde(default)]
     pub final_rounds: u32,
+    /// Who checks the finished spec in its final review, and each one's verdict (#1401). Fixed when the review begins and
+    /// at each submit of fixes. Empty in a record from before: its final review is the Code reviewer's alone.
+    #[serde(default, skip_serializing_if = "FinalChecks::is_none")]
+    pub final_checks: FinalChecks,
+    /// Every ticket of the spec closed while its branch was behind the base, so the Dev merges the base in before the final
+    /// Code Review (#1393): the Delivery is in its final fixes (or stalled or paused in them) until it submits the merge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merging_base: bool,
+    /// Since the last of its tickets started, Loft saw the branch level with the base: a base
+    /// that moves while the ready step is only retried doesn't ask for another merge. False until every ticket is closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub base_checked: bool,
     /// After Loft marked the spec PR (or a standalone ticket's PR) ready: "following" while Loft follows its CI,
     /// which must be green before the Delivery is done, and "fixing" while the Dev fixes a red one (the
     /// Delivery is in its final fixes, or stalled, paused or waiting for the user in them). Empty otherwise.
@@ -214,6 +226,11 @@ pub struct Delivery {
     /// after. Empty before any reopen.
     #[serde(default)]
     pub reviewed_to: String,
+    /// The commit each role's own passed final review covers up to, like `reviewed_to`: a role that wasn't in the final
+    /// review before the reopen has none, so it checks the whole spec. Empty in a record from before: `reviewed_to` is
+    /// then the Code reviewer's.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reviewed_by: std::collections::BTreeMap<String, String>,
     /// A ticket started while its spec PR was ready for review: whether Loft put the PR back to draft, and the
     /// card's line saying so (or why GitHub refused). Cleared when the PR is marked ready again or reopened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,6 +359,42 @@ pub struct Design {
     /// the DESIGN.md there, not on the base branch.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub branch_made: bool,
+}
+
+/// See [`Delivery::final_checks`]: a ticket's `verdicts`, `asks` and `recheck`, for the finished spec.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FinalChecks {
+    /// This round's verdict per role: "pending", "pass" or "changes".
+    #[serde(default)]
+    pub verdicts: std::collections::BTreeMap<String, String>,
+    /// The notes of this round's changes verdicts by role, until every role gave its verdict.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asks: std::collections::BTreeMap<String, String>,
+    /// The roles that check the next submit again, whatever it changes: a reviewer committed to product code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recheck: Vec<String>,
+    /// Who Loft asked last for each role's verdict, and the branch's last commit then. A record from before keeps none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asked: std::collections::BTreeMap<String, FinalAsk>,
+    /// The agent that gave each role's last verdict of this review (role → agent id).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub reviewers: std::collections::BTreeMap<String, String>,
+}
+
+/// See [`FinalChecks::asked`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FinalAsk {
+    /// The agent's id: only it gives the verdict, while it's still of the role on the team.
+    pub agent: String,
+    /// Empty when Loft couldn't read it (and in a plan kept in Loft).
+    #[serde(default)]
+    pub head: String,
+}
+
+impl FinalChecks {
+    fn is_none(&self) -> bool {
+        *self == FinalChecks::default()
+    }
 }
 
 impl Delivery {
@@ -3150,6 +3203,10 @@ impl Db {
                 current: None,
                 dev: String::new(),
                 final_rounds: 0,
+                final_checks: Default::default(),
+                reviewed_by: Default::default(),
+                merging_base: false,
+                base_checked: false,
                 final_ci: String::new(),
                 final_ci_since: String::new(),
                 final_ci_fix: String::new(),

@@ -1364,8 +1364,8 @@ export function SentToAgent({ use, result, agent, agents }: { use: Message; resu
           <Markdown remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>{input.text ?? ""}</Markdown>
         </AgentMessageCard>
         {state && (
-          <div className={cx("mt-1 flex items-center gap-1 font-mono text-[10.5px]", state === "Delivered" ? "text-fg-3" : "text-warn")}>
-            {state !== "Delivered" && <Hourglass className="size-3" />} {state}
+          <div className={cx("mt-1 flex items-start gap-1 font-mono text-[10.5px]", state === "Delivered" ? "text-fg-3" : "text-warn")}>
+            {state !== "Delivered" && <Hourglass className="mt-0.5 size-3 shrink-0" />} {state}
           </div>
         )}
       </div>
