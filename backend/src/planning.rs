@@ -10006,6 +10006,22 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn resume_asks_the_other_agent_of_a_final_role_whose_asked_one_left() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("fin-two-resume", "octo/fin-two-resume");
+        let (_dev, team) = finished(&st, &fake, name, &["qa", "qa"], json!([{ "role": "qa" }])).await;
+        let (asked, other) = if woken(&st, &team[0]).is_empty() { (&team[1], &team[0]) } else { (&team[0], &team[1]) };
+        st.db.update_agent(&asked.id, |a| a.role = "security".into()).unwrap();
+        crate::delivery::pause(&st, slug, 40).await.unwrap();
+        crate::delivery::resume(&st, slug, 40).await.unwrap();
+        assert_eq!((delivery(&st, slug).state.as_str(), woken(&st, other).len()), ("final_review", 1));
+        assert_eq!(delivery(&st, slug).final_checks.asked["qa"].agent, other.id);
+        let out = tool(&st, other, "review_ticket", final_verdict("pass", "ok")).await.unwrap();
+        assert!(out.contains("Spec PR #500 is ready for review now"), "{out}");
+    }
+
+    #[tokio::test]
     async fn a_final_role_whose_agent_left_after_start_is_skipped_with_a_warning_once() {
         let st = state();
         let fake = own_fake(&st);
@@ -19170,6 +19186,39 @@ if [ -f store.rs ]; then exit 1; fi";
         assert_eq!((delivery(&st, slug).state.as_str(), marked_ready(&fake)), ("final_fixes", 0));
         let brief = woken(&st, &dev).last().unwrap().clone();
         assert!(brief.contains("late-broke-it") && brief.contains("The final review passed, and Loft ran every check before marking the spec PR ready."), "{brief}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn qas_own_test_commit_after_the_code_reviewers_pass_keeps_the_pr_a_draft_until_its_run_is_green() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("lci-fin-qa-test", "octo/lci-fin-qa-test");
+        let (dev, team) = building_both(&st, &fake, name, &["qa", "code_reviewer"]).await;
+        loftflow(&st, name, json!([{ "kind": "build", "roles": [{ "role": "dev" }] }, { "kind": "final_review", "roles": [{ "role": "qa" }, { "role": "code_reviewer" }] }])).await;
+        let gate = crate::testdir::for_this_test(name).join("go");
+        let waits = format!("if [ -f late_test.rs ]; then while [ ! -f '{}' ]; do sleep 0.05; done; fi", crate::sys::bash_path(&gate));
+        let repo = loft_ci_project(&st, &fake, name, &crate::loft_ci::tests::recipe(&[], &[("test", &waits, "1m")])).await;
+        for (n, file) in [(41, "store.rs"), (42, "api.rs")] {
+            let sha = delivered(&fake, slug, &repo, file);
+            main_merged(&st, &fake, slug, &sha, 0, &sha);
+            tool(&st, &dev, "submit_ticket", json!({ "number": n, "commits": [sha] })).await.unwrap();
+            assert_eq!(ci_run_ended(&st, slug, n).await.state, "passed");
+            crate::delivery::follow_all(&st).await;
+        }
+        tool(&st, &team[1], "review_ticket", final_verdict("pass", "ok")).await.unwrap();
+        let late = delivered(&fake, slug, &repo, "late_test.rs");
+        main_merged(&st, &fake, slug, &late, 0, &late);
+        commit_files(&fake, slug, &late, &["tests/late_test.rs"]);
+        let mut args = final_verdict("pass", "Added a test.");
+        args["commits"] = json!([late]);
+        tool(&st, &team[0], "review_ticket", args).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        assert_eq!((final_verdicts(&st, slug), delivery(&st, slug).state.as_str(), marked_ready(&fake)), (json!({ "code_reviewer": "pass", "qa": "pass" }), "final_review", 0));
+        std::fs::write(&gate, "").unwrap();
+        let green = ci_run_done(&st, &delivery(&st, slug).final_loft_ci).await;
+        assert_eq!((green.sha, green.state.as_str()), (late, "passed"));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!((delivery(&st, slug).state.as_str(), marked_ready(&fake)), ("ready", 1));
     }
 
     /// The hold after QA's pass, when Loft can't run the checks, and when a ticket joins the spec meanwhile.
