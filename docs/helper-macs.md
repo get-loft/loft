@@ -103,10 +103,21 @@ the main Mac.
   mapping, on Linux also after. Such a change may not be sent until then, or until something else changes the file.
 - **One job folder per project:** a new folder starts without what the program built in the last one. So agents are
   told to keep one per project and refresh it before each job, never while a job that uses it runs or waits:
-  `rsync -rlpc --delete --exclude .git --exclude .godot game/ jobs/game/`. What the program builds (here Godot's `.godot`)
-  is excluded, so the refresh leaves it, and named with `--bring`, so it is there for the next job. Never with
-  `--any-computer`: a build or cache folder made on another computer would replace yours, and the program would load it unread. Two jobs at the same
+
+  ```sh
+  mkdir -p jobs && ! git -C game check-ignore -q . && git -C game -c core.precomposeunicode=false ls-files -zoi --exclude-standard --directory > jobs/game.skip && tr '\0' '\n' < jobs/game.skip | sed '/[[*?]/s|[[*?\]|\\&|g;s|^|/|' | rsync -rlpc --delete --exclude .git --exclude .godot --exclude /out --exclude-from=- game/ jobs/game/
+  ```
+
+  What jobs make there (here `/out` and Godot's `.godot`) is excluded, so the refresh leaves it, and what the program builds is
+  also named with `--bring`, so it is there for the next job. Never with `--any-computer`, nor from a computer that isn't yours:
+  a build or cache folder made on another computer would replace yours, and the program would load it unread. Two jobs at the same
   time use a fixed second folder. Another copy on the main Mac is made with `cp -cR`, which takes no space until a file changes.
+- **Key files and builds stay out of the job folder:** the refresh leaves out what the project's git ignores. It copies what
+  git tracks and new files git doesn't ignore, so a key file must be in `.gitignore` or get an `--exclude` of its own. So must one
+  in a submodule or in another clone inside the project: git doesn't list what is ignored there. An excluded file that is already
+  in a job folder stays, so delete a key file copied earlier by hand, once. When git fails, or a clone above the
+  project ignores it, the command ends with an error and copies nothing. When the project isn't in a git clone, run only its
+  `rsync`, with an `--exclude` for each private file in place of `--exclude-from=-`.
 - **Programs:** agents may install what their jobs need. What needs your password or a click there, they ask you for.
 - **Sleep:** the Mac is kept awake while it runs a job, on battery too, and sleeps as usual otherwise. Closing the lid or
   choosing Sleep still puts it to sleep.
