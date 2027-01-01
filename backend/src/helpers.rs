@@ -165,8 +165,8 @@ fn random_code() -> String {
     format!("{:03} {:03}", n / 1000, n % 1000)
 }
 
-/// What another Mac or a repo says, on one line and `most` characters long.
-pub(crate) fn one_line(text: &str, most: usize) -> String {
+/// What another Mac says, on one line and `most` characters long.
+fn one_line(text: &str, most: usize) -> String {
     let plain = |c: &char| !c.is_control() && !matches!(*c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
     text.chars().filter(plain).take(most).collect::<String>().trim().into()
 }

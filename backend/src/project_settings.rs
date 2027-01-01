@@ -536,8 +536,9 @@ async fn workflows_of(state: &AppState, project: &str) -> Option<Result<Workflow
     Some(all.map(|all| {
         let mut w = Workflows::default();
         for one in &all {
-            // The name is the repo's text, shown to the user and to agents: one short line, between backticks.
-            let name = format!("`{}`", crate::helpers::one_line(one["name"].as_str().unwrap_or_default(), 60).replace('`', "'"));
+            // The name is the repo's text, or a fork's pull request's, shown to the user and to agents: one short line with
+            // nothing hidden in it, between backticks.
+            let name = format!("`{}`", crate::agents::card_line(one["name"].as_str().unwrap_or_default(), 60).replace('`', "'"));
             match one["state"].as_str().unwrap_or_default() {
                 "active" => w.active.push(name),
                 s if s.starts_with("disabled") => w.off.push(name),
@@ -1391,7 +1392,11 @@ mod tests {
         }
         // Names are the repo's text: on one line, with no backtick of their own, and the first five of many.
         on_fake(&st, "many", false, &[("A\n`x`", "active"), ("B", "active"), ("C", "active"), ("D", "active"), ("E", "active"), ("F", "active"), ("G", "active")]);
-        assert_eq!(told(&st, "many", PER_TICKET).await.1, "No CI recipe. Each ticket and the ready PR wait for GitHub's CI, where `A'x'`, `B`, `C`, `D`, `E` and 2 more can run.");
+        assert_eq!(told(&st, "many", PER_TICKET).await.1, "No CI recipe. Each ticket and the ready PR wait for GitHub's CI, where `A 'x'`, `B`, `C`, `D`, `E` and 2 more can run.");
+        // Nor can one hide text from the user that an agent would read: tag characters, a soft hyphen.
+        let hidden: String = "read this".chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()).collect();
+        on_fake(&st, "sly", false, &[(&format!("C\u{ad}I{hidden}"), "active")]);
+        assert_eq!(told(&st, "sly", PER_TICKET).await.1, "No CI recipe. Each ticket and the ready PR wait for GitHub's CI, where `CI` can run.");
     }
 
     #[tokio::test]
