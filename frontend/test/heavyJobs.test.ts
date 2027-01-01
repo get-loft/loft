@@ -101,7 +101,7 @@ const press = async (el: HTMLElement) => {
   await act(async () => el.click());
   await flush();
 };
-const inDialog = (name: string) => [...dialog()!.querySelectorAll("button")].find((b) => b.textContent === name)!;
+const inDialog = (name: string) => [...dialog()!.querySelectorAll("button")].find((b) => b.textContent!.trim() === name)!;
 
 function serve(q: any) {
   line = q;
@@ -593,11 +593,11 @@ test("Heavy jobs is right after This Mac, and off a Mac it isn't listed and its 
 
 const RENT = { on: false, kinds: [], price: 0, month: 0, jobs: 5, minutes: 15 };
 const KINDS = [
-  { kind: "n1-standard-1", gpu: "-", gpus: 0, vram_gb: 0, cpus: 1, ram_gb: 3.75, price: 0.06 },
-  { kind: "n2d-standard-16", gpu: "-", gpus: 0, vram_gb: 0, cpus: 16, ram_gb: 64, price: 0.54 },
-  { kind: "g2-standard-8", gpu: "L4", gpus: 1, vram_gb: 24, cpus: 8, ram_gb: 32, price: 1.1 },
-  { kind: "a10-large", gpu: "A10", gpus: 2, vram_gb: 24, cpus: 30, ram_gb: 200, price: 2.5 },
-  { kind: "h100-big", gpu: "H100", gpus: 1, vram_gb: 80, cpus: 26, ram_gb: 225, price: 9 },
+  { kind: "n1-standard-1", gpu: "-", gpus: 0, vram_gb: 0, cpus: 1, ram_gb: 3.75, price: 0.06, at_once: 1 },
+  { kind: "n2d-standard-16", gpu: "-", gpus: 0, vram_gb: 0, cpus: 16, ram_gb: 64, price: 0.54, at_once: 2 },
+  { kind: "g2-standard-8", gpu: "L4", gpus: 1, vram_gb: 24, cpus: 8, ram_gb: 32, price: 1.1, at_once: 1 },
+  { kind: "a10-large", gpu: "A10", gpus: 2, vram_gb: 24, cpus: 30, ram_gb: 200, price: 2.5, at_once: 3 },
+  { kind: "h100-big", gpu: "H100", gpus: 1, vram_gb: 80, cpus: 26, ram_gb: 225, price: 9, at_once: 3 },
 ];
 /** A server that rents computers: what is saved. */
 function rents(settings: object, more: object = {}, problem: string | null = null, partial = false) {
@@ -610,12 +610,26 @@ function rents(settings: object, more: object = {}, problem: string | null = nul
 }
 const card = (div: HTMLElement) => div.querySelector<HTMLElement>("#heavy-rent")!;
 const field = (label: string) => [...dialog()!.querySelectorAll("label")].find((l) => l.textContent!.startsWith(label))!.querySelector("input")!;
-const put = (el: HTMLInputElement | HTMLSelectElement, v: string) =>
+const put = (el: HTMLInputElement, v: string) =>
   act(async () => {
-    const select = el instanceof dom.window.HTMLSelectElement;
-    Object.getOwnPropertyDescriptor((select ? dom.window.HTMLSelectElement : dom.window.HTMLInputElement).prototype, "value")!.set!.call(el, v);
-    el.dispatchEvent(new dom.window.Event(select ? "change" : "input", { bubbles: true }));
+    Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, "value")!.set!.call(el, v);
+    el.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
   });
+/** The panel that finds a kind to add, once open. */
+const picker = () => document.querySelector<HTMLElement>("[role=dialog][aria-label='Add a kind of computer']");
+const search = () => picker()!.querySelector<HTMLInputElement>("[role=combobox]")!;
+const offers = () => [...picker()!.querySelectorAll("[role=option]")].map((o) => [...o.querySelectorAll("span:not(:has(span))")].map((e) => e.textContent).join(" | "));
+const openPicker = () => press(inDialog("Add a kind…"));
+/** Adds a kind as a user does: its name, then Enter. */
+const addKind = async (kind: string) => {
+  await openPicker();
+  await put(search(), kind);
+  await key("Enter");
+};
+const key = async (key: string) => {
+  await act(async () => void document.activeElement!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })));
+  await flush();
+};
 
 test("renting is off, and turning it on first asks which computers in which order and what they may cost", async () => {
   const saved = rents({});
@@ -627,15 +641,8 @@ test("renting is off, and turning it on first asks which computers in which orde
   assert.match(dialog()!.textContent!, /none of your keys or logins\. Loft deletes one after 5 minutes with no job, and after 8 hours at most\./);
   assert.deepEqual([field("Jobs to wait for").value, field("Longest wait").value, field("Highest price").value, field("Monthly limit").value], ["5", "15", "", ""]);
   await put(field("Highest price"), "3");
-  const add = () => dialog()!.querySelector("select")!;
-  const groups = () => [...add().querySelectorAll("optgroup")].map((g) => [g.label, ...[...g.children].map((o) => o.textContent)]);
-  const without = ["Without a graphics card", "$0.06 · 1 CPU · 4 GB · n1-standard-1", "$0.54 · 16 CPUs · 64 GB · n2d-standard-16"];
-  await put(field("Highest price"), "1");
-  assert.deepEqual(groups(), [without], "a group with no kind is left out");
-  await put(field("Highest price"), "3");
-  assert.deepEqual(groups(), [without, ["With a graphics card", "$1.10 · L4 24 GB · 8 CPUs · 32 GB · g2-standard-8", "$2.50 · 2 × A10 24 GB · 30 CPUs · 200 GB · a10-large"]], "none over the price");
-  await put(add(), "g2-standard-8");
-  await put(add(), "a10-large");
+  await addKind("g2-standard-8");
+  await addKind("a10-large");
   await press(dialog()!.querySelector<HTMLElement>("[aria-label='Move a10-large up']")!);
   await put(field("Monthly limit"), "40");
   await press(inDialog("Turn on"));
@@ -668,8 +675,8 @@ test("when one list of kinds can't be read the others can be chosen, and a chose
   const c = await render();
   await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
   assert.equal(dialog()!.querySelector("[role=alert]")!.textContent, `${problem}.`);
-  assert.deepEqual([...dialog()!.querySelectorAll("li .flex-1")].map((e) => e.textContent), ["a100", "No graphics card · 16 CPUs · 64 GBn2d-standard-16 · $0.54 an hour"]);
-  await put(dialog()!.querySelector("select")!, "n1-standard-1");
+  assert.deepEqual([...dialog()!.querySelectorAll("li .flex-1")].map((e) => e.textContent), ["a100", "No graphics card · 16 CPUs · 64 GBn2d-standard-16 · $0.54 an hour · 2 jobs at once"]);
+  await addKind("n1-standard-1");
   await press(inDialog("Save"));
   assert.deepEqual(saved[0].kinds, ["a100", "n2d-standard-16", "n1-standard-1"], "those chosen before stay, in their order");
 });
@@ -679,7 +686,7 @@ test("the dialog says what keeps Loft from renting, which kinds aren't offered o
   const c = await render();
   await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
   assert.equal(dialog()!.querySelector("[role=alert]")!.textContent, "Brev's tool is logged out.");
-  assert.deepEqual([...dialog()!.querySelectorAll("li .flex-1")].map((e) => e.textContent), ["goneNot offered now", "H100 80 GB · 26 CPUs · 225 GBh100-big · $9.00 an hourOver your highest price"]);
+  assert.deepEqual([...dialog()!.querySelectorAll("li .flex-1")].map((e) => e.textContent), ["goneNot offered now", "H100 80 GB · 26 CPUs · 225 GBh100-big · $9.00 an hour · 3 jobs at onceOver your highest price"]);
   api.saveRent = async () => {
     throw new Error("Jobs to wait for must be a whole number from 1 to 100");
   };
@@ -712,7 +719,7 @@ test("a number of jobs or minutes that isn't whole or fits no limit is refused i
   assert.deepEqual([saved.length, saved[0].jobs, dialog()], [1, 100, null]);
 });
 
-test("the focus stays in the list after a kind is moved or removed, and goes to the menu after the last", async () => {
+test("the focus stays in the list after a kind is moved or removed, and goes to the button that adds one after the last", async () => {
   rents({ kinds: ["a", "b", "c"], price: 3, month: 40 });
   const c = await render();
   await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
@@ -720,7 +727,7 @@ test("the focus stays in the list after a kind is moved or removed, and goes to 
     const b = dialog()!.querySelector<HTMLElement>(`[aria-label='${name}']`)!;
     b.focus();
     await press(b);
-    return document.activeElement!.getAttribute("aria-label");
+    return document.activeElement!.getAttribute("aria-label") ?? document.activeElement!.textContent!.trim();
   };
   // Up is off in the first row and Down in the last.
   assert.equal(await does("Move c up"), "Move c up");
@@ -729,5 +736,100 @@ test("the focus stays in the list after a kind is moved or removed, and goes to 
   assert.equal(await does("Move c down"), "Move c up");
   assert.equal(await does("Remove a"), "Remove b");
   assert.equal(await does("Remove c"), "Remove b");
-  assert.equal(await does("Remove b"), "Add a kind of computer");
+  assert.equal(await does("Remove b"), "Add a kind…");
+});
+
+const ONE = "$0.06 | No graphics card · 1 CPU · 4 GB | n1-standard-1";
+const SIXTEEN = "$0.54 | No graphics card · 16 CPUs · 64 GB | n2d-standard-16";
+const L4 = "$1.10 | L4 24 GB · 8 CPUs · 32 GB | g2-standard-8";
+const A10 = "$2.50 | 2 × A10 24 GB · 30 CPUs · 200 GB | a10-large";
+
+test("a kind to rent is found by typing, by its graphics card and by its CPUs, and says how many jobs it runs at once", async () => {
+  rents({ price: 3, month: 40 });
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Set up rented computers']")!);
+  await openPicker();
+  const says = () => picker()!.querySelector("[role=status]")!.textContent;
+  assert.deepEqual([offers(), says()], [[ONE, SIXTEEN, L4, A10], "4 kinds, the cheapest first"], "none over the highest price");
+  const filter = (name: string) => press([...picker()!.querySelectorAll("button")].find((b) => b.textContent === name)!);
+  await filter("With");
+  assert.deepEqual(offers(), [L4, A10]);
+  await filter("Without");
+  await put(search(), "16 cpu");
+  assert.deepEqual([offers(), says()], [[SIXTEEN], "1 kind, the cheapest first"]);
+  await filter("All");
+  await put(search(), "");
+  await put(picker()!.querySelector<HTMLInputElement>("[type=number]")!, "16");
+  assert.deepEqual(offers(), [SIXTEEN, A10], "at least 16 CPUs");
+  await put(search(), "h100");
+  assert.deepEqual([offers(), says()], [[], "No kind matches. Your highest price per hour, $3.00, may hide some."]);
+  assert.equal(search().getAttribute("aria-activedescendant"), null);
+  await key("Enter");
+  assert.ok(picker(), "Enter with no match adds nothing");
+  await put(search(), "n2d-standard-16");
+  await press(picker()!.querySelector<HTMLElement>("[role=option]")!);
+  assert.equal(picker(), null);
+  assert.deepEqual([...dialog()!.querySelectorAll("li .flex-1")].map((e) => e.textContent), ["No graphics card · 16 CPUs · 64 GBn2d-standard-16 · $0.54 an hour · 2 jobs at once"]);
+  await openPicker();
+  assert.deepEqual(offers(), [ONE, L4, A10], "one already chosen isn't offered again");
+});
+
+test("the keyboard alone finds a kind: the arrows move, Enter adds, Esc closes only the search, and the focus goes back", async () => {
+  rents({ price: 3, month: 40 });
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Set up rented computers']")!);
+  inDialog("Add a kind…").focus();
+  await openPicker();
+  assert.equal(document.activeElement, search());
+  const lit = () => [document.getElementById(search().getAttribute("aria-activedescendant")!)!, picker()!.querySelector("[aria-selected=true]")!].map((o) => o.lastElementChild!.lastElementChild!.textContent);
+  assert.deepEqual(lit(), ["n1-standard-1", "n1-standard-1"]);
+  await key("ArrowUp");
+  assert.deepEqual(lit(), ["a10-large", "a10-large"]);
+  await key("ArrowDown");
+  await key("ArrowDown");
+  assert.deepEqual(lit(), ["n2d-standard-16", "n2d-standard-16"]);
+  await key("Escape");
+  assert.deepEqual([picker(), document.activeElement], [null, inDialog("Add a kind…")]);
+  await openPicker();
+  await key("ArrowDown");
+  await key("Enter");
+  assert.deepEqual([picker(), document.activeElement], [null, inDialog("Add a kind…")]);
+  assert.match(dialog()!.querySelector("li")!.textContent!, /n2d-standard-16/);
+});
+
+test("a number with its unit finds that number only, and every word typed counts", async () => {
+  const { findKinds } = await vite.ssrLoadModule("/src/lib/heavyJobs.ts");
+  const k = (kind: string, cpus: number, ram_gb: number, gpus = 0, gpu = "-", vram_gb = 0) => ({ kind, gpu, gpus, vram_gb, cpus, ram_gb, price: 1, at_once: 1 });
+  const all = [k("big", 116, 64), k("c-16", 8, 16), k("plain", 16, 64), k("box_A4000x2", 16, 116, 2, "A4000", 16)];
+  const names = (typed: string) => findKinds(all, typed, "all", 0).map((k: { kind: string }) => k.kind);
+  for (const [typed, kinds] of [
+    ["16 cpu", ["plain", "box_A4000x2"]],
+    ["16CPUs", ["plain", "box_A4000x2"]],
+    ["16 cpus 64 gb", ["plain"]],
+    ["16 gb", ["c-16", "box_A4000x2"]],
+    ["64 GB  big", ["big"]],
+    ["a4000", ["box_A4000x2"]],
+    ["2 x a4000", ["box_A4000x2"]],
+    ["no graphics c-", ["c-16"]],
+    ["h100", []],
+    [" ", ["big", "c-16", "plain", "box_A4000x2"]],
+  ] as const)
+    assert.deepEqual(names(typed), kinds, typed);
+});
+
+test("while the kinds load there is nothing to add from, and a failed load says so and is tried again", async () => {
+  rents({ price: 3, month: 40 });
+  const kinds = api.rentKinds;
+  let fail!: (e: Error) => void;
+  api.rentKinds = () => new Promise((_, no) => (fail = no));
+  const c = await render();
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Set up rented computers']")!);
+  assert.ok(dialog()!.querySelector("[aria-label='Loading what can be rented']"));
+  assert.equal(inDialog("Add a kind…"), undefined);
+  await act(async () => fail(new Error("Brev's tool didn't answer")));
+  assert.match(dialog()!.textContent!, /Couldn't read what can be rented: Brev's tool didn't answer/);
+  api.rentKinds = kinds;
+  await press(inDialog("Try again"));
+  await openPicker();
+  assert.equal(offers().length, 4);
 });

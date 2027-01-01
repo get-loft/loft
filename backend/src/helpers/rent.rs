@@ -613,7 +613,7 @@ pub async fn kinds_route(State(state): State<AppState>, headers: HeaderMap) -> A
     crate::guard::same_site_read(&headers)?;
     let (org, offered) = tokio::join!(org(&state), offered(&state));
     let (kinds, missing) = offered.map_err(|why| ApiError(axum::http::StatusCode::BAD_GATEWAY, why))?;
-    let kinds: Vec<Value> = kinds.iter().map(|k| json!({ "kind": k.kind, "gpu": k.gpu_name, "gpus": k.gpu_count, "vram_gb": k.vram_per_gpu_gb, "cpus": k.vcpus, "ram_gb": k.ram_gb, "price": k.price_per_hour })).collect();
+    let kinds: Vec<Value> = kinds.iter().map(|k| json!({ "kind": k.kind, "gpu": k.gpu_name, "gpus": k.gpu_count, "vram_gb": k.vram_per_gpu_gb, "cpus": k.vcpus, "ram_gb": k.ram_gb, "price": k.price_per_hour, "at_once": k.at_once() })).collect();
     Ok(Json(json!({ "kinds": kinds, "partial": missing.is_some(), "problem": org.err().or(missing) })))
 }
 

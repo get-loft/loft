@@ -71,7 +71,9 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
   computers they run there, and nothing is rented. One is rented at a time.
 - **Which kind:** one without a graphics card suits tests and builds, which need processors, and usually costs less. Choose
   one with a graphics card for renders and other jobs that use it.
-- **Jobs at once:** one for every 8 CPUs it has, and at least one: a computer with 32 CPUs runs 4.
+  To find one, type part of its name, its card, or its size (`16 CPUs`).
+- **Jobs at once:** one for every 8 CPUs it has, and at least one: a computer with 32 CPUs runs 4. Your list shows it for each
+  kind.
 - **Which computer:** the first kind on your list. When it isn't offered, costs more than you allow or isn't ready within
   15 minutes, Loft deletes it and tries the next. When none works, the jobs go back to the queue, or end when no computer of yours
   has the programs they need. Both say why.
