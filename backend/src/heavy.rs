@@ -73,13 +73,14 @@ const VERSION: &str = "--version";
 /// Marks what a heavy job runs: the job's id, in its environment.
 const MARK: &str = "LOFT_HEAVY_JOB";
 
-/// How many ended jobs Loft keeps.
-const KEPT: usize = 50;
+/// How long Loft keeps a job that ended, and how many of them, the latest, it lists.
+const KEPT: chrono::Duration = chrono::Duration::days(7);
+const LISTED: usize = 50;
 
 /// How long a cancelled job's command gets to be gone, once its processes ended, before its place is given away anyway.
 const LEAVES: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How much of a job's command Loft keeps, in characters: it is only shown.
+/// How much of a job's command, and of why it ended, Loft keeps, in characters: they are only shown.
 const SHOWN: usize = 2000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -106,6 +107,10 @@ pub struct Job {
     pub state: String,
     pub asked_at: String,
     pub started_at: Option<String>,
+    /// On a helper computer, when its command started: until then that computer gets ready. Always none on this Mac, where
+    /// it starts at once, and for a job saved before Loft kept it, whose JSON lacks it.
+    #[serde(default)]
+    pub ran_at: Option<String>,
     pub ended_at: Option<String>,
     pub exit_code: Option<i32>,
     pub why: Option<String>,
@@ -135,12 +140,17 @@ impl Job {
     }
 
     fn json(&self) -> Value {
-        let mut v = json!(self);
-        let fields = v.as_object_mut().unwrap();
+        shown(json!(self))
+    }
+}
+
+/// A [`Job`]'s JSON, without what isn't for clients.
+fn shown(mut job: Value) -> Value {
+    if let Some(fields) = job.as_object_mut() {
         fields.remove("root");
         fields.remove("file");
-        v
     }
+    job
 }
 
 /// What a job runs and needs, with paths from its agent's workspace.
@@ -356,7 +366,7 @@ pub fn under_way(state: &AppState) -> usize {
 }
 
 fn save(state: &AppState, job: &Job) {
-    let saved = serde_json::to_string(job).map_err(anyhow::Error::from).and_then(|data| state.db.save_heavy_job(&job.id, &job.state, &data, KEPT));
+    let saved = serde_json::to_string(job).map_err(anyhow::Error::from).and_then(|data| state.db.save_heavy_job(&job.id, &job.state, &data, &(chrono::Utc::now() - KEPT).to_rfc3339()));
     if let Err(e) = saved {
         tracing::warn!("heavy job {}: not saved: {e}", job.id);
     }
@@ -375,8 +385,8 @@ fn ended(state: &AppState, id: &str, how: &str, exit_code: Option<i32>, why: Opt
         let Some(i) = q.live.iter().position(|l| l.job.id == id) else { return };
         let mut job = q.live.remove(i).job;
         (job.state, job.exit_code, job.ended_at) = (how.into(), exit_code, Some(now()));
-        // A cancelled one has it already.
-        job.why = why.or(job.why);
+        // A cancelled one has it already. A helper computer may have said it, however long.
+        job.why = why.or(job.why).map(|w| w.chars().take(SHOWN).collect());
         save(state, &job);
     }
     // Still there when its command never ran, or didn't end.
@@ -439,11 +449,8 @@ pub fn stop_agent(state: &AppState, agent_id: &str) {
 /// interrupted. Loft calls this as it starts. A Helper Mac stops its own once it calls (remote.rs).
 pub fn interrupted(state: &AppState) {
     let mut left = vec![];
-    for data in state.db.heavy_jobs().unwrap_or_default() {
+    for data in state.db.live_heavy_jobs().unwrap_or_default() {
         let Ok(mut job) = serde_json::from_str::<Job>(&data) else { continue };
-        if !matches!(job.state.as_str(), "waiting" | "running") {
-            continue;
-        }
         if job.state == "running" && job.helper.is_none() {
             left.push((job.root.filter(os::is_there), job.file, job.id.clone()));
         }
@@ -695,6 +702,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
         state: "waiting".into(),
         asked_at: now(),
         started_at: None,
+        ran_at: None,
         ended_at: None,
         exit_code: None,
         why: None,
@@ -759,7 +767,7 @@ pub async fn report_route(State(state): State<AppState>, UrlPath((agent_id, id))
 /// that takes the helper off a Mac (`remove_line`); and what Loft rents (`rent`, [`crate::helpers::rent::view`]).
 pub async fn list_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
-    let ended: Vec<Value> = state.db.heavy_jobs()?.iter().filter_map(|d| serde_json::from_str::<Job>(d).ok()).filter(|j| j.ended_at.is_some()).map(|j| j.json()).collect();
+    let ended: Vec<Value> = state.db.ended_heavy_jobs(LISTED)?.iter().filter_map(|d| serde_json::from_str(d).ok()).map(shown).collect();
     let mac = tokio::task::spawn_blocking(mac_name).await.unwrap_or_default();
     let (helpers, asks) = crate::helpers::lists(&state)?;
     let rent = crate::helpers::rent::view(&state)?;

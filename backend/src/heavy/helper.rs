@@ -626,6 +626,10 @@ impl Running {
     async fn output(&mut self, child: &mut tokio::process::Child, root: Option<Root>, file: Option<File>) -> Result<std::process::ExitStatus, Halt> {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let room = Arc::new(Semaphore::new(KEPT));
+        // Nothing yet, which tells Loft that the command started.
+        if let Ok(none) = room.clone().try_acquire_many_owned(0) {
+            let _ = tx.send((1, vec![], none));
+        }
         read(1, child.stdout.take(), tx.clone(), room.clone());
         read(2, child.stderr.take(), tx, room);
         let mut ended = None;

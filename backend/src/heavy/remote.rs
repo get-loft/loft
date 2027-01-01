@@ -260,7 +260,7 @@ fn another(l: &Live) -> &'static str {
 fn elsewhere(state: &AppState, l: &mut Live, why: &str) {
     l.rented |= l.job.helper.as_ref().is_some_and(|h| h.starts_with(crate::helpers::rent::NAME));
     l.left.extend(l.job.helper.take());
-    (l.job.state, l.job.mac, l.job.started_at, l.told) = ("waiting".into(), super::mac_name(), None, (0, None));
+    (l.job.state, l.job.mac, l.job.started_at, l.job.ran_at, l.told) = ("waiting".into(), super::mac_name(), None, None, (0, None));
     l.link = Link { unread: l.link.unread.clone(), ..Default::default() };
     super::save(state, &l.job);
     let _ = l.tell.send(json!({ "note": why, "again": true }));
@@ -354,7 +354,7 @@ async fn turn(state: &AppState, mac: &HelperMac, id: &str, n: u64) -> Result<Opt
 }
 
 /// `POST /helper/jobs/{id}/say/{n} [[1 or 2, base64], ...]`: what the command wrote to its output (1) and its errors (2),
-/// in order. `loft-heavy` gets each as `{out}` or `{err}`. 503 while it has too much left to read: to be sent again.
+/// in order. The first call comes as the command starts. `loft-heavy` gets each as `{out}` or `{err}`. 503 while it has too much left to read: to be sent again.
 async fn say_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath((id, n)): UrlPath<(String, u64)>, Json(said): Json<Vec<(u8, String)>>) -> ApiResult<Value> {
     let Some(mut inbox) = turn(&state, &mac, &id, n).await? else { return Ok(Json(json!({}))) };
     let since = std::time::Instant::now();
@@ -364,13 +364,22 @@ async fn say_route(State(state): State<AppState>, Extension(mac): Extension<Help
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    live(&state, &mac, &id, |l| {
+    let starts = live(&state, &mac, &id, |l| {
+        let starts = l.job.ran_at.is_none();
+        if starts {
+            l.job.ran_at = Some(crate::db::now());
+            super::save(&state, &l.job);
+        }
         for (to, bytes) in said {
             let line = if to == 2 { json!({ "err": bytes }) } else { json!({ "out": bytes }) };
             l.link.unread.fetch_add(weight(&line), Ordering::Relaxed);
             let _ = l.tell.send(line);
         }
+        starts
     })?;
+    if starts {
+        state.emit(crate::state::Event::HeavyJobs);
+    }
     inbox.next += 1;
     Ok(Json(json!({})))
 }

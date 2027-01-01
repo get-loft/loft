@@ -1,8 +1,8 @@
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, helperTerm, jobResult, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, systemName, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
+import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, helperTerm, jobResult, jobTimes, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, systemName, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -171,17 +171,15 @@ function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | nu
   );
 }
 
-/** One job: the live dot or its place, its agent, its command, its computer, its time, and Cancel or how it ended. `paused`: the
- *  computer it waits for is. On a phone
- *  the computer and the time go beside the agent's name, and the command wraps. */
+/** One job: the live dot or its place, its agent with its times, its command, its computer, and Cancel or how it ended. `paused`:
+ *  the computer it waits for is. On a phone the computer is beside the agent, the times have a line of their own and the command wraps. */
 function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: HeavyJob; paused: boolean; place: number; now: number; onError: (why: string | null) => void; onCancelled: () => void }) {
   const [asking, setAsking] = useState(false);
   const cancel = useAction();
   const live = j.state === "running" || j.state === "waiting";
-  // One that never ran has no computer and no time.
+  // One that never started has no computer.
   const mac = j.state === "waiting" ? (j.only ? `Only ${j.only}` : j.any ? "Any computer" : "Any Mac") : j.started_at && j.mac;
-  const ran = j.started_at ? fmtSpan(((j.ended_at ? Date.parse(j.ended_at) : now) - Date.parse(j.started_at)) / 1000) : "";
-  const time = j.state === "waiting" ? `waited ${fmtSpan((now - Date.parse(j.asked_at)) / 1000)}` : ran;
+  const times = jobTimes(j, now);
   const stop = () =>
     cancel.run(async () => {
       onError(null);
@@ -194,22 +192,30 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
       onCancelled();
     });
   return (
-    <li className="flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:items-start" data-heavy-job={j.state}>
+    <li className="flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:items-start max-sm:gap-2" data-heavy-job={j.state}>
       <span className="flex h-6 w-5 shrink-0 items-center justify-center font-mono text-[11px] text-fg-3 tabular-nums">
         {j.state === "running" && <><LiveDot /><span className="sr-only">Running</span></>}
         {j.state === "waiting" && <><span className="sr-only">Place </span>{place}</>}
       </span>
       <AgentFace id={j.agent_id} name={j.agent_name} />
       <div className="min-w-0 flex-1">
-        <div className="sm:truncate max-sm:[overflow-wrap:anywhere]">
+        <div className="[overflow-wrap:anywhere]">
           {j.agent_name}
-          <span className="font-mono text-[11px] text-fg-3 tabular-nums sm:hidden">{[mac, time.replaceAll(" ", "\u00a0")].filter(Boolean).map((t) => ` · ${t}`)}</span>
+          <span className="font-mono text-[11px] text-fg-3 tabular-nums">
+            {mac && <span className="sm:hidden">{` ·\u00a0${mac}`}</span>}
+            {times.length > 0 && (
+              <span className="max-sm:block">
+                <span className="max-sm:hidden"> · </span>
+                {/* Each in one piece with the dot after it, so a line never starts with one. The last is what it does now, or did. */}
+                {times.map((t, i) => <Fragment key={i}><span className="inline-block last:text-fg-2">{t}{i < times.length - 1 && "\u00a0·"}</span>{" "}</Fragment>)}
+              </span>
+            )}
+          </span>
         </div>
         <div className="font-mono text-[12px] text-fg-2 sm:truncate max-sm:[overflow-wrap:anywhere]" title={j.command}>{j.command}</div>
         {paused && <div className="text-[12.5px] text-fg-3 [overflow-wrap:anywhere]">Waits for {j.only}, which is paused</div>}
       </div>
       {mac && <Chip className="max-w-44 max-sm:hidden"><span className="truncate" title={mac}>{mac}</span></Chip>}
-      <span className="min-w-16 shrink-0 text-right font-mono text-[11px] text-fg-2 tabular-nums max-sm:hidden">{time}</span>
       {live ? (
         <button
           type="button"
@@ -225,7 +231,7 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
         <Result job={j} />
       )}
       {asking && (
-        <CancelDialog job={j} ran={ran} pending={cancel.busy} onConfirm={stop} onClose={() => setAsking(false)} />
+        <CancelDialog job={j} now={now} pending={cancel.busy} onConfirm={stop} onClose={() => setAsking(false)} />
       )}
     </li>
   );
@@ -292,12 +298,14 @@ function RemoveDialog({ mac, line, onRemoved, onClose }: { mac: HelperMac; line:
 /** Where the line that cleans a computer up is pasted. */
 const WHERE = { mac: "that Mac's Terminal", linux: "that computer's terminal", windows: "that PC's PowerShell" };
 
-function CancelDialog({ job, ran, pending, onConfirm, onClose }: { job: HeavyJob; ran: string; pending: boolean; onConfirm: () => void; onClose: () => void }) {
+function CancelDialog({ job, now, pending, onConfirm, onClose }: { job: HeavyJob; now: number; pending: boolean; onConfirm: () => void; onClose: () => void }) {
   const title = "Cancel this heavy job?";
+  const ready = !job.helper || !!job.ran_at;
+  const since = fmtSpan((now - Date.parse((job.ran_at ?? job.started_at)!)) / 1000);
   return (
     <Dialog title={title} onClose={onClose} size="lg" className="space-y-3 p-5">
       <h3 className="text-[16px] font-medium tracking-[-0.01em]">{title}</h3>
-      <p className="text-[13px] text-fg-2">{job.agent_name}'s job has run for {ran} on {job.mac}. It stops now, and its work so far is lost.</p>
+      <p className="text-[13px] text-fg-2">{job.agent_name}'s job has {ready ? "run" : "been getting ready"} for {since} on {job.mac}. It stops now, and its work so far is lost.</p>
       <code className="block whitespace-pre-wrap rounded-xl border border-line bg-ink-950 p-3 font-mono text-[12.5px] leading-[1.6] text-fg [overflow-wrap:anywhere]">{job.command}</code>
       <div className="flex justify-end gap-2 pt-1.5">
         <button type="button" className={cx("btn-ghost max-sm:h-11", FOCUS)} onClick={onClose}>Keep running</button>

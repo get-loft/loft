@@ -116,11 +116,12 @@ the main Mac.
   a build or cache folder made on another computer would replace yours, and the program would load it unread. Two jobs at the same
   time use a fixed second folder. Another copy on the main Mac is made with `cp -cR`, which takes no space until a file changes.
 - **Key files and builds stay out of the job folder:** the refresh leaves out what the project's git ignores. It copies what
-  git tracks and new files git doesn't ignore, so a key file must be in `.gitignore` or get an `--exclude` of its own. So must one
-  in a submodule or in another clone inside the project: git doesn't list what is ignored there. An excluded file that is already
-  in a job folder stays, so delete a key file copied earlier by hand, once. When git fails, or a clone above the
-  project ignores it, the command ends with an error and copies nothing. When the project isn't in a git clone, run only its
-  `rsync`, with an `--exclude` for each private file in place of `--exclude-from=-`.
+  git tracks and new files git doesn't ignore, so a key file must be in `.gitignore` or get an `--exclude` of its own.
+  Key files in a submodule, or in another clone inside the project, are still copied, as git doesn't list what is ignored
+  there: give each an `--exclude`. An excluded file that is already in a job folder stays, so delete a key file copied earlier by
+  hand, once. When git fails, the command ends with its error and copies nothing. When it ends with exit code 1 and no message, a
+  clone above the project ignores it, and nothing was copied either: work on a clone of the project then. When the project isn't
+  in a git clone, run only its `rsync`, with an `--exclude` for each private file in place of `--exclude-from=-`.
 - **Programs:** agents may install what their jobs need. What needs your password or a click there, they ask you for.
 - **Sleep:** the Mac is kept awake while it runs a job, on battery too, and sleeps as usual otherwise. Closing the lid or
   choosing Sleep still puts it to sleep.
