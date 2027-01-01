@@ -10399,7 +10399,8 @@ pub async fn live_route(State(state): State<AppState>) -> ApiResult<Value> {
             let project = if d.project.is_empty() { d.repo.rsplit('/').next().unwrap_or(&d.repo).to_string() } else { d.project.clone() };
             let mut on: Vec<Value> = vec![];
             for a in agents.iter().filter(|a| running.contains(&a.id)) {
-                for w in steps.get(&a.id).into_iter().flatten().filter(|w| w.repo == d.repo && w.spec == d.spec) {
+                // Newest first: the first one is what the run is on, and the one its card shows.
+                for w in steps.get(&a.id).into_iter().flatten().rev().filter(|w| w.repo == d.repo && w.spec == d.spec) {
                     let ticket = match &w.step {
                         Step::Build { ticket, .. } | Step::Review { ticket, .. } => Some(*ticket),
                         _ => None,

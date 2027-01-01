@@ -5075,6 +5075,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// A run that took a queued step still carries the one before: the Live view names the newest first, the one its card shows.
+    #[tokio::test]
+    async fn the_live_view_names_the_ticket_a_run_took_from_the_queue_first() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("next-live", "octo/next-live");
+        let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let dev = busy(&st, "One", name, "dev");
+        press(&st, &a, &m).await.unwrap();
+        change(&st, name, 40, |d| d.tickets.iter_mut().for_each(|t| t.state = "started".into()));
+        st.rt.lock().unwrap().delivery_queued.clear();
+        wake_to_build(&st, &dev, slug, 40, 41);
+        run_starts(&st, &dev);
+        wake_to_build(&st, &dev, slug, 40, 42);
+        crate::delivery::run_ended(&st, &dev.id, false).await;
+        run_starts(&st, &dev);
+
+        let live = crate::delivery::live_route(State(st.clone())).await.unwrap().0;
+        let on: Vec<i64> = live["deliveries"][0]["steps"].as_array().unwrap().iter().map(|s| s["ticket"].as_i64().unwrap()).collect();
+        assert_eq!(on, vec![42, 41]);
+    }
+
     #[tokio::test]
     async fn without_a_lead_the_next_ticket_goes_to_a_free_dev_or_waits_for_one() {
         let st = state();
