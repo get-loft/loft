@@ -80,7 +80,7 @@ const LISTED: usize = 50;
 /// How long a cancelled job's command gets to be gone, once its processes ended, before its place is given away anyway.
 const LEAVES: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// How much of a job's command Loft keeps, in characters: it is only shown.
+/// How much of a job's command, and of why it ended, Loft keeps, in characters: they are only shown.
 const SHOWN: usize = 2000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -385,8 +385,8 @@ fn ended(state: &AppState, id: &str, how: &str, exit_code: Option<i32>, why: Opt
         let Some(i) = q.live.iter().position(|l| l.job.id == id) else { return };
         let mut job = q.live.remove(i).job;
         (job.state, job.exit_code, job.ended_at) = (how.into(), exit_code, Some(now()));
-        // A cancelled one has it already.
-        job.why = why.or(job.why);
+        // A cancelled one has it already. A helper computer may have said it, however long.
+        job.why = why.or(job.why).map(|w| w.chars().take(SHOWN).collect());
         save(state, &job);
     }
     // Still there when its command never ran, or didn't end.

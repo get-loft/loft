@@ -216,6 +216,7 @@ test("a job says how long it waited, its helper computer got ready and its comma
   assert.equal(times({ ...there, ...done, started_at: at(0.4), ran_at: at(0.9) }), "ran 17m", "nor took any to get ready");
   assert.equal(times({ state: "waiting" }), "waited 20m");
   assert.equal(times({ ...there, ...done, state: "cancelled", ran_at: null }), "waited 3m · got ready 15m", "one that ended before its command started");
+  assert.equal(times({ ...there, ...done, exit_code: 1, ran_at: null, ended_at: at(180.4) }), "waited 3m", "one turned down there at once");
   assert.equal(times({ state: "cancelled", ended_at: at(240) }), "waited 4m", "one that never started");
   // Saved before Loft kept when a command starts there.
   assert.equal(times({ ...there, ...done }), "waited 3m · took 15m");

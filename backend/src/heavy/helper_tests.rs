@@ -557,6 +557,18 @@ async fn a_job_there_gets_ready_until_its_command_starts_and_one_that_starts_aga
     assert!(again["started_at"].as_str() > runs["ran_at"].as_str(), "{again}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_helper_says_about_a_job_that_failed_is_kept_only_up_to_a_limit() {
+    let (st, a, _) = setup().await;
+    add(&st, "Attic");
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    let (child, id) = given(&st, &a, "game/out").await;
+    assert_eq!(post(&st, "Attic", &format!("/helper/jobs/{id}/end/0"), json!({ "error": "é".repeat(100_000) }).to_string()).await.0, 200);
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(1));
+    let job = list(&st).await["finished"][0].clone();
+    assert_eq!((&job["id"], job["why"].as_str().unwrap().chars().count()), (&json!(id), SHOWN));
+}
+
 /// The connection closes while Loft works on a call, which is then made again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_cut_off_while_loft_works_on_it_loses_no_results_and_hides_no_failure() {

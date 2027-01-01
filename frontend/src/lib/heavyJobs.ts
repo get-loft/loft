@@ -125,7 +125,7 @@ export function jobTimes(j: HeavyJob, now: number): string[] {
   if (j.ran_at) return [...waited, ...long("got ready", j.started_at, Date.parse(j.ran_at)), part(live ? "running" : "ran", j.ran_at, end)];
   if (live) return [...waited, part("getting ready", j.started_at, end)];
   // Both together, for one saved without `ran_at`.
-  return [...waited, part(j.ran_at === undefined ? "took" : "got ready", j.started_at, end)];
+  return [...waited, ...long(j.ran_at === undefined ? "took" : "got ready", j.started_at, end)];
 }
 
 /** How many of the jobs that ended the page shows. */
