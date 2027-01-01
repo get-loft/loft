@@ -498,9 +498,10 @@ pub fn ci_mode_of(state: &AppState, project: &str, loft_ci: bool) -> &'static st
 /// How `project`'s Deliveries are checked, as its settings page shows it (#800): whether it has a CI recipe on its base
 /// branch (null when Loft can't tell, with `recipe_error`), whether Loft CI is on (`loft_ci`: as saved, else on with a
 /// recipe) and its default, the CI mode of [`CI_MODES`] with all of them, and whether Loft CI waits for its recipe
-/// (on without one), with the Lead to ask for one now (`ask_lead`, null without a Lead).
+/// (on without one), with the Lead to ask for one now (`ask_lead`, null without a Lead). `will_run` says what its next
+/// Delivery will really wait for ([`will_run`]), null for a project with no GitHub repo.
 async fn ci_view(state: &AppState, project: &str) -> Value {
-    let recipe = crate::loft_ci::has_recipe(state, project).await;
+    let (recipe, workflows) = tokio::join!(crate::loft_ci::has_recipe(state, project), workflows_of(state, project));
     let has = recipe.as_ref().ok().copied();
     let on = loft_ci_saved(state, project).unwrap_or(has == Some(true));
     let waiting = on && has == Some(false);
@@ -514,7 +515,87 @@ async fn ci_view(state: &AppState, project: &str) -> Value {
         "recipe_error": recipe.err(),
         "waiting_for_recipe": waiting,
         "ask_lead": if waiting { crate::loft_ci::ask_for_recipe(state, project) } else { None },
+        "will_run": workflows.map(|w| will_run(ci_mode_of(state, project, on), has, loft_ci_saved(state, project) == Some(false), w.as_ref())),
     })
+}
+
+/// A repo's workflows on GitHub, by name.
+#[derive(Default)]
+struct Workflows {
+    active: Vec<String>,
+    /// Turned off on GitHub, by someone or for inactivity.
+    off: Vec<String>,
+}
+
+/// The workflows of `project`'s repo: None without a repo on GitHub, Err when GitHub can't be read (a 404 too: the token
+/// can't see them).
+async fn workflows_of(state: &AppState, project: &str) -> Option<Result<Workflows, String>> {
+    let slug = crate::repos::github_repo(state, project).await.ok()?;
+    let read = crate::github::get(state, &format!("/repos/{slug}/actions/workflows?per_page=100")).await;
+    let all = read.map_err(|e| e.to_string()).and_then(|v| v["workflows"].as_array().cloned().ok_or_else(|| "GitHub sent no list".to_string()));
+    Some(all.map(|all| {
+        let mut w = Workflows::default();
+        for one in &all {
+            // The name is the repo's text, or a fork's pull request's, shown to the user and to agents: one short line with
+            // nothing hidden in it, between backticks.
+            let name = format!("`{}`", crate::agents::card_line(one["name"].as_str().unwrap_or_default(), 60).replace('`', "'"));
+            match one["state"].as_str().unwrap_or_default() {
+                "active" => w.active.push(name),
+                s if s.starts_with("disabled") => w.off.push(name),
+                _ => {}
+            }
+        }
+        w
+    })
+    .inspect_err(|e| tracing::warn!("couldn't read the workflows of {slug}: {e}")))
+}
+
+/// What the tickets and the ready PR of a project's next Delivery will really wait for, in a sentence or two (`text`),
+/// with a `warning` when nothing can run: by its CI `mode`, whether it has a recipe (None when Loft can't tell), whether
+/// Loft CI is turned `off`, and the repo's workflows. Loft can't know which workflow runs the tests, nor whether one
+/// starts on pull requests, so it only names those that can run.
+fn will_run(mode: &str, recipe: Option<bool>, off: bool, workflows: Result<&Workflows, &String>) -> Value {
+    let say = |warning: Option<&str>, text: String| json!({ "warning": warning, "text": text });
+    let loft_mode = mode == MODE_LOFT_CI || mode == MODE_LOFT_CI_AND_GITHUB;
+    let runs_recipe = loft_mode && recipe == Some(true);
+    let first = match recipe {
+        None if !off => return say(None, "Loft couldn't read the repo on GitHub, so it can't tell which CI will run.".into()),
+        _ if runs_recipe => "The CI recipe runs for each ticket",
+        Some(false) => "No CI recipe",
+        _ => "Loft CI is off",
+    };
+    let Ok(w) = workflows else {
+        return say(None, format!("{first}. Loft couldn't read the repo's workflows on GitHub, so it can't tell what will run there."));
+    };
+    let first = match w.off.len() {
+        0 if w.active.is_empty() => format!("{first}, and the repo has no workflow on GitHub."),
+        0 => format!("{first}."),
+        1 => format!("{first}, and the workflow {} is turned off on GitHub.", names(&w.off)),
+        _ => format!("{first}, and the workflows {} are turned off on GitHub.", names(&w.off)),
+    };
+    if w.active.is_empty() {
+        if runs_recipe {
+            return say(None, format!("{first} The ready PR has no CI on GitHub to wait for."));
+        }
+        let warning = if loft_mode { "No CI will run until a CI recipe applies, as far as Loft can see." } else { "No CI will run, as far as Loft can see." };
+        return say(Some(warning), format!("{first} Tickets close on their reviewers alone, and the ready PR has no CI to wait for."));
+    }
+    let wait = match mode {
+        AT_THE_END => "Tickets wait for no CI, and the ready PR waits",
+        MODE_LOFT_CI if runs_recipe => "The ready PR waits",
+        _ => "Each ticket and the ready PR wait",
+    };
+    let only = if w.off.is_empty() { "" } else { "only " };
+    say(None, format!("{first} {wait} for GitHub's CI, where {only}{} can run.", names(&w.active)))
+}
+
+/// The first 5 of `all`, and how many more: "A, B and C", "A, B, C, D, E and 3 more".
+fn names(all: &[String]) -> String {
+    let mut shown: Vec<String> = all.iter().take(5).cloned().collect();
+    if all.len() > 5 {
+        shown.push(format!("{} more", all.len() - 5));
+    }
+    crate::delivery::list_of(&shown)
 }
 
 /// Whether `project`'s agents build Rust through sccache (when it's installed): no unless the project turned it on.
@@ -950,7 +1031,7 @@ pub fn mcp_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "project_settings",
-            "description": "Read the Project settings of one of your projects: each setting's value, its choices, Loft's default, and who changed it and when. Also the LoftFlow the project runs: each step's kind, roles, labels and whether it's on.",
+            "description": "Read the Project settings of one of your projects: each setting's value, its choices, Loft's default, and who changed it and when. Also the LoftFlow the project runs (each step's kind, roles, labels and whether it's on), and what its next Delivery's tickets and ready PR will really wait for, with the repo's workflows turned off on GitHub.",
             "inputSchema": { "type": "object", "properties": {
                 "project": { "type": "string", "description": "The project; your main project when omitted." }
             } }
@@ -980,10 +1061,12 @@ pub(crate) fn project_arg(me: &Agent, args: &Value) -> Result<String, String> {
 }
 
 /// The settings as tool text: one line each, with its value, Loft's default, its choices and who last changed it, then
-/// the project's LoftFlow and the CI mode the settings make, as the user's settings page shows it.
+/// the project's LoftFlow and the CI mode the settings make, with what the next Delivery will wait for, as the user's
+/// settings page shows them.
 async fn tool_text(state: &AppState, me: &Agent, project: &str) -> String {
     let ci = ci_view(state, project).await;
     let saved = state.db.project_settings(project).unwrap_or_default();
+    let flow = crate::loftflow::saved_for(state, me, project);
     let lines: Vec<String> = DEFS
         .iter()
         .map(|d| {
@@ -1023,7 +1106,11 @@ async fn tool_text(state: &AppState, me: &Agent, project: &str) -> String {
             } else {
                 (shown(&value_of(state, project, d.key)), shown(d.default))
             };
-            format!("- {} (`{}`): {value}. Loft's default: {default}. Choices: {choices}.{changed}", d.label, d.key)
+            let unused = match &flow {
+                Some(whose) if d.kind == Kind::Reviewers => format!(" No effect now: {project} runs {whose} LoftFlow, below, and this list only shapes Loft's default one."),
+                _ => String::new(),
+            };
+            format!("- {} (`{}`): {value}.{unused} Loft's default: {default}. Choices: {choices}.{changed}", d.label, d.key)
         })
         .collect();
     let mode = CI_MODES.iter().find(|m| ci["mode"] == m.0).map_or("", |m| m.1);
@@ -1033,7 +1120,9 @@ async fn tool_text(state: &AppState, me: &Agent, project: &str) -> String {
         Some(false) => "it has no CI recipe on its base branch",
         None => "Loft couldn't tell whether it has a CI recipe",
     };
-    format!("Project settings of {project}:\n{}\n{}\nCI mode, as the user's settings page shows it: {mode}; {recipe}.", lines.join("\n"), crate::loftflow::tool_text(state, me, project))
+    let will = &ci["will_run"];
+    let will = will["text"].as_str().map_or(String::new(), |text| format!("\nWhat its next Delivery will wait for: {}{text}", will["warning"].as_str().map_or(String::new(), |w| format!("{w} "))));
+    format!("Project settings of {project}:\n{}\n{}\nCI mode, as the user's settings page shows it: {mode}; {recipe}.{will}", lines.join("\n"), crate::loftflow::tool_text(state, me, project))
 }
 
 /// Handle the Project settings tools. None when `name` isn't one of them.
@@ -1246,5 +1335,120 @@ mod tests {
         fake.route("GET", "/repos/octo/lbl/labels", 404, json!({ "message": "Not Found" }));
         let err = labels(State(st.clone()), Query(ProjectQuery { project: "lbl".into() })).await.unwrap_err();
         assert!(err.1.starts_with("Couldn't read the labels of octo/lbl"), "{}", err.1);
+    }
+
+    /// `project` on GitHub as `octo/<project>`, with a CI recipe or not and these workflows, each a name and a state.
+    fn on_fake(st: &AppState, project: &str, recipe: bool, workflows: &[(&str, &str)]) -> std::sync::Arc<crate::github::tests::Fake> {
+        let fake = crate::github::tests::own_fake(st);
+        crate::planning::tests::planner_on(st, project, Some(&format!("git@github.com:octo/{project}.git")));
+        if recipe {
+            fake.route("GET", &format!("/repos/octo/{project}/contents/loft-ci.toml"), 200, json!({ "type": "file" }));
+        }
+        let all: Vec<Value> = workflows.iter().map(|(name, state)| json!({ "name": name, "state": state })).collect();
+        fake.route("GET", &format!("/repos/octo/{project}/actions/workflows"), 200, json!({ "total_count": all.len(), "workflows": all }));
+        fake
+    }
+
+    /// The warning and the text of `will_run` once the user picks `mode` on the page.
+    async fn told(st: &AppState, project: &str, mode: &str) -> (Option<String>, String) {
+        let c = Change { project: project.into(), key: CI_MODE.into(), value: json!(mode) };
+        let Json(v) = put(State(st.clone()), Json(c)).await.ok().unwrap();
+        let w = &v["ci"]["will_run"];
+        (w["warning"].as_str().map(str::to_string), w["text"].as_str().unwrap().to_string())
+    }
+
+    #[tokio::test]
+    async fn with_no_recipe_and_no_active_workflow_every_ci_mode_warns_that_no_ci_will_run() {
+        let st = crate::planning::tests::state();
+        on_fake(&st, "kiln", false, &[("Tests", "disabled_manually")]);
+        let text = "No CI recipe, and the workflow `Tests` is turned off on GitHub. Tickets close on their reviewers alone, and the ready PR has no CI to wait for.";
+        for mode in [PER_TICKET, AT_THE_END] {
+            assert_eq!(told(&st, "kiln", mode).await, (Some("No CI will run, as far as Loft can see.".into()), text.into()), "{mode}");
+        }
+        for mode in [MODE_LOFT_CI, MODE_LOFT_CI_AND_GITHUB] {
+            assert_eq!(told(&st, "kiln", mode).await, (Some("No CI will run until a CI recipe applies, as far as Loft can see.".into()), text.into()), "{mode}");
+        }
+        // The tool says the same.
+        let out = mcp_call(&st, &lead(&st, "kiln"), "project_settings", &json!({})).await.unwrap().unwrap();
+        assert!(out.ends_with(&format!("\nWhat its next Delivery will wait for: No CI will run until a CI recipe applies, as far as Loft can see. {text}")), "{out}");
+
+        on_fake(&st, "bare", false, &[]);
+        assert!(told(&st, "bare", PER_TICKET).await.1.starts_with("No CI recipe, and the repo has no workflow on GitHub."));
+        // A recipe Loft ignores doesn't run either.
+        on_fake(&st, "ignored", true, &[("Tests", "disabled_inactivity"), ("Lint", "disabled_manually")]);
+        let (warning, text) = told(&st, "ignored", AT_THE_END).await;
+        assert!(warning.is_some() && text.starts_with("Loft CI is off, and the workflows `Tests` and `Lint` are turned off on GitHub."), "{text}");
+    }
+
+    #[tokio::test]
+    async fn active_and_turned_off_workflows_are_named_for_what_the_ci_mode_waits_for() {
+        let st = crate::planning::tests::state();
+        on_fake(&st, "kiln", false, &[("Builds", "active"), ("Tests", "disabled_manually"), ("Gone", "deleted")]);
+        let off = "No CI recipe, and the workflow `Tests` is turned off on GitHub.";
+        assert_eq!(told(&st, "kiln", AT_THE_END).await, (None, format!("{off} Tickets wait for no CI, and the ready PR waits for GitHub's CI, where only `Builds` can run.")));
+        // Loft CI waiting for its recipe has each ticket wait for GitHub's.
+        for mode in [PER_TICKET, MODE_LOFT_CI, MODE_LOFT_CI_AND_GITHUB] {
+            assert_eq!(told(&st, "kiln", mode).await, (None, format!("{off} Each ticket and the ready PR wait for GitHub's CI, where only `Builds` can run.")), "{mode}");
+        }
+        // Names are the repo's text: on one line, with no backtick of their own, and the first five of many.
+        on_fake(&st, "many", false, &[("A\n`x`", "active"), ("B", "active"), ("C", "active"), ("D", "active"), ("E", "active"), ("F", "active"), ("G", "active")]);
+        assert_eq!(told(&st, "many", PER_TICKET).await.1, "No CI recipe. Each ticket and the ready PR wait for GitHub's CI, where `A 'x'`, `B`, `C`, `D`, `E` and 2 more can run.");
+        // Nor can one hide text from the user that an agent would read: tag characters, a soft hyphen.
+        let hidden: String = "read this".chars().map(|c| char::from_u32(0xE0000 + c as u32).unwrap()).collect();
+        on_fake(&st, "sly", false, &[(&format!("C\u{ad}I{hidden}"), "active")]);
+        assert_eq!(told(&st, "sly", PER_TICKET).await.1, "No CI recipe. Each ticket and the ready PR wait for GitHub's CI, where `CI` can run.");
+    }
+
+    #[tokio::test]
+    async fn with_a_recipe_and_loft_ci_on_it_runs_for_each_ticket_and_the_ready_pr_waits_for_what_github_can_run() {
+        let st = crate::planning::tests::state();
+        on_fake(&st, "kiln", true, &[("Builds", "active"), ("Tests", "disabled_manually")]);
+        let runs = "The CI recipe runs for each ticket, and the workflow `Tests` is turned off on GitHub.";
+        assert_eq!(told(&st, "kiln", MODE_LOFT_CI).await, (None, format!("{runs} The ready PR waits for GitHub's CI, where only `Builds` can run.")));
+        assert_eq!(told(&st, "kiln", MODE_LOFT_CI_AND_GITHUB).await, (None, format!("{runs} Each ticket and the ready PR wait for GitHub's CI, where only `Builds` can run.")));
+        assert!(told(&st, "kiln", PER_TICKET).await.1.starts_with("Loft CI is off, and the workflow `Tests` is turned off on GitHub. Each ticket"));
+        on_fake(&st, "alone", true, &[]);
+        for mode in [MODE_LOFT_CI, MODE_LOFT_CI_AND_GITHUB] {
+            assert_eq!(told(&st, "alone", mode).await, (None, "The CI recipe runs for each ticket, and the repo has no workflow on GitHub. The ready PR has no CI on GitHub to wait for.".into()), "{mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn when_github_cant_be_read_loft_says_it_cant_tell_and_never_warns_and_a_project_off_github_says_nothing() {
+        let st = crate::planning::tests::state();
+        for (project, status) in [("hidden", 404), ("refused", 403), ("down", 500)] {
+            let fake = on_fake(&st, project, false, &[]);
+            fake.route("GET", &format!("/repos/octo/{project}/actions/workflows"), status, json!({ "message": "No" }));
+            for mode in [PER_TICKET, AT_THE_END, MODE_LOFT_CI] {
+                assert_eq!(told(&st, project, mode).await, (None, "No CI recipe. Loft couldn't read the repo's workflows on GitHub, so it can't tell what will run there.".into()), "{project} {mode}");
+            }
+        }
+        // Nor the recipe: what Loft could still tell is nothing, unless Loft CI is turned off.
+        let fake = on_fake(&st, "dark", false, &[]);
+        fake.route("GET", "/repos/octo/dark/contents/loft-ci.toml", 500, json!({ "message": "No" }));
+        assert_eq!(told(&st, "dark", MODE_LOFT_CI).await, (None, "Loft couldn't read the repo on GitHub, so it can't tell which CI will run.".into()));
+        assert!(told(&st, "dark", PER_TICKET).await.1.starts_with("Loft CI is off, and the repo has no workflow on GitHub."));
+
+        crate::planning::tests::planner_on(&st, "local", None);
+        assert_eq!(ci_view(&st, "local").await["will_run"], Value::Null);
+        let out = mcp_call(&st, &lead(&st, "local"), "project_settings", &json!({})).await.unwrap().unwrap();
+        assert!(!out.contains("What its next Delivery will wait for"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn the_tool_says_the_ticket_reviewers_have_no_effect_once_a_loftflow_is_saved_and_whose_counts() {
+        let st = crate::planning::tests::state();
+        crate::planning::tests::planner_on(&st, "kiln", None);
+        let mut me = lead(&st, "kiln");
+        me.group = "ovens".into();
+        st.db.save_agent(&me).unwrap();
+        let steps = serde_json::to_string(&crate::loftflow::default_flow(&st, "kiln")).unwrap();
+        let line = |out: String| out.lines().find(|l| l.contains("(`ticket_reviewers`)")).unwrap().to_string();
+        let read = || async { line(mcp_call(&st, &me, "project_settings", &json!({})).await.unwrap().unwrap()) };
+        assert!(!read().await.contains("No effect"), "Loft's default LoftFlow is made of them");
+        st.db.save_loftflow("~ovens", "user", "", "", &steps).unwrap();
+        assert!(read().await.contains(" No effect now: kiln runs the ovens group's LoftFlow, below, and this list only shapes Loft's default one. Loft's default: "), "{}", read().await);
+        st.db.save_loftflow("kiln", "user", "", "", &steps).unwrap();
+        assert!(read().await.contains(" No effect now: kiln runs its own LoftFlow, below"), "{}", read().await);
     }
 }

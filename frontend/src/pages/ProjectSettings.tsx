@@ -235,6 +235,7 @@ function CiModeRow({ project, setting: s, ci, onSaved }: { project: string; sett
         >
           {options.map((o) => <CiModeChoice key={o.value} option={o} ci={ci} busy={save.busy} onChoose={() => choose(o.value)} />)}
         </div>
+        {ci.will_run && !ci.waiting_for_recipe && <WillRun says={ci.will_run} />}
         {ignored && (
           <p className="mt-2.5 text-[12.5px] text-fg-3" data-recipe-ignored>
             {codeParts(ignored).map((t, n) => (n % 2 ? <span key={n} className="font-mono text-fg-2">{t}</span> : t))}
@@ -248,11 +249,30 @@ function CiModeRow({ project, setting: s, ci, onSaved }: { project: string; sett
   );
 }
 
+/** The server's words, with the workflows' names in mono. */
+const withNames = (text: string) => codeParts(text).map((t, n) => (n % 2 ? <span key={n} className="font-mono text-fg">{t}</span> : t));
+
+/** What the next Delivery will really wait for, under the CI modes: a line, or the warn block when no CI can run. Loft
+ *  CI waiting for its recipe says it in its own block instead. */
+function WillRun({ says }: { says: NonNullable<CiModeView["will_run"]> }) {
+  const text = withNames(says.text);
+  if (!says.warning) return <p className="mt-2.5 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]" data-will-run>{text}</p>;
+  return (
+    <div className="mt-2.5 rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]" data-will-run="warning">
+      <p className="flex items-start gap-2 text-fg">
+        <span className="mt-[5px] size-2 shrink-0 rounded-full border-[1.5px] border-warn" aria-hidden />
+        {says.warning}
+      </p>
+      <p className="mt-0.5">{text}</p>
+    </div>
+  );
+}
+
 /** One mode of the CI mode list: its radio, its name (with "needs a CI recipe" while there's none), its cost on the
  *  right (under what it does on a phone) and what it does. Chosen and waiting for its recipe, the warn block opens
  *  under it, aligned with its text. */
 function CiModeChoice({ option: o, ci, busy, onChoose }: { option: CiModeOption; ci: CiModeView; busy: boolean; onChoose: () => void }) {
-  const wait = o.waiting ? waitingBlock(ci.ask_lead?.agent_name) : null;
+  const wait = o.waiting ? waitingBlock(ci.ask_lead?.agent_name, ci.will_run?.text) : null;
   return (
     <div className={cx(o.chosen && "bg-white/[0.035]")} data-ci-mode={o.value}>
       <button
@@ -277,12 +297,12 @@ function CiModeChoice({ option: o, ci, busy, onChoose }: { option: CiModeOption;
         <span className="col-start-2 text-[12.5px] text-fg-2">{o.help}</span>
       </button>
       {wait && (
-        <div className="mb-3 mr-3.5 ml-3.5 md:ml-10 rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5 text-[12.5px] text-fg-2" data-waiting-for-recipe>
+        <div className="mb-3 mr-3.5 ml-3.5 md:ml-10 rounded-xl border border-warn/30 bg-warn/[0.06] px-3 py-2.5 text-[12.5px] text-fg-2 [overflow-wrap:anywhere]" data-waiting-for-recipe>
           <p className="flex items-center gap-2 text-fg">
             <span className="size-2 shrink-0 rounded-full border-[1.5px] border-warn" aria-hidden />
             {wait.title}
           </p>
-          <p className="mt-0.5">{wait.text}</p>
+          <p className="mt-0.5">{withNames(wait.text)}</p>
           {ci.ask_lead ? (
             <AskLead ask={ci.ask_lead} className="mt-2" buttonClassName="max-md:min-h-11 max-md:w-full max-md:justify-center" label={<>Ask {ci.ask_lead.agent_name} now</>} data="ask-lead-recipe" />
           ) : (
