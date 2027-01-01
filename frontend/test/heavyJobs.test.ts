@@ -89,7 +89,7 @@ async function render(at = "/settings/heavy") {
   return { div, macs, jobs, input, type, enter, leave, heads, rows, cancel };
 }
 /** A row's times, as "waited 3m · ran 4m". */
-const timesOf = (li: Element) => [...li.querySelector(".flex-1 > div > .font-mono")!.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").replaceAll("\u00a0", " ").replace(/^ · /, "");
+const timesOf = (li: Element) => [...li.querySelectorAll(".inline-block")].map((t) => t.textContent).join(" ").replaceAll("\u00a0", " ");
 /** The server says the heavy jobs changed. */
 const moved = async () => {
   const { announce } = await vite.ssrLoadModule("/src/lib/events.ts");
@@ -184,9 +184,12 @@ test("the jobs that run, wait in their order and ended show their agent, command
   assert.equal(c.jobs().querySelector("[title^=blender]")!.getAttribute("title"), RUNS.command, "the whole command as its title");
   // An agent Loft still has opens from its sticker; one deleted keeps its name.
   assert.deepEqual([...c.jobs().querySelectorAll("li a")].map((a) => a.getAttribute("href")), ["/agents/kiln", "/agents/kiln"]);
-  // On a phone the Mac is there too, and each time stays in one piece with its dot.
+  // On a phone the Mac is there too, and the times have a line of their own, each in one piece with the dot after it.
   assert.equal(c.jobs().querySelector("li .sm\\:hidden")!.textContent, " ·\u00a0Studio");
-  assert.equal(c.jobs().querySelector("li .flex-1 > div")!.textContent, "Kiln Dev ·\u00a0Studio ·\u00a0waited\u00a02h\u00a039m ·\u00a0running\u00a041m");
+  assert.equal(c.jobs().querySelector("li .flex-1 > div")!.textContent!.trimEnd(), "Kiln Dev ·\u00a0Studio · waited 2h 39m\u00a0· running 41m");
+  const times = c.jobs().querySelector("li .max-sm\\:block")!;
+  assert.equal(times.firstElementChild!.className, "max-sm:hidden", "the dot after the name");
+  assert.deepEqual([...times.querySelectorAll(".inline-block")].map((t) => t.textContent), ["waited 2h 39m\u00a0·", "running 41m"]);
   // Only the latest 10 that ended.
   line = queue({ finished: Array.from({ length: 12 }, (_, i) => ended(`n${i}`, 2, { state: "finished", exit_code: 0 })) });
   await moved();

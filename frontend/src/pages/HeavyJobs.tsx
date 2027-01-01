@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
@@ -172,7 +172,7 @@ function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | nu
 }
 
 /** One job: the live dot or its place, its agent with its times, its command, its computer, and Cancel or how it ended. `paused`:
- *  the computer it waits for is. On a phone the computer goes before the times, and the command wraps too. */
+ *  the computer it waits for is. On a phone the computer is beside the agent, the times have a line of their own and the command wraps. */
 function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: HeavyJob; paused: boolean; place: number; now: number; onError: (why: string | null) => void; onCancelled: () => void }) {
   const [asking, setAsking] = useState(false);
   const cancel = useAction();
@@ -192,7 +192,7 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
       onCancelled();
     });
   return (
-    <li className="flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:items-start" data-heavy-job={j.state}>
+    <li className="flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:items-start max-sm:gap-2" data-heavy-job={j.state}>
       <span className="flex h-6 w-5 shrink-0 items-center justify-center font-mono text-[11px] text-fg-3 tabular-nums">
         {j.state === "running" && <><LiveDot /><span className="sr-only">Running</span></>}
         {j.state === "waiting" && <><span className="sr-only">Place </span>{place}</>}
@@ -203,7 +203,13 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
           {j.agent_name}
           <span className="font-mono text-[11px] text-fg-3 tabular-nums">
             {mac && <span className="sm:hidden">{` ·\u00a0${mac}`}</span>}
-            {times.map((t) => ` ·\u00a0${t.replaceAll(" ", "\u00a0")}`)}
+            {times.length > 0 && (
+              <span className="max-sm:block">
+                <span className="max-sm:hidden"> · </span>
+                {/* Each in one piece with the dot after it, so a line never starts with one. The last is what it does now, or did. */}
+                {times.map((t, i) => <Fragment key={i}><span className="inline-block last:text-fg-2">{t}{i < times.length - 1 && "\u00a0·"}</span>{" "}</Fragment>)}
+              </span>
+            )}
           </span>
         </div>
         <div className="font-mono text-[12px] text-fg-2 sm:truncate max-sm:[overflow-wrap:anywhere]" title={j.command}>{j.command}</div>
