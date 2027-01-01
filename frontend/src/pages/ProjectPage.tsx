@@ -174,7 +174,7 @@ function Overview({ r, github }: { r: Repo; github: ReturnType<typeof useGithubI
                         {p.ref}{p.total > 0 && ` · ${p.done}/${p.total} tickets`}
                       </div>
                     </div>
-                    <DeliveryLine d={p.d} className="shrink-0 text-right" />
+                    <DeliveryLine d={p.d} className="text-right [overflow-wrap:anywhere]" />
                   </>
                 );
                 const cls = "group flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-line px-5 py-3 first:border-0 hover:bg-white/[0.025]";

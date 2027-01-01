@@ -9,7 +9,7 @@ import { createServer, type ViteDevServer } from "vite";
 import { act, createElement as h, type ReactNode } from "react";
 import {
   addCheckStep, addFinalReview, addRole, changeLine, describeChange, designerJobs, designWords, graphRows, missingRoles, moveStep, plainWords, proposalRows, removeRole,
-  removeStep, setDesign, setLabel, TEMPLATES,
+  removeStep, setDesign, setLabel, stepName, TEMPLATES,
   type FlowRole, type FlowStep, type LoftFlowView,
 } from "../src/lib/loftflow.ts";
 import { layout } from "../src/lib/flowLayout.ts";
@@ -166,6 +166,51 @@ test("the Designer's jobs in a flow, and each template's design line", () => {
     "The Designer reviews the built screens.",
     "Mockups first, then the Designer reviews the built screens.",
   ]);
+});
+
+// ---- The final review with more than the Code reviewer (#1401) ----
+const FINAL = setLabel(addRole(addRole(DEFAULT, 3, "qa"), 3, "designer"), 3, "designer", "ui");
+
+test("the final review takes the check roles, each on every spec or those with a label, and its last one removes it", () => {
+  const name = (r: string) => ({ qa: "QA", designer: "Designer" })[r] ?? r;
+  assert.deepEqual(FINAL[3].roles, [{ role: "code_reviewer" }, { role: "qa" }, { role: "designer", label: "ui" }]);
+  assert.deepEqual(missingRoles(FINAL[3]), ["security"]);
+  assert.deepEqual([stepName(DEFAULT[3]), stepName(FINAL[3])], ["Code Review", "Final review"]);
+  const qaOnly = removeRole(removeRole(FINAL, 3, "code_reviewer"), 3, "designer");
+  assert.deepEqual(qaOnly[3].roles, [{ role: "qa" }]);
+  assert.deepEqual(kinds(removeRole(qaOnly, 3, "qa")), ["design", "build", "qa+security+designer"]);
+  const say = (before: FlowStep[], after: FlowStep[]) => describeChange(before, after, name);
+  assert.equal(say(DEFAULT, addRole(DEFAULT, 3, "qa")), "added QA to the final review");
+  assert.equal(say(FINAL, removeRole(FINAL, 3, "qa")), "removed QA from the final review");
+  assert.equal(say(setLabel(FINAL, 3, "designer", null), FINAL), "put Designer in the final review only on specs with ui tickets");
+  assert.equal(say(FINAL, setLabel(FINAL, 3, "designer", null)), "put Designer in the final review on every spec");
+  assert.equal(say(qaOnly, removeStep(qaOnly, 3)), "removed the final review with QA");
+  assert.equal(say(addRole(removeRole(DEFAULT, 2, "qa"), 3, "qa"), DEFAULT), "used the Careful template", "two parts of the flow");
+});
+
+test("the final review in plain words, the Designer's job in it and a proposal's marks", () => {
+  assert.equal(plain(FINAL)[3], "3 Final review: Once every ticket is done, the Code reviewer reads the whole change, QA tries the whole spec and the Designer goes through its screens if it has UI tickets, all at once.");
+  const quick = removeStep(FINAL, 2);
+  assert.deepEqual(plain(quick).slice(1), [
+    "1 Build: The Dev builds the ticket. Nothing checks it before the final review.",
+    "2 Final review: Once every ticket is done, the Code reviewer reads the whole change, QA tries the whole spec and the Designer goes through its screens if it has UI tickets, all at once. A fail sends it back to the Dev.",
+  ]);
+  assert.doesNotMatch(plain(removeRole(FINAL, 2, "designer"))[2], /Nobody reviews the screens/, "the Designer does, at the end");
+  assert.deepEqual(designerJobs(quick).map((j) => `${j.text} ${j.does}`), ["At the end: goes through the whole spec's screens, if it has UI tickets."]);
+  assert.deepEqual(proposalRows(DEFAULT, removeRole(FINAL, 3, "code_reviewer"))[3].roles, [{ role: "qa", mark: "new" }, { role: "designer", label: "ui", mark: "new" }, { role: "code_reviewer", mark: "removed" }]);
+});
+
+test("the final review draws as a frame with more than one agent, joined to the loop, + Add a check step still above it", () => {
+  for (const W of [880, 358, 288]) {
+    const l = layout(graphRows(FINAL), W, true);
+    const [check, final] = [l.rows[2], l.rows[3]];
+    assert.ok(final.frame && final.nodes.every((n) => n.x - n.w / 2 >= final.frame![0] && n.x + n.w / 2 <= final.frame![2] && n.y + n.h / 2 <= final.frame![3]), `inside its frame at ${W}`);
+    assert.equal(l.loop.length, 2);
+    assert.ok(l.add!.y > check.frame![3] && l.add!.y < final.frame![1], `between the two at ${W}`);
+    const tag = final.nodes[2].tag!;
+    assert.equal(tag.w, Math.ceil("UI specs only".length * 6.3 + 16));
+    assert.ok(tag.y - 9 > check.frame![3] && tag.x + tag.w / 2 <= W, `its label clear of the check frame at ${W}`);
+  }
 });
 
 test("a template that changes more than one part of the flow reads as using it; one change still reads as itself", () => {
@@ -570,6 +615,38 @@ test("the Design and Code Review switches: a ghost node opens its panel, the swi
   await click(node("build:0:dev"));
   assert.match(text(sheet()!), /DevBuild stepDoesWrites the code and opens the pull request\.When a check failsThe ticket comes back here\..*Always in the flow\.$/);
   assert.equal(sent.length, 1);
+  await unmount();
+});
+
+test("the final review takes QA and the Designer from its panel, on every spec or only those with a label, and lets the Code reviewer go", async () => {
+  noProposal();
+  labels();
+  width = 880;
+  api.loftflow = async () => view(DEFAULT);
+  const sent: FlowStep[][] = [];
+  api.setLoftflow = async (_p: string, steps: FlowStep[]) => (sent.push(steps), view(steps));
+  const { div, unmount } = await render(h(LoftFlowCard, { project: "loft" }));
+  const add = async (role: string) => {
+    await click([...sheet()!.querySelectorAll("button")].find((b) => text(b) === "+ Add a check")!);
+    await click([...sheet()!.querySelectorAll('[role="menuitem"]')].find((b) => text(b).startsWith(role))!);
+  };
+
+  await click(node("final_review:0:code_reviewer"));
+  assert.match(text(sheet()!), /ChecksEvery specOnly specs with a ticket labelled/);
+  assert.doesNotMatch(text(sheet()!), /Remove from/, "alone: the switch takes the step out");
+  await add("QA");
+  await add("Designer");
+  assert.match(steps(div)[3], /^final_review: Final review · all at once.*Tries the whole spec/);
+  await click(button("Close"));
+  await click(node("final_review:0:designer"));
+  await click(radio("ui"));
+  assert.match(steps(div)[3], /UI specs only/);
+  await click(button("Close"));
+  await click(node("final_review:0:code_reviewer"));
+  await click(button("Remove from the final review"));
+  assert.equal(sheet(), null, "its panel goes with it");
+  await saveDraft();
+  assert.deepEqual(sent[0][3], { kind: "final_review", roles: [{ role: "qa" }, { role: "designer", label: "ui" }], on: true });
   await unmount();
 });
 

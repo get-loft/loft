@@ -73,15 +73,17 @@ export function badgeText(stage: Stage, d: Pick<DeliverySummary, "state" | "merg
 }
 
 /** The spec panel's badge: where its Delivery stands, in the Delivery card's words while it runs (Running, Waiting for
- *  CI, Stalled, Paused, Needs you, Final review) and its tone; `live` pulses its dot. */
-export function panelBadge(stage: Stage, d: Parameters<typeof deliveryStateLine>[0]): { text: string; tone: "accent" | "bad" | "warn" | "good" | "muted"; live: boolean } {
+ *  CI, Stalled, Paused, Needs you, Final review, or Merging base before it) and its tone; `live` pulses its dot. */
+export function panelBadge(stage: Stage, d: (NonNullable<Parameters<typeof deliveryStateLine>[0]> & Pick<DeliverySummary, "merging_base">) | null): { text: string; tone: "accent" | "bad" | "warn" | "good" | "muted"; live: boolean } {
   if (stage === "planned") return { text: "Not started", tone: "muted", live: false };
   if (stage === "ready") return { text: "Ready to merge", tone: "warn", live: false };
   if (stage === "shipped") return { text: "Done", tone: "good", live: false };
   if (stage === "dropped") return { text: DROPPED.label, tone: "muted", live: false };
   const line = deliveryStateLine(d) ?? { tone: "running" as const, text: "" };
   const tone = ({ running: "accent", ci: "accent", final: "accent", stalled: "bad", paused: "muted", needs_you: "warn", done: "good" } as const)[line.tone];
-  return { text: deliveryHeader(line).title, tone, live: line.tone === "running" };
+  // Paused or stalled in the merge says that instead.
+  const text = line.tone === "final" && d?.merging_base ? "Merging base" : deliveryHeader(line).title;
+  return { text, tone, live: line.tone === "running" };
 }
 
 /** Who delivers a spec, from its page's Delivery read (ADR 0008): you, as before; nobody, so it's open to the team and
