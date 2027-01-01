@@ -12527,8 +12527,8 @@ pub(crate) mod tests {
         assert_eq!((d.state.as_str(), d.stall_reason.as_str()), ("stalled", "no_call"));
     }
 
-    /// #430: a ticket waiting on an agent: a message from that agent (even an FYI) wakes the Dev on the
-    /// ticket with it, in one run; a message from anyone else is only delivered.
+    /// #430: a ticket waiting on an agent: a needs-action message from that agent wakes the Dev on the ticket with it, in
+    /// one run; its FYI, or a message from anyone else, that doesn't name the ticket is only delivered (#1406).
     #[tokio::test]
     async fn a_ticket_waiting_on_an_agent_wakes_its_dev_when_that_agent_messages_it() {
         let st = state();
@@ -12561,12 +12561,263 @@ pub(crate) mod tests {
         assert_eq!(delivery(&st, slug).ticket(41).unwrap().wait_for, api.id);
         let before = woken(&st, &dev).len();
 
-        let r = say(&api, "Use `valid_until`, it's on main now.").await;
+        let r = say(&api, "FYI the API deploys tonight.").await;
+        assert!(r.to_string().contains("Delivered as FYI") && r.to_string().contains("It still waits on you for #41"), "{r}");
+        assert_eq!((woken(&st, &dev).len(), delivery(&st, slug).ticket(41).unwrap().wait_for.as_str()), (before, api.id.as_str()));
+        let r = crate::mcp::call_tool(&st, &api.id, "message_agent", json!({ "agent": "Builder", "text": "Use `valid_until`, it's on main now.", "kind": "needs_action" })).await;
         assert!(r.to_string().contains("was waiting on you for #41"), "{r}");
         let w = woken(&st, &dev);
         assert_eq!(w.len(), before + 1, "one wake, carrying the message");
         assert!(w.last().unwrap().contains("Api Dev messaged you") && w.last().unwrap().contains("ticket #41"), "{w:?}");
         assert_eq!(delivery(&st, slug).ticket(41).unwrap().wait_for, "");
+    }
+
+    /// One of spec #50 of `octo/<name>`: #51 and #52 are built by a Dev who reported both as waiting on Api Dev.
+    fn two_waits(st: &AppState, name: &str) -> (Agent, Agent) {
+        let (dev, api) = (busy(st, "Builder", name, "dev"), busy(st, "Api Dev", "api", "dev"));
+        elsewhere(st, name, 50, "running", &[(51, "started", &dev), (52, "started", &dev)]);
+        waits_again(st, name, &api.id);
+        (dev, api)
+    }
+
+    fn waits_again(st: &AppState, name: &str, on: &str) {
+        change(st, name, 50, |d| d.tickets.iter_mut().for_each(|t| (t.wait_for, t.wait_reason) = (on.into(), "Which field?".into())));
+    }
+
+    /// The tickets of spec #50 that still wait.
+    fn still_wait(st: &AppState, name: &str) -> Vec<i64> {
+        let d = st.db.get_delivery(&format!("octo/{name}"), 50).unwrap().unwrap();
+        d.tickets.iter().filter(|t| !t.wait_for.is_empty()).map(|t| t.number).collect()
+    }
+
+    async fn says(st: &AppState, from: &Agent, kind: &str, ticket: Option<&str>) -> String {
+        let mut args = json!({ "agent": "Builder", "text": "Use `valid_until`.", "kind": kind });
+        if let Some(t) = ticket {
+            args["ticket"] = json!(t);
+        }
+        crate::mcp::call_tool(st, &from.id, "message_agent", args).await["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_needs_action_message_naming_a_waiting_ticket_ends_its_wait_whoever_sends_it() {
+        let st = state();
+        let name = "wait-anyone";
+        let (dev, api) = two_waits(&st, name);
+        let lead = busy(&st, "Lofty", name, "lead");
+
+        // Without the ticket, or naming another, it isn't the answer.
+        says(&st, &lead, "needs_action", None).await;
+        says(&st, &lead, "needs_action", Some("octo/wait-anyone#60")).await;
+        assert_eq!(still_wait(&st, name), vec![51, 52]);
+
+        let before = woken(&st, &dev).len();
+        let out = says(&st, &lead, "needs_action", Some("octo/wait-anyone#51")).await;
+        assert!(out.contains("Builder was waiting on Api Dev for #51: Loft woke it"), "{out}");
+        assert_eq!(still_wait(&st, name), vec![52], "only the one it names");
+        let w = woken(&st, &dev);
+        assert_eq!(w.len(), before + 1, "{w:?}");
+        assert!(w.last().unwrap().contains("Lofty messaged you") && w.last().unwrap().contains("ticket #51"), "{w:?}");
+
+        // From the agent they wait on, naming none: all that wait on it, as before.
+        waits_again(&st, name, &api.id);
+        assert!(says(&st, &api, "needs_action", None).await.contains("was waiting on you for #51, #52"));
+        assert!(still_wait(&st, name).is_empty());
+
+        // One that waits on an issue goes on too. One that waits for the user's answer doesn't.
+        waits_again(&st, name, "octo/api#7");
+        assert!(says(&st, &lead, "needs_action", Some("octo/wait-anyone#52")).await.contains("was waiting on octo/api#7 for #52"));
+        waits_again(&st, name, crate::db::WAIT_USER);
+        says(&st, &lead, "needs_action", Some("octo/wait-anyone#51")).await;
+        assert_eq!(still_wait(&st, name), vec![51, 52]);
+
+        // Another ticket's stall doesn't stop it. On a paused Delivery the wait ends too, and Resume wakes the Dev.
+        waits_again(&st, name, &api.id);
+        change(&st, name, 50, |d| (d.state, d.resume_to) = ("stalled".into(), "running".into()));
+        assert!(says(&st, &lead, "needs_action", Some("octo/wait-anyone#51")).await.contains("Loft woke it"));
+        change(&st, name, 50, |d| d.state = "paused".into());
+        assert!(!says(&st, &lead, "needs_action", Some("octo/wait-anyone#52")).await.contains("Loft woke it"));
+        assert!(still_wait(&st, name).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_fyi_ends_a_wait_only_from_the_agent_it_waits_on_and_naming_the_ticket() {
+        let st = state();
+        let name = "wait-fyi";
+        let (_, api) = two_waits(&st, name);
+        let lead = busy(&st, "Lofty", name, "lead");
+
+        let out = says(&st, &api, "fyi", None).await;
+        assert!(out.contains("Delivered as FYI") && out.contains("still waits on you for #51, #52"), "{out}");
+        // Naming a pull request, which is no ticket, it is delivered like any other.
+        let out = says(&st, &api, "fyi", Some("https://github.com/octo/wait-fyi/pull/9")).await;
+        assert!(out.contains("still waits on you for #51, #52"), "{out}");
+        let out = says(&st, &lead, "fyi", Some("octo/wait-fyi#51")).await;
+        assert!(out.contains("Delivered as FYI") && !out.contains("waits on you"), "{out}");
+        assert_eq!(still_wait(&st, name), vec![51, 52]);
+
+        assert!(says(&st, &api, "fyi", Some("octo/wait-fyi#51")).await.contains("was waiting on you for #51"));
+        assert_eq!(still_wait(&st, name), vec![52]);
+    }
+
+    async fn user_says(st: &AppState, to: &Agent, text: &str) {
+        let body = serde_json::from_value(json!({ "text": text })).unwrap();
+        crate::api::send_message(State(st.clone()), Path(to.id.clone()), Json(body)).await.map_err(|e| e.1).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_users_message_naming_a_waiting_ticket_ends_its_wait() {
+        let st = state();
+        let name = "wait-user";
+        let (dev, api) = two_waits(&st, name);
+        let lead = busy(&st, "Lofty", name, "lead");
+
+        // Not naming it: nothing, nor in a quote or code, nor to somebody else.
+        for text in ["Use `valid_until`.", "> about #51\nHm.", "See `#51`.", "#510 is next", "octo/other#51 is next"] {
+            user_says(&st, &dev, text).await;
+        }
+        user_says(&st, &lead, "What about #51?").await;
+        assert_eq!(still_wait(&st, name), vec![51, 52]);
+
+        // In the chat of a Dev at work: the message, then its wake on the ticket.
+        for text in ["#51: use `valid_until`.", "Use it (octo/wait-user#51).", "https://github.com/octo/wait-user/issues/51, use it", "/go #51"] {
+            waits_again(&st, name, &api.id);
+            user_says(&st, &dev, text).await;
+            assert_eq!(still_wait(&st, name), vec![52], "{text}");
+            let w = woken(&st, &dev);
+            assert!(w[w.len() - 2].contains(text) && w[w.len() - 1].contains("The user messaged you about it, so ticket #51"), "{w:?}");
+        }
+
+        // Mentioned in another chat.
+        waits_again(&st, name, &api.id);
+        user_says(&st, &lead, "@Builder #52 is unblocked").await;
+        assert_eq!(still_wait(&st, name), vec![51]);
+
+        // A comment sent to it on the ticket's own issue.
+        let issue = json!({ "number": 51, "title": "Field", "state": "open", "updated_at": "2027-01-01T00:00:00Z", "html_url": "https://github.com/octo/wait-user/issues/51", "labels": [] });
+        let (mut t, _) = crate::mirror::bring_in(&st, name, "octo/wait-user", &issue).unwrap();
+        (t.agent_id, t.status) = (Some(dev.id.clone()), "in_progress".into());
+        st.db.save_task(&t).unwrap();
+        let body = serde_json::from_value(json!({ "text": "Use it.", "github": false })).unwrap();
+        crate::tasks::add_comment(State(st.clone()), Path(t.id.clone()), Json(body)).await.map_err(|e| e.1).unwrap();
+        assert!(still_wait(&st, name).is_empty());
+        assert!(woken(&st, &dev).last().unwrap().contains("so ticket #51"));
+
+        // Mentioned in a comment there, and by the Loft issue itself.
+        waits_again(&st, name, &api.id);
+        (t.agent_id, t.status) = (None, "ready".into());
+        st.db.save_task(&t).unwrap();
+        let body = serde_json::from_value(json!({ "text": "@Builder use it.", "github": false, "send": false })).unwrap();
+        crate::tasks::add_comment(State(st.clone()), Path(t.id.clone()), Json(body)).await.map_err(|e| e.1).unwrap();
+        assert_eq!(still_wait(&st, name), vec![52]);
+        waits_again(&st, name, &api.id);
+        user_says(&st, &dev, &format!("Use it on #{}", t.id)).await;
+        assert_eq!(still_wait(&st, name), vec![52]);
+    }
+
+    /// A Loft issue's link names its ticket in the user's own words, or as the issue attached: in a quote or code it's what
+    /// they pasted, often an agent's. A comment names the issue it's on, and those in its text.
+    #[tokio::test]
+    async fn a_loft_issue_link_in_a_quote_or_code_ends_no_wait_and_a_comment_names_the_tickets_in_its_text() {
+        let st = state();
+        let name = "wait-link";
+        let (dev, api) = two_waits(&st, name);
+        let slug = "octo/wait-link";
+        let (mut t, _) = crate::mirror::bring_in(&st, name, slug, &gh_ticket(slug, 51, "open", "Field.")).unwrap();
+        let (other, _) = crate::mirror::bring_in(&st, name, slug, &gh_ticket(slug, 60, "open", "Another.")).unwrap();
+        let link = format!("http://loft.test/issues/{}", t.id);
+
+        let pasted = [format!("> see {link}\nHm."), format!("`{link}`"), format!("```\n{link}\n```"), format!("> [it](/issues/{})", t.id), format!("`loft://task/{}`", t.id)];
+        for text in &pasted {
+            user_says(&st, &dev, text).await;
+            assert_eq!(still_wait(&st, name), vec![51, 52], "{text}");
+        }
+        user_says(&st, &dev, &format!("Use it, {link}")).await;
+        assert_eq!(still_wait(&st, name), vec![52]);
+        waits_again(&st, name, &api.id);
+        let body = serde_json::from_value(json!({ "text": "Use it.", "meta": { "task_id": t.id } })).unwrap();
+        crate::api::send_message(State(st.clone()), Path(dev.id.clone()), Json(body)).await.map_err(|e| e.1).unwrap();
+        assert_eq!(still_wait(&st, name), vec![52], "attached");
+
+        let comment = |id: &str, text: &str| {
+            let (st, id, body) = (st.clone(), id.to_string(), serde_json::from_value(json!({ "text": text, "github": false })).unwrap());
+            async move { crate::tasks::add_comment(State(st), Path(id), Json(body)).await.map_err(|e| e.1).unwrap() }
+        };
+        for x in [&mut t, &mut other.clone()] {
+            (x.agent_id, x.status) = (Some(dev.id.clone()), "in_progress".into());
+            st.db.save_task(x).unwrap();
+        }
+        waits_again(&st, name, &api.id);
+        comment(&other.id, "> #51\n#52 is unblocked").await;
+        assert_eq!(still_wait(&st, name), vec![51]);
+        comment(&t.id, "Go on.").await;
+        assert!(still_wait(&st, name).is_empty());
+    }
+
+    /// The Dev isn't running: the one run the user's message starts is on the ticket, and Loft checks it when it ends.
+    #[tokio::test]
+    async fn the_users_message_starts_one_run_on_the_ticket_it_names() {
+        let st = state();
+        let name = "wait-idle";
+        let (dev, _) = two_waits(&st, name);
+        st.rt.lock().unwrap().running.remove(&dev.id);
+        user_says(&st, &dev, "#51: use `valid_until`.").await;
+        assert_eq!((still_wait(&st, name), woken(&st, &dev)), (vec![52], vec![]));
+        let on = st.rt.lock().unwrap().delivery_running[&dev.id].clone();
+        assert_eq!(on, vec![crate::delivery::Wake { repo: "octo/wait-idle".into(), spec: 50, step: crate::delivery::Step::Build { ticket: 51, round: 0 } }]);
+        let told = st.db.take_pending_fyis(&dev.id).unwrap();
+        assert!(told.len() == 1 && told[0].1.contains("so ticket #51") && told[0].1.contains("`mcp__loft__submit_ticket` with 51"), "{told:?}");
+    }
+
+    /// A Dev that goes on with its waiting ticket by itself: the card, the Live view and the Lead's wake show it as being
+    /// built, and its run ending without a submit stalls.
+    #[tokio::test]
+    async fn a_dev_that_says_it_goes_on_with_its_waiting_ticket_builds_it_again() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("wait-goes-on", "octo/wait-goes-on");
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        let lead = busy(&st, "Lofty", name, "lead");
+        busy(&st, "Api Dev", "api", "dev");
+        let wait = || tool(&st, &dev, "wait_ticket", json!({ "number": 41, "on": "Api Dev", "reason": "Which field?" }));
+        let started = |a: &Agent, id: Value| {
+            let (st, a) = (st.clone(), a.id.clone());
+            async move { crate::mcp::call_tool(&st, &a, "update_issue", json!({ "id": id, "status": "in_progress" })).await.to_string() }
+        };
+        run_starts(&st, &dev);
+        wait().await.unwrap();
+        crate::delivery::run_ended(&st, &dev.id, false).await;
+        // A run Loft didn't wake it for.
+        assert!(started(&team[0], json!(41)).await.contains("aren't on #41's current step"));
+        assert!(started(&dev, json!(41)).await.contains("#41 no longer waits"));
+
+        let d = delivery(&st, slug);
+        assert_eq!(crate::delivery::delivery_json(&st, &d)["tickets"][0]["waiting"], Value::Null);
+        let live = crate::delivery::live_route(State(st.clone())).await.unwrap().0;
+        assert_eq!((&live["deliveries"][0]["steps"][0]["ticket"], &live["deliveries"][0]["steps"][0]["agent_id"]), (&json!(41), &json!(dev.id)));
+        let err = tool(&st, &lead, "assign_ticket", json!({ "ticket": 42, "dev": "Builder" })).await.unwrap_err();
+        assert!(err.contains("#41"), "{err}");
+        // It no longer waits: saying so again asks nothing and changes nothing.
+        assert!(started(&dev, json!(41)).await.contains("only asks the user something"));
+        crate::delivery::run_ended(&st, &dev.id, false).await;
+        assert_eq!((delivery(&st, slug).state.as_str(), delivery(&st, slug).stalled_on), ("stalled", vec![41]));
+
+        // By its Loft issue's id, its own issue or not.
+        crate::mirror::bring_in(&st, name, slug, &gh_ticket(slug, 41, "open", "Store.")).unwrap();
+        for own in [false, true] {
+            change(&st, name, 40, |d| d.unstall());
+            wait().await.unwrap();
+            let mut x = github_task(&st, slug, 41);
+            x.agent_id = own.then(|| dev.id.clone());
+            st.db.save_task(&x).unwrap();
+            started(&dev, json!(x.id)).await;
+            assert_eq!(delivery(&st, slug).ticket(41).unwrap().wait_for, "", "own: {own}");
+        }
+
+        // Submitting it ends the wait as well.
+        wait().await.unwrap();
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        let t = delivery(&st, slug).ticket(41).unwrap().clone();
+        assert_eq!((t.state.as_str(), t.wait_for.as_str()), ("review", ""));
     }
 
     #[tokio::test]

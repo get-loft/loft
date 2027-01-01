@@ -162,7 +162,7 @@ fn base_tools() -> Value {
                 "agent": { "type": "string", "description": "The recipient's id or name." },
                 "text": { "type": "string", "description": "The message." },
                 "kind": { "type": "string", "enum": ["needs_action", "fyi"], "description": "needs_action: the recipient must act now; it wakes them. fyi: they only need to know; they read it on their next run." },
-                "ticket": { "type": ["string", "integer"], "description": "The ticket this message hands over or is about, as the issue, not its pull request: its issue number (12 or #12), owner/repo#12, its issue link, or a Loft issue id. A PR's number or link is refused. When it isn't the ticket the recipient last worked on, Loft applies the recipient's Fresh context setting before it reads the message; messages about the same ticket keep its context. When the recipient is in the middle of building another ticket, the message waits until it is done with that one. Leave it out when the message isn't about one ticket. An FYI ignores it." }
+                "ticket": { "type": ["string", "integer"], "description": "The ticket this message hands over or is about, as the issue, not its pull request: its issue number (12 or #12), owner/repo#12, its issue link, or a Loft issue id. A PR's number or link is refused. When it isn't the ticket the recipient last worked on, Loft applies the recipient's Fresh context setting before it reads the message; messages about the same ticket keep its context. When the recipient is in the middle of building another ticket, the message waits until it is done with that one. Leave it out when the message isn't about one ticket. A recipient that reported this ticket as waiting goes on with it. On an FYI it does only that, and only from the agent the ticket waits on." }
             }, "required": ["agent", "text", "kind"] }
         },
         {
@@ -448,17 +448,6 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
                 (true, "") => return tool_error(format!("Not sent: kind is required. Use {KINDS}")),
                 (true, k) => return tool_error(format!("Not sent: kind {k:?} isn't one of the two. Use {KINDS}")),
             };
-            // A Dev whose ticket waits on the sender is woken on that ticket, and reads the message there.
-            let woke = |w: Vec<String>| text(format!("Delivered. {} was waiting on you for {}: Loft woke it on that ticket with your message.", to.name, w.join(", ")));
-            if fyi {
-                // An FYI names no ticket.
-                let w = crate::delivery::agent_wrote(state, &from, &to, body.trim(), None).await;
-                if !w.is_empty() {
-                    return woke(w);
-                }
-                agents::fyi_from_agent(state, &from, &to, body.trim());
-                return text(format!("Delivered as FYI. {} will read it at the start of its next run.", to.name));
-            }
             let ticket = match &args["ticket"] {
                 Value::Number(n) => n.to_string(),
                 Value::String(t) => t.clone(),
@@ -468,11 +457,21 @@ pub(crate) async fn call_tool(state: &AppState, agent_id: &str, name: &str, args
             let repo = if ticket.trim().is_empty() { None } else { crate::repos::github_repo(state, &to.project).await.ok() };
             let ticket = match agents::message_ticket_key(&ticket, repo.as_deref()) {
                 Ok(t) => t,
+                // An FYI hands nothing over: it's delivered all the same.
+                Err(_) if fyi => None,
                 Err(e) => return tool_error(e),
             };
-            let w = crate::delivery::agent_wrote(state, &from, &to, body.trim(), ticket.as_deref()).await;
-            if !w.is_empty() {
-                return woke(w);
+            // A Dev whose ticket waits for this message is woken on that ticket, and reads it there.
+            if let Some(waited) = crate::delivery::agent_wrote(state, &from, &to, body.trim(), ticket.as_deref(), fyi).await {
+                return text(format!("Delivered. {waited}: Loft woke it on that ticket with your message."));
+            }
+            if fyi {
+                agents::fyi_from_agent(state, &from, &to, body.trim());
+                let waits = match crate::delivery::waiting_on_agent(state, &from, &to) {
+                    w if w.is_empty() => String::new(),
+                    w => format!(" It still waits on you for {}: to answer that, send a message with `ticket` naming it.", w.join(", ")),
+                };
+                return text(format!("Delivered as FYI. {} will read it at the start of its next run.{waits}", to.name));
             }
             // The dashboard reads the message id off a queued result to show when it's delivered.
             // A report on a ticket the recipient handed the sender (a message that asked for a report back) answers that hand-over:

@@ -945,6 +945,21 @@ pub fn wake_on_ticket(state: &AppState, agent_id: &str, ticket: &str, builder: b
     start_with(state, agent_id, Some(prompt), "delivery", false, fresh, Some(wake), None, false);
 }
 
+/// `agent_id`'s run is on `wake`'s step without having been woken for it: it went on with `ticket` by itself, or on the
+/// user's message. Loft then checks the step when the run ends, and the Live view shows it. The last one is what it's on.
+pub(crate) fn run_is_on(state: &AppState, agent_id: &str, ticket: &str, wake: crate::delivery::Wake) {
+    {
+        let mut rt = state.rt.lock().unwrap();
+        if !rt.running.contains_key(agent_id) {
+            return;
+        }
+        let on = rt.delivery_running.entry(agent_id.to_string()).or_default();
+        on.retain(|w| *w != wake);
+        on.push(wake);
+    }
+    let _ = state.db.update_agent(agent_id, |a| a.delivery_ticket = Some(ticket.to_string()));
+}
+
 /// A Resume wake on `ticket`, the one its Delivery stalled on: the agent carries on with it, so it's never a
 /// ticket boundary, whatever the agent worked on meanwhile.
 pub fn resume_on_ticket(state: &AppState, agent_id: &str, ticket: &str, prompt: String, wake: crate::delivery::Wake) {

@@ -2490,7 +2490,7 @@ pub(crate) async fn dev_brief(state: &AppState, d: &Delivery, t: &DeliveryTicket
          - One or more commits, each message ending with `{refs}`.\n\
          {follow_ups}{loft_ci}{no_wait}- {own}\n\
          - When the commits are on GitHub and {tested}, call `mcp__loft__submit_ticket` with {arg} and all the ticket's commit SHAs, oldest first{map}. Loft hands the commits to the team's reviewers and closes the ticket when they pass{green}: never close it yourself.\n\
-         - If the ticket can't go on until another issue closes or another agent answers, commit what you have, without pushing it, and call `mcp__loft__wait_ticket` with {arg}, what it waits on and why, then end your run. Never end your run mid-ticket without `submit_ticket`, `wait_ticket` or that question to the user: Loft would report the Delivery as stalled. Loft wakes you on the ticket when that issue closes or that agent messages you.",
+         - If the ticket can't go on until another issue closes or another agent answers, commit what you have, without pushing it, and call `mcp__loft__wait_ticket` with {arg}, what it waits on and why, then end your run. Never end your run mid-ticket without `submit_ticket`, `wait_ticket` or that question to the user: Loft would report the Delivery as stalled. Loft wakes you on the ticket when that issue closes, that agent messages you or a message names the ticket. If you go on with it before that, say so with `mcp__loft__update_issue` (the same number as `id`, `status` `in_progress`).",
         about = subject(d),
         ticket = ticket_ref(d, t),
         design = crate::design::brief_line(d, t.number, "build its screens from").map(|l| format!("- {l}\n")).unwrap_or_default(),
@@ -3611,7 +3611,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }, "required": ["number", "commits"] }
     }), json!({
         "name": "wait_ticket",
-        "description": "As the Dev on a Delivery: report that the ticket you're building can't go on until an issue closes (in any repo) or another agent answers. Commit what you have first, but don't push it: every push runs the CI, and you push once, when you submit the ticket. Loft shows the ticket as waiting, not stalled, may hand you another ready ticket meanwhile, and wakes you on this ticket when that issue closes or that agent messages you. End your run after calling it. The issue must be open and readable by Loft; if it's deleted, or the agent is, the Delivery stalls so the user can step in.",
+        "description": "As the Dev on a Delivery: report that the ticket you're building can't go on until an issue closes (in any repo) or another agent answers. Commit what you have first, but don't push it: every push runs the CI, and you push once, when you submit the ticket. Loft shows the ticket as waiting, not stalled, may hand you another ready ticket meanwhile, and wakes you on this ticket when that issue closes, that agent messages you, or any agent or the user sends you a message that names the ticket. End your run after calling it. If you go on with the ticket before that, call `update_issue` with `status` `in_progress` on it. The issue must be open and readable by Loft; if it's deleted, or the agent is, the Delivery stalls so the user can step in.",
         "inputSchema": { "type": "object", "properties": {
             "number": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft." },
             "on": { "type": "string", "description": "What it waits on: an issue as `owner/repo#N`, `#N` (on the ticket's repo) or its link, or an agent's name." },
@@ -5115,12 +5115,15 @@ fn waiting_text(state: &AppState, d: &Delivery, t: &DeliveryTicket, whose: &str)
     if t.wait_for == WAIT_USER {
         return answer_text(&builder_name(state, d, t), &t.wait_reason, whose);
     }
-    let on = if t.wait_for.contains('#') {
-        t.wait_for.strip_prefix(&format!("{}#", d.repo)).map_or_else(|| t.wait_for.clone(), |n| format!("#{n}"))
-    } else {
-        state.db.get_agent(&t.wait_for).ok().flatten().map_or_else(|| t.wait_for.clone(), |a| a.name)
-    };
-    format!("waiting on {on}: {}", sentence(&t.wait_reason))
+    format!("waiting on {}: {}", wait_name(state, d, &t.wait_for), sentence(&t.wait_reason))
+}
+
+/// What a `wait_for` names, as it's read: `#12`, `octo/api#12` or the agent's name.
+fn wait_name(state: &AppState, d: &Delivery, on: &str) -> String {
+    if on.contains('#') {
+        return on.strip_prefix(&format!("{}#", d.repo)).map_or_else(|| on.to_string(), |n| format!("#{n}"));
+    }
+    state.db.get_agent(on).ok().flatten().map_or_else(|| on.to_string(), |a| a.name)
 }
 
 /// `s` with one full stop at its end, or its own `?` or `!`.
@@ -5243,20 +5246,24 @@ fn clear_wait(state: &AppState, d: &Delivery, n: i64, on: &str) -> Option<Delive
     cleared.then_some(d)
 }
 
-/// Wakes the Dev of ticket #n, whose wait ended because `what` happened (its issue closed, or its agent wrote).
+/// Wakes the Dev of ticket #n, whose wait ended because `what` happened (its issue closed, or someone wrote).
 fn wake_after_wait(state: &AppState, d: &Delivery, n: i64, what: &str) {
     let Some(t) = d.ticket(n) else { return };
     tracing::info!("delivery {}#{}: {} no longer waits: {what}", d.repo, d.spec, tag(d, t));
-    let prompt = format!(
+    let step = Step::Build { ticket: n, round: t.rounds };
+    crate::agents::wake_on_ticket(state, builder_id(d, t), &ticket_key(d, Some(n)), true, after_wait(d, t, what), wake_for(d, step));
+}
+
+/// What the Dev of ticket `t` reads once its wait ended because `what` happened.
+fn after_wait(d: &Delivery, t: &DeliveryTicket, what: &str) -> String {
+    format!(
         "[Loft Delivery: {about}] This is not a message from the user. {what}, so ticket {ticket} no longer waits: carry on building it on the {branch} `{b}`. When it's done, call `mcp__loft__submit_ticket` with {arg} and all the ticket's commit SHAs, oldest first; if it has to wait again, call `mcp__loft__wait_ticket`.",
         about = subject(d),
         ticket = ticket_ref(d, t),
         branch = branch_name(d),
         b = d.branch,
         arg = ticket_arg(d, t),
-    );
-    let step = Step::Build { ticket: n, round: t.rounds };
-    crate::agents::wake_on_ticket(state, builder_id(d, t), &ticket_key(d, Some(n)), true, prompt, wake_for(d, step));
+    )
 }
 
 /// What a tick finds a waiting ticket's wait on: closed (or answered), gone, or still open.
@@ -5463,6 +5470,9 @@ async fn ask_user(state: &AppState, me: &crate::db::Agent, args: &Value) -> Opti
             let all = state.db.all_deliveries().unwrap_or_default();
             let (d, n) = all.into_iter().find_map(|d| place_of(&d, &x).filter(|n| step_role(state, &d, *n, me).is_some()).map(|n| (d, n)))?;
             // Its own issue: its other reports go on as before, but not one that ends a ticket on GitHub.
+            if own && field("status") == "in_progress" {
+                let _ = goes_on(state, me, &d, n).await;
+            }
             if own && !question && (d.local || !matches!(field("status"), "done" | "failed")) {
                 return None;
             }
@@ -5473,10 +5483,31 @@ async fn ask_user(state: &AppState, me: &crate::db::Agent, args: &Value) -> Opti
         let name = name_of(&num);
         return Some(Err(format!("You aren't on {name}'s current step in its Delivery, so you can't change it: only the agent building or reviewing it now can ask the user something on it. Nothing changed.")));
     }
+    if field("status") == "in_progress"
+        && let Some(out) = goes_on(state, me, &d, ticket).await
+    {
+        return Some(out);
+    }
     if !question {
-        return Some(Err("On a Delivery's ticket `update_issue` only asks the user something: `status` `blocked` with the question in `error`. Its work is handed in with `submit_ticket` or `review_ticket`, and Loft closes it. Nothing changed.".into()));
+        return Some(Err("On a Delivery's ticket `update_issue` only asks the user something: `status` `blocked` with the question in `error`, or says you go on with a ticket you reported as waiting: `status` `in_progress`. Its work is handed in with `submit_ticket` or `review_ticket`, and Loft closes it. Nothing changed.".into()));
     }
     Some(put_question(state, me, &d, ticket, field("error"), field("note")).await)
+}
+
+/// `me` says it goes on with ticket `n` of `d`, which it reported as waiting ([`wait`]): the wait ends, and its run is on
+/// the ticket, as if Loft had woken it for it. None when the ticket doesn't wait on an issue or an agent.
+async fn goes_on(state: &AppState, me: &crate::db::Agent, d: &Delivery, n: Option<i64>) -> Option<Result<String, String>> {
+    let n = n?;
+    let _held = state.publish_locks.of(&d.repo).lock_owned().await;
+    let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten()?;
+    let t = d.ticket(n).filter(|t| waits_for_other(t) && builder_id(&d, t) == me.id)?;
+    if let Err(e) = refuse_paused(&d) {
+        return Some(Err(e));
+    }
+    let d = clear_wait(state, &d, n, &t.wait_for)?;
+    let t = d.ticket(n)?;
+    crate::agents::run_is_on(state, &me.id, &ticket_key(&d, Some(n)), wake_for(&d, Step::Build { ticket: n, round: t.rounds }));
+    Some(Ok(format!("{} no longer waits: the Delivery shows it as being built again. When it's done, call `submit_ticket`.", tag(&d, t))))
 }
 
 /// Records what `me` asks the user on its step of `d`, and puts it in Needs you.
@@ -5629,32 +5660,90 @@ fn names_ticket(d: &Delivery, t: &DeliveryTicket, k: &str) -> bool {
     k.eq_ignore_ascii_case(&ticket_key(d, Some(t.number))) || (!t.id.is_empty() && k.eq_ignore_ascii_case(&t.id))
 }
 
-/// Agent `from` messages `to`, about `ticket` if it names one: each ticket `to` builds that waits on `from`
-/// (only that ticket, when the message names one) stops waiting, and `to` is woken on it. The message goes as
-/// an FYI, read at the start of that wake, so it isn't a second run. The tickets woken, as `#7`; empty when
-/// none waited on `from`, and then nothing is delivered.
-pub async fn agent_wrote(state: &AppState, from: &crate::db::Agent, to: &crate::db::Agent, text: &str, ticket: Option<&str>) -> Vec<String> {
-    let waits = |d: &Delivery, t: &DeliveryTicket| {
-        t.state == "started" && t.wait_for == from.id && builder_id(d, t) == to.id && ticket.is_none_or(|k| names_ticket(d, t, k))
-    };
-    let mut woken = vec![];
-    for d in state.db.deliveries_in_state("running").unwrap_or_default() {
-        if !d.tickets.iter().any(|t| waits(&d, t)) {
+/// Whether its Dev reported `t` as waiting on an issue or an agent ([`wait`]). One that waits for the user's answer to a
+/// question doesn't count: only that answer ends it ([`answered`]).
+fn waits_for_other(t: &DeliveryTicket) -> bool {
+    t.state == "started" && !t.wait_for.is_empty() && t.wait_for != WAIT_USER
+}
+
+/// Ends the wait of each ticket `to` builds that `ended` picks. Each with its Delivery as saved, and what it waited on.
+/// A paused Delivery's too: its Resume wakes the Dev.
+async fn end_waits(state: &AppState, to: &crate::db::Agent, ended: impl Fn(&Delivery, &DeliveryTicket) -> bool) -> Vec<(Delivery, i64, String)> {
+    let picks = |d: &Delivery, t: &DeliveryTicket| waits_for_other(t) && builder_id(d, t) == to.id && ended(d, t);
+    let mut out = vec![];
+    for d in state.db.all_deliveries().unwrap_or_default().into_iter().filter(under_way) {
+        if !d.tickets.iter().any(|t| picks(&d, t)) {
             continue;
         }
         let _held = state.publish_locks.of(&d.repo).lock_owned().await;
         let Some(d) = state.db.get_delivery(&d.repo, d.spec).ok().flatten() else { continue };
-        for n in d.tickets.iter().filter(|t| waits(&d, t)).map(|t| t.number).collect::<Vec<_>>() {
-            let Some(d) = clear_wait(state, &d, n, &from.id) else { continue };
-            // Before the wake, so the run it starts reads the message first.
-            if woken.is_empty() {
-                crate::agents::fyi_from_agent(state, from, to, text);
+        for t in d.tickets.iter().filter(|t| picks(&d, t)) {
+            if let Some(d) = clear_wait(state, &d, t.number, &t.wait_for) {
+                out.push((d, t.number, t.wait_for.clone()));
             }
-            wake_after_wait(state, &d, n, &format!("{} messaged you (its message is above)", from.name));
-            woken.push(d.ticket(n).map_or_else(|| format!("#{n}"), |t| tag(&d, t)));
         }
     }
-    woken
+    out.retain(|(d, ..)| d.state != "paused");
+    out
+}
+
+/// Agent `from` messages `to`, about `ticket` if it names one. A ticket `to` builds stops waiting, and `to` is woken on
+/// it, when the message names it, whoever sends it; with no ticket named, each one that waits on `from` does. An `fyi`
+/// counts only from the agent the ticket waits on, and only when it names it. The message goes as an FYI, read at the
+/// start of that wake, so it isn't a second run. Who waited for what, as the sender reads it; None when no wait ended,
+/// and then nothing is delivered.
+pub async fn agent_wrote(state: &AppState, from: &crate::db::Agent, to: &crate::db::Agent, text: &str, ticket: Option<&str>, fyi: bool) -> Option<String> {
+    let ended = end_waits(state, to, |d, t| match ticket {
+        Some(k) => names_ticket(d, t, k) && (!fyi || t.wait_for == from.id),
+        None => !fyi && t.wait_for == from.id,
+    })
+    .await;
+    let (_, _, on) = ended.first()?;
+    let on = if *on == from.id { "you".to_string() } else { wait_name(state, &ended[0].0, on) };
+    // Before the wake, so the run it starts reads the message first.
+    crate::agents::fyi_from_agent(state, from, to, text);
+    for (d, n, _) in &ended {
+        wake_after_wait(state, d, *n, &format!("{} messaged you (its message is above)", from.name));
+    }
+    let names: Vec<String> = ended.iter().filter_map(|(d, n, _)| d.ticket(*n).map(|t| tag(d, t))).collect();
+    Some(format!("{} was waiting on {on} for {}", to.name, names.join(", ")))
+}
+
+/// The tickets `to` builds that wait on agent `from`, as `from` reads them: `#7`.
+pub(crate) fn waiting_on_agent(state: &AppState, from: &crate::db::Agent, to: &crate::db::Agent) -> Vec<String> {
+    let waits = |d: &Delivery, t: &DeliveryTicket| waits_for_other(t) && t.wait_for == from.id && builder_id(d, t) == to.id;
+    let all = state.db.all_deliveries().unwrap_or_default();
+    all.iter().filter(|d| under_way(d)).flat_map(|d| d.tickets.iter().filter(|t| waits(d, t)).map(|t| tag(d, t))).collect()
+}
+
+/// The user writes to `to`, naming `tickets` (as [`crate::tags::tickets`] gives them); `send` delivers the message. Each
+/// of them that `to` reported as waiting goes on: the run the message starts is on it. With a run already going on, or for a
+/// slash `command`, which runs alone, the wake comes behind the message instead.
+pub(crate) async fn user_wrote<T>(state: &AppState, to: &crate::db::Agent, tickets: &[String], command: bool, send: impl FnOnce() -> T) -> T {
+    let named = |d: &Delivery, t: &DeliveryTicket| tickets.iter().any(|k| names_ticket(d, t, k) || !d.local && *k == format!("#{}", t.number));
+    let ended = if tickets.is_empty() { vec![] } else { end_waits(state, to, named).await };
+    let what = "The user messaged you about it";
+    let behind = {
+        let rt = state.rt.lock().unwrap();
+        command || rt.update_hold || rt.running.contains_key(&to.id)
+    };
+    if !behind {
+        for (d, n, _) in &ended {
+            if let Some(t) = d.ticket(*n) {
+                let _ = state.db.add_pending_fyi(&to.id, &after_wait(d, t, what));
+            }
+        }
+    }
+    let out = send();
+    for (d, n, _) in &ended {
+        let Some(t) = d.ticket(*n) else { continue };
+        if behind {
+            wake_after_wait(state, d, *n, what);
+        } else {
+            crate::agents::run_is_on(state, &to.id, &ticket_key(d, Some(*n)), wake_for(d, Step::Build { ticket: *n, round: t.rounds }));
+        }
+    }
+    out
 }
 
 /// Changes rounds after which a ticket (or the final review) waits for the user instead of going back to the Dev:

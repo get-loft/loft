@@ -754,13 +754,17 @@ pub async fn send_message(State(state): State<AppState>, Path(id): Path<String>,
         meta["mentions"] = crate::mentions::meta(&mentioned);
         meta["mentions_only"] = json!(leading);
     }
+    // A ticket the message names goes on, if whoever gets the message reported it as waiting.
+    let tickets = crate::tags::tickets(&state, &text, attached.as_deref());
     // A message that opens with @-mentions is for them: it stays in this chat without waking its agent.
     let msg = if leading {
         agents::add_msg(&state, &id, None, "user", "text", &text, meta)
     } else {
-        agents::enqueue_chat(&state, &id, text.clone(), meta)
+        crate::delivery::user_wrote(&state, &agent, &tickets, text.starts_with('/'), || agents::enqueue_chat(&state, &id, text.clone(), meta)).await
     };
-    crate::mentions::deliver(&state, &agent, &mentioned, &text, msg.as_ref().map(|m| m.id));
+    for &to in &mentioned {
+        crate::delivery::user_wrote(&state, to, &tickets, false, || crate::mentions::deliver(&state, &agent, &[to], &text, msg.as_ref().map(|m| m.id))).await;
+    }
     // Any reply the agent gets, a tapped answer or typed, answers its open questions; one for others doesn't.
     if !leading && let Some(m) = &msg {
         crate::ask::answered(&state, &id, Some(m.id));
