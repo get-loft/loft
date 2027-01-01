@@ -563,7 +563,7 @@ async fn what_a_helper_says_about_a_job_that_failed_is_kept_only_up_to_a_limit()
     add(&st, "Attic");
     post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
     let (child, id) = given(&st, &a, "game/out").await;
-    assert_eq!(post(&st, "Attic", &format!("/helper/jobs/{id}/end/0"), json!({ "error": "é".repeat(100_000) }).to_string()).await.0, 200);
+    assert_eq!(post(&st, "Attic", &format!("/helper/jobs/{id}/end/0"), json!({ "error": "é".repeat(100_000), "missing": [] }).to_string()).await.0, 200);
     assert_eq!(child.wait_with_output().unwrap().status.code(), Some(1));
     let job = list(&st).await["finished"][0].clone();
     assert_eq!((&job["id"], job["why"].as_str().unwrap().chars().count()), (&json!(id), SHOWN));
