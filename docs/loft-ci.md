@@ -166,8 +166,8 @@ paths = ["backend/**", "Cargo.lock"]
   it's green. Red, it's a final round for the Dev; one this machine couldn't run stalls the Delivery, and Resume asks for
   it again. The same happens with no final Code Review when a spec's last commit came after its tickets' CI runs, as the
   merge of the base does.
-- **When the final review has no Code reviewer** (only QA, say), the PR stays a draft in the same way after everyone in it
-  passed, until every check is green on its last commit.
+- **When the final review has more than the Code reviewer, or no Code reviewer**, the PR stays a draft in the same way
+  after everyone in it passed, until every check is green on its last commit.
 - **The final review runs the whole recipe**, a standalone ticket's too, even when a ticket's green run has the same
   content: a list of paths can miss one. So does a run asked for through the API, and a recipe the Lead tries.
 - **A green run that skipped a check** closes its ticket like any other, but never counts as a run of the whole recipe,

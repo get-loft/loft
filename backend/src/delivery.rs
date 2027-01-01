@@ -2034,6 +2034,7 @@ fn stall_why_fixed(reason: &str) -> &'static str {
         "infra" => "its CI failed twice for GitHub's infrastructure, not the code: check GitHub Actions, then Resume, and Loft re-runs the failed jobs",
         "ci_queued" => "its CI sat queued for 30 minutes without starting, with no job running: check GitHub Actions (minutes left, runners), then Resume for 30 more minutes",
         "no_dev" => "nobody can merge the base into its branch, as the team has no Dev and its planner is gone: add a Dev, then Resume",
+        "no_reviewer" => "a role that must look at its final review's fixes has nobody on the team any more: add an agent in it, then Resume",
         "no_compare" => "GitHub can't compare its branch with the base of its PR: check that both are there and Loft can read them, then Resume",
         "loft_ci" => "Loft CI couldn't run a CI run, for the machine or the CI recipe rather than the code: fix what it says, then Resume, and Loft asks for the CI run again",
         _ => "the run Loft woke for its step ended without its call",
@@ -3808,11 +3809,11 @@ fn waiting(d: &Delivery, n: i64, fin: bool) -> bool {
 }
 
 /// Whether `me` is on ticket #n of `d`: its builder or one of its recorded reviewers, or a teammate of the role that
-/// can take over a review whose recorded reviewer left (as `review_ticket` lets it, #1095). On a final (`fin`): any
-/// agent on the team of a role in the final review, or the Dev in its fixes.
+/// can take over a review whose recorded reviewer left (as `review_ticket` lets it, #1095). On a final (`fin`), the same
+/// for a role in the final review, or the Dev in its fixes.
 fn is_on(state: &AppState, d: &Delivery, n: i64, fin: bool, me: &crate::db::Agent) -> bool {
     match (fin, d.step_state()) {
-        (true, "final_review") => final_roles(d).contains(&me.role) && agents_in_role(state, d, &me.role).iter().any(|a| a.id == me.id),
+        (true, "final_review") => final_roles(d).contains(&me.role) && agents_in_role(state, d, &me.role).iter().any(|a| a.id == me.id) && final_with_other(state, d, me).is_none(),
         (true, "final_fixes") => d.dev == me.id,
         (true, _) => false,
         (false, _) => d.ticket(n).is_some_and(|t| {
@@ -4089,11 +4090,38 @@ pub(crate) fn final_review_ahead(state: &AppState, d: &Delivery) -> bool {
 /// team's agent in it. A role with a label is in only when a ticket of the spec carries it, and one nobody on the team
 /// has is skipped.
 fn final_reviewers(state: &AppState, d: &Delivery) -> Vec<(String, crate::db::Agent)> {
-    crate::loftflow::final_roles(state, &d.project, &flow_group(state, d))
-        .into_iter()
-        .filter(|r| r.label.as_deref().is_none_or(|l| d.tickets.iter().any(|t| has_label(state, d, t, l))))
-        .filter_map(|r| team_role(state, d, &r.role).map(|a| (r.role, a)))
-        .collect()
+    final_flow_roles(state, d).into_iter().filter_map(|r| team_role(state, d, &r).map(|a| (r, a))).collect()
+}
+
+/// The roles of the final review in `d`'s LoftFlow, in flow order, one with a label only when a ticket of the spec
+/// carries it.
+fn final_flow_roles(state: &AppState, d: &Delivery) -> Vec<String> {
+    let carried = |l: &str| d.tickets.iter().any(|t| has_label(state, d, t, l));
+    crate::loftflow::final_roles(state, &d.project, &flow_group(state, d)).into_iter().filter(|r| r.label.as_deref().is_none_or(carried)).map(|r| r.role).collect()
+}
+
+/// Who Loft asks for `role`'s verdict on the finished spec of `d`: the agent it asked before while it's still of the role
+/// on the team, else the team's first.
+fn final_agent(state: &AppState, d: &Delivery, role: &str) -> Option<crate::db::Agent> {
+    let team = agents_in_role(state, d, role);
+    let asked = d.final_checks.asked.get(role).and_then(|k| team.iter().find(|a| a.id == k.agent)).cloned();
+    asked.or_else(|| team.into_iter().next())
+}
+
+/// The agent other than `me` that `d`'s final review asked for `me`'s role, while it's still of it on the team: only
+/// that one gives the verdict, as on a ticket.
+fn final_with_other(state: &AppState, d: &Delivery, me: &crate::db::Agent) -> Option<crate::db::Agent> {
+    let asked = d.final_checks.asked.get(&me.role).filter(|k| k.agent != me.id)?;
+    agents_in_role(state, d, &me.role).into_iter().find(|a| a.id == asked.agent)
+}
+
+/// Records whom `d`'s final review asks now, each with the branch's last commit: what came after it is what a fix brings
+/// that role ([`kept_passes`]).
+async fn final_asks(state: &AppState, d: &Delivery, reviewers: &[(String, crate::db::Agent)]) {
+    let head = if d.local { String::new() } else { branch_head(state, d).await.unwrap_or_default() };
+    update(state, &d.repo, d.spec, |d| {
+        d.final_checks.asked.extend(reviewers.iter().map(|(r, a)| (r.clone(), crate::db::FinalAsk { agent: a.id.clone(), head: head.clone() })));
+    });
 }
 
 /// The roles in `d`'s final review: the Code reviewer alone in a record from before each role's verdict was kept.
@@ -4105,11 +4133,12 @@ pub(crate) fn final_roles(d: &Delivery) -> Vec<String> {
     crate::project_settings::REVIEWER_ROLES.iter().filter(|(r, _)| v.contains_key(*r)).map(|(r, _)| r.to_string()).collect()
 }
 
-/// Whether every role of `d`'s final review passed with no Code reviewer among them: only the Code reviewer answers for
-/// Loft CI's run of every check, so [`whole_run_hold`] reads it before the PR goes ready.
-pub(crate) fn passed_without_code_review(d: &Delivery) -> bool {
+/// Whether every role of `d`'s final review passed, and it wasn't the Code reviewer's alone: nobody there may have read
+/// Loft CI's run of the last commit (only the Code reviewer answers for it, and another role's commit can come after its
+/// pass), so [`whole_run_hold`] reads it before the PR goes ready.
+pub(crate) fn passed_by_other_roles(d: &Delivery) -> bool {
     let v = &d.final_checks.verdicts;
-    d.state == "final_review" && !v.is_empty() && !v.contains_key("code_reviewer") && v.values().all(|v| v == "pass")
+    d.state == "final_review" && !v.is_empty() && v.keys().ne(["code_reviewer"]) && v.values().all(|v| v == "pass")
 }
 
 /// The roles whose verdict `d`'s final review still waits for. None once it passed and only waits on Loft's ready retry.
@@ -4309,6 +4338,11 @@ async fn commit_files(state: &AppState, d: &Delivery, repo: &str, sha: &str) -> 
             return None;
         }
     };
+    listed_files(&v)
+}
+
+/// The files of a commit or a compare as GitHub answers it. None when there may be more than it lists.
+fn listed_files(v: &Value) -> Option<Vec<String>> {
     let files = v["files"].as_array().filter(|fs| fs.len() < COMMIT_FILES)?;
     let names = files.iter().flat_map(|f| [&f["filename"], &f["previous_filename"]]).filter_map(Value::as_str);
     Some(names.map(String::from).collect())
@@ -5128,7 +5162,7 @@ fn step_role(state: &AppState, d: &Delivery, ticket: Option<i64>, me: &crate::db
     let Some(n) = ticket else {
         return match d.step_state() {
             "final_fixes" if d.dev == me.id => Some("dev".into()),
-            "final_review" if on_team && final_pending(d).contains(&me.role.as_str()) => Some(me.role.clone()),
+            "final_review" if on_team && final_pending(d).contains(&me.role.as_str()) && final_with_other(state, d, me).is_none() => Some(me.role.clone()),
             _ => None,
         };
     };
@@ -6980,14 +7014,14 @@ pub(crate) async fn recipe_hold(state: &AppState, d: &Delivery) -> Result<Option
 /// What holds `d`'s PR from going ready with no final Code Review when no CI run of its tickets stands for all of it: one
 /// skipped a check by its paths (a review was to come when that run was asked for, and none did: the Code reviewer left
 /// the team, or the LoftFlow lost the step), or a spec's last commit came after them, as the merge of the base does
-/// ([`merge_base_first`]), or a final review with no Code reviewer passed ([`passed_without_code_review`]). Loft CI then runs the whole recipe on the PR's last commit, a green run of the same content standing for
+/// ([`merge_base_first`]), or a final review of more than the Code reviewer passed ([`passed_by_other_roles`]). Loft CI then runs the whole recipe on the PR's last commit, a green run of the same content standing for
 /// it, and the PR stays a draft until it's green (Loft tries the ready step again as that run ends). Red, it's a final
 /// round for the Dev ([`whole_run_failed`]); one Loft couldn't run stalls the Delivery for the user. None when nothing
 /// holds it; else the line for the reply, empty when it was held already. The caller holds the repo's publish lock.
 pub(crate) async fn whole_run_hold(state: &AppState, d: &Delivery) -> Result<Option<String>, String> {
     let d = state.db.get_delivery(&d.repo, d.spec).ok().flatten().unwrap_or_else(|| d.clone());
     let partial = d.tickets.iter().any(|t| crate::loft_ci::is_partial(state, &t.loft_ci));
-    let reviewed = passed_without_code_review(&d);
+    let reviewed = passed_by_other_roles(&d);
     if d.local || !(reviewed || d.state == "running") || !(partial || (reviewed || taken_behind(&d)) && used_loft_ci(&d)) {
         return Ok(None);
     }
@@ -7017,6 +7051,7 @@ pub(crate) async fn whole_run_hold(state: &AppState, d: &Delivery) -> Result<Opt
     match run.state.as_str() {
         "passed" => Ok(None),
         "queued" | "running" if again && run.id == before => Ok(Some(String::new())),
+        "queued" | "running" if reviewed => Ok(Some(format!("\nThe {} stays a draft: Loft CI runs every check on `{}` now, and Loft marks it ready once they pass.", final_tag(&d), short(&head)))),
         "queued" | "running" => Ok(Some(format!(
             "\nThe {} stays a draft: {}, and no final Code Review runs them. Loft CI runs every check on `{}` now, and Loft marks it ready once they pass.",
             final_tag(&d),
@@ -7055,13 +7090,17 @@ async fn whole_run_failed(state: &AppState, d: &Delivery, run: &crate::loft_ci::
     let dev = state.db.get_agent(&d.dev).ok().flatten().or_else(|| builder(state, d, &d.dev));
     let rounds = d.final_rounds + 1;
     let stuck = rounds >= limit || dev.is_none();
+    let why = if d.state == "final_review" {
+        "The final review passed, and".to_string()
+    } else {
+        format!("With no final Code Review, and as {},", unchecked_why(d.tickets.iter().any(|t| crate::loft_ci::is_partial(state, &t.loft_ci))))
+    };
     let notes = format!(
-        "Loft CI failed on `{}`, the last commit of the {} `{}`: {checks}.{again} With no final Code Review Loft ran every check before marking the {} ready, as {}. Run the command in your clone to see it fail.\n\n{logs}",
+        "Loft CI failed on `{}`, the last commit of the {} `{}`: {checks}.{again} {why} Loft ran every check before marking the {} ready. Run the command in your clone to see it fail.\n\n{logs}",
         short(&run.sha),
         branch_name(d),
         d.branch,
-        pr_name(d),
-        unchecked_why(d.tickets.iter().any(|t| crate::loft_ci::is_partial(state, &t.loft_ci))),
+        pr_name(d)
     );
     let d = update(state, &d.repo, d.spec, |d| {
         d.final_rounds = rounds;
@@ -7084,7 +7123,7 @@ async fn whole_run_failed(state: &AppState, d: &Delivery, run: &crate::loft_ci::
 
 /// Whether `d`'s ready step waits for Loft CI's run of every check, still queued or running ([`whole_run_hold`]).
 fn waits_for_whole_run(state: &AppState, d: &Delivery) -> bool {
-    (!in_final_review(d) || d.ready_retry && passed_without_code_review(d)) && takes_final_run(d) && crate::loft_ci::get(state, &d.final_loft_ci).is_some_and(|r| matches!(r.state.as_str(), "queued" | "running"))
+    (!in_final_review(d) || d.ready_retry && passed_by_other_roles(d)) && takes_final_run(d) && crate::loft_ci::get(state, &d.final_loft_ci).is_some_and(|r| matches!(r.state.as_str(), "queued" | "running"))
 }
 
 /// Whether `d`'s last final round came from Loft CI's run of every check before the PR goes ready ([`whole_run_failed`]).
@@ -7924,7 +7963,7 @@ pub(crate) async fn follow_all(state: &AppState) {
         }
     }
     // The PRs whose every check Loft CI ran before the ready step: that run ended, so they go ready or back to the Dev.
-    let at_ready = |d: &Delivery| takes_final_run(d) && (d.state == "running" || d.ready_retry && passed_without_code_review(d));
+    let at_ready = |d: &Delivery| takes_final_run(d) && (d.state == "running" || d.ready_retry && passed_by_other_roles(d));
     for d in ["running", "final_review"].iter().flat_map(|s| state.db.deliveries_in_state(s).unwrap_or_default()) {
         if d.local || d.final_loft_ci.is_empty() || !at_ready(&d) || waits_for_whole_run(state, &d) {
             continue;
@@ -8302,7 +8341,7 @@ async fn resume_needs_human(state: &AppState, d: Delivery) -> Result<String, Str
             }
             None => {
                 (d.final_rounds, d.state) = (0, "final_fixes".into());
-                d.final_checks.verdicts.clear();
+                d.final_checks.verdicts.values_mut().for_each(|v| *v = "pending".into());
             }
         }
         d.dev = dev.id.clone();
@@ -8439,7 +8478,7 @@ async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery, resum
             let pending: Vec<&str> = final_pending(&d).into_iter().filter(|r| asking(&d, None, r).is_none()).collect();
             let reviewers = pending
                 .into_iter()
-                .map(|r| team_role(state, &d, r).map(|a| (r.to_string(), a)).ok_or_else(|| format!("Nothing was resumed: the team has no {} any more, so nobody can do the final review.", crate::planning::role_label(r))))
+                .map(|r| final_agent(state, &d, r).map(|a| (r.to_string(), a)).ok_or_else(|| format!("Nothing was resumed: the team has no {} any more, so nobody can do the final review.", crate::planning::role_label(r))))
                 .collect::<Result<Vec<_>, _>>()?;
             let still: String = open_questions(&d, None).map(|q| still_waits_line(state, &d, q)).collect();
             let d = unstall(&|_| {})?;
@@ -8449,6 +8488,7 @@ async fn resume_held(state: &AppState, repo: &str, spec: i64, d: Delivery, resum
             } else {
                 // Pause cancelled its CI run.
                 start_final_loft_ci(state, &d);
+                final_asks(state, &d, &reviewers).await;
                 let passed: Vec<String> = final_roles(&d).into_iter().filter(|r| d.final_checks.verdicts.get(r).is_some_and(|v| v == "pass")).collect();
                 let done = if passed.is_empty() { vec![] } else { vec![format!("Verdicts already in: {} passed it.", the_roles(&passed))] };
                 for (role, a) in &reviewers {
@@ -8594,7 +8634,7 @@ async fn resume_loft_ci(state: &AppState, d: Delivery) -> Result<String, String>
         d.unstall();
     })
     .ok_or("Nothing was resumed: the Delivery record couldn't be saved.")?;
-    if (saved.state == "running" || passed_without_code_review(&saved)) && !saved.tickets.is_empty() && saved.tickets.iter().all(|t| t.state == "closed") {
+    if (saved.state == "running" || passed_by_other_roles(&saved)) && !saved.tickets.is_empty() && saved.tickets.iter().all(|t| t.state == "closed") {
         let line = crate::planning::after_tickets(state, &saved).await.unwrap_or_else(|e| Some(format!("\nBut {e}: Loft tries again on its next poll."))).unwrap_or_default();
         return Ok(format!("Resumed {}.{}", subject(&saved), line.replace('\n', " ").trim_end()));
     }
@@ -10264,7 +10304,8 @@ pub(crate) async fn merge_base_first(state: &AppState, d: &Delivery) -> Result<O
 /// Every ticket of a Delivery Loft ran is closed: wakes every role of the LoftFlow's final review at once to check the
 /// whole spec PR ([`final_reviewers`]). None when none applies, or the team has nobody in them (the PR is then marked
 /// ready right away).
-pub(crate) fn begin_final_review(state: &AppState, d: &Delivery) -> Option<String> {
+pub(crate) async fn begin_final_review(state: &AppState, d: &Delivery) -> Option<String> {
+    warn_final_gaps(state, d);
     let reviewers = final_reviewers(state, d);
     if reviewers.is_empty() {
         return None;
@@ -10275,14 +10316,31 @@ pub(crate) fn begin_final_review(state: &AppState, d: &Delivery) -> Option<Strin
         d.final_checks = crate::db::FinalChecks { verdicts: reviewers.iter().map(|(r, _)| (r.clone(), "pending".to_string())).collect(), ..Default::default() };
     })?;
     start_final_loft_ci(state, &d);
-    wake_final_reviewers(state, &d, &reviewers, "");
+    wake_final_reviewers(state, &d, &reviewers, "").await;
     let pr = if d.local { format!(" spec branch `{}`", d.branch) } else { d.pr.map(|pr| format!(" {} #{pr}", pr_name(&d))).unwrap_or_default() };
     let done = if d.standalone { "It passed its reviews" } else { "It was the spec's last open ticket" };
     Some(format!("\n{done}: {} {} reviewing the whole{pr} now.", reviewer_names(&reviewers), if reviewers.len() == 1 { "is" } else { "are" }))
 }
 
+/// The roles of `d`'s final review whose last agent left since it started: skipped, as at Start, so said on the spec's
+/// thread and in the Needs you warning ([`Delivery::unchecked`]), once.
+fn warn_final_gaps(state: &AppState, d: &Delivery) {
+    let gone: Vec<String> = final_flow_roles(state, d).into_iter().filter(|r| !d.unchecked.contains(r) && team_role(state, d, r).is_none()).collect();
+    if gone.is_empty() {
+        return;
+    }
+    update(state, &d.repo, d.spec, |d| d.unchecked.extend(gone.clone()));
+    if let Some(t) = delivery_task(state, d) {
+        for r in &gone {
+            let label = crate::planning::role_label(r);
+            crate::tasks::log_status(state, &t, "loft", &format!("The team has no {label}, so {}'s final review goes without one.", subject(d)));
+        }
+    }
+}
+
 /// Wakes each of `reviewers` on `d`'s final review with its brief, then `more`.
-fn wake_final_reviewers(state: &AppState, d: &Delivery, reviewers: &[(String, crate::db::Agent)], more: &str) {
+async fn wake_final_reviewers(state: &AppState, d: &Delivery, reviewers: &[(String, crate::db::Agent)], more: &str) {
+    final_asks(state, d, reviewers).await;
     for (role, a) in reviewers {
         let step = Step::FinalReview { role: role.clone(), round: d.final_rounds };
         crate::agents::wake_on_ticket(state, &a.id, &ticket_key(d, None), false, format!("{}{more}", final_brief(state, d, a)), wake_for(d, step));
@@ -10647,8 +10705,15 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
     }
     // The merge of the base before the final review, which begins now; or fixes with no final review (Loft asked for the
     // CI recipe back, or its run of every check failed, with nobody on the team to review): on to the ready step.
-    let reviewers = if d.merging_base { vec![] } else { final_reviewers(state, &d) };
-    if reviewers.is_empty() {
+    // A role that gave a verdict stays until the final review ends, whatever its label or the team say now; those only add.
+    let roles: Vec<String> = if d.merging_base {
+        vec![]
+    } else {
+        let now = final_reviewers(state, &d);
+        let in_it = |r: &str| d.final_checks.verdicts.contains_key(r) || now.iter().any(|(n, _)| n == r);
+        crate::project_settings::REVIEWER_ROLES.iter().filter(|(r, _)| in_it(r)).map(|(r, _)| r.to_string()).collect()
+    };
+    if roles.is_empty() {
         let what = if d.merging_base { "merge of the base" } else { "fixes" };
         let Some(d) = update(state, &slug, d.spec, |d| {
             d.unstall();
@@ -10669,14 +10734,11 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
         let fu = final_follow_ups(state, &d, me, &made).await;
         return Some(Ok(format!("Submitted the {what} for {}: {shas}.{next}{fu}", final_tag(&d))));
     }
-    let checks = &d.final_checks;
-    let passed: Vec<String> = reviewers.iter().filter(|(r, _)| !checks.recheck.contains(r) && checks.verdicts.get(r).is_some_and(|v| v == "pass")).map(|(r, _)| r.clone()).collect();
-    let files = if passed.is_empty() { None } else { final_fix_files(state, &d, commits).await };
-    let (kept, only) = files.as_deref().and_then(only_of).map_or((vec![], ""), |only| (passed, only));
+    let (kept, only) = kept_passes(state, &d, commits).await;
     let Some(d) = update(state, &slug, d.spec, |d| {
         d.unstall();
         d.state = "final_review".into();
-        d.final_checks.verdicts = reviewers.iter().map(|(r, _)| (r.clone(), if kept.contains(r) { "pass" } else { "pending" }.to_string())).collect();
+        d.final_checks.verdicts = roles.iter().map(|r| (r.clone(), if kept.contains(r) { "pass" } else { "pending" }.to_string())).collect();
         d.final_checks.asks.clear();
         d.final_checks.recheck.clear();
         // As above: a red run of every check doesn't count for the fixes.
@@ -10686,28 +10748,58 @@ async fn final_submit(state: &AppState, me: &crate::db::Agent, args: &Value, com
     }) else {
         return Some(Err("The Delivery record couldn't be saved.".into()));
     };
-    let again: Vec<_> = reviewers.into_iter().filter(|(r, _)| !kept.contains(r)).collect();
+    let look: Vec<&String> = roles.iter().filter(|r| !kept.contains(r)).collect();
+    let again: Vec<_> = look.iter().filter_map(|r| final_agent(state, &d, r).map(|a| (r.to_string(), a))).collect();
+    let gone: Vec<&String> = look.iter().copied().filter(|r| !again.iter().any(|(a, _)| a == *r)).collect();
+    let waits = if gone.is_empty() { String::new() } else { format!(" It waits for {}, which nobody on the team is any more, so the Delivery stalled for the user.", the_roles(&gone)) };
     let keep = if kept.is_empty() { String::new() } else { format!(" The fix changes only {only}, so {} {} given before.", the_roles(&kept), if kept.len() == 1 { "keeps the pass" } else { "keep the passes" }) };
     let fu = final_follow_ups(state, &d, me, &made).await;
-    if again.is_empty() {
-        // Who asked for the changes left the team, and the others' passes stand.
+    if look.is_empty() {
+        // Loft CI asked for the fixes, and every pass stands.
         let ready = Box::pin(final_passed(state, &d)).await;
         return Some(Ok(format!("Submitted the fixes for {}: {shas}.{keep}{ready}{fu}", final_tag(&d))));
     }
     start_final_loft_ci(state, &d);
-    wake_final_reviewers(state, &d, &again, &format!("\n- The fixes: {shas}."));
-    Some(Ok(format!("Submitted the fixes for {}: {} {} looking again.{keep}{fu}", final_tag(&d), reviewer_names(&again), if again.len() == 1 { "is" } else { "are" })))
+    wake_final_reviewers(state, &d, &again, &format!("\n- The fixes: {shas}.")).await;
+    if !gone.is_empty() {
+        stall(state, &d, "no_reviewer", vec![], None, None);
+    }
+    let who = match again.len() {
+        0 => String::new(),
+        1 => format!(" {} is looking again.", reviewer_names(&again)),
+        _ => format!(" {} are looking again.", reviewer_names(&again)),
+    };
+    Some(Ok(format!("Submitted the fixes for {}:{who}{waits}{keep}{fu}", final_tag(&d))))
 }
 
-/// The files the `commits` of a fix for `d`'s final review changed. None when Loft can't read them all.
-async fn final_fix_files(state: &AppState, d: &Delivery, commits: &[String]) -> Option<Vec<String>> {
-    let repos: Vec<String> = repos_of(d).into_iter().map(|(r, _)| r).collect();
-    let mut files = vec![];
-    for sha in commits {
-        let repo = if d.local { on_branch(state, d, None, &repos, sha).await.ok()? } else { String::new() };
-        files.extend(commit_files(state, d, &repo, sha).await?);
+/// The roles whose pass stands after the Dev's fixes of `d`'s final review, and what those changed ("tests"): only when
+/// every file the branch got since Loft asked the role is a test or documentation, in the `commits` the Dev lists and in
+/// any it doesn't. What Loft can't read (always so in a plan kept in Loft), it takes for product code.
+async fn kept_passes(state: &AppState, d: &Delivery, commits: &[String]) -> (Vec<String>, &'static str) {
+    let checks = &d.final_checks;
+    let passed = final_roles(d).into_iter().filter(|r| !checks.recheck.contains(r) && checks.verdicts.get(r).is_some_and(|v| v == "pass"));
+    let (mut kept, mut files) = (vec![], vec![]);
+    for role in passed {
+        let Some(asked) = checks.asked.get(&role).filter(|k| !k.head.is_empty()) else { continue };
+        let Some(since) = branch_files_since(state, d, &asked.head).await.filter(|f| only_of(f).is_some()) else { continue };
+        files.extend(since);
+        kept.push(role);
     }
-    Some(files)
+    if kept.is_empty() {
+        return (vec![], "");
+    }
+    for sha in commits {
+        let Some(more) = commit_files(state, d, "", sha).await else { return (vec![], "") };
+        files.extend(more);
+    }
+    only_of(&files).map_or((vec![], ""), |only| (kept, only))
+}
+
+/// The files `d`'s branch changed since its commit `from`, a renamed file under both names. None when Loft can't tell: a
+/// compare GitHub didn't answer, as many files as it lists, or a branch that no longer goes on from that commit.
+async fn branch_files_since(state: &AppState, d: &Delivery, from: &str) -> Option<Vec<String>> {
+    let v = crate::github::get(state, &format!("/repos/{}/compare/{from}...{}", d.repo, d.branch)).await.inspect_err(|e| tracing::warn!("delivery {}#{}: couldn't compare `{}` with `{}`: {e}", d.repo, d.spec, d.branch, short(from))).ok()?;
+    (v["status"] == "ahead").then(|| listed_files(&v)).flatten()
 }
 
 /// The Follow-ups the Dev `handed` in with fixes for the spec PR: their issues, listed in a comment on the spec PR (in
@@ -10748,6 +10840,9 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     if !agents_in_role(state, &d, role).iter().any(|a| a.id == me.id) {
         return Err(format!("{n} is reviewed by the {label} agents of the project {}, and you aren't one: nothing was posted.", d.project.trim()));
     }
+    if let Some(who) = final_with_other(state, &d, me) {
+        return Err(format!("{n}'s {label} review is with {}: only the agent it was sent to reviews it. Nothing was posted.", who.name));
+    }
     if !pending.is_empty() && !pending.contains(&role) {
         let gave = if d.final_checks.verdicts.get(role).is_some_and(|v| v == "pass") { "passed" } else { "asked for changes on" };
         return Err(format!("You already {gave} {n} in this round: nothing was posted. It waits for {}.", the_roles(&pending)));
@@ -10778,7 +10873,7 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     let product = mine.iter().any(|(_, files)| !crate::test_docs::only_tests_or_docs(files));
     let reach: Vec<(String, crate::db::Agent)> = if product {
         let judged = |r: &String| r != role && d.final_checks.verdicts.get(r).is_some_and(|v| v != "changes");
-        roles.iter().filter(|r| judged(r)).filter_map(|r| team_role(state, &d, r).map(|a| (r.clone(), a))).collect()
+        roles.iter().filter(|r| judged(r)).filter_map(|r| final_agent(state, &d, r).map(|a| (r.clone(), a))).collect()
     } else {
         vec![]
     };
@@ -10815,6 +10910,8 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
         let c = &mut d.final_checks;
         c.verdicts.insert(role.into(), verdict.into());
         c.reviewers.insert(role.into(), me.id.clone());
+        // Who took over from one that left: its later rounds too.
+        c.asked.entry(role.into()).or_default().agent = me.id.clone();
         if verdict == "changes" {
             c.asks.insert(role.into(), notes.into());
             c.recheck.extend(reach.iter().map(|(r, _)| r.clone()));
@@ -10833,7 +10930,7 @@ async fn final_review(state: &AppState, me: &crate::db::Agent, args: &Value, ver
     let posted = format!("Posted your {verdict} on {on}.{labelled}");
     if verdict == "pass" && !reach.is_empty() {
         start_final_loft_ci(state, &d);
-        wake_final_reviewers(state, &d, &reach, &format!("\n- {line}"));
+        wake_final_reviewers(state, &d, &reach, &format!("\n- {line}")).await;
         return Ok(format!("{posted} Your commits change product code, so {} {} it again: it waits for {}.{fu}", reviewer_names(&reach), if reach.len() == 1 { "reviews" } else { "review" }, if reach.len() == 1 { "its verdict" } else { "their verdicts" }));
     }
     let left = final_pending(&d);

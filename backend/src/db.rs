@@ -373,9 +373,22 @@ pub struct FinalChecks {
     /// The roles that check the next submit again, whatever it changes: a reviewer committed to product code.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recheck: Vec<String>,
+    /// Who Loft asked last for each role's verdict, and the branch's last commit then. A record from before keeps none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub asked: std::collections::BTreeMap<String, FinalAsk>,
     /// The agent that gave each role's last verdict of this review (role → agent id).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub reviewers: std::collections::BTreeMap<String, String>,
+}
+
+/// See [`FinalChecks::asked`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FinalAsk {
+    /// The agent's id: only it gives the verdict, while it's still of the role on the team.
+    pub agent: String,
+    /// Empty when Loft couldn't read it (and in a plan kept in Loft).
+    #[serde(default)]
+    pub head: String,
 }
 
 impl FinalChecks {
