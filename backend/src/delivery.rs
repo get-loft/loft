@@ -1536,8 +1536,9 @@ fn building(d: &Delivery, id: &str) -> bool {
 }
 
 /// What `a`, in a run, is building while a message names another ticket, `ticket`: the message waits for it. None when
-/// it builds nothing, or `ticket` itself. In a Delivery that's a ticket started and not waiting, or the final fixes. A
-/// Dev's last ticket outside one counts until its issue closes or goes to another Dev: only the run's end tells more.
+/// it builds nothing, or `ticket` itself. In a Delivery that isn't paused that's a ticket started and not waiting, or the
+/// final fixes. A Dev's last ticket outside one counts until its issue closes or goes to another Dev: only the run's end
+/// tells more.
 pub(crate) fn builds_another(state: &AppState, a: &crate::db::Agent, ticket: &str) -> Option<String> {
     let short = |key: &str| match (key.rsplit_once('#'), ticket.rsplit_once('#')) {
         (Some((repo, n)), Some((same, _))) if repo.eq_ignore_ascii_case(same) => format!("#{n}"),
@@ -1545,7 +1546,7 @@ pub(crate) fn builds_another(state: &AppState, a: &crate::db::Agent, ticket: &st
     };
     let all = state.db.all_deliveries().unwrap_or_default();
     let mut builds = None;
-    for d in all.iter().filter(|d| under_way(d)) {
+    for d in all.iter().filter(|d| under_way(d) && d.state != "paused") {
         for t in d.tickets.iter().filter(|t| t.building() && builder_id(d, t) == a.id) {
             if names_ticket(d, t, ticket) {
                 return None;
@@ -1567,7 +1568,10 @@ pub(crate) fn builds_another(state: &AppState, a: &crate::db::Agent, ticket: &st
     if all.iter().any(handled) {
         return None;
     }
-    let Some(t) = crate::tasks::of_key(state, last) else { return Some(short(last)) };
+    // A ticket Loft doesn't know is whatever text an agent gave as one: never repeated in Loft's own answer.
+    let Some(t) = crate::tasks::of_key(state, last) else {
+        return Some(last.rsplit_once('#').map_or("another ticket".into(), |(_, n)| format!("#{n}")));
+    };
     let other_dev = t.agent_id.as_ref().filter(|id| **id != a.id).and_then(|id| state.db.get_agent(id).ok().flatten()).is_some_and(|o| o.role == "dev");
     (t.state() != "closed" && !other_dev).then(|| if last.contains('#') { short(last) } else { format!("\"{}\"", t.title) })
 }
