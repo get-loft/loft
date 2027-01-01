@@ -73,7 +73,7 @@ What the Dev gives with `submit_ticket` for a ticket with acceptance criteria: f
 _Avoid_: Test plan, proof list, coverage map
 
 **Priority**:
-How soon a ticket or a spec should be built: high, normal (the default) or low, shown on GitHub as a `priority:high` or `priority:low` label. Free Devs take the highest-priority ready ticket of the highest-priority spec first.
+How soon a ticket or a spec should be built: high, normal (the default) or low, shown on GitHub as a `priority:high` or `priority:low` label. Free Devs take the highest-priority ready ticket of the highest-priority spec first. A Dev is free when it builds nothing in any Delivery that isn't paused (nor, while its run lasts, a ticket handed to it by message) and has at most one more ticket in review or waiting.
 _Avoid_: Urgency, rank, order
 
 **Stalled**:
