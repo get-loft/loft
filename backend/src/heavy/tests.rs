@@ -182,7 +182,7 @@ fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
         assert!(mac.contains(says), "{says}");
     }
     // One job folder per project, refreshed, wherever the job runs. What a Helper Mac does with it only where one may be used.
-    let keep = ["keep one job folder per project", &format!("`{REFRESH}`"), "delete a key file copied earlier by hand", "If git says it isn't a repository, nothing was copied", "Never refresh a folder while a job that uses it runs or waits", "keep a fixed second folder", "`cp -cR jobs/game jobs/game-2`"];
+    let keep = ["keep one job folder per project", &format!("`{REFRESH}`"), "delete a key file copied earlier by hand", "If git fails or a clone above `game` ignores it, nothing was copied", "Never refresh a folder while a job that uses it runs or waits", "keep a fixed second folder", "`cp -cR jobs/game jobs/game-2`"];
     let sent = ["only the files it doesn't have yet from your earlier jobs are sent", "`--bring jobs/game/.godot`), but never with `--any-computer`, nor from a computer that isn't the user's: a build or cache folder"];
     for says in keep.iter().chain(&sent) {
         assert!(mac.contains(says), "{says}");
@@ -233,13 +233,16 @@ fn the_advised_refresh_leaves_out_what_git_ignores_and_keeps_what_the_job_made()
     let sh = |line: &str| crate::sys::command("sh").args(["-c", line]).current_dir(&*dir).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
     let there = |files: &[&str]| -> Vec<bool> { files.iter().map(|f| dir.join("jobs/game").join(f).exists()).collect() };
 
-    // Without a clone nothing is copied.
+    // Without a clone nothing is copied, nor in a folder that a clone above it ignores.
     write(&["game/top.key", "jobs/game/gone", "jobs/game/old.key", "jobs/game/out/film", "jobs/game/.godot/cache"]);
+    assert!(!sh(REFRESH).status.success());
+    assert_eq!(there(&["top.key", "gone"]), [false, true]);
+    assert!(sh("git init -q . && echo /game/ > .gitignore").status.success());
     assert!(!sh(REFRESH).status.success());
     assert_eq!(there(&["top.key", "gone"]), [false, true]);
 
     let project = ["keep.cfg", "tracked.key", "sub/top.txt", "app/[id]/page", "new/code"];
-    let ignored = ["secret.cfg", "top.txt", "build/o", "a b.key", "é.key", "[1].key", "b\\s.key", "app/[id]/s.key", "new/s.key", "sub/x.tmp", "old.key"];
+    let ignored = ["secret.cfg", "top.txt", "build/o", "a b.key", "é.key", "[1].key", "b\\s.key", "b\\s[1].key", "u\u{301}.key", "app/[id]/s.key", "new/s.key", "sub/x.tmp", "old.key"];
     write(&project.iter().chain(&ignored).map(|f| format!("game/{f}")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
     std::fs::write(dir.join("game/.gitignore"), "*.key\n*.cfg\n!keep.cfg\n/top.txt\n/build/\n").unwrap();
     std::fs::write(dir.join("game/sub/.gitignore"), "*.tmp\n").unwrap();
@@ -248,8 +251,14 @@ fn the_advised_refresh_leaves_out_what_git_ignores_and_keeps_what_the_job_made()
     assert!(out.status.success(), "{out:?}");
     assert_eq!(there(&project), [true; 5], "{project:?}");
     // The key file an earlier refresh copied stays, as the advice says.
-    assert_eq!(there(&ignored), [[false; 10].as_slice(), &[true]].concat(), "{ignored:?}");
+    assert_eq!(there(&ignored), [[false; 12].as_slice(), &[true]].concat(), "{ignored:?}");
     assert_eq!(there(&["out/film", ".godot/cache", "gone", ".git"]), [true, true, false, false]);
+
+    // Nor is anything copied when git knows the clone but can't list its files.
+    write(&["game/new/later"]);
+    std::fs::write(dir.join("game/.git/index"), "damaged").unwrap();
+    assert!(sh("git -C game rev-parse").status.success() && !sh(REFRESH).status.success());
+    assert_eq!(there(&["new/later", "secret.cfg"]), [false, false]);
 }
 
 /// An agent of `group`.

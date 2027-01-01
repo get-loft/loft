@@ -105,7 +105,7 @@ the main Mac.
   told to keep one per project and refresh it before each job, never while a job that uses it runs or waits:
 
   ```sh
-  git -C game rev-parse && git -C game ls-files -zoi --exclude-standard --directory | tr '\0' '\n' | sed 's|[[*?]|\\&|g;s|^|/|' | rsync -rlpc --delete --exclude .git --exclude .godot --exclude /out --exclude-from=- game/ jobs/game/
+  mkdir -p jobs && ! git -C game check-ignore -q . && git -C game -c core.precomposeunicode=false ls-files -zoi --exclude-standard --directory > jobs/game.skip && tr '\0' '\n' < jobs/game.skip | sed '/[[*?]/s|[[*?\]|\\&|g;s|^|/|' | rsync -rlpc --delete --exclude .git --exclude .godot --exclude /out --exclude-from=- game/ jobs/game/
   ```
 
   What jobs make there (here `/out` and Godot's `.godot`) is excluded, so the refresh leaves it, and what the program builds is
@@ -115,8 +115,9 @@ the main Mac.
 - **Key files and builds stay out of the job folder:** the refresh leaves out what the project's git ignores. It copies what
   git tracks and new files git doesn't ignore, so a key file must be in `.gitignore` or get an `--exclude` of its own. So must one
   in a submodule or in another clone inside the project: git doesn't list what is ignored there. An excluded file that is already
-  in a job folder stays, so delete a key file copied earlier by hand, once. When the project isn't a git clone, the command stops
-  and copies nothing: run only its `rsync`, with an `--exclude` for each private file in place of `--exclude-from=-`.
+  in a job folder stays, so delete a key file copied earlier by hand, once. When git fails, or a clone above the
+  project ignores it, the command ends with an error and copies nothing. When the project isn't in a git clone, run only its
+  `rsync`, with an `--exclude` for each private file in place of `--exclude-from=-`.
 - **Programs:** agents may install what their jobs need. What needs your password or a click there, they ask you for.
 - **Sleep:** the Mac is kept awake while it runs a job, on battery too, and sleeps as usual otherwise. Closing the lid or
   choosing Sleep still puts it to sleep.
