@@ -949,11 +949,18 @@ pub async fn add_comment(State(state): State<AppState>, Path(id): Path<String>, 
             crate::mirror::write_through(&state, &before, &t).await;
         }
     }
-    deliver_mentions(&state, &t, &c, &who, deliver.then_some(t.agent_id.as_deref()).flatten());
+    // A comment on a ticket names it: it goes on, if whoever gets the comment reported it as waiting.
+    let ticket = [crate::tags::key(&t)];
+    for a in who.iter().filter(|a| !deliver || t.agent_id.as_ref() != Some(&a.id)) {
+        crate::delivery::user_wrote(&state, a, &ticket, false, || deliver_mentions(&state, &t, &c, std::slice::from_ref(a), None)).await;
+    }
     if let (true, Some(a)) = (deliver, &agent) {
         queued = is_running(&state, &a.id);
-        agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
-        agents::wake_for_user(&state, &a.id, prompt);
+        let send = || {
+            agents::add_msg(&state, &a.id, None, "user", "text", &format!("[Task {}] {}\n{}", t.id, t.title, text), json!({ "task_id": t.id, "task_role": "comment", "task_comment_id": c.id }));
+            agents::wake_for_user(&state, &a.id, prompt);
+        };
+        crate::delivery::user_wrote(&state, a, &ticket, false, send).await;
     }
     Ok((StatusCode::CREATED, Json(json!({ "comment": c, "queued": queued, "delivered_to": deliver.then(|| t.agent_id.clone()).flatten() }))))
 }
@@ -1173,7 +1180,7 @@ pub fn mcp_tools() -> Vec<Value> {
         }),
         json!({
             "name": "update_issue",
-            "description": "Report progress on a Loft issue assigned to you (or that you created). `status`: in_progress | blocked | waiting_approval | done | failed. Add a short `note` for progress, a `summary` when done, an `error` when failed or blocked. On the step you're on in a Delivery it asks the user a question: `status` `blocked` with the question in `error`, and nothing else. Loft puts it in Needs you and wakes you on the step with the answer, so end your run after calling it.",
+            "description": "Report progress on a Loft issue assigned to you (or that you created). `status`: in_progress | blocked | waiting_approval | done | failed. Add a short `note` for progress, a `summary` when done, an `error` when failed or blocked. On the step you're on in a Delivery it asks the user a question: `status` `blocked` with the question in `error`, and nothing else. Loft puts it in Needs you and wakes you on the step with the answer, so end your run after calling it. `in_progress` says you go on with a ticket you reported with `wait_ticket`.",
             "inputSchema": { "type": "object", "properties": {
                 "id": { "type": ["string", "integer"], "description": "The Loft issue's id. On a Delivery, what your brief gives: the ticket's GitHub issue number, or the PR's in the final round." },
                 "status": { "type": "string", "enum": AGENT_STATUSES },
