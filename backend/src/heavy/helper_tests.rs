@@ -146,6 +146,12 @@ async fn a_job_that_names_its_folder_runs_on_a_free_helper_mac_and_the_others_ru
     let there = std::fs::canonicalize(mac.copy(&a)).unwrap();
     assert_eq!((code, out), (0, format!("{}\na scene", there.display())), "{err}");
     assert!(err.starts_with("Ran on Attic in ") && err.lines().count() == 1, "{err}");
+    let j = list(&st).await["finished"][0].clone();
+    assert!(j["started_at"].as_str() < j["ran_at"].as_str() && j["ran_at"].as_str() < j["ended_at"].as_str(), "when its command started: {j}");
+    let (code, _, err) = ran(&st, &a, &["--folder", "game", "sleep", "1"]).await;
+    let j = list(&st).await["finished"][0].clone();
+    let at = |what: &str| chrono::DateTime::parse_from_rfc3339(j[what].as_str().unwrap()).unwrap();
+    assert!(code == 0 && at("ended_at") - at("ran_at") >= chrono::Duration::milliseconds(900), "one that says nothing too: {err} {j}");
     let (_, out, err) = ran(&st, &a, &["sh", "-c", "pwd -P"]).await;
     assert_eq!(out.trim(), std::fs::canonicalize(&ws).unwrap().to_str().unwrap());
     assert!(err.contains(&format!("Ran on {} in ", mac_name())), "one that names no folder: {err}");
@@ -522,6 +528,45 @@ async fn given(st: &AppState, a: &Agent, bring: &str) -> (Child, String) {
     until("the job to start", 30, || running_on(st, "Attic") == 1).await;
     let v: Value = serde_json::from_str(&post(st, "Attic", "/helper/hello", hello(json!([]))).await.1).unwrap();
     (child, v["start"][0].as_str().unwrap().to_string())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_there_gets_ready_until_its_command_starts_and_one_that_starts_again_has_the_times_of_its_last_start() {
+    let (st, a, _) = setup().await;
+    add(&st, "Attic");
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    let (child, id) = given(&st, &a, "game/out").await;
+    let first = list(&st).await["running"][0].clone();
+    assert!(first["started_at"].is_string() && first["ran_at"].is_null(), "it gets ready: {first}");
+
+    // Its command starts: clients hear of it, and what it says later changes nothing.
+    let mut events = st.events.subscribe();
+    let mut told = || std::iter::from_fn(|| events.try_recv().ok()).filter(|e| matches!(e, crate::state::Event::HeavyJobs)).count();
+    let say = async |n: u64| post(&st, "Attic", &format!("/helper/jobs/{id}/say/{n}"), json!([[1, ""]]).to_string()).await.0;
+    assert_eq!((say(0).await, told()), (200, 1));
+    let runs = list(&st).await["running"][0].clone();
+    assert!(runs["ran_at"].as_str() > runs["started_at"].as_str(), "{runs}");
+    assert_eq!((say(1).await, told()), (200, 0));
+    assert_eq!(list(&st).await["running"][0]["ran_at"], runs["ran_at"]);
+
+    // Its Mac is removed: it starts again here, and has waited since it was asked for.
+    remove(&st, "Attic").await;
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(127), "there is no program x here");
+    let again = list(&st).await["finished"][0].clone();
+    assert_eq!((&again["id"], &again["asked_at"], &again["ran_at"], &again["helper"]), (&first["id"], &first["asked_at"], &Value::Null, &Value::Null));
+    assert!(again["started_at"].as_str() > runs["ran_at"].as_str(), "{again}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_helper_says_about_a_job_that_failed_is_kept_only_up_to_a_limit() {
+    let (st, a, _) = setup().await;
+    add(&st, "Attic");
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    let (child, id) = given(&st, &a, "game/out").await;
+    assert_eq!(post(&st, "Attic", &format!("/helper/jobs/{id}/end/0"), json!({ "error": "é".repeat(100_000), "missing": [] }).to_string()).await.0, 200);
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(1));
+    let job = list(&st).await["finished"][0].clone();
+    assert_eq!((&job["id"], job["why"].as_str().unwrap().chars().count()), (&json!(id), SHOWN));
 }
 
 /// The connection closes while Loft works on a call, which is then made again.

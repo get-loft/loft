@@ -182,7 +182,7 @@ fn only_on_a_mac_are_agents_told_about_it_and_given_it() {
         assert!(mac.contains(says), "{says}");
     }
     // One job folder per project, refreshed, wherever the job runs. What a Helper Mac does with it only where one may be used.
-    let keep = ["keep one job folder per project", &format!("`{REFRESH}`"), "delete a key file copied earlier by hand", "If git fails or a clone above `game` ignores it, nothing was copied", "Never refresh a folder while a job that uses it runs or waits", "keep a fixed second folder", "`cp -cR jobs/game jobs/game-2`"];
+    let keep = ["keep one job folder per project", &format!("`{REFRESH}`"), "Key files in a submodule are still copied, as git doesn't list them: give each an `--exclude`", "delete a key file copied earlier by hand", "If git fails, nothing was copied", "exit code 1 and no message: a clone above `game` ignores it, so work on a clone of the project", "Never refresh a folder while a job that uses it runs or waits", "keep a fixed second folder", "`cp -cR jobs/game jobs/game-2`"];
     let sent = ["only the files it doesn't have yet from your earlier jobs are sent", "`--bring jobs/game/.godot`), but never with `--any-computer`, nor from a computer that isn't the user's: a build or cache folder"];
     for says in keep.iter().chain(&sent) {
         assert!(mac.contains(says), "{says}");
@@ -238,7 +238,8 @@ fn the_advised_refresh_leaves_out_what_git_ignores_and_keeps_what_the_job_made()
     assert!(!sh(REFRESH).status.success());
     assert_eq!(there(&["top.key", "gone"]), [false, true]);
     assert!(sh("git init -q . && echo /game/ > .gitignore").status.success());
-    assert!(!sh(REFRESH).status.success());
+    let ignored = sh(REFRESH);
+    assert_eq!((ignored.status.code(), ignored.stderr.as_slice()), (Some(1), b"".as_slice()), "as agents are told");
     assert_eq!(there(&["top.key", "gone"]), [false, true]);
 
     let project = ["keep.cfg", "tracked.key", "sub/top.txt", "app/[id]/page", "new/code"];
@@ -444,11 +445,43 @@ async fn the_api_lists_what_ended_and_cancels_one_that_waits_or_runs() {
     // Another site's page can't read the commands.
     let other = st.http.get(url(&st, "/api/heavy-jobs")).header("sec-fetch-site", "cross-site").send().await.unwrap();
     assert_eq!(other.status(), 403);
-    // Only the last ones are kept.
-    for _ in 0..KEPT + 2 {
-        Fake::ask(&st, &a, "again").await.ends(&st, &a, 0).await;
+    assert!(j["asked_at"].is_string() && j["ran_at"].is_null(), "on this Mac its command starts at once: {j}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_that_ended_are_kept_for_7_days_and_only_the_latest_are_listed() {
+    let mut st = crate::tasks::tests::state();
+    serve(&mut st).await;
+    let ago = |hours: i64| (chrono::Utc::now() - chrono::Duration::hours(hours)).to_rfc3339();
+    // As a Loft before this one saved them: without `ran_at`.
+    let old = |id: &str, hours: i64| {
+        let job = json!({ "id": id, "agent_id": "a", "agent_name": "Ann", "group": "", "command": id, "mac": "Attic", "helper": "m1", "state": "finished", "asked_at": ago(hours + 2), "started_at": ago(hours + 1), "ended_at": ago(hours), "exit_code": 0, "why": null, "root": null, "file": null });
+        st.db.save_heavy_job(id, "finished", &job.to_string(), &ago(24 * 365)).unwrap();
+    };
+    old("8 days", 8 * 24);
+    old("just over 7 days", 7 * 24 + 1);
+    old("just under 7 days", 7 * 24 - 1);
+    old("a day", 24);
+    let kept = || commands_of(&st.db.ended_heavy_jobs(1000).unwrap());
+    assert_eq!(kept().len(), 4);
+    let a = agent(&st, "Ann", "");
+    let _waits = Fake::ask(&st, &a, "waits").await;
+    assert_eq!(kept(), ["a day", "just under 7 days"]);
+    // What is known of one of them, and what isn't.
+    let j = list(&st).await["finished"][0].clone();
+    assert!(j["asked_at"].is_string() && j["started_at"].is_string() && j["ended_at"].is_string() && j.get("ran_at").is_none() && j.get("root").is_none() && j.get("file").is_none(), "{j}");
+
+    for i in 0..LISTED {
+        old(&format!("n{i}"), 0);
     }
-    assert_eq!(st.db.heavy_jobs().unwrap().len(), KEPT);
+    let v = list(&st).await;
+    assert_eq!((commands(&v["finished"]).len(), commands(&v["finished"])[0]), (LISTED, format!("n{}", LISTED - 1).as_str()));
+    assert_eq!((kept().len(), commands(&v["running"])), (LISTED + 2, vec!["waits"]));
+}
+
+/// The commands of saved jobs.
+fn commands_of(saved: &[String]) -> Vec<String> {
+    saved.iter().map(|d| serde_json::from_str::<Job>(d).unwrap().command).collect()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -764,7 +797,7 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         // One whose PID is another process's by now: that one is left alone.
         let mut other = command("/bin/sleep").arg("45").process_group(0).spawn().unwrap();
         let job = |id: &str, state: &str, root: Option<Root>, file: Option<File>| {
-            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), only: None, any: false, helper: None, state: state.into(), asked_at: now(), started_at: None, ended_at: None, exit_code: None, why: None, root, file };
+            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), only: None, any: false, helper: None, state: state.into(), asked_at: now(), started_at: None, ran_at: None, ended_at: None, exit_code: None, why: None, root, file };
             save(&st, &j);
         };
         // Loft stopped before it was told the process: the file is enough.
