@@ -25,8 +25,8 @@ An x86_64 Linux computer joins the same way: choose **Linux** and paste the line
 systemd, as Ubuntu, Debian, Fedora and most others have, and `rustup` on the main Mac, which builds the program for it.
 The first time that takes a few minutes, and the terminal waits. The helper starts with the computer, before you log in.
 
-A job goes there when its agent says it may run on any computer (`loft-heavy --any-computer`), or names that one. You can
-ask for either: "run the game test on tower". All others stay on your Macs, as the programs there are Linux ones and what
+A job goes there when its agent says it may run on any computer (`loft-heavy --any-computer`), or names that one, or when you
+[move it there](#move-a-waiting-job). You can ask for either: "run the game test on tower". All others stay on your Macs, as the programs there are Linux ones and what
 they make may differ. `~/.local/share/loft-helper/helper.log` is its log.
 
 ### A Windows PC
@@ -92,6 +92,24 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
 - **Programs:** it starts empty, and a job goes only where its command's program and those it names with `--needs` are there
   already. So a job for it installs what it needs in the same `sh -c` as its command, and doesn't name that with `--needs`:
   `loft-heavy --any-computer --folder game --bring game/out sh -c 'command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg) && ffmpeg -i game/in.mov game/out/film.mp4'`.
+
+## Move a waiting job
+
+In **Settings › Heavy jobs › Jobs**, a job that waits says where it may run, such as "Any Mac" or "Only tower". Press that to
+choose another place: this Mac, one of your other computers, or any Mac. The menu says which have room now. The job keeps its
+turn and starts at once when there is room, and its agent reads in the job's output that you moved it and to where.
+
+- **Its agent may have had a reason** for its choice, such as times it compares. The menu marks that choice, so you can go
+  back to it. "Any computer" is there only for a job whose agent allowed it.
+- **A paused or offline computer** can be chosen: the job waits for it.
+- **A Linux computer or a Windows PC** asks you first, unless the agent allowed any computer or named that one: the job's programs must be there, its
+  results may differ from a Mac's, and what it brings back replaces the agent's files.
+- **When a program is missing** on the one computer you chose, the job fails, as when its agent names one. Loft doesn't let you
+  choose this Mac when it already knows that a program is missing here.
+- **Not every job can go everywhere:** one whose agent named no folder, or is on Codex, runs on the main Mac only, and a job never goes
+  back to a computer that it lost or that lacked a program. The menu says so. A job for any computer needs no folder.
+
+A job that runs or gets ready can't be moved: cancel it instead.
 
 ## What a job may touch there
 

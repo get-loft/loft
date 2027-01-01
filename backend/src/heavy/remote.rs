@@ -232,7 +232,7 @@ pub async fn removed(state: &AppState, mac: &HelperMac, how: &str) {
     for l in state.heavy.queue().live.iter_mut().filter(|l| l.link.gone && l.job.helper.as_deref() == Some(&mac.id)) {
         if l.ending {
             over.push((l.job.id.clone(), "cancelled", None, None));
-        } else if l.job.only.is_some() && !others.iter().any(|m| m.name == mac.name) {
+        } else if l.job.only.is_some() && !others.iter().any(|m| l.names(m)) {
             let why = only_there(&mac.name);
             let _ = l.tell.send(json!({ "failed": why }));
             over.push((l.job.id.clone(), "finished", Some(1), Some(why)));
