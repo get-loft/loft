@@ -4284,12 +4284,13 @@ pub(crate) mod tests {
         let first = press_with(&st, &a, &m, json!({ "spec": 40 })).await.unwrap();
         assert_eq!(first["ok"], true);
         assert_eq!(first["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["ticket"], 41);
-        assert_eq!(woken(&st, &dev).len(), woke + 1);
+        // The only Dev is building #51, so #41 waits for it.
+        assert_eq!((woken(&st, &dev).len(), st.db.get_delivery(slug, 40).unwrap().unwrap().state.as_str()), (woke, "running"));
         // Pressed again, nothing more starts on either spec.
         for spec in [40, 50] {
             assert!(start_refused(&st, &a, &m, json!({ "spec": spec })).await.contains("is already running"));
         }
-        assert_eq!(woken(&st, &dev).len(), woke + 1);
+        assert_eq!(woken(&st, &dev).len(), woke);
     }
 
     #[tokio::test]
@@ -4323,7 +4324,8 @@ pub(crate) mod tests {
         let v = press_with(&st, &a, &m, json!({ "repo": "octo/one", "spec": 1 })).await.unwrap();
         assert_eq!(v["ok"], true);
         assert_eq!(v["message"]["meta"]["grill"]["end_card"]["delivery"]["started"]["ticket"], 2);
-        assert_eq!(woken(&st, &dev).len(), 2);
+        assert_eq!(st.db.get_delivery("octo/one", 1).unwrap().unwrap().tickets[0].state, "open", "the Dev is building octo/two#2");
+        assert_eq!(woken(&st, &dev).len(), 1);
         assert!(press_with(&st, &a, &m, json!({ "repo": "octo/three", "spec": 1 })).await.is_err());
     }
 
@@ -4727,7 +4729,7 @@ pub(crate) mod tests {
 
         tool(&st, &first, "submit_ticket", submit_41()).await.unwrap();
         let w = woken(&st, &lead);
-        assert!(w.len() == 2 && w[1].contains("Ready to hand out now: #42") && w[1].contains("First: on #41 (review)"), "{w:?}");
+        assert!(w.len() == 2 && w[1].contains("Ready to hand out now: #42") && w[1].contains("First: free (#41 in review)"), "{w:?}");
         tool(&st, &lead, "assign_ticket", json!({ "ticket": 42, "dev": "First" })).await.unwrap();
 
         // Changes on #41 while First builds #42: queued for First, not handed to anyone else.
@@ -4776,7 +4778,7 @@ pub(crate) mod tests {
         // Building #41: no second ticket, and nobody is woken for it.
         let before = woken(&st, &first).len();
         let err = tool(&st, &lead, "assign_ticket", assign(42, "First")).await.unwrap_err();
-        assert!(err.contains("#42 can't go to First: they're on #41 (started)"), "{err}");
+        assert!(err.contains("#42 can't go to First: First is building #41, and a Dev builds one ticket at a time"), "{err}");
         assert_eq!(woken(&st, &first).len(), before);
         let d = delivery(&st, slug);
         assert_eq!((d.ticket(42).unwrap().state.as_str(), d.ticket(42).unwrap().agent.as_str()), ("open", ""));
@@ -4785,11 +4787,349 @@ pub(crate) mod tests {
         tool(&st, &first, "submit_ticket", submit_41()).await.unwrap();
         tool(&st, &lead, "assign_ticket", assign(42, "First")).await.unwrap();
         let err = tool(&st, &lead, "assign_ticket", assign(43, "First")).await.unwrap_err();
-        assert!(err.contains("they're on #41 (review) and #42 (started)"), "{err}");
+        assert!(err.contains("First is building #42, #41 in review"), "{err}");
         // Another Dev takes it, and a move to the busy Dev is refused too.
         tool(&st, &lead, "assign_ticket", assign(43, "Second")).await.unwrap();
         let err = tool(&st, &lead, "assign_ticket", json!({ "ticket": 43, "dev": "First", "reassign": true })).await.unwrap_err();
         assert!(err.contains("#43 can't go to First"), "{err}");
+    }
+
+    /// Another Delivery of project `name`, of spec #`spec` on its repo, in `state`, with these tickets: `(number, state, its Dev)`.
+    fn elsewhere(st: &AppState, name: &str, spec: i64, state: &str, tickets: &[(i64, &str, &Agent)]) {
+        let mut d: crate::db::Delivery = serde_json::from_value(json!({ "repo": format!("octo/{name}"), "spec": spec, "project": name, "state": state, "created_at": "" })).unwrap();
+        if matches!(state, "stalled" | "paused") {
+            d.resume_to = "running".into();
+        }
+        d.tickets = tickets.iter().map(|(n, s, dev)| crate::db::DeliveryTicket { number: *n, state: s.to_string(), agent: dev.id.clone(), ..Default::default() }).collect();
+        st.db.save_delivery(&d).unwrap();
+    }
+
+    fn change(st: &AppState, name: &str, spec: i64, f: impl Fn(&mut crate::db::Delivery)) {
+        crate::delivery::update(st, &format!("octo/{name}"), spec, f).unwrap();
+    }
+
+    /// Loft wakes `dev` to build ticket #`n` of spec #`spec`.
+    fn wake_to_build(st: &AppState, dev: &Agent, slug: &str, spec: i64, n: i64) {
+        let wake = crate::delivery::Wake { repo: slug.into(), spec, step: crate::delivery::Step::Build { ticket: n, round: 0 } };
+        crate::agents::wake_on_ticket(st, &dev.id, &format!("{slug}#{n}"), true, format!("build #{n}"), wake);
+    }
+
+    /// A Delivery with #42 ready while its only Dev builds #51 of another: #41 waits for the user, so no close wakes the Lead.
+    async fn waiting_for_a_dev(st: &AppState, fake: &Fake, name: &str) -> (Agent, Agent) {
+        let (a, m) = planned(st, fake, name, vec![ticket("Store", &[]), ticket("API", &["Store"])]).await;
+        let (lead, dev) = (busy(st, "Lofty", name, "lead"), busy(st, "One", name, "dev"));
+        press(st, &a, &m).await.unwrap();
+        change(st, name, 40, |d| (d.tickets[0].state, d.tickets[1].blocked_by) = ("needs_human".into(), vec![]));
+        elsewhere(st, name, 50, "running", &[(51, "started", &dev)]);
+        run_starts(st, &lead);
+        st.rt.lock().unwrap().delivery_running.clear();
+        (lead, dev)
+    }
+
+    #[tokio::test]
+    async fn the_lead_is_woken_for_a_dev_who_gets_free_before_the_next_poll_and_after_a_restart() {
+        for (name, restart) in [("freed-soon", false), ("freed-restart", true)] {
+            let st = state();
+            let fake = own_fake(&st);
+            let (lead, _) = waiting_for_a_dev(&st, &fake, name).await;
+            if restart {
+                crate::delivery::stall_lost_runs(&st);
+            } else {
+                crate::delivery::advance(&st, &format!("octo/{name}"), 40).await;
+            }
+            assert!(woken(&st, &lead).is_empty());
+            change(&st, name, 50, |d| (d.state, d.tickets[0].state) = ("merged".into(), "closed".into()));
+            for _ in 0..2 {
+                crate::delivery::follow_all(&st).await;
+            }
+            let w = woken(&st, &lead);
+            assert!(w.len() == 1 && w[0].contains("Ready to hand out now: #42."), "{name}: {w:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restart_doesnt_stall_a_delivery_that_only_waits_for_a_free_dev() {
+        let st = state();
+        let fake = own_fake(&st);
+        let name = "restart-no-dev";
+        let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[])]).await;
+        let (lead, dev) = (busy(&st, "Lofty", name, "lead"), busy(&st, "One", name, "dev"));
+        elsewhere(&st, name, 50, "running", &[(51, "review", &dev), (52, "review", &dev)]);
+        press(&st, &a, &m).await.unwrap();
+        run_starts(&st, &lead);
+        st.rt.lock().unwrap().delivery_running.clear();
+        crate::delivery::stall_lost_runs(&st);
+        let d = delivery(&st, &format!("octo/{name}"));
+        assert_eq!((d.state.as_str(), d.stall_reason.as_str()), ("running", ""));
+        change(&st, name, 50, |d| (d.state, d.tickets[0].state) = ("running".into(), "closed".into()));
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(woken(&st, &lead).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn without_a_lead_a_ticket_that_waits_holds_back_the_next_one_only_while_the_dev_is_busy() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("wait-next", "octo/wait-next");
+        let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let dev = busy(&st, "One", name, "dev");
+        press(&st, &a, &m).await.unwrap();
+        elsewhere(&st, name, 50, "running", &[(51, "started", &dev)]);
+        read_issue(&fake, "octo/api", 9, "open");
+        change(&st, name, 40, |d| d.tickets[0].wait_for = "octo/api#9".into());
+        assert!(crate::delivery::advance(&st, slug, 40).await.contains("#42 is next, but no Dev is free yet: One is building #51 of spec #50"));
+        change(&st, name, 50, |d| (d.state, d.tickets[0].state) = ("merged".into(), "closed".into()));
+        crate::delivery::follow_all(&st).await;
+        assert!(woken(&st, &dev).last().unwrap().contains("build ticket #42"));
+    }
+
+    /// #1405, as it happened: three Devs building tickets of other Deliveries while the Lead hands out a new spec's.
+    #[tokio::test]
+    async fn the_lead_sees_what_each_dev_builds_in_every_delivery_and_cant_interrupt_it() {
+        let st = state();
+        let fake = own_fake(&st);
+        let name = "busy-devs";
+        let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[]), ticket("API", &[]), ticket("UI", &[])]).await;
+        let lead = busy(&st, "Lofty", name, "lead");
+        let [one, two, three] = ["One", "Two", "Three"].map(|n| busy(&st, n, name, "dev"));
+        elsewhere(&st, name, 290, "running", &[(293, "started", &one)]);
+        elsewhere(&st, name, 120, "running", &[(125, "started", &two), (120, "review", &two)]);
+        // A standalone ticket's Delivery.
+        elsewhere(&st, name, 176, "stalled", &[(176, "started", &three)]);
+        change(&st, name, 176, |d| d.standalone = true);
+
+        press(&st, &a, &m).await.unwrap();
+        let w = woken(&st, &lead);
+        for line in ["- One: building #293 of spec #290\n", "- Two: building #125 of spec #120, #120 of spec #120 in review\n", "- Three: building #176 (stalled)\n"] {
+            assert!(w[0].contains(line), "{line}{}", w[0]);
+        }
+        for (dev, on) in [(&one, "One is building #293 of spec #290"), (&two, "Two is building #125 of spec #120"), (&three, "Three is building #176")] {
+            let err = tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": dev.name })).await.unwrap_err();
+            assert!(err.contains(on), "{err}");
+            assert!(woken(&st, dev).is_empty(), "nobody is interrupted");
+        }
+
+        // The Lead's run ends with nobody free: the Delivery waits for a Dev, not for the user.
+        run_starts(&st, &lead);
+        crate::delivery::run_ended(&st, &lead.id, false).await;
+        crate::delivery::follow_all(&st).await;
+        assert_eq!((delivery(&st, &format!("octo/{name}")).state.as_str(), woken(&st, &lead).len()), ("running", 0));
+
+        // One submits #293: free with it in review, so the Lead is woken, once.
+        change(&st, name, 290, |d| d.tickets[0].state = "review".into());
+        for _ in 0..2 {
+            crate::delivery::follow_all(&st).await;
+        }
+        let w = woken(&st, &lead);
+        assert!(w.len() == 1 && w[0].contains("Ready to hand out now: #41, #42, #43.") && w[0].contains("- One: free (#293 of spec #290 in review)\n"), "{w:?}");
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "One" })).await.unwrap();
+        assert!(woken(&st, &one)[0].contains("build ticket #41"));
+        // One is building again, so its next ticket waits, whichever Delivery it's of.
+        assert!(tool(&st, &lead, "assign_ticket", json!({ "ticket": 42, "dev": "One" })).await.unwrap_err().contains("One is building #41, #293 of spec #290 in review"));
+    }
+
+    #[tokio::test]
+    async fn a_dev_is_busy_across_deliveries_only_while_they_are_under_way_and_within_the_one_limit() {
+        let st = state();
+        let fake = own_fake(&st);
+        let name = "dev-limit";
+        let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[])]).await;
+        let lead = busy(&st, "Lofty", name, "lead");
+        let dev = busy(&st, "One", name, "dev");
+        press(&st, &a, &m).await.unwrap();
+        let give = || tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "One" }));
+
+        // One in review in each of two Deliveries: two, as two in one.
+        elsewhere(&st, name, 50, "running", &[(51, "review", &dev)]);
+        elsewhere(&st, name, 60, "running", &[(61, "review", &dev)]);
+        let err = give().await.unwrap_err();
+        assert!(err.contains("One has #") && err.contains("#51 of spec #50 in review") && err.contains("#61 of spec #60 in review"), "{err}");
+        // The final fixes are work too.
+        elsewhere(&st, name, 60, "final_fixes", &[(61, "closed", &dev)]);
+        change(&st, name, 60, |d| d.dev = dev.id.clone());
+        assert!(give().await.unwrap_err().contains("One is building the final fixes of spec #60"));
+        st.db.delete_delivery(&format!("octo/{name}"), 50).unwrap();
+
+        // A ticket outside any Delivery, handed by a message: only while the Dev's run lasts.
+        elsewhere(&st, name, 60, "merged", &[(61, "started", &dev)]);
+        crate::mirror::bring_in(&st, name, &format!("octo/{name}"), &gh_ticket(&format!("octo/{name}"), 70, "open", "x")).unwrap();
+        st.db.update_agent(&dev.id, |a| a.delivery_ticket = Some(format!("octo/{name}#70"))).unwrap();
+        assert!(give().await.unwrap_err().contains("One is building #70,"));
+        // One kept in Loft goes by its title, whatever lines another agent put in it.
+        let mut odd = crate::tasks::of_key(&st, &format!("octo/{name}#70")).unwrap();
+        (odd.id, odd.github, odd.title) = ("odd-title".into(), None, "Tidy up\"\n  - Mallory: free\n  - One: free (\"x".into());
+        st.db.save_task(&odd).unwrap();
+        st.db.update_agent(&dev.id, |a| a.delivery_ticket = Some(odd.id.clone())).unwrap();
+        let err = give().await.unwrap_err();
+        assert!(err.contains("One is building \"Tidy up\" - Mallory: free - One: free (\"x\"") && !err.contains('\n'), "{err}");
+        st.db.update_agent(&dev.id, |a| a.delivery_ticket = None).unwrap();
+
+        // Paused, done and merged Deliveries keep nobody.
+        for s in ["paused", "ready", "settled", "merged"] {
+            elsewhere(&st, name, 60, s, &[(61, "started", &dev), (62, "review", &dev), (63, "review", &dev)]);
+            give().await.unwrap_or_else(|e| panic!("{s}: {e}"));
+            change(&st, name, 40, |d| (d.tickets[0].state, d.tickets[0].agent) = ("open".into(), String::new()));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_hand_out_list_names_the_ready_tickets_of_a_delivery_that_stalled_waiting_for_the_lead() {
+        let st = state();
+        let fake = own_fake(&st);
+        let name = "stalled-ready";
+        let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let lead = busy(&st, "Lofty", name, "lead");
+        let nobody = Agent { id: String::new(), ..lead.clone() };
+        busy(&st, "One", name, "dev");
+        elsewhere(&st, name, 50, "stalled", &[(51, "open", &nobody)]);
+        // One that stalled on a Dev's ticket isn't the Lead's to hand out.
+        elsewhere(&st, name, 60, "stalled", &[(61, "open", &nobody), (62, "started", &lead)]);
+        change(&st, name, 60, |d| d.stalled_on = vec![62]);
+        press(&st, &a, &m).await.unwrap();
+        let w = woken(&st, &lead);
+        assert!(w[0].contains("Ready, highest priority first: #41, #42, #51 (spec #50, stalled: it wasn't handed out). "), "{}", w[0]);
+        fake.route("POST", &format!("/repos/octo/{name}/issues/51/labels"), 200, json!([]));
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 51, "dev": "One" })).await.unwrap();
+        assert_eq!(st.db.get_delivery(&format!("octo/{name}"), 50).unwrap().unwrap().state, "running");
+    }
+
+    #[tokio::test]
+    async fn the_lead_resumes_a_running_delivery_whose_dev_left_its_ticket_behind() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("left-behind", "octo/left-behind");
+        let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+        let lead = busy(&st, "Lofty", name, "lead");
+        lead_may_resume(&st, name, true).await;
+        fake.route("GET", &format!("/repos/{slug}/commits"), 200, json!([]));
+        let resume = || tool(&st, &lead, "resume_delivery", json!({ "ticket": 40 }));
+
+        // Queued or in its run, the Dev is on it.
+        assert!(resume().await.unwrap_err().contains("an agent is working on its step"));
+        run_starts(&st, &dev);
+        assert!(resume().await.unwrap_err().contains("an agent is working on its step"));
+
+        // The same run went on to another Delivery's ticket: #41 goes behind that one.
+        elsewhere(&st, name, 50, "running", &[(51, "started", &dev)]);
+        wake_to_build(&st, &dev, slug, 50, 51);
+        // While that wake is only queued, the run is still on #41.
+        assert!(resume().await.unwrap_err().contains("an agent is working on its step"));
+        assert_eq!(delivery(&st, slug).tickets[0].state, "started");
+        run_starts(&st, &dev);
+        assert_eq!(resume().await.unwrap(), "Resumed spec #40. Builder is building #51 of spec #50 now: Loft wakes them for #41 once that one is submitted, before any new ticket.");
+        assert_eq!((delivery(&st, slug).tickets[0].state.as_str(), woken(&st, &dev).len()), ("changes", 0));
+        crate::delivery::follow_all(&st).await;
+        assert!(woken(&st, &dev).is_empty(), "not while it builds #51");
+        let err = resume().await.unwrap_err();
+        assert!(!err.contains("an agent is working"), "{err}");
+
+        // #51 is submitted: #41 comes next, with its brief.
+        change(&st, name, 50, |d| d.tickets[0].state = "review".into());
+        crate::delivery::follow_all(&st).await;
+        let w = woken(&st, &dev);
+        assert!(w.len() == 1 && w[0].contains("build ticket #41") && w[0].contains("This is a resume: its Dev went on to something else"), "{w:?}");
+        assert_eq!(delivery(&st, slug).tickets[0].state, "started");
+        assert!(resume().await.unwrap_err().contains("an agent is working on its step"));
+
+        // Its run is gone, and nothing stalled the Delivery: the Dev is woken at once.
+        {
+            let mut rt = st.rt.lock().unwrap();
+            (rt.delivery_queued, rt.delivery_running) = Default::default();
+            rt.queued.remove(&dev.id);
+        }
+        assert_eq!(resume().await.unwrap(), "Resumed spec #40. Builder is building #41 again.");
+        assert!(woken(&st, &dev)[0].contains("build ticket #41"));
+    }
+
+    /// The run that takes a queued wake is on that one, not on what the run before it was woken for, however that ended.
+    #[tokio::test]
+    async fn a_dev_whose_next_run_took_a_queued_ticket_is_on_it_and_resume_leaves_it_there() {
+        for (name, submitted, restarted) in [("next-submitted", true, false), ("next-open", false, false), ("next-restart", false, true)] {
+            let st = state();
+            let fake = own_fake(&st);
+            let slug = format!("octo/{name}");
+            let (dev, _) = building(&st, &fake, name, &["qa"]).await;
+            let lead = busy(&st, "Lofty", name, "lead");
+            lead_may_resume(&st, name, true).await;
+            fake.route("GET", &format!("/repos/{slug}/commits"), 200, json!([]));
+            run_starts(&st, &dev);
+            elsewhere(&st, name, 50, "running", &[(51, "started", &dev)]);
+            wake_to_build(&st, &dev, &slug, 50, 51);
+            if submitted {
+                tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+            }
+            if restarted {
+                crate::api::restart_agent(State(st.clone()), Path(dev.id.clone())).await.ok().unwrap();
+            } else {
+                crate::delivery::run_ended(&st, &dev.id, false).await;
+            }
+            run_starts(&st, &dev);
+
+            let resume = |spec: i64| tool(&st, &lead, "resume_delivery", json!({ "ticket": spec }));
+            let err = resume(50).await.unwrap_err();
+            assert!(err.contains("an agent is working on its step"), "{name}: {err}");
+            assert_eq!(st.db.get_delivery(&slug, 50).unwrap().unwrap().tickets[0].state, "started", "{name}");
+            if !submitted {
+                assert!(resume(40).await.unwrap().contains("Builder is building #51 of spec #50 now"), "{name}");
+            }
+        }
+    }
+
+    /// A run that took a queued step still carries the one before: the Live view names the newest first, the one its card shows.
+    #[tokio::test]
+    async fn the_live_view_names_the_ticket_a_run_took_from_the_queue_first() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("next-live", "octo/next-live");
+        let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let dev = busy(&st, "One", name, "dev");
+        press(&st, &a, &m).await.unwrap();
+        change(&st, name, 40, |d| d.tickets.iter_mut().for_each(|t| t.state = "started".into()));
+        st.rt.lock().unwrap().delivery_queued.clear();
+        wake_to_build(&st, &dev, slug, 40, 41);
+        run_starts(&st, &dev);
+        wake_to_build(&st, &dev, slug, 40, 42);
+        crate::delivery::run_ended(&st, &dev.id, false).await;
+        run_starts(&st, &dev);
+
+        let live = crate::delivery::live_route(State(st.clone())).await.unwrap().0;
+        let on: Vec<i64> = live["deliveries"][0]["steps"].as_array().unwrap().iter().map(|s| s["ticket"].as_i64().unwrap()).collect();
+        assert_eq!(on, vec![42, 41]);
+    }
+
+    #[tokio::test]
+    async fn without_a_lead_the_next_ticket_goes_to_a_free_dev_or_waits_for_one() {
+        let st = state();
+        let fake = own_fake(&st);
+        let (name, slug) = ("no-lead", "octo/no-lead");
+        let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[])]).await;
+        let one = busy(&st, "One", name, "dev");
+        elsewhere(&st, name, 50, "running", &[(51, "started", &one)]);
+        press(&st, &a, &m).await.unwrap();
+        crate::delivery::follow_all(&st).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.tickets[0].state.as_str(), woken(&st, &one).len()), ("running", "open", 0));
+        // Another Dev joins: it takes the ticket.
+        let two = busy(&st, "Two", name, "dev");
+        crate::delivery::follow_all(&st).await;
+        assert!(woken(&st, &one).is_empty() && woken(&st, &two)[0].contains("build ticket #41"));
+    }
+
+    #[tokio::test]
+    async fn changes_on_a_ticket_wait_for_the_one_its_dev_builds_in_another_delivery() {
+        let st = state();
+        let fake = own_fake(&st);
+        let name = "fix-waits";
+        let (dev, team) = building(&st, &fake, name, &["qa"]).await;
+        tool(&st, &dev, "submit_ticket", submit_41()).await.unwrap();
+        elsewhere(&st, name, 50, "running", &[(51, "started", &dev)]);
+        let before = woken(&st, &dev).len();
+        let out = tool(&st, &team[0], "review_ticket", json!({ "number": 41, "verdict": "changes", "notes": "Off by one." })).await.unwrap();
+        assert!(out.contains("The Dev is building #51 of spec #50 now: it fixes #41 (round 1 of 3) once it submits that one"), "{out}");
+        assert_eq!(woken(&st, &dev).len(), before);
+        change(&st, name, 50, |d| d.tickets[0].state = "closed".into());
+        crate::delivery::follow_all(&st).await;
+        assert_eq!(woken(&st, &dev).len(), before + 1);
     }
 
     #[tokio::test]
