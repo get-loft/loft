@@ -35,8 +35,8 @@ use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
-use super::copies::Copies;
-use super::files::{self, Entry, Kind, Unpack};
+use super::copies::{self, Copies};
+use super::files::{self, Entry, Kind, Summed, Unpack};
 use super::remote::{End, Order, PIECE};
 use super::service::{self, Awake};
 use super::{File, Root, os};
@@ -51,7 +51,7 @@ const AGAIN: Duration = Duration::from_secs(1);
 const FILES: usize = 1000;
 
 /// How much lower than the user's own programs a job's priority is (`nice`).
-const NICE: i32 = 10;
+pub(super) const NICE: i32 = 10;
 
 /// How much of a command's output is kept while Loft doesn't take it, in bytes: past it the command waits, as in a full
 /// pipe. And how much of it goes in one call.
@@ -471,10 +471,43 @@ impl Running {
         self.send("end", |r| r.json(&End { code: Some(code), missing: missing.clone(), ..Default::default() })).await
     }
 
-    /// Makes this Mac's copy of `folder` what it is on the main Mac, with only the files that changed sent.
+    /// The checksums of those of `paths` that are files on the main Mac now.
+    async fn sums(&mut self, paths: &[String]) -> Result<Vec<Summed>, Halt> {
+        loop {
+            let answer = self.ask(reqwest::Method::POST, "/sums", |r| r.json(paths)).await?;
+            let said = tokio::select! {
+                said = answer.bytes() => said,
+                _ = stopped(&mut self.stop) => return Err(Halt::Stopped),
+            };
+            if let Ok(said) = said {
+                let sums = serde_json::Deserializer::from_slice(&said).into_iter().collect::<Result<_, _>>();
+                return Ok(sums.map_err(anyhow::Error::from)?);
+            }
+            // The connection broke.
+            tokio::time::sleep(AGAIN).await;
+        }
+    }
+
+    /// Makes this Mac's copy of `folder` what it is on the main Mac, with only the files sent that aren't in any copy its
+    /// agent has here.
     async fn copy(&mut self, ws: &Path, folder: String, entries: Arc<Vec<Entry>>) -> Result<(), Halt> {
         let at = ws.to_path_buf();
-        let need = blocking(move || files::mirror(&at, &folder, &entries)).await?;
+        let (mut others, maybe, mut need) = blocking(move || {
+            let need = files::mirror(&at, &folder, &entries)?;
+            Ok(copies::split(&at, &entries, need))
+        })
+        .await?;
+        for some in maybe.chunks(FILES) {
+            let sums = self.sums(some).await?;
+            let (at, aside, some) = (ws.to_path_buf(), self.parts(), some.to_vec());
+            let rest;
+            (others, rest) = blocking(move || {
+                let rest = others.reuse(&at, &aside, some, &sums)?;
+                Ok((others, rest))
+            })
+            .await?;
+            need.extend(rest);
+        }
         for some in need.chunks(FILES) {
             loop {
                 let mut answer = self.ask(reqwest::Method::POST, "/files", |r| r.json(some)).await?;

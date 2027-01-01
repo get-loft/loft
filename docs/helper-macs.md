@@ -4,6 +4,8 @@ A **Helper Mac** is another Mac of yours that runs heavy jobs for your Loft: lon
 as a render or a game test. Your agents, chat and memory stay on the main Mac. Everything here is in **Settings › Heavy
 jobs**. [ADR 0014](adr/0014-a-helper-mac-runs-loft-in-helper-mode.md) says why it works this way.
 
+Heavy jobs run at a low priority, on the main Mac too, so Loft and your own programs come first when the processor is full.
+
 ## Add one
 
 You need a second Mac with the same kind of processor as the main one, both on your [Tailscale](https://tailscale.com)
@@ -95,8 +97,11 @@ files there. Only add a Mac you are fine sharing with your agents. Agents on Cod
 the main Mac.
 
 - **Files:** a job gets a copy of the folder its agent named, under `~/.local/share/loft-helper/workspaces`. The
-  originals stay on the main Mac, and only the files the agent asked for come back. A copy unused for 2 days is deleted.
-- **One job folder per project:** only what changed in a folder is sent again, but a new folder is sent whole. So agents are
+  originals stay on the main Mac, and only the files the agent asked for come back. Files that computer already has in
+  another copy of the same agent aren't sent again, also when the folder is new. A copy unused for 2 days is deleted.
+  A program that writes to a file through a memory mapping may leave its times as they were: on a Mac until it closes the
+  mapping, on Linux also after. Such a change may not be sent until then, or until something else changes the file.
+- **One job folder per project:** a new folder starts without what the program built in the last one. So agents are
   told to keep one per project and refresh it before each job, never while a job that uses it runs or waits:
   `rsync -rlpc --delete --exclude .git --exclude .godot game/ jobs/game/`. What the program builds (here Godot's `.godot`)
   is excluded, so the refresh leaves it, and named with `--bring`, so it is there for the next job. Never with

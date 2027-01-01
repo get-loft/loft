@@ -16,7 +16,8 @@ pub struct HelperMac {
     pub id: String,
     pub name: String,
     pub at_once: u32,
-    pub last_seen_at: String,
+    /// When it last called. None when it never did.
+    pub last_seen_at: Option<String>,
     /// The user keeps it for themselves: it gets no more jobs.
     pub paused: bool,
     /// `mac`, `linux`, or `windows` for a Windows PC, whose helper runs in WSL.
@@ -1708,6 +1709,13 @@ CREATE TABLE IF NOT EXISTS pending_fyis (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS pending_fyis_agent ON pending_fyis(agent_id, id);
+-- The messages waiting for a busy agent, in order (agents::save_waiting): the next start delivers them after a crash.
+CREATE TABLE IF NOT EXISTS waiting_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    agent_id TEXT NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS waiting_messages_agent ON waiting_messages(agent_id, id);
 -- The All-time spend: one row, added to at every run end and never lowered.
 CREATE TABLE IF NOT EXISTS all_time_spend (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -2470,6 +2478,31 @@ impl Db {
         Ok(())
     }
 
+    /// Replaces what waits for the agent, in order.
+    pub fn set_waiting(&self, agent_id: &str, rows: &[String]) -> Result<()> {
+        let mut c = self.0.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM waiting_messages WHERE agent_id = ?1", [agent_id])?;
+        for data in rows {
+            tx.execute("INSERT INTO waiting_messages (agent_id, data) VALUES (?1, ?2)", params![agent_id, data])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What waits for every agent, as (agent id, data), each agent's in order.
+    pub fn waiting(&self) -> Result<Vec<(String, String)>> {
+        let c = self.0.lock().unwrap();
+        let mut st = c.prepare("SELECT agent_id, data FROM waiting_messages ORDER BY id")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn clear_waiting(&self) -> Result<()> {
+        self.0.lock().unwrap().execute("DELETE FROM waiting_messages", [])?;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn count_pending_fyis(&self, agent_id: &str) -> Result<usize> {
         let c = self.0.lock().unwrap();
@@ -2501,6 +2534,7 @@ impl Db {
         c.execute("DELETE FROM permissions WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pull_requests WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM pending_fyis WHERE agent_id = ?1", [id])?;
+        c.execute("DELETE FROM waiting_messages WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM port_ranges WHERE agent_id = ?1", [id])?;
         c.execute("DELETE FROM heartbeats WHERE agent_id = ?1", [id])?;
         // Its device's row stays until the device is gone, so Loft knows it for an orphan (simulator::tidy).
@@ -3387,12 +3421,13 @@ impl Db {
         Ok(rows)
     }
 
-    /// Saves a Helper Mac the user allowed. One allowed before gets the new name and key, and keeps its number.
+    /// Saves a Helper Mac the user allowed. One allowed before gets the new name and key, and
+    /// keeps its number and when it last called: for one that never did, that is when it was first allowed.
     pub fn save_helper_mac(&self, id: &str, name: &str, system: &str, key_hash: &str, at: &str) -> Result<()> {
         let c = self.0.lock().unwrap();
         c.execute(
             "INSERT INTO helper_macs (id, name, key_hash, created_at, last_seen_at, system) VALUES (?1, ?2, ?3, ?4, ?4, ?5)
-             ON CONFLICT (id) DO UPDATE SET name = ?2, key_hash = ?3, last_seen_at = ?4, system = ?5",
+             ON CONFLICT (id) DO UPDATE SET name = ?2, key_hash = ?3, system = ?5",
             params![id, name, key_hash, at, system],
         )?;
         Ok(())
@@ -3401,7 +3436,7 @@ impl Db {
     /// The Helper Macs, in the order they were added.
     pub fn helper_macs(&self) -> Result<Vec<HelperMac>> {
         let c = self.0.lock().unwrap();
-        let mut st = c.prepare("SELECT id, name, at_once, last_seen_at, paused, system FROM helper_macs ORDER BY created_at, rowid")?;
+        let mut st = c.prepare("SELECT id, name, at_once, NULLIF(last_seen_at, created_at), paused, system FROM helper_macs ORDER BY created_at, rowid")?;
         let rows = st.query_map([], helper_mac)?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -3409,7 +3444,7 @@ impl Db {
     /// The Helper Mac whose key has this hash.
     pub fn helper_mac_with(&self, key_hash: &str) -> Result<Option<HelperMac>> {
         let c = self.0.lock().unwrap();
-        Ok(c.query_row("SELECT id, name, at_once, last_seen_at, paused, system FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
+        Ok(c.query_row("SELECT id, name, at_once, NULLIF(last_seen_at, created_at), paused, system FROM helper_macs WHERE key_hash = ?1", [key_hash], helper_mac).optional()?)
     }
 
     pub fn helper_mac_seen(&self, id: &str, at: &str) -> Result<()> {
@@ -3432,7 +3467,7 @@ impl Db {
         let mut c = self.0.lock().unwrap();
         let tx = c.transaction()?;
         tx.execute("INSERT OR REPLACE INTO removed_helper_macs (key_hash, removed_at) SELECT key_hash, ?2 FROM helper_macs WHERE id = ?1", params![id, at])?;
-        let mac = tx.query_row("DELETE FROM helper_macs WHERE id = ?1 RETURNING id, name, at_once, last_seen_at, paused, system", [id], helper_mac).optional()?;
+        let mac = tx.query_row("DELETE FROM helper_macs WHERE id = ?1 RETURNING id, name, at_once, NULLIF(last_seen_at, created_at), paused, system", [id], helper_mac).optional()?;
         tx.commit()?;
         Ok(mac)
     }
