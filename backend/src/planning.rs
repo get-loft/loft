@@ -15215,6 +15215,64 @@ pub(crate) mod tests {
         assert!(st.db.get_delivery(slug, 50).unwrap().is_none(), "nothing started, so the resume can't make two");
     }
 
+    /// Issues #`ns` of project `name`, standalone tickets its Lead may start, with room for `max` running Deliveries.
+    async fn tickets_to_start(st: &AppState, fake: &Fake, name: &str, ns: &[i64], max: u32) -> Agent {
+        let slug = format!("octo/{name}");
+        let lead = busy(st, "Lofty", name, "lead");
+        for n in ns {
+            let ticket = gh_ticket(&slug, *n, "open", "x");
+            fake.route("GET", &format!("/repos/{slug}/issues/{n}"), 200, ticket.clone());
+            fake.route("POST", &format!("/repos/{slug}/issues/{n}/labels"), 200, json!([]));
+            crate::mirror::bring_in(st, name, &slug, &ticket).unwrap();
+        }
+        lead_may_resume(st, name, true).await;
+        crate::lead_delivery::put_route(State(st.clone()), Json(json!({ "project": name, "running_deliveries": max }))).await.ok().unwrap();
+        lead
+    }
+
+    #[tokio::test]
+    async fn a_delivery_waiting_for_the_users_answer_leaves_room_for_another_and_counts_again_once_answered() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/sd-waits";
+        // #41 is the Dev's, #42 is blocked by it.
+        let (dev, _) = building(&st, &fake, "sd-waits", &["qa"]).await;
+        let lead = tickets_to_start(&st, &fake, "sd-waits", &[50, 51], 1).await;
+        let err = tool(&st, &lead, "start_delivery", json!({ "ticket": 50 })).await.unwrap_err();
+        assert_eq!(err, "sd-waits already runs 1 of 1 Deliveries at once: spec #40. Start this one when one of them is done.");
+
+        // Its Dev asks the user: nobody can go on with it, so another one starts.
+        asks(&st, &dev, "Which store?").await;
+        tool(&st, &lead, "start_delivery", json!({ "ticket": 50 })).await.unwrap();
+        assert_eq!(st.db.get_delivery(slug, 50).unwrap().unwrap().state, "running");
+        let err = tool(&st, &lead, "start_delivery", json!({ "ticket": 51 })).await.unwrap_err();
+        assert!(err.contains("already runs 1 of 1 Deliveries at once: ticket #50.") && err.ends_with(" 1 more waits for the user and isn't counted."), "{err}");
+
+        // Answered: both run, above the limit, and only the next start is refused.
+        answer(&st, &questions(&st)[0], "The one with tax.").await;
+        let err = tool(&st, &lead, "start_delivery", json!({ "ticket": 51 })).await.unwrap_err();
+        assert!(err.contains("already runs 2 of 1") && err.contains("spec #40") && err.contains("ticket #50") && !err.contains("counted"), "{err}");
+        assert!([40, 50].iter().all(|n| st.db.get_delivery(slug, *n).unwrap().unwrap().state == "running"), "nothing is stopped or paused");
+        assert!(st.db.get_delivery(slug, 51).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_refused_start_names_the_deliveries_that_count_and_how_many_wait_for_the_user() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/sd-names";
+        let (_dev, _) = building(&st, &fake, "sd-names", &["qa"]).await;
+        let lead = tickets_to_start(&st, &fake, "sd-names", &[50], 1).await;
+        let mut d = delivery(&st, slug);
+        for (spec, state, ticket) in [(60, "running", "needs_human"), (70, "needs_human", "closed"), (80, "paused", "needs_human")] {
+            (d.spec, d.state) = (spec, state.into());
+            d.tickets = vec![crate::db::DeliveryTicket::new(spec + 1, "T", vec![], ticket)];
+            st.db.save_delivery(&d).unwrap();
+        }
+        let err = tool(&st, &lead, "start_delivery", json!({ "ticket": 50 })).await.unwrap_err();
+        assert_eq!(err, "sd-names already runs 1 of 1 Deliveries at once: spec #40. Start this one when one of them is done. 2 more wait for the user and aren't counted.");
+    }
+
     #[tokio::test]
     async fn a_delivery_wake_still_queued_keeps_the_delivery_from_stalling() {
         let st = state();

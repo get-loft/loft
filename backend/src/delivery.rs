@@ -3791,7 +3791,7 @@ pub fn mcp_tools() -> Vec<Value> {
 pub fn lead_mcp_tools() -> Vec<Value> {
     vec![json!({
         "name": "start_delivery",
-        "description": "As the Lead, where the project's option \"The Lead can start and resume Deliveries\" is on: start the Delivery of a spec or standalone ticket already published, like Start delivery does. Refused, with the reason, when you aren't the project's Lead, the Delivery already started, the spec has no tickets, a ticket isn't labelled ready-for-agent, none is ready, or the project already runs its maximum of Deliveries (it lists them).",
+        "description": "As the Lead, where the project's option \"The Lead can start and resume Deliveries\" is on: start the Delivery of a spec or standalone ticket already published, like Start delivery does. Refused, with the reason, when you aren't the project's Lead, the Delivery already started, the spec has no tickets, a ticket isn't labelled ready-for-agent, none is ready, or the project already runs its maximum of Deliveries (it lists them; one that only waits for the user doesn't count).",
         "inputSchema": { "type": "object", "properties": {
             "ticket": { "type": ["integer", "string"], "description": "The spec's (or standalone ticket's) GitHub issue number, or its Loft issue id." },
             "reason": { "type": "string", "description": "Why you start it now: it goes in the spec's thread." }
@@ -4055,17 +4055,21 @@ async fn start_by_lead(state: &AppState, me: &crate::db::Agent, args: &Value, no
             return Err(not_ready(off));
         }
     }
-    // A stalled Delivery counts: the Lead can resume it, and a usage limit stalls them all at once.
-    let running: Vec<String> = state
-        .db
-        .all_deliveries()
-        .map_err(|e| e.to_string())?
+    // A stalled Delivery counts: the Lead can resume it, and a usage limit stalls them all at once. One that only the
+    // user can move on doesn't.
+    let all = state.db.all_deliveries().map_err(|e| e.to_string())?;
+    let (waiting, running): (Vec<&Delivery>, Vec<&Delivery>) = all
         .iter()
-        .filter(|d| d.project.trim() == project && matches!(d.state.as_str(), "running" | "final_review" | "final_fixes" | "stalled"))
-        .map(subject)
-        .collect();
+        .filter(|d| d.project.trim() == project && matches!(d.state.as_str(), "running" | "final_review" | "final_fixes" | "stalled" | "needs_human"))
+        .partition(|d| only_waits_for_user(state, &all, d));
     if running.len() as u32 >= opts.running_deliveries {
-        return Err(format!("{project} already runs {} of {} Deliveries at once: {}. Start this one when one of them is done.", running.len(), opts.running_deliveries, running.join(", ")));
+        let more = match waiting.len() {
+            0 => String::new(),
+            1 => " 1 more waits for the user and isn't counted.".into(),
+            n => format!(" {n} more wait for the user and aren't counted."),
+        };
+        let names: Vec<String> = running.iter().map(|d| subject(d)).collect();
+        return Err(format!("{project} already runs {} of {} Deliveries at once: {}. Start this one when one of them is done.{more}", running.len(), opts.running_deliveries, names.join(", ")));
     }
     let started = start_from_issue(State(state.clone()), Path(t.id.clone())).await.map_err(|e| e.1)?.0;
     let why = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).unwrap_or("the Lead judged it ready");
@@ -4074,6 +4078,53 @@ async fn start_by_lead(state: &AppState, me: &crate::db::Agent, args: &Value, no
     crate::tasks::log_status(state, &t, &me.id, &text);
     let agent = started["agent_name"].as_str().unwrap_or("the team");
     Ok(format!("Started the Delivery of {what} \"{}\": {agent} has its first step.", t.title))
+}
+
+/// Whether no agent can go on with `d`, one of `all` the Deliveries, until the user acts: every ticket not closed is
+/// [`held_by_user`], or its final round waits for the user's answer or its decision after too many Change rounds. It
+/// doesn't count toward the project's running Deliveries (ADR 0006). A stalled one does, whatever its tickets wait on.
+fn only_waits_for_user(state: &AppState, all: &[Delivery], d: &Delivery) -> bool {
+    match d.state.as_str() {
+        "needs_human" => true,
+        "running" => {
+            let mut open = d.tickets.iter().filter(|t| t.state != "closed").peekable();
+            open.peek().is_some() && open.all(|t| held_by_user(state, all, d, t, &mut vec![]))
+        }
+        "final_review" => {
+            let pending = final_pending(d);
+            !pending.is_empty() && pending.iter().all(|r| asking(d, None, r).is_some())
+        }
+        "final_fixes" => asking(d, None, "dev").is_some(),
+        _ => false,
+    }
+}
+
+/// Whether ticket `t` of `d` waits for the user (its answer, its decision after too many Change rounds, or its approval
+/// of a design), or is blocked by a ticket that does, in `d` or in another Delivery under way. `seen` holds the tickets
+/// already looked at, so links in a loop end.
+fn held_by_user<'a>(state: &AppState, all: &'a [Delivery], d: &'a Delivery, t: &'a DeliveryTicket, seen: &mut Vec<(&'a str, i64, i64)>) -> bool {
+    let key = (d.repo.as_str(), d.spec, t.number);
+    if seen.contains(&key) {
+        return false;
+    }
+    seen.push(key);
+    match t.state.as_str() {
+        "needs_human" => true,
+        "review" => waits_for_answers(d, t),
+        "started" => t.wait_for == WAIT_USER || held_outside(state, all, &t.wait_for, seen),
+        "open" => {
+            waits_for_design(state, d, t, &DesignFacts::of(state, d))
+                || t.blocked_by.iter().filter_map(|n| d.ticket(*n)).any(|b| held_by_user(state, all, d, b, seen))
+                || t.waiting_on.iter().any(|w| held_outside(state, all, w, seen))
+        }
+        _ => false,
+    }
+}
+
+/// [`held_by_user`] of the ticket `blocker` names (`owner/repo#n`), in whichever Delivery under way has it.
+fn held_outside<'a>(state: &AppState, all: &'a [Delivery], blocker: &str, seen: &mut Vec<(&'a str, i64, i64)>) -> bool {
+    let Some((repo, n)) = parse_blocker(blocker) else { return false };
+    all.iter().filter(|o| under_way(o) && o.repo.eq_ignore_ascii_case(repo)).filter_map(|o| Some((o, o.ticket(n)?))).any(|(o, t)| held_by_user(state, all, o, t, seen))
 }
 
 /// The Loft issue of `d`'s spec (or standalone ticket): the one whose thread shows what the Lead did.
@@ -12323,6 +12374,101 @@ mod tests {
         let d = update(&st, repo, 10, |d| (d.design, d.ticket_mut(11).unwrap().state) = (None, "started".into())).unwrap();
         assert_eq!(waits(&d), [false, false]);
         assert!(!designable(&st, &d, None));
+    }
+
+    #[test]
+    fn a_delivery_only_waits_for_the_user_when_each_open_ticket_does_or_is_blocked_by_one_that_does() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/only-user";
+        prioritised(&st, repo, (10, "normal"), &[(11, "normal"), (12, "normal"), (13, "normal")]);
+        prioritised(&st, repo, (20, "normal"), &[(21, "normal")]);
+        let set = |spec: i64, f: &dyn Fn(&mut Delivery)| update(&st, repo, spec, |d| f(d)).unwrap();
+        let waits = |spec: i64| {
+            let all = st.db.all_deliveries().unwrap();
+            only_waits_for_user(&st, &all, all.iter().find(|d| d.repo == repo && d.spec == spec).unwrap())
+        };
+        let ticket = |n: i64, state: &str| set(10, &|d| d.ticket_mut(n).unwrap().state = state.into());
+        let question = |ticket: Option<i64>, role: &str| Question { ticket, role: role.into(), agent: "a".into(), round: 0, text: "Which?".into(), at: crate::db::now(), answer: String::new() };
+        assert!(!waits(10), "three tickets ready");
+
+        // #11 waits for the user's decision, #12 is blocked by it, #13 by #12.
+        set(10, &|d| {
+            d.ticket_mut(11).unwrap().state = "needs_human".into();
+            d.ticket_mut(12).unwrap().blocked_by = vec![11];
+            d.ticket_mut(13).unwrap().blocked_by = vec![12];
+        });
+        assert!(waits(10));
+        for state in ["started", "review", "changes", "closing", "elsewhere"] {
+            ticket(12, state);
+            assert!(!waits(10), "#12 is {state}");
+        }
+        ticket(12, "open");
+        set(10, &|d| d.ticket_mut(13).unwrap().blocked_by = vec![]);
+        assert!(!waits(10), "#13 is ready");
+        ticket(13, "closed");
+        assert!(waits(10));
+
+        // The Dev's question, then its answer.
+        set(10, &|d| (d.ticket_mut(11).unwrap().state, d.ticket_mut(11).unwrap().wait_for) = ("started".into(), WAIT_USER.into()));
+        assert!(waits(10));
+        set(10, &|d| d.ticket_mut(11).unwrap().wait_for = String::new());
+        assert!(!waits(10));
+        // In review: every reviewer still to give its verdict asked.
+        set(10, &|d| {
+            let t = d.ticket_mut(11).unwrap();
+            t.state = "review".into();
+            t.verdicts = ["qa", "security"].map(|r| (r.to_string(), "pending".to_string())).into();
+            d.questions = vec![question(Some(11), "qa")];
+        });
+        assert!(!waits(10), "Security still reviews");
+        set(10, &|d| d.questions.push(question(Some(11), "security")));
+        assert!(waits(10));
+
+        // #21 is blocked by #11, in another Delivery, and its Dev may have said so itself. A loop of links ends.
+        set(20, &|d| d.ticket_mut(21).unwrap().waiting_on = vec![format!("{repo}#11")]);
+        assert!(waits(20));
+        set(20, &|d| (d.ticket_mut(21).unwrap().state, d.ticket_mut(21).unwrap().waiting_on, d.ticket_mut(21).unwrap().wait_for) = ("started".into(), vec![], format!("{repo}#11")));
+        assert!(waits(20));
+        set(20, &|d| d.ticket_mut(21).unwrap().wait_for = "octo/elsewhere#3".into());
+        assert!(!waits(20), "an issue no Delivery has");
+        set(20, &|d| (d.ticket_mut(21).unwrap().state, d.ticket_mut(21).unwrap().wait_for, d.ticket_mut(21).unwrap().waiting_on) = ("open".into(), String::new(), vec![format!("{repo}#21")]));
+        assert!(!waits(20));
+
+        // Stalled for another reason: it counts, whatever its tickets wait on.
+        set(10, &|d| (d.state, d.stall_reason, d.resume_to) = ("stalled".into(), "usage_limit".into(), "running".into()));
+        assert!(!waits(10));
+        // Every ticket closed: its final review and its fixes count until their agents ask the user.
+        set(10, &|d| {
+            (d.state, d.questions, d.dev) = ("running".into(), vec![], "a".into());
+            d.tickets.iter_mut().for_each(|t| t.state = "closed".into());
+        });
+        assert!(!waits(10), "on its way to the final review");
+        for (state, role) in [("final_review", "code_reviewer"), ("final_fixes", "dev")] {
+            set(10, &|d| (d.state, d.questions) = (state.into(), vec![]));
+            assert!(!waits(10), "{state}");
+            set(10, &|d| d.questions = vec![question(None, role)]);
+            assert!(waits(10), "{state}");
+        }
+        set(10, &|d| d.state = "needs_human".into());
+        assert!(waits(10));
+    }
+
+    #[test]
+    fn a_delivery_whose_tickets_wait_for_the_design_only_waits_for_the_user() {
+        let st = crate::tasks::tests::state();
+        let repo = "octo/only-design";
+        prioritised(&st, repo, (10, "normal"), &[(11, "normal"), (12, "normal")]);
+        mark_needs_design(&st, repo, 10, 11);
+        update(&st, repo, 10, |d| d.ticket_mut(12).unwrap().blocked_by = vec![11]).unwrap();
+        let waits = || {
+            let all = st.db.all_deliveries().unwrap();
+            only_waits_for_user(&st, &all, all.iter().find(|d| d.repo == repo).unwrap())
+        };
+        assert!(!waits(), "the Design step is off");
+        design_step_on(&st, "prio");
+        assert!(waits());
+        update(&st, repo, 10, |d| d.design = Some(crate::db::Design { dir: "/m".into(), mockups: vec![], tickets: vec![11], by: "iris".into(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false })).unwrap();
+        assert!(!waits(), "approved: #11 is ready");
     }
 
     #[test]
