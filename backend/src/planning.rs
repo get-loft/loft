@@ -1412,6 +1412,28 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
             let (bid, open) = external[&(r.clone(), *bn)];
             links.push((r.clone(), *bn, Some(bid), None, open));
         }
+        let mut blockers = vec![];
+        for (brepo, bn, bid, at, _) in links.iter().cloned() {
+            blockers.push(shown(&brepo, bn));
+            let dk = format!("{n}/{}", seen_from(repo, &brepo, bn));
+            if matches!(state.db.published_issue(repo, "blocked_by", &dk), Ok(Some(_))) {
+                continue;
+            }
+            let bid = issue_id(state, &brepo, bn, bid).await.map_err(|e| format!("{e} {retry}"))?;
+            if let Some(b) = at {
+                made[b] = Some((brepo.clone(), bn, Some(bid)));
+            }
+            let path = format!("/repos/{repo}/issues/{n}/dependencies/blocked_by");
+            if let Err(e) = crate::github::request(state, reqwest::Method::POST, &path, Some(json!({ "issue_id": bid }))).await {
+                // Linked before but never recorded: GitHub turns the second link down, which is fine.
+                let have = crate::github::get(state, &format!("{path}?per_page=100")).await.unwrap_or(Value::Null);
+                if !have.as_array().into_iter().flatten().any(|d| d["number"].as_i64() == Some(bn) && same_repo(&repo_of(d, repo), &brepo)) {
+                    return Err(format!("Couldn't mark {} as blocked by {}: {e}. {retry}", shown(repo, n), shown(&brepo, bn)));
+                }
+            }
+            state.db.record_published_issue(repo, "blocked_by", &dk, bn).map_err(|e| e.to_string())?;
+        }
+        // Only once its links are on GitHub: the Delivery reads them there, so a ticket whose link failed would look free.
         // The Delivery builds the tickets in the spec's repo; one in another repo is published and linked only.
         // A blocker outside the spec's repo, or outside these tickets, is waited on until it closes.
         match spec {
@@ -1436,27 +1458,6 @@ async fn publish_tickets(state: &AppState, all: &Agent, me: &Agent, args: &Value
                     crate::delivery::mark_needs_design(state, &slug, n, n);
                 }
             }
-        }
-        let mut blockers = vec![];
-        for (brepo, bn, bid, at, _) in links {
-            blockers.push(shown(&brepo, bn));
-            let dk = format!("{n}/{}", seen_from(repo, &brepo, bn));
-            if matches!(state.db.published_issue(repo, "blocked_by", &dk), Ok(Some(_))) {
-                continue;
-            }
-            let bid = issue_id(state, &brepo, bn, bid).await.map_err(|e| format!("{e} {retry}"))?;
-            if let Some(b) = at {
-                made[b] = Some((brepo.clone(), bn, Some(bid)));
-            }
-            let path = format!("/repos/{repo}/issues/{n}/dependencies/blocked_by");
-            if let Err(e) = crate::github::request(state, reqwest::Method::POST, &path, Some(json!({ "issue_id": bid }))).await {
-                // Linked before but never recorded: GitHub turns the second link down, which is fine.
-                let have = crate::github::get(state, &format!("{path}?per_page=100")).await.unwrap_or(Value::Null);
-                if !have.as_array().into_iter().flatten().any(|d| d["number"].as_i64() == Some(bn) && same_repo(&repo_of(d, repo), &brepo)) {
-                    return Err(format!("Couldn't mark {} as blocked by {}: {e}. {retry}", shown(repo, n), shown(&brepo, bn)));
-                }
-            }
-            state.db.record_published_issue(repo, "blocked_by", &dk, bn).map_err(|e| e.to_string())?;
         }
         made[i] = Some((repo.to_string(), n, id));
         let by = if blockers.is_empty() { String::new() } else { format!(", blocked by {}", blockers.join(", ")) };
@@ -4407,6 +4408,249 @@ pub(crate) mod tests {
         });
         crate::delivery::blocker_closed(&st, "octo/ext-free", 9, slug).await;
         assert_eq!(woken(&st, &lead).len(), wakes + 1);
+    }
+
+    /// GitHub's list of what blocks ticket #n of `slug`: each open issue as its repo and number.
+    fn blocked_on(fake: &Fake, slug: &str, n: i64, by: &[(&str, i64)]) {
+        let list: Vec<Value> = by.iter().map(|(r, b)| json!({ "number": b, "state": "open", "repository_url": format!("{}/repos/{r}", crate::github::api_base()) })).collect();
+        fake.route("GET", &format!("/repos/{slug}/issues/{n}/dependencies/blocked_by"), 200, json!(list));
+    }
+
+    fn ready_now(st: &AppState, slug: &str) -> Vec<i64> {
+        crate::delivery::ready_tickets(st, &delivery(st, slug)).iter().map(|t| t.number).collect()
+    }
+
+    #[tokio::test]
+    async fn a_blocker_added_on_github_holds_a_ticket_that_hasnt_started_and_no_other() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dl-added";
+        let (a, m) = planned(&st, &fake, "dl-added", vec![ticket("Store", &[]), ticket("API", &[]), ticket("UI", &[])]).await;
+        let lead = busy(&st, "Lofty", "dl-added", "lead");
+        busy(&st, "One", "dl-added", "dev");
+        busy(&st, "Two", "dl-added", "dev");
+        press(&st, &a, &m).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "One" })).await.unwrap();
+
+        // #41 started: a blocker added now doesn't stop it. #42 waits for it, and #43 for an issue of another repo.
+        blocked_on(&fake, slug, 41, &[("octo/ext-added", 9)]);
+        blocked_on(&fake, slug, 42, &[(slug, 41)]);
+        blocked_on(&fake, slug, 43, &[("octo/ext-added", 9)]);
+        let err = tool(&st, &lead, "assign_ticket", json!({ "ticket": 42, "dev": "Two" })).await.unwrap_err();
+        assert_eq!(err, "#42 is blocked by #41: assign it once they close.");
+        let err = tool(&st, &lead, "assign_ticket", json!({ "ticket": 43, "dev": "Two" })).await.unwrap_err();
+        assert!(err.contains("is blocked by octo/ext-added#9"), "{err}");
+        assert!(ready_now(&st, slug).is_empty());
+        let started = delivery(&st, slug).tickets[0].clone();
+        assert_eq!((started.state.as_str(), started.waiting_on.len()), ("started", 0));
+    }
+
+    #[tokio::test]
+    async fn a_blocker_added_on_github_takes_its_ticket_off_the_list_the_lead_is_woken_with() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dl-listed";
+        let (a, m) = planned(&st, &fake, "dl-listed", vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let lead = busy(&st, "Lofty", "dl-listed", "lead");
+        busy(&st, "One", "dl-listed", "dev");
+        press(&st, &a, &m).await.unwrap();
+        blocked_on(&fake, slug, 42, &[(slug, 41)]);
+        crate::delivery::advance(&st, slug, 40).await;
+        let brief = woken(&st, &lead).pop().unwrap();
+        assert!(brief.contains("Ready to hand out now: #41.") && brief.contains("blocked by #41"), "{brief}");
+    }
+
+    #[tokio::test]
+    async fn a_blocker_removed_on_github_frees_its_ticket_and_wakes_the_lead_once() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dl-removed";
+        read_issue(&fake, "octo/ext-removed", 9, "open");
+        let (a, m) = planned(&st, &fake, "dl-removed", vec![ticket("Store", &[]), ticket("API", &["octo/ext-removed#9"]), ticket("UI", &["Store"])]).await;
+        let lead = busy(&st, "Lofty", "dl-removed", "lead");
+        busy(&st, "One", "dl-removed", "dev");
+        busy(&st, "Two", "dl-removed", "dev");
+        press(&st, &a, &m).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "One" })).await.unwrap();
+        blocked_on(&fake, slug, 42, &[("octo/ext-removed", 9)]);
+        blocked_on(&fake, slug, 43, &[(slug, 41)]);
+        let wakes = woken(&st, &lead).len();
+        crate::delivery::retry(&st, slug).await;
+        assert_eq!((ready_now(&st, slug), woken(&st, &lead).len()), (vec![], wakes), "nothing changed");
+
+        blocked_on(&fake, slug, 42, &[]);
+        blocked_on(&fake, slug, 43, &[]);
+        crate::delivery::retry(&st, slug).await;
+        assert_eq!(ready_now(&st, slug), [42, 43]);
+        let w = woken(&st, &lead);
+        assert_eq!(w.len(), wakes + 1);
+        assert!(w.last().unwrap().contains("What blocked #42 and #43 was removed on GitHub: ready to hand out now."), "{w:?}");
+        crate::delivery::retry(&st, slug).await;
+        assert_eq!(woken(&st, &lead).len(), wakes + 1);
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 42, "dev": "Two" })).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_ticket_whose_blocker_couldnt_be_linked_joins_its_delivery_once_published_again() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dl-unlinked";
+        let (a, m) = planned(&st, &fake, "dl-unlinked", vec![ticket("Store", &[])]).await;
+        let dev = busy(&st, "Builder", "dl-unlinked", "dev");
+        press(&st, &a, &m).await.unwrap();
+        // #42 is published while #41 is built, and GitHub turns its link down: it has none there.
+        tickets_repo(&fake, slug, 40, &[42]);
+        read_issue(&fake, slug, 41, "open");
+        let links = format!("/repos/{slug}/issues/42/dependencies/blocked_by");
+        fake.route("POST", &links, 502, json!({ "message": "Server Error" }));
+        blocked_on(&fake, slug, 42, &[]);
+        let both = || vec![ticket("Store", &[]), ticket("API", &["Store"])];
+        let err = publish_tickets(&st, &a, Some(40), both()).await.unwrap_err();
+        assert!(err.starts_with("Couldn't mark #42 as blocked by #41: GitHub 502"), "{err}");
+        crate::delivery::retry(&st, slug).await;
+        assert_eq!(delivery(&st, slug).tickets.iter().map(|t| t.number).collect::<Vec<_>>(), [41], "never handed out without its blocker");
+
+        fake.route("POST", &links, 201, json!({}));
+        blocked_on(&fake, slug, 42, &[(slug, 41)]);
+        publish_tickets(&st, &a, Some(40), both()).await.unwrap();
+        crate::delivery::retry(&st, slug).await;
+        let d = delivery(&st, slug);
+        assert_eq!((d.tickets[1].number, d.tickets[1].state.as_str(), d.tickets[1].blocked_by.clone()), (42, "open", vec![41]));
+        assert_eq!(woken(&st, &dev).len(), 1, "only #41");
+    }
+
+    #[tokio::test]
+    async fn without_a_lead_blockers_added_and_removed_on_github_hold_and_start_the_next_ticket() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dl-alone";
+        let (a, m) = planned(&st, &fake, "dl-alone", vec![ticket("Store", &[]), ticket("API", &[])]).await;
+        let dev = busy(&st, "Builder", "dl-alone", "dev");
+        press(&st, &a, &m).await.unwrap();
+        blocked_on(&fake, slug, 42, &[("octo/ext-alone", 9)]);
+        read_issue(&fake, "octo/ext-alone", 9, "open");
+        crate::delivery::ticket_closed(&st, slug, 41);
+        crate::delivery::retry(&st, slug).await;
+        assert_eq!(delivery(&st, slug).tickets[1].state, "open");
+        assert_eq!(delivery(&st, slug).tickets[1].waiting_on, ["octo/ext-alone#9"]);
+
+        blocked_on(&fake, slug, 42, &[]);
+        crate::delivery::retry(&st, slug).await;
+        assert_eq!(delivery(&st, slug).tickets[1].state, "started");
+        assert!(woken(&st, &dev).last().unwrap().contains("build ticket #42"));
+    }
+
+    #[tokio::test]
+    async fn blockers_loft_knows_stay_when_github_doesnt_answer_and_a_hand_out_goes_on() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dl-silent";
+        let (a, m) = planned(&st, &fake, "dl-silent", vec![ticket("Store", &[]), ticket("API", &["Store"])]).await;
+        let lead = busy(&st, "Lofty", "dl-silent", "lead");
+        busy(&st, "One", "dl-silent", "dev");
+        press(&st, &a, &m).await.unwrap();
+        for n in [41, 42] {
+            fake.route("GET", &format!("/repos/{slug}/issues/{n}/dependencies/blocked_by"), 502, json!({ "message": "Server Error" }));
+        }
+        let err = tool(&st, &lead, "assign_ticket", json!({ "ticket": 42, "dev": "One" })).await.unwrap_err();
+        assert!(err.contains("is blocked by #41"), "{err}");
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "One" })).await.unwrap();
+        assert_eq!(delivery(&st, slug).tickets[0].state, "started");
+    }
+
+    #[tokio::test]
+    async fn blockers_are_read_only_for_tickets_not_started_while_a_dev_is_free_and_answer_304_unchanged() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dl-reads";
+        let (a, m) = planned(&st, &fake, "dl-reads", vec![ticket("Store", &[]), ticket("API", &["Store"])]).await;
+        let lead = busy(&st, "Lofty", "dl-reads", "lead");
+        busy(&st, "One", "dl-reads", "dev");
+        press(&st, &a, &m).await.unwrap();
+        tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "One" })).await.unwrap();
+        blocked_on(&fake, slug, 42, &[(slug, 41)]);
+        let reads = |n: i64| fake.seen(&format!("/repos/{slug}/issues/{n}/dependencies/blocked_by")).iter().filter(|s| s.method == "GET").count();
+        let before = (reads(41), reads(42));
+        // The only Dev builds #41: nothing can be handed out, so nothing is read.
+        crate::delivery::retry(&st, slug).await;
+        assert_eq!((reads(41), reads(42)), before);
+        // With one free, only #42 is, and its ETag is kept for the next time.
+        busy(&st, "Two", "dl-reads", "dev");
+        fake.with_headers("GET", &format!("/repos/{slug}/issues/42/dependencies/blocked_by"), &[("etag", "\"v1\"")]);
+        crate::delivery::retry(&st, slug).await;
+        assert_eq!((reads(41), reads(42)), (before.0, before.1 + 1));
+        assert_eq!(st.mirror.wait_etags.lock().unwrap().get(&format!("{slug}#42/blocked_by")).map(String::as_str), Some("\"v1\""));
+    }
+
+    #[tokio::test]
+    async fn tickets_that_block_each_other_stall_the_delivery_and_say_which() {
+        for with_lead in [true, false] {
+            let st = state();
+            let fake = own_fake(&st);
+            let name = if with_lead { "dl-ring" } else { "dl-ring-alone" };
+            let slug = &format!("octo/{name}");
+            let (a, m) = planned(&st, &fake, name, vec![ticket("Store", &[]), ticket("API", &[]), ticket("UI", &[])]).await;
+            let lead = with_lead.then(|| busy(&st, "Lofty", name, "lead"));
+            busy(&st, "One", name, "dev");
+            press(&st, &a, &m).await.unwrap();
+            if let Some(lead) = &lead {
+                tool(&st, lead, "assign_ticket", json!({ "ticket": 41, "dev": "One" })).await.unwrap();
+            }
+            blocked_on(&fake, slug, 42, &[(slug, 43)]);
+            blocked_on(&fake, slug, 43, &[(slug, 42)]);
+            // While #41 is being built the Delivery isn't standing still.
+            crate::delivery::retry(&st, slug).await;
+            assert_eq!(delivery(&st, slug).state, "running");
+
+            crate::delivery::ticket_closed(&st, slug, 41);
+            crate::delivery::retry(&st, slug).await;
+            let d = delivery(&st, slug);
+            assert_eq!((d.state.as_str(), d.stall_reason.as_str()), ("stalled", "blocker_loop"));
+            assert_eq!({ let mut on = d.stalled_on.clone(); on.sort(); on }, [42, 43]);
+            let why = "ickets block each other in a loop (#42 → #43 → #42): remove one of those links on GitHub, then Resume";
+            assert!(stalled_items(&st)[0].to_string().contains(why), "{:?}", stalled_items(&st));
+            if let Some(lead) = &lead {
+                assert!(woken(&st, lead).last().unwrap().contains(why), "{:?}", woken(&st, lead));
+            }
+
+            // Resumed with the loop still there, it stalls again; with a link gone, it goes on.
+            subs(&st, &fake, slug, &["closed", "open", "open"]);
+            crate::delivery::resume(&st, slug, 40).await.unwrap();
+            assert_eq!(delivery(&st, slug).stall_reason, "blocker_loop");
+            blocked_on(&fake, slug, 42, &[]);
+            crate::delivery::resume(&st, slug, 40).await.unwrap();
+            assert_eq!(delivery(&st, slug).state, "running");
+            assert_eq!(delivery(&st, slug).tickets[1].state, if with_lead { "open" } else { "started" });
+        }
+    }
+
+    #[tokio::test]
+    async fn start_reads_blockers_changed_since_the_tickets_were_published() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/dl-prestart";
+        let (a, m) = planned(&st, &fake, "dl-prestart", vec![ticket("Store", &[]), ticket("API", &["Store"])]).await;
+        let dev = busy(&st, "Builder", "dl-prestart", "dev");
+        blocked_on(&fake, slug, 41, &[(slug, 42)]);
+        blocked_on(&fake, slug, 42, &[(slug, 41)]);
+        let err = press(&st, &a, &m).await.unwrap_err();
+        assert!(err.1.ends_with("Tickets block each other in a loop (#41 → #42 → #41): remove one of those links first."), "{}", err.1);
+        // Turned around on GitHub: #42 goes first.
+        blocked_on(&fake, slug, 42, &[]);
+        press(&st, &a, &m).await.unwrap();
+        assert!(woken(&st, &dev).last().unwrap().contains("build ticket #42"));
+    }
+
+    #[tokio::test]
+    async fn a_ticket_that_started_ends_a_wait_so_its_blockers_make_no_loop() {
+        let st = state();
+        for (repo, ticket, on) in [("octo/b", 2, "octo/c#3"), ("octo/c", 3, "octo/a#1")] {
+            crate::delivery::record_spec(&st, repo, 1, "p", "pl", "");
+            crate::delivery::record_ticket_waiting(&st, repo, 1, ticket, "T", vec![], vec![on.into()]);
+        }
+        assert!(crate::delivery::wait_loop(&st, ("octo/a", 1), ("octo/b", 2)).is_some());
+        crate::delivery::update(&st, "octo/c", 1, |d| d.tickets[0].state = "started".into());
+        assert_eq!(crate::delivery::wait_loop(&st, ("octo/a", 1), ("octo/b", 2)), None);
     }
 
     #[tokio::test]
@@ -13672,9 +13916,10 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn the_lead_is_refused_every_stall_that_is_not_transient_with_its_reason() {
-        let cases: [(&str, &str, bool, &str); 9] = [
+        let cases: [(&str, &str, bool, &str); 10] = [
             ("wait_gone", "stalled", false, "waited on an issue or agent that is gone"),
             ("blocker_gone", "stalled", false, "gone or that Loft can no longer read"),
+            ("blocker_loop", "stalled", false, "block each other in a loop"),
             ("ci_missing", "stalled", false, "aren't on its branch"),
             ("no_call", "stalled", true, "asking the user a question"),
             ("api_error", "stalled", true, "asking the user a question"),
