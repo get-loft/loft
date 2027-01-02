@@ -221,7 +221,7 @@ Any computer of the user's, approved by them, that runs heavy jobs for this Loft
 _Avoid_: Worker, runner, node, server, remote machine, helper (alone, in what the user reads: that is Loft's program there)
 
 **Rented computer**:
-A Linux computer Loft rents from a provider (NVIDIA Brev) when enough heavy jobs that may run on any computer wait, and deletes when they are done. Off until the user turns it on and sets what it may cost. It isn't the user's, so it isn't a helper computer in what the user reads, and it reaches nothing of Loft but what a helper calls.
+A Linux computer Loft rents from a provider (NVIDIA Brev) when enough heavy jobs that may run on any computer wait, and deletes when they are done. Loft may have several at the same time, up to the number the user chose. Off until the user turns it on and sets what it may cost. It isn't the user's, so it isn't a helper computer in what the user reads, and it reaches nothing of Loft but what a helper calls.
 _Avoid_: Cloud machine, instance, server, VM, rental
 
 **Heavy job**:

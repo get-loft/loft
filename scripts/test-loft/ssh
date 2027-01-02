@@ -3,13 +3,15 @@
 # (47420) is the one here that its connection was to bring there; before that, nothing answers.
 d=$(cd "$(dirname "$0")/.." && pwd -P)/brev
 echo "$*" | head -1 >> "$d/ssh-calls"
+port=
 for a; do
-  case $a in 127.0.0.1:47420:127.0.0.1:*) echo "${a##*:}" > "$d/port" ;; esac
+  case $a in 127.0.0.1:47420:127.0.0.1:*) port=${a##*:} ;; esac
   name=$last last=$a
 done
-[ -e "$d/there/$name" ] && [ -e "$d/port" ] || exit 255
+[ -z "$port" ] || echo "$port" > "$d/port-$name"
+[ -e "$d/there/$name" ] && [ -e "$d/port-$name" ] || exit 255
 export HOME="$d/homes/$name" SHELL=/bin/bash
 mkdir -p "$HOME" && cd "$HOME" || exit 255
 # A Mac has no setsid.
 command -v setsid >/dev/null || last=$(printf '%s' "$last" | sed 's/setsid nohup/nohup/')
-sh -c "$(printf '%s' "$last" | sed "s/47420/$(cat "$d/port")/")"
+sh -c "$(printf '%s' "$last" | sed "s/47420/$(cat "$d/port-$name")/")"
