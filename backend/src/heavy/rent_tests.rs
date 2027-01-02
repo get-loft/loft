@@ -493,7 +493,7 @@ async fn one_whose_watch_crashed_is_deleted_and_no_other_is_rented_until_it_is_g
     assert_eq!(turn(&st, json!({ "jobs": 1 })).await, 200);
 
     let next = heavy(&st, &a, &["--any-computer", "pwd", "-P"]);
-    until("the next to wait", 30, || for_rented(&st).len() == 1).await;
+    until("the next to wait too", 30, || st.heavy.queue().waiting().len() == 2).await;
     tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!((p.asked().len(), p.there().len()), (1, 1), "no other beside it");
     // Renting turned off doesn't keep it.
