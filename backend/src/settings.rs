@@ -114,16 +114,18 @@ pub struct Push {
     pub relay_url: String,
 }
 
-/// Whether Loft rents a computer for heavy jobs that wait, and which.
+/// Whether Loft rents computers for heavy jobs that wait, and which.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Rent {
     pub on: bool,
     /// The kinds of computer allowed, as the provider names them, the preferred one first.
     pub kinds: Vec<String>,
-    /// The highest price per hour and the most to spend in a month, in dollars. 0: not chosen yet.
+    /// The highest price per hour of each and the most to spend in a month on all together, in dollars. 0: not chosen yet.
     pub price: f64,
     pub month: f64,
+    /// How many it may rent at the same time. 1 when it isn't said, so nobody pays for more than they chose.
+    pub computers: u32,
     /// How many jobs wait before it rents one, and after how many minutes it does for fewer.
     pub jobs: u32,
     pub minutes: u32,
@@ -131,7 +133,7 @@ pub struct Rent {
 
 impl Default for Rent {
     fn default() -> Self {
-        Self { on: false, kinds: vec![], price: 0.0, month: 0.0, jobs: 5, minutes: 15 }
+        Self { on: false, kinds: vec![], price: 0.0, month: 0.0, computers: 1, jobs: 5, minutes: 15 }
     }
 }
 
@@ -141,6 +143,9 @@ impl Rent {
         let money = |m: f64| (0.0..=100_000.0).contains(&m);
         if !money(self.price) || !money(self.month) {
             return Some("The highest price and the monthly limit must be amounts from 0 to 100000 dollars");
+        }
+        if let Some(why) = rent_computers_refused(&self.computers.into()) {
+            return Some(why);
         }
         if !(1..=100).contains(&self.jobs) {
             return Some("Jobs to wait for must be a whole number from 1 to 100");
@@ -157,6 +162,11 @@ impl Rent {
         }
         None
     }
+}
+
+/// Why the setting refuses `v` as the number of computers rented at the same time.
+pub fn rent_computers_refused(v: &serde_json::Value) -> Option<&'static str> {
+    (!v.as_u64().is_some_and(|n| (1..=5).contains(&n))).then_some("Computers at the same time must be a whole number from 1 to 5")
 }
 
 impl Default for Push {

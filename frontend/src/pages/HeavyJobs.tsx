@@ -39,7 +39,7 @@ export function HeavyJobs() {
       >
         {jobs ? <Computers jobs={jobs} onSaved={reload} /> : failed ? <p className="text-[12.5px] text-fg-3">Your computers show here once Loft can read its heavy jobs.</p> : <Loading what="your computers" />}
       </SettingsCard>
-      {jobs ? jobs.rent && <RentedComputers rent={jobs.rent} onChanged={reload} /> : !failed && <SettingsCard id="heavy-rent" title="Rented computers" loading />}
+      {jobs ? jobs.rent && <RentedComputers rent={jobs.rent} running={jobs.running} onChanged={reload} /> : !failed && <SettingsCard id="heavy-rent" title="Rented computers" loading />}
       <Jobs jobs={jobs} failed={failed} onChanged={reload} onRetry={retry} />
       {adding && jobs && <AddHelperMac jobs={jobs} onChanged={reload} onClose={() => setAdding(false)} />}
     </>

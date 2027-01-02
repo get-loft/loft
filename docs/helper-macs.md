@@ -65,10 +65,14 @@ install its command line tool on the main Mac and log in with `brev login`. The 
 Linux computer.
 
 In **Settings › Heavy jobs › Rented computers**, choose the kinds of computer in the order you prefer them, the highest
-price per hour, a monthly limit, how many jobs to wait for (5) and the longest wait (15 minutes). Then turn it on.
+price per hour of each, a monthly limit for all together, how many computers at the same time (1 to 5, and 1 until you change it), how many jobs to wait for (5) and the longest wait (15 minutes). Then turn it on.
 
 - **Which jobs:** those that wait and may run on any computer (`loft-heavy --any-computer`). While there is room on your own
-  computers they run there, and nothing is rented. One is rented at a time.
+  computers they run there, and nothing is rented.
+- **How many:** while as many jobs still wait, or one for as long, once the rented computer is ready and full, Loft rents the next, up
+  to your number. It starts one at a time, and only when an hour of each, the new one too, is left of the monthly limit. When
+  it can't rent one more, the jobs wait for the computers there are. Lower the number and no job is cut: Loft rents no more, and
+  those over it go once they are idle.
 - **Which kind:** one without a graphics card suits tests and builds, which need processors, and usually costs less. Choose
   one with a graphics card for renders and other jobs that use it.
   To find one, type part of its name, its card, or its size (`16 CPUs`).
@@ -77,7 +81,7 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
 - **Which computer:** the first kind on your list. When it isn't offered, costs more than you allow or isn't ready within
   15 minutes, Loft deletes it and tries the next. When none works, the jobs go back to the queue, or end when no computer of yours
   has the programs they need. Both say why.
-- **Deleted:** after 5 minutes with no job, at once when no job waits for it any more before it is ready, after 8 hours at most, a
+- **Deleted:** each on its own, after 5 minutes with no job, at once when no job waits for it any more before it is ready, after 8 hours at most, a
   little before the monthly limit is reached, when you turn renting off and when Loft restarts. A job it still had goes back to the queue. Loft asks Brev until the computer is gone, and
   **Needs you** says so when it still isn't after 10 minutes: it may still cost money, so look for it in Brev.
 - **While your Mac is off or asleep, or Loft isn't running, nothing deletes it.** Loft does so once it runs again.

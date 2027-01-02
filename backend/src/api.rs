@@ -138,6 +138,9 @@ pub async fn put_settings(State(state): State<AppState>, Json(body): Json<Value>
     if let Some(why) = body.get("build_output_days").and_then(crate::settings::build_output_days_refused).or_else(|| body.get("idle_clone_days").and_then(crate::settings::idle_clone_days_refused)).or_else(|| body.get("transcript_days").and_then(crate::settings::transcript_days_refused)).or_else(|| body.get("notes_warn_mb").and_then(crate::settings::notes_warn_mb_refused)).or_else(|| body.get("loft_warn_gb").and_then(crate::settings::loft_warn_gb_refused)).or_else(|| body.get("disk_writes_day_gb").and_then(crate::settings::disk_writes_day_gb_refused)).or_else(|| body.get("ci_slots").and_then(crate::settings::ci_slots_refused)).or_else(|| body.get("max_agents").and_then(crate::settings::max_agents_refused)).or_else(|| body.get("heavy_jobs").and_then(crate::settings::heavy_jobs_refused)) {
         return Err(bad(why));
     }
+    if let Some(why) = body.get("rent").and_then(|r| r.get("computers")).and_then(crate::settings::rent_computers_refused) {
+        return Err(bad(why));
+    }
     // Keys a client leaves out keep their saved value, so a client can send only what it changed.
     let mut merged = serde_json::to_value(state.settings.get()).map_err(|e| bad(e.to_string()))?;
     if let Some(o) = merged.as_object_mut() {

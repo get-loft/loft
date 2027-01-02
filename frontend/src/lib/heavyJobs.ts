@@ -72,8 +72,9 @@ export type HelperAsk = { id: string; name: string; system: System; state: "wait
 export type HeavyJobsView = { mac: string; at_once: number; running: HeavyJob[]; waiting: HeavyJob[]; finished: HeavyJob[]; helpers: HelperMac[]; asks: HelperAsk[]; remove_line: string; rent?: Rent };
 
 /** Whether Loft rents a computer for heavy jobs that wait, and which: the `kinds` allowed, the preferred one first, the highest
- *  `price` per hour and the most in a `month`, in dollars (0: not chosen yet), and how many `jobs` it waits for, or `minutes`. */
-export type RentSettings = { on: boolean; kinds: string[]; price: number; month: number; jobs: number; minutes: number };
+ *  `price` per hour of each and the most in a `month` for all, in dollars (0: not chosen yet), how many `computers` at the same time
+ *  (missing from older servers, which rent one), and how many `jobs` it waits for, or `minutes`. */
+export type RentSettings = { on: boolean; kinds: string[]; price: number; month: number; computers?: number; jobs: number; minutes: number };
 
 /** A computer Loft rents. `stuck`: why it can't be deleted, once that takes too long. */
 export type Rented = { name: string; kind: string; price: number; created_at: string; state: "starting" | "running" | "deleting"; stuck: string | null };
@@ -147,8 +148,9 @@ export const MAX_AT_ONCE = 16;
 export const AT_ONCE_REFUSED = `Jobs at once must be a whole number from 1 to ${MAX_AT_ONCE}`;
 
 /** Why these limits of rented computers, as typed, can't be saved, as the server says it (settings.rs). */
-export function rentRefused(jobs: string, minutes: string): string | null {
+export function rentRefused(computers: string, jobs: string, minutes: string): string | null {
   const whole = (typed: string, most: number) => (parseSlots(typed) ?? Infinity) <= most;
+  if (!whole(computers, 5)) return "Computers at the same time must be a whole number from 1 to 5";
   if (!whole(jobs, 100)) return "Jobs to wait for must be a whole number from 1 to 100";
   return whole(minutes, 1440) ? null : "The longest wait must be a whole number of minutes from 1 to 1440";
 }
