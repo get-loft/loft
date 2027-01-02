@@ -308,10 +308,10 @@ pub fn prompt_line(state: &AppState, projects: &[String]) -> (&'static str, Stri
         return ("", String::new());
     }
     let line = format!(
-        "- `<copy>` is Loft's shared copy of a project's git history, which your clone borrows from, so it takes a few MB instead of the whole history: {}. Use each only for a clone of its own project, and leave `--reference-if-able <copy>` out for any other repository. When a copy isn't there yet, git says so and makes a full clone. Only read a copy: Loft updates it, and every clone that borrows breaks if something in it goes. A clone you already have borrows too once you run, one time, `test -d <copy>/objects && test ! -e <clone>/.git/objects/info/alternates && echo '<copy>/objects' > <clone>/.git/objects/info/alternates` and, only if that worked, `git -C <clone> repack -a -d -l -k`. That keeps every branch, stash, worktree and unpushed commit; if a step fails, the clone still works as it is: carry on with it.\n",
+        "- `<copy>` is Loft's shared copy of a project's git history, which your clone borrows from, so it takes a few MB instead of the whole history: {}. Use each only for a clone of its own project, and leave `--reference-if-able '<copy>'` out for any other repository. When a copy isn't there yet, git says so and makes a full clone. Only read a copy: Loft updates it, and every clone that borrows breaks if something in it goes. A clone you already have borrows too once you run, one time, `test -d <copy>/objects && test ! -e <clone>/.git/objects/info/alternates && echo '<copy>/objects' > <clone>/.git/objects/info/alternates` and, only if that worked, `git -C <clone> repack -a -d -l -k`. That keeps every branch, stash, worktree and unpushed commit; if a step fails, the clone still works as it is: carry on with it.\n",
         copies.join(", ")
     );
-    ("--reference-if-able <copy> ", line)
+    ("--reference-if-able '<copy>' ", line)
 }
 
 #[cfg(test)]

@@ -100,6 +100,7 @@ impl Rig {
     /// GitHub is a `file://` URL: from a plain path git would link every object, `pr-assets` too.
     fn told(&self, start: &str, name: &str) -> std::process::Output {
         let p = crate::agents::system_prompt(&self.st, &self.agent);
+        assert!(p.contains("--reference-if-able '<copy>' <url>"), "quoted: the data folder may have a space in its path");
         let command = p.split('`').find(|c| c.starts_with(start)).unwrap_or_else(|| panic!("no command {start}"));
         let path = |p: &Path| crate::sys::forward_slashes(p);
         // `file:///C:/…` on Windows.
@@ -272,6 +273,21 @@ async fn the_git_check_works_on_a_clone_that_borrows() {
     commit(&clone, "mine", 7);
     let c = check().await;
     assert_eq!((c.state, c.lines), ("unsafe", vec!["1 commit not pushed (main)".to_string()]));
+}
+
+/// The copy drops a branch GitHub doesn't have, and the Sweep deletes it: a commit pushed only there isn't safe.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_pushed_only_to_a_copy_counts_as_not_pushed() {
+    let r = rig();
+    r.update().await.unwrap();
+    let clone = r.ws().join("demo");
+    sh(&r.ws(), &["clone", "-q", r.copy().to_str().unwrap(), "demo"]);
+    sh(&clone, &["switch", "-q", "-c", "work"]);
+    commit(&clone, "mine", 8);
+    sh(&clone, &["push", "-q", "origin", "work"]);
+    let c = crate::git_check::run(&r.st.cfg.storage_dir, &r.agent.id, "demo", &[]).await;
+    assert_eq!(c.state, "unsafe", "{:?}", c.lines);
+    assert!(c.lines.iter().any(|l| l.contains("not pushed") && l.contains("work")), "{:?}", c.lines);
 }
 
 #[tokio::test(flavor = "multi_thread")]
