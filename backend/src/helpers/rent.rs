@@ -356,9 +356,10 @@ fn due(state: &AppState, kept: &[Kept], tried: Option<DateTime<Utc>>) -> bool {
     if waiting.len() < rent.jobs as usize && (Utc::now() - longest).num_minutes() < rent.minutes.into() {
         return false;
     }
-    // One that lost its connection may have room for them once it is back.
+    // Each must be full: jobs can wait beside a free place, as two of an agent in one folder never run together. And one that
+    // lost its connection may have room for them once it is back.
     let ready = super::ready(state);
-    kept.iter().all(|(_, r)| ready.iter().any(|m| m.id == r.name))
+    kept.iter().all(|(_, r)| ready.iter().any(|m| m.id == r.name && heavy::running_on(state, &r.name) >= m.at_once as usize))
 }
 
 /// Rents the first kind the user allows that starts, beside those `kept`, or says why none did.
