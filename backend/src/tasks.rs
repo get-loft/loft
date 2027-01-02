@@ -1482,6 +1482,7 @@ pub(crate) mod tests {
             needs_you: Arc::new(Default::default()),
             ci: Arc::new(Default::default()),
             heavy: Arc::new(Default::default()),
+            shared_git: Arc::new(Default::default()),
             helpers: Arc::new(Default::default()),
             rent: Arc::new(Default::default()),
             claude_models: Arc::new(Default::default()),

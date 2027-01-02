@@ -963,8 +963,10 @@ export type CleanItem = {
    * locked while its Loft runs, and, but for Delete anyway, when Loft can't tell whether it does.
    * "loft_ci": Loft CI's checkout of a project, in Clean all only, owned by no agent: unticked while a Delivery of its
    * project is under way, locked while a CI run uses it. "ci_output": the files a CI run built and kept for the
-   * reviewers, in Clean all only, owned by no agent: unticked while its ticket is open, locked while the CI run runs. */
-  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci" | "ci_output";
+   * reviewers, in Clean all only, owned by no agent: unticked while its ticket is open, locked while the CI run runs.
+   * "shared_git": the shared copy of a project's git history the agents' clones borrow from, in Clean all only, owned by
+   * no agent, never ticked, locked while a clone borrows from it. */
+  kind: "clone" | "worktree" | "build" | "folder" | "file" | "symlink" | "mockups" | "derived" | "device" | "transcripts" | "other_loft" | "loft_ci" | "ci_output" | "shared_git";
   bytes: number;
   changed: string;
   command: string;

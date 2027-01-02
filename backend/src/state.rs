@@ -298,6 +298,8 @@ pub struct AppState {
     pub ci: Arc<crate::loft_ci::Ci>,
     /// The heavy jobs that wait or run (heavy.rs).
     pub heavy: Arc<crate::heavy::Heavy>,
+    /// The shared copies of projects' git history (shared_git.rs).
+    pub shared_git: Arc<crate::shared_git::SharedGit>,
     /// The Macs that ask to be Helper Macs, and the Helper Macs online (helpers.rs).
     pub helpers: Arc<crate::helpers::Helpers>,
     /// The computers Loft rents (helpers/rent.rs).

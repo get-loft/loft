@@ -5,10 +5,10 @@ import { errorText } from "../lib/useAction";
 import { fmtDateTime } from "../lib/time";
 import { Toggle } from "../components/Toggle";
 
-const LIMITS: { key: "resumes_per_hour" | "resumes_per_day" | "running_deliveries"; label: string }[] = [
+const LIMITS: { key: "resumes_per_hour" | "resumes_per_day" | "running_deliveries"; label: string; note?: string }[] = [
   { key: "resumes_per_hour", label: "Resumes per hour" },
   { key: "resumes_per_day", label: "Resumes per day" },
-  { key: "running_deliveries", label: "Deliveries running at once" },
+  { key: "running_deliveries", label: "Deliveries running at once", note: "One that only waits for you doesn't count." },
 ];
 
 /** What a log line says changed, e.g. "enabled: off → on, resumes per day: 6 → 10". */
@@ -80,7 +80,7 @@ export function LeadDeliveryOption() {
                   value={view.options[l.key]}
                   onChange={(e) => save({ [l.key]: Number(e.target.value) })}
                 />
-                <span className="block text-[11.5px] text-fg-3">1 to {view.ceilings[l.key]}</span>
+                <span className="block text-[11.5px] text-fg-3">1 to {view.ceilings[l.key]}{l.note && `. ${l.note}`}</span>
               </label>
             ))}
           </div>

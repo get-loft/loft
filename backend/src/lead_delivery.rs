@@ -26,7 +26,7 @@ pub struct Options {
     pub resumes_per_hour: u32,
     /// Resumes the Lead may do on one Delivery in a day.
     pub resumes_per_day: u32,
-    /// Deliveries running at once in the project.
+    /// Deliveries running at once in the project, without those that only wait for the user.
     pub running_deliveries: u32,
 }
 

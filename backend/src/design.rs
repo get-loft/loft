@@ -366,6 +366,12 @@ fn ui_grill(state: &AppState, me: &Agent) -> Option<Session> {
     state.db.list_grills(&me.id).ok()?.into_iter().find(|s| s.is_ui() && s.end_reason.as_deref() != Some("superseded"))
 }
 
+/// Whether an agent's [`attach_design`](attach) would still go to `d`: its newest UI grill is on it, running or ended.
+pub(crate) fn still_attachable(state: &AppState, d: &Delivery) -> bool {
+    let on = |s: Session| s.spec.and_then(|sp| sp.delivery(state)).is_some_and(|o| o.repo == d.repo && o.spec == d.spec);
+    state.db.list_agents().unwrap_or_default().iter().any(|a| ui_grill(state, a).is_some_and(on))
+}
+
 /// The mockups of a spec's `design` that the UI grill `grill` on one of its tickets can't replace: the ones it had before
 /// that grill attached anything.
 pub fn taken_mockups(design: Option<&Design>, grill: &str) -> Vec<String> {

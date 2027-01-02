@@ -512,7 +512,7 @@ async fn watch(state: AppState, r: Rental) -> String {
         if state.settings.get().rent.kinds.iter().any(|k| k == "loft-test-panic") {
             panic!("the watch of a rented computer panicked");
         }
-        if heavy::running_on(&state, &r.name) > 0 {
+        if heavy::in_use(&state, &r.name) {
             busy = Instant::now();
         }
         if let Some(why) = over(&state, &r) {
