@@ -4110,8 +4110,9 @@ fn only_waits_for_user(state: &AppState, all: &[Delivery], d: &Delivery) -> bool
 
 /// Whether ticket `t` of `d` waits for the user (its answer, its decision after too many Change rounds, or its approval
 /// of a design), or is blocked by a ticket that does, in `d` or in another Delivery under way. Not one whose Dev reported
-/// a wait itself ([`wait`]), which an agent can end, nor one whose design the Designer is working on: its UI grill has no
-/// round open for the user. `seen` holds the tickets already looked at, so links in a loop end.
+/// a wait itself ([`wait`]), which an agent can end, nor one whose design the Designer can still give: its UI grill has no
+/// round open for the user, or ended and still takes the design. `seen` holds the tickets already looked at, so links in
+/// a loop end.
 fn held_by_user<'a>(state: &AppState, all: &'a [Delivery], d: &'a Delivery, t: &'a DeliveryTicket, seen: &mut Vec<(&'a str, i64, i64)>) -> bool {
     let key = (d.repo.as_str(), d.spec, t.number);
     if seen.contains(&key) {
@@ -4122,7 +4123,10 @@ fn held_by_user<'a>(state: &AppState, all: &'a [Delivery], d: &'a Delivery, t: &
         "needs_human" => true,
         "review" => waits_for_answers(d, t),
         "started" => t.wait_for == WAIT_USER,
-        "open" if waits_for_design(state, d, t, &DesignFacts::of(state, d)) => ui_grill_session(state, d).is_none_or(|s| crate::grill::open_round(&s).is_some()),
+        "open" if waits_for_design(state, d, t, &DesignFacts::of(state, d)) => match ui_grill_session(state, d) {
+            Some(s) => crate::grill::open_round(&s).is_some(),
+            None => !crate::design::still_attachable(state, d),
+        },
         "open" => {
             t.blocked_by.iter().filter_map(|n| d.ticket(*n)).any(|b| held_by_user(state, all, d, b, seen))
                 || t.waiting_on.iter().any(|w| held_outside(state, all, w, seen))
@@ -12474,7 +12478,7 @@ mod tests {
         };
         assert!(!waits(), "the Design step is off");
         design_step_on(&st, "prio");
-        assert!(waits());
+        assert!(waits(), "no UI grill started yet: only the user starts one");
 
         // Its UI grill: it counts while the Designer works, and not while a round waits for the user.
         let iris = crate::tasks::tests::agent(&st, "Iris");
@@ -12493,7 +12497,9 @@ mod tests {
         grill("active", round(json!("2026-12-08")));
         assert!(!waits(), "sent back: the Designer's turn");
         grill("ended", round(json!("2026-12-08")));
-        assert!(waits(), "no grill, no design");
+        assert!(!waits(), "ended, and its Designer can still attach the design");
+        st.db.delete_agent(&iris.id).unwrap();
+        assert!(waits(), "no Designer left to attach it: the user starts another grill");
         update(&st, repo, 10, |d| d.design = Some(crate::db::Design { dir: "/m".into(), mockups: vec![], tickets: vec![11], by: "iris".into(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false })).unwrap();
         assert!(!waits(), "approved: #11 is ready");
     }
