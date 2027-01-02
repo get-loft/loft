@@ -7,7 +7,7 @@
 //! time is followed by the next one the user chose.
 //!
 //! Jobs that need a graphics card (`--gpu`) and the others are two sorts: each has a pile of its own, and kinds of its own on
-//! the user's list ([`sorts`]).
+//! the user's list ([`kinds`]).
 //!
 //! It is a Linux helper like any other (helpers.rs), but not the user's, and it isn't on their Tailscale network. So Loft
 //! connects to it, over the ssh that Brev set up, and that connection brings one port there to a listener here which serves
@@ -329,10 +329,13 @@ pub async fn watcher(state: AppState) {
         for gpu in [true, false] {
             kept.retain(|(task, _)| !task.is_finished());
             let tried = &mut tried[usize::from(gpu)];
-            if !kept.iter().any(|(_, r)| runs(&state, r, gpu)) {
+            let there = kept.iter().any(|(_, r)| runs(&state, r, gpu));
+            if !there {
                 *tried = None;
             }
-            if !due(&state, &kept, *tried, gpu) {
+            // Those no kind is for hear it at once, also when there are as many computers as there may be.
+            let never = !there && wanted(&state, gpu) && kinds(&state, gpu).is_empty();
+            if !never && !due(&state, &kept, *tried, gpu) {
                 continue;
             }
             *state.rent.failed.lock().unwrap() = None;
@@ -370,9 +373,10 @@ fn runs(state: &AppState, r: &Rental, gpu: bool) -> bool {
     !gpu || state.helpers.lock().cards.get(&r.name) == Some(&true)
 }
 
-/// The kinds of the user's `list` to rent for jobs that need a card, or don't: only those with one, or without. Without any
-/// kind that has none, the others get one with a card. A kind Loft never saw offered (`cards`) is in both: it isn't now either.
-fn sorts(list: Vec<String>, cards: &HashMap<String, bool>, gpu: bool) -> Vec<String> {
+/// The kinds of the user's list to rent for jobs that need a card, or don't: only those with one, or without. Without any
+/// kind that has none, the others get one with a card. A kind Loft never saw offered is in both: it isn't now either.
+fn kinds(state: &AppState, gpu: bool) -> Vec<String> {
+    let (list, cards) = (state.settings.get().rent.kinds, state.rent.cards.lock().unwrap());
     let without = list.iter().any(|k| cards.get(k) == Some(&false));
     list.into_iter().filter(|k| cards.get(k).is_none_or(|card| *card == gpu || !(gpu || without))).collect()
 }
@@ -409,7 +413,7 @@ async fn rent(state: &AppState, kept: &[Kept], gpu: bool) -> Result<(Rental, Lin
         tokio::time::sleep(state.rent.times.tick).await;
     }
     let (org, (offered, problem)) = (org(state).await?, offered(state).await?);
-    let kinds = sorts(state.settings.get().rent.kinds, &state.rent.cards.lock().unwrap(), gpu);
+    let kinds = kinds(state, gpu);
     if kinds.is_empty() {
         return Err("none of the kinds on your list has a graphics card".into());
     }

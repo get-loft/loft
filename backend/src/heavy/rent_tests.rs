@@ -605,6 +605,12 @@ async fn with_no_kind_with_a_card_a_job_that_needs_one_says_so_and_waits_for_the
     // One without a card, rented for another job, isn't for it.
     let other = heavy(&st, &a, &SLEEPS);
     run(&st, &[1]).await;
+    // Said at once, before the pile is full, and while there are as many computers as there may be.
+    assert_eq!(turn(&st, json!({ "jobs": 5, "kinds": ["cpu-8"] })).await, 200);
+    let mut late = heavy(&st, &a, &DRAWS);
+    let told = listen(&mut late);
+    until("the next to be told", 30, || told.lock().unwrap().contains(why)).await;
+    end(late);
     let id = st.heavy.queue().live.iter().find(|l| l.job.helper.is_some()).unwrap().job.id.clone();
     cancel(&st, &id, "enough");
     run(&st, &[0]).await;
