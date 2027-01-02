@@ -36,7 +36,8 @@ export function MoveJob({ job: j, jobs, open, onOpen, onError, onMoved }: { job:
   };
   useEffect(() => {
     if (!shown) return;
-    (menu.current?.querySelector<HTMLElement>("[aria-checked=true]") ?? menu.current?.querySelector<HTMLElement>("button"))?.focus();
+    // Not scrolled to, so the menu opens at its top, with what a move means.
+    (menu.current?.querySelector<HTMLElement>("[aria-checked=true]") ?? menu.current?.querySelector<HTMLElement>("button"))?.focus({ preventScroll: true });
     const outside = (e: MouseEvent) => !box.current?.contains(e.target as Node) && onOpen(false);
     document.addEventListener("mousedown", outside);
     return () => document.removeEventListener("mousedown", outside);

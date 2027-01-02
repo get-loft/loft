@@ -499,7 +499,7 @@ test("Pause and Resume act at once in every state, the button breathes meanwhile
 });
 
 test("a job that waits for a paused Mac says so under its command", async () => {
-  const waiting = [{ ...WAITS[0], only: "Attic MacBook" }, { ...WAITS[1], only: "Old Mini" }, { ...WAITS[1], id: "w3" }];
+  const waiting = [{ ...WAITS[0], only: "Attic MacBook", to: "m1" }, { ...WAITS[1], only: "Old Mini", to: "m2" }, { ...WAITS[1], id: "w3" }];
   serve(queue({ waiting, helpers: [helper("m1", "Attic MacBook", { paused: true }), helper("m2", "Old Mini", { state: "offline" })] }));
   const c = await render();
   const under = () => [...c.jobs().querySelectorAll("li")].map((li) => li.querySelector(".flex-1")!.children[2]?.textContent);
@@ -507,6 +507,13 @@ test("a job that waits for a paused Mac says so under its command", async () => 
   line = { ...line, helpers: [helper("m1", "Attic MacBook")] };
   await moved();
   assert.deepEqual(under(), [undefined, undefined, undefined]);
+});
+
+test("a job waits for a paused computer by its id, not by its name", async () => {
+  const { waitsForPaused } = await vite.ssrLoadModule("/src/lib/heavyJobs.ts");
+  const two = [helper("m1", "Old Mini", { paused: true }), helper("m2", "Old Mini")];
+  const on = (to: string, more: object = {}) => waitsForPaused({ ...WAITS[0], only: "Old Mini", to, ...more }, two);
+  assert.deepEqual([on("m1"), on("m2"), on("here"), on("m1", { state: "running" })], [true, false, false, false]);
 });
 
 const place = (to: string, name: string, more: object = {}) => ({ to, name, room: false, asked: false, no: null, ...more });
@@ -630,6 +637,80 @@ test("a job that started, ended or was cancelled while its menu or its question 
   await press(item("Attic MacBook"));
   assert.equal(says(), "Couldn't move Fern's heavy job. It no longer waits, so it stays as it is.");
   assert.deepEqual(sent, []);
+});
+
+/** Records what is scrolled to, which jsdom has no layout for. */
+function scrolls(t: { after: (f: () => void) => void }) {
+  const proto = dom.window.HTMLElement.prototype;
+  const to: string[] = [];
+  proto.scrollIntoView = function (this: HTMLElement) { to.push(this.textContent!); };
+  t.after(() => void delete (proto as any).scrollIntoView);
+  return to;
+}
+
+test("why a job wasn't moved shows beside the jobs that wait, scrolled to", async (t) => {
+  const to = scrolls(t);
+  serve(queue({ running: [RUNS], waiting: [FERN, WAITS[1]], helpers: HELPERS }));
+  const c = await render();
+  const beside = () => {
+    const at = c.jobs().querySelector("[role=alert]")!.parentElement!;
+    return [at.previousElementSibling!.querySelector(".eyebrow")!.textContent, at.nextElementSibling!.querySelector(".eyebrow")!.textContent];
+  };
+  api.moveHeavyJob = async () => Promise.reject(new Error("Loft is restarting"));
+  await press(mover(c));
+  await press(item("Attic MacBook"));
+  assert.deepEqual([to, beside()], [["Couldn't move Fern's heavy job. Loft is restarting"], ["Running · 1", "Waiting · 2"]]);
+  await press(mover(c));
+  line = { ...line, waiting: [WAITS[1]], finished: [{ ...FERN, state: "cancelled", ended_at: ago(0) }] };
+  await moved();
+  assert.deepEqual([to.slice(1), beside()], [["Fern's heavy job was cancelled meanwhile, so it stays as it is."], ["Running · 1", "Waiting · 1"]]);
+});
+
+test("the menu opens at its top: the ticked row gets the focus without being scrolled to", async (t) => {
+  serve(queue({ waiting: [FERN], helpers: HELPERS }));
+  const c = await render();
+  const focus = t.mock.method(dom.window.HTMLElement.prototype, "focus");
+  await press(mover(c));
+  assert.equal(focused(), "Any Mac");
+  const call = focus.mock.calls.find((f) => f.this === item("Any Mac"))!;
+  assert.deepEqual(call.arguments, [{ preventScroll: true }]);
+});
+
+test("the focus follows a job whose row goes away, from its button, its menu or its question", async () => {
+  const c = await (serve(queue()), render());
+  const row = () => (document.activeElement as HTMLElement).dataset.heavyJob;
+  const starts = { running: [{ ...FERN, state: "running", started_at: ago(0) }] };
+  const waits = async () => {
+    line = queue({ waiting: [FERN, WAITS[1]], helpers: HELPERS });
+    await moved();
+    await press(mover(c));
+  };
+  // Moved to a computer with room, it starts at once.
+  await waits();
+  api.moveHeavyJob = async () => ((line = queue({ waiting: [WAITS[1]], helpers: HELPERS, ...starts })), { ok: true });
+  await press(item("Attic MacBook"));
+  assert.equal(row(), "running");
+  for (const [after, state] of [
+    [starts, "running"],
+    [{ finished: [{ ...FERN, state: "cancelled", ended_at: ago(0) }] }, "cancelled"],
+    [{ finished: [{ ...FERN, state: "finished", exit_code: 0, started_at: ago(0), ended_at: ago(0) }] }, "finished"],
+    [{}, undefined],
+  ] as const) {
+    for (const asks of [false, true]) {
+      await waits();
+      if (asks) await press(item("tower"));
+      line = queue({ waiting: [WAITS[1]], helpers: HELPERS, ...after });
+      await moved();
+      assert.deepEqual([row(), c.jobs().contains(document.activeElement)], [state, true], `${state}, ${asks ? "question" : "menu"}`);
+    }
+  }
+  // Elsewhere on the page, it stays there.
+  line = queue({ waiting: [FERN], helpers: HELPERS });
+  await moved();
+  c.input().focus();
+  line = queue({ helpers: HELPERS, ...starts });
+  await moved();
+  assert.equal(document.activeElement, c.input());
 });
 
 test("a job that can run only on this Mac says so, and why each other place isn't for it", async () => {

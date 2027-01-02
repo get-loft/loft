@@ -111,6 +111,7 @@ turn and starts at once when there is room, and its agent reads in the job's out
   results may differ from a Mac's, and what it brings back replaces the agent's files.
 - **When a program is missing** on the one computer you chose, the job fails, as when its agent names one. Loft doesn't let you
   choose this Mac when it already knows that a program is missing here.
+- **When the one computer you chose goes away** while the job is there, for more than 5 minutes, the job fails: it may run nowhere else.
 - **Not every job can go everywhere:** one whose agent named no folder, or is on Codex, runs on the main Mac only, and a job never goes
   back to a computer that it lost or that lacked a program. The menu says so. A job for any computer needs no folder.
 
