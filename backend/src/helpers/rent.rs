@@ -293,7 +293,8 @@ fn over(state: &AppState, r: &Rental) -> Option<String> {
 
 // ---- one rented computer, from start to end --------------------------------
 
-/// A rented computer that is ready, and the task that keeps it: that ends when its deletion begins.
+/// A rented computer that is ready, and the task that keeps it: that ends when its deletion begins, or after a crash in it once
+/// it is gone.
 type Kept = (JoinHandle<()>, Rental);
 
 /// Rents computers for the jobs that wait, for as long as Loft runs. It starts one at a time.
@@ -491,22 +492,37 @@ async fn install(state: &AppState, name: &str, program: &[u8]) -> bool {
     c.wait().await.is_ok_and(|s| s.success())
 }
 
-/// Keeps `r` for as long as it has jobs and may go on, then deletes it.
+/// Keeps `r` for as long as it has jobs and may go on, then deletes it, also when what watches it crashed. Then no other is
+/// rented in its place until it is gone, as that one may crash too.
 async fn keep(state: AppState, r: Rental, line: Line) {
+    match tokio::spawn(watch(state.clone(), r.clone())).await {
+        Ok(why) => drop(tokio::spawn(delete(state, r, Some(line), why))),
+        Err(e) => {
+            tracing::error!("rented computer {}: what watches it crashed: {e}", r.name);
+            delete(state, r, Some(line), "Loft had a problem with it".into()).await;
+        }
+    }
+}
+
+/// Returns why `r` is to be deleted, once it has no jobs or can't go on.
+async fn watch(state: AppState, r: Rental) -> String {
     let mut busy = Instant::now();
-    let why = loop {
+    loop {
+        #[cfg(test)]
+        if state.settings.get().rent.kinds.iter().any(|k| k == "loft-test-panic") {
+            panic!("the watch of a rented computer panicked");
+        }
         if heavy::running_on(&state, &r.name) > 0 {
             busy = Instant::now();
         }
         if let Some(why) = over(&state, &r) {
-            break why;
+            return why;
         }
         if busy.elapsed() >= state.rent.times.idle {
-            break "no job waited for it".into();
+            return "no job waited for it".into();
         }
         tokio::time::sleep(state.rent.times.tick).await;
-    };
-    tokio::spawn(delete(state, r, Some(line), why));
+    }
 }
 
 /// Deletes `r` and asks the provider until it no longer lists it. Its key stops working at once, and its jobs go back to the

@@ -460,6 +460,36 @@ async fn it_is_deleted_when_its_time_is_up_and_when_the_user_turns_renting_off()
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn one_whose_watch_crashed_is_deleted_and_no_other_is_rented_until_it_is_gone() {
+    let p = Provider::new();
+    p.set("keeps", true);
+    // Longer than the test: once one is stuck, no other is rented anyway.
+    let (st, a, _, full) = p.loft(Times { stuck: Duration::from_secs(600), ..times() }).await;
+    assert_eq!(turn(&st, json!({ "jobs": 1 })).await, 200);
+    let mut c = heavy(&st, &a, &["--any-computer", "sh", "-c", "case $PWD in */homes/*) sleep 45;; esac"]);
+    let said = listen(&mut c);
+    until("it to run there", 60, || st.heavy.queue().live.iter().any(|l| l.job.helper.is_some())).await;
+    assert_eq!(turn(&st, json!({ "jobs": 1, "kinds": ["small", "loft-test-panic"] })).await, 200);
+    until("its job to go back", 10, || said.lock().unwrap().contains("was deleted: Loft had a problem with it.")).await;
+    until("Loft to delete it", 10, || !p.calls("delete").is_empty()).await;
+    assert_eq!(turn(&st, json!({ "jobs": 1 })).await, 200);
+
+    let next = heavy(&st, &a, &["--any-computer", "pwd", "-P"]);
+    until("the next to wait", 30, || for_rented(&st).len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!((p.asked().len(), p.there().len()), (1, 1), "no other beside it");
+    // Renting turned off doesn't keep it.
+    assert_eq!(turn(&st, json!({ "on": false })).await, 200);
+    p.set("keeps", false);
+    gone(&st).await;
+    assert!(p.there().is_empty());
+    assert_eq!(turn(&st, json!({ "jobs": 1 })).await, 200);
+    assert!(String::from_utf8_lossy(&ends(next).await.stdout).contains(&format!("/homes/{NAME}")), "once it is gone, another is");
+    end(full);
+    end(c);
+}
+
 /// How many jobs run on each rented computer, the one rented first first.
 async fn there(st: &AppState) -> Vec<(String, usize)> {
     let v = view(st).await;
