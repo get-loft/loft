@@ -134,11 +134,8 @@ export function helperState(m: HelperMac): { word: string; text: string; dot: st
 /** What the user calls it. */
 export const jobTerm = (j: HeavyJob) => (j.quick ? "quick command" : "heavy job");
 
-/** Whether a job that waits asked for a Mac that is paused. Another Mac of that name may still take it. */
-export function waitsForPaused(j: HeavyJob, helpers: HelperMac[]): boolean {
-  const asked = helpers.filter((m) => m.name === j.only);
-  return j.state === "waiting" && asked.length > 0 && asked.every((m) => m.paused);
-}
+/** Whether a job waits for a computer that is paused: by its id, as two may have one name. */
+export const waitsForPaused = (j: HeavyJob, helpers: HelperMac[]) => j.state === "waiting" && helpers.some((m) => m.id === j.to && m.paused);
 
 /** "2 running", or "Nothing running". */
 export const runningLine = (n: number) => (n ? `${n} running` : "Nothing running");

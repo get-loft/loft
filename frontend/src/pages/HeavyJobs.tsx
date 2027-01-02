@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
@@ -151,6 +151,19 @@ function Jobs({ jobs, failed, onChanged, onRetry }: { jobs: HeavyJobsView | null
     const is = jobs.running.some((j) => j.id === moving.id) ? "started" : jobs.finished.find((j) => j.id === moving.id)?.state === "cancelled" ? "was cancelled" : "ended";
     setError(`${moving.agent_name}'s heavy job ${is} meanwhile, so it stays as it is.`);
   }, [jobs, moving]);
+  const line = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (error) line.current?.scrollIntoView?.({ block: "nearest" });
+  }, [error]);
+  const all = useRef<HTMLDivElement>(null);
+  // The job whose row has the focus, or its menu or question, read before this render may take that row away: the focus
+  // then goes to the job's new row.
+  const had = moving?.id ?? (all.current?.contains(document.activeElement) ? document.activeElement!.closest<HTMLElement>("[data-job-id]")?.dataset.jobId : undefined);
+  useLayoutEffect(() => {
+    if (!had || document.activeElement !== document.body) return;
+    const row = [...all.current!.querySelectorAll<HTMLElement>("[data-job-id]")].find((r) => r.dataset.jobId === had);
+    (row ?? all.current!).focus({ preventScroll: true });
+  });
   const now = useNow(1000, !!jobs && jobs.running.length + jobs.waiting.length > 0);
   const list = (title: string, rows: HeavyJob[]) =>
     rows.length > 0 && (
@@ -162,18 +175,21 @@ function Jobs({ jobs, failed, onChanged, onRetry }: { jobs: HeavyJobsView | null
       </div>
     );
   return (
-    <SettingsCard id="heavy-jobs" title="Jobs" error={error}>
+    <SettingsCard id="heavy-jobs" title="Jobs">
       {failed ? (
         <ErrorLine error={`Couldn't read the heavy jobs: ${failed}`} onRetry={onRetry} className="max-sm:[&_button]:h-11" />
       ) : !jobs ? (
         <Loading what="the heavy jobs" />
-      ) : jobs.running.length + jobs.waiting.length + jobs.finished.length === 0 ? (
-        <p className="text-[12.5px] text-fg-3">
-          No heavy job yet. A heavy job is a long command an agent gives to Loft, such as a render or a game test. Loft runs it on a computer that has room, and it shows here while it runs or waits.
-        </p>
       ) : (
-        <div className="space-y-4">
+        <div ref={all} tabIndex={-1} role="group" aria-label="Heavy jobs" className="space-y-4 outline-none">
+          {jobs.running.length + jobs.waiting.length + jobs.finished.length === 0 && (
+            <p className="text-[12.5px] text-fg-3">
+              No heavy job yet. A heavy job is a long command an agent gives to Loft, such as a render or a game test. Loft runs it on a computer that has room, and it shows here while it runs or waits.
+            </p>
+          )}
           {list(`Running · ${jobs.running.length}`, jobs.running)}
+          {/* Beside the jobs that wait, as the card's top may be far off the screen. */}
+          {error && <div ref={line} className="scroll-my-20"><ErrorLine error={error} className="[overflow-wrap:anywhere]" /></div>}
           {list(`Waiting · ${jobs.waiting.length}`, jobs.waiting)}
           {list("Finished", jobs.finished.slice(0, FINISHED_SHOWN))}
         </div>
@@ -203,7 +219,7 @@ function JobRow({ job: j, jobs, paused, place, now, moving, onMoving, onError, o
       onChanged();
     });
   return (
-    <li className="flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:flex-wrap max-sm:items-start max-sm:gap-2" data-heavy-job={j.state}>
+    <li className={cx("flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:flex-wrap max-sm:items-start max-sm:gap-2", FOCUS)} tabIndex={-1} data-heavy-job={j.state} data-job-id={j.id}>
       <span className="flex h-6 w-5 shrink-0 items-center justify-center font-mono text-[11px] text-fg-3 tabular-nums">
         {j.state === "running" && <><LiveDot /><span className="sr-only">Running</span></>}
         {j.state === "waiting" && <><span className="sr-only">Place </span>{place}</>}
