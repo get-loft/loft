@@ -9,7 +9,7 @@ export type HeavyJob = {
   command: string;
   /** The Mac it runs on, or ran on. */
   mac: string;
-  /** The Mac it asked for, if it did. */
+  /** The one computer it may run on, by name, if its agent or the user chose one. */
   only: string | null;
   /** It may run on any computer, a Linux one too. */
   any?: boolean;
@@ -24,7 +24,30 @@ export type HeavyJob = {
   ran_at?: string | null;
   ended_at: string | null;
   exit_code: number | null;
+  /** While it waits: where it may run, the `to` of one of `moves`, which is where the user can move it. */
+  to?: string;
+  moves?: Move[];
 };
+
+/** A place the user can move a job that waits to. `to`: `here` for this Mac, a helper's id, `any_mac`, or `any` for any computer.
+ *  `room`: that one computer has room for it now. `asked`: its agent chose this. `no`: why it can't go there. */
+export type Move = { to: string; name: string; room: boolean; asked: boolean; no: string | null };
+
+/** Where a job that waits may run, in a few words. */
+export const mayRunOn = (j: HeavyJob) => (j.only ? `Only ${j.only}` : j.any ? "Any computer" : j.to === "here" ? `Only ${j.mac}` : "Any Mac");
+
+/** "Any Mac" for "any Mac"; a computer's own name stays as it is. */
+export const sentence = (name: string) => name.replace(/^any /, "Any ");
+
+/** What a place to move to is and whether it has room, or why the job can't go there. */
+export function moveNote(m: Move, jobs: HeavyJobsView): string {
+  if (m.to === "any_mac" || m.to === "any") return m.no ?? "The first with room";
+  const helper = jobs.helpers.find((h) => h.id === m.to);
+  const kind = helper ? systemName(helper.system) : "This Mac";
+  if (m.no) return `${kind} · ${m.no}`;
+  const state = helper ? helperState(helper).word : "Online";
+  return `${kind} · ${state !== "Online" ? `${state}, the job waits for it` : m.room ? "Has room now" : "No room now"}`;
+}
 
 /** A computer's kind. */
 export type System = "mac" | "linux" | "windows";
