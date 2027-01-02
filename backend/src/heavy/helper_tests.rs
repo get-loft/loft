@@ -318,7 +318,7 @@ async fn an_agent_on_codex_runs_its_jobs_on_this_mac_only() {
     for name in ["Attic".to_string(), mac_name()] {
         post(&st, &name, "/helper/hello", hello(json!([]))).await;
     }
-    for args in [vec!["--folder", "game", "pwd"], vec!["--mac", "Attic", "pwd"], vec!["--mac", "Cellar", "pwd"], vec!["--folder", "game", "--mac", &mac_name(), "pwd"], vec!["--bring", "game/out", "pwd"], vec!["--any-computer", "pwd"]] {
+    for args in [vec!["--folder", "game", "pwd"], vec!["--mac", "Attic", "pwd"], vec!["--mac", "Cellar", "pwd"], vec!["--folder", "game", "--mac", &mac_name(), "pwd"], vec!["--bring", "game/out", "pwd"], vec!["--any-computer", "pwd"], vec!["--quick", "--mac", "Attic", "pwd"], vec!["--quick", "pwd"]] {
         let (code, out, err) = ran(&st, &a, &args).await;
         assert_eq!((code, out.as_str()), (126, ""), "{args:?}: {err}");
         assert!(err.contains(&format!("an agent on Codex runs its heavy jobs only on this Mac, {}, so leave out --folder", mac_name())), "{args:?}: {err}");
@@ -1627,3 +1627,145 @@ async fn a_copy_unused_for_2_days_and_a_deleted_agent_s_workspace_go_from_that_m
 
 #[path = "rent_tests.rs"]
 mod on_a_rented_computer;
+
+/// A heavy job of `a`'s that fills Attic, and one that waits for it.
+async fn filled(st: &AppState, a: &Agent, mac: &Attic) -> [Child; 2] {
+    let runs = heavy(st, a, &["--mac", "Attic", "sleep", "45"]);
+    until("Attic to be full", 30, || running_on(st, &mac.id) == 1).await;
+    let waits = heavy(st, a, &["--mac", "Attic", "sleep", "44"]);
+    until("the next to wait", 30, || st.heavy.queue().live.len() == 2).await;
+    [runs, waits]
+}
+
+/// The heavy jobs of [`filled`] are as they were.
+async fn still_filled(st: &AppState, jobs: [Child; 2]) {
+    let v = list(st).await;
+    assert_eq!((commands(&v["running"]), commands(&v["waiting"]), &v["helpers"][0]["running"]), (vec!["sleep 45"], vec!["sleep 44"], &json!(1)));
+    for mut c in jobs {
+        c.kill().unwrap();
+        c.wait().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_command_starts_at_once_on_a_full_mac_one_at_a_time_and_takes_no_place() {
+    let (st, a, _) = setup().await;
+    let mac = attic(&st, "Attic").await;
+    let jobs = filled(&st, &a, &mac).await;
+
+    let mut one = heavy(&st, &a, &["--quick", "--mac", "attic", "sh", "-c", "echo $$ > pid; while [ ! -f go ]; do sleep 0.05; done; pwd -P; exit 3"]);
+    let said = listen(&mut one);
+    pids(mac.copy(&a).join("pid"), 1).await;
+    let mut two = heavy(&st, &a, &["--mac", "Attic", "--quick", "echo", "two"]);
+    let next = listen(&mut two);
+    until("the second to wait its turn", 30, || next.lock().unwrap().contains('\n')).await;
+    assert_eq!(next.lock().unwrap().as_str(), "Another quick command runs on Attic now. This one waits its turn.\n");
+    let v = list(&st).await;
+    assert_eq!((v["running"].as_array().unwrap().len(), &v["running"][0]["quick"], &v["running"][1]["quick"]), (2, &json!(false), &json!(true)));
+    assert_eq!((commands(&v["waiting"]), &v["helpers"][0]["running"], running_on(&st, &mac.id), for_rented(&st).len()), (vec!["sleep 44"], &json!(1), 1, 0));
+
+    std::fs::write(mac.copy(&a).join("go"), "").unwrap();
+    let (one, two) = (ends(one).await, ends(two).await);
+    let there = std::fs::canonicalize(mac.copy(&a)).unwrap();
+    assert_eq!((one.status.code(), String::from_utf8_lossy(&one.stdout).trim()), (Some(3), there.to_str().unwrap()));
+    assert_eq!((two.status.code(), two.stdout.as_slice()), (Some(0), &b"two\n"[..]));
+    until("its last line", 30, || said.lock().unwrap().starts_with("Ran on Attic in ")).await;
+    let ended = list(&st).await["finished"].clone();
+    assert!(ended[0]["quick"] == true && ended[1]["quick"] == true && ended[1]["exit_code"] == 3, "{ended}");
+    still_filled(&st, jobs).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_command_over_its_limit_is_stopped_with_all_it_started_also_while_loft_can_t_be_reached() {
+    let (st, a, _) = setup().await;
+    let wire = Wire::new(&st).await;
+    let mac = attic_by(&st, "Attic", &wire.url()).await;
+    let jobs = filled(&st, &a, &mac).await;
+    let family = format!("{FAMILY} wait");
+    let (code, _, err) = ran(&st, &a, &["--quick", "--mac", "Attic", "sh", "-c", &family]).await;
+    let started = pids(mac.copy(&a).join("pids"), 4).await;
+    assert!(started.iter().all(|p| !alive(*p)), "gone before its agent hears");
+    let why = format!("a quick command is stopped after {} seconds. Run it as a heavy job instead, without --quick", LIMIT.as_secs());
+    assert!(code == 1 && err.starts_with("Failed on Attic after ") && err.ends_with(&format!(": {why}.\n")), "{err}");
+    let job = list(&st).await["finished"][0].clone();
+    assert_eq!((&job["state"], &job["exit_code"], &job["why"], &job["quick"]), (&json!("finished"), &json!(1), &json!(why), &json!(true)));
+    still_filled(&st, jobs).await;
+
+    // Its computer drops off: its agent hears at once, and it is stopped there all the same.
+    std::fs::remove_file(mac.copy(&a).join("pids")).unwrap();
+    let c = heavy(&st, &a, &["--quick", "--mac", "Attic", "sh", "-c", &family]);
+    let started = pids(mac.copy(&a).join("pids"), 4).await;
+    wire.cut();
+    crate::helpers::tests::later(&st, GONE);
+    let out = ends(c).await;
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.code() == Some(1) && err.contains(": Attic lost its connection to Loft, so how this command ended isn't known. It is stopped there after "), "{err}");
+    assert_eq!(under_way(&st), 0);
+    until("it to be stopped there", 30, || started.iter().all(|p| !alive(*p))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_command_is_cancelled_with_all_it_started_and_the_next_one_starts() {
+    let (st, a, _) = setup().await;
+    let mac = attic(&st, "Attic").await;
+    let c = heavy(&st, &a, &["--quick", "--mac", "Attic", "sh", "-c", &format!("{FAMILY} wait")]);
+    let started = pids(mac.copy(&a).join("pids"), 4).await;
+    let id = list(&st).await["running"][0]["id"].as_str().unwrap().to_string();
+    let next = heavy(&st, &a, &["--quick", "--mac", "Attic", "echo", "next"]);
+    until("the next to wait", 30, || st.heavy.queue().live.len() == 2).await;
+    assert_eq!(st.http.post(url(&st, &format!("/api/heavy-jobs/{id}/cancel"))).json(&json!({})).send().await.unwrap().status(), 200);
+    assert!(started.iter().all(|p| !alive(*p)));
+    let out = ends(c).await;
+    assert!(out.status.code() == Some(143) && String::from_utf8_lossy(&out.stderr).contains("the user cancelled it"), "{out:?}");
+    assert_eq!(ends(next).await.stdout, b"next\n");
+    let ended = list(&st).await["finished"].clone();
+    assert!(ended[1]["state"] == "cancelled" && ended[1]["quick"] == true, "{ended}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_command_keeps_the_agent_s_rules_and_a_wrong_use_or_a_mac_not_ready_ends_it_at_once() {
+    let (st, a, _) = setup().await;
+    st.db.update_agent(&a.id, |a| a.disallowed_tools = vec!["Bash(touch *)".into()]).unwrap();
+    add(&st, "Attic");
+    let quick = async |args: &[&str]| {
+        let (code, out, err) = ran(&st, &a, &[&["--quick"], args].concat()).await;
+        assert!(out.is_empty() && under_way(&st) == 0, "{args:?}: {out}");
+        (code, err)
+    };
+    for (args, says) in [
+        (&["--mac", "Attic", "touch", "x"][..], "your permission rules deny it (Bash(touch *))"),
+        (&["true"], "--quick needs --mac with the name of the helper computer"),
+        (&["--any-computer", "true"], "leave out --folder, --bring and --any-computer, or leave out --quick"),
+        (&["--mac", "Attic", "--folder", "game", "true"], "leave out --folder, --bring and --any-computer, or leave out --quick"),
+        (&["--mac", "Attic", "--bring", "game/out", "true"], "leave out --folder, --bring and --any-computer, or leave out --quick"),
+        (&["--mac", &mac_name(), "true"], "is this Mac: run the command without loft-heavy"),
+        (&["--mac", "Cellar", "true"], "there is no computer called Cellar"),
+    ] {
+        let (code, err) = quick(args).await;
+        assert!(code == 126 && err.contains(says), "{args:?}: {code} {err}");
+    }
+    let there = ["--mac", "Attic", "true"];
+    assert_eq!(quick(&there).await, (1, "Not run: Attic isn't connected to Loft now.\n".into()));
+    post(&st, "Attic", "/helper/hello", json!({ "version": "older", "jobs": [] }).to_string()).await;
+    assert_eq!(quick(&there).await, (1, "Not run: Attic is updating its Loft helper. Try again in a minute.\n".into()));
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    pause(&st, "Attic", true).await;
+    assert_eq!(quick(&there).await, (1, "Not run: Attic is paused in Loft.\n".into()));
+
+    // One that waits its turn doesn't wait for a Mac that is paused meanwhile, and the one that runs there ends first.
+    pause(&st, "Attic", false).await;
+    let mut one = heavy(&st, &a, &there_quick("x"));
+    until("the first to run", 30, || st.heavy.queue().live.iter().any(|l| l.job.state == "running")).await;
+    let two = heavy(&st, &a, &there_quick("y"));
+    until("the second to wait", 30, || st.heavy.queue().live.len() == 2).await;
+    pause(&st, "Attic", true).await;
+    let out = ends(two).await;
+    assert!(out.status.code() == Some(1) && String::from_utf8_lossy(&out.stderr).ends_with("Not run: Attic is paused in Loft.\n"), "{out:?}");
+    assert_eq!(under_way(&st), 1);
+    one.kill().unwrap();
+    one.wait().unwrap();
+}
+
+fn there_quick(command: &str) -> [&str; 4] {
+    ["--quick", "--mac", "Attic", command]
+}

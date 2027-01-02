@@ -13,6 +13,8 @@ export type HeavyJob = {
   only: string | null;
   /** It may run on any computer, a Linux one too. */
   any?: boolean;
+  /** A short command that runs beside a helper computer's heavy jobs, for a minute at most: it takes no place and isn't listed while it waits. */
+  quick?: boolean;
   /** The Helper Mac it runs on, or ran on: null for this Mac. */
   helper: string | null;
   /** `finished`: its command ended, with `exit_code`. */
@@ -104,6 +106,9 @@ export function helperState(m: HelperMac): { word: string; text: string; dot: st
   if (m.state === "updating") return { word: "Updating", text: "text-fg-2", dot: "bg-fg-3", sub: m.update_error ? `Couldn't update: ${m.update_error}. Tries again in a few minutes` : "Gets jobs once it has this Loft's version" };
   return { word: "Online", text: "text-good", dot: "bg-good", sub: runningLine(m.running) };
 }
+
+/** What the user calls it. */
+export const jobTerm = (j: HeavyJob) => (j.quick ? "quick command" : "heavy job");
 
 /** Whether a job that waits asked for a Mac that is paused. Another Mac of that name may still take it. */
 export function waitsForPaused(j: HeavyJob, helpers: HelperMac[]): boolean {

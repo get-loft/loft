@@ -228,6 +228,10 @@ _Avoid_: Cloud machine, instance, server, VM, rental
 A long command an agent gives to Loft, such as a render or a game test, which Loft runs on the Mac that has room, this one or a Helper Mac, or on any computer, a rented one too, when its agent allows that, or on the one its agent named. Each runs only so many at once and the others wait their turn. A CI run isn't one.
 _Avoid_: Task, remote run, job (alone)
 
+**Quick command**:
+A short command an agent runs on a helper computer it names, such as a look at its free disk. It starts at once beside the heavy jobs, takes no place from them, and is stopped after 60 seconds. One runs at a time on each computer.
+_Avoid_: Quick job, small job
+
 **Sticker**:
 An agent's face: a small vector drawing, stored on the agent, that Loft shows wherever the agent appears. The agent draws it itself, from its role, its instructions and its project. Projects have no sticker.
 _Avoid_: Avatar (kept only in API names), icon, picture

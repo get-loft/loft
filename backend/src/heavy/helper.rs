@@ -25,6 +25,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -466,7 +467,7 @@ impl Running {
         }
         let (at, cwd) = (ws.clone(), order.cwd.clone());
         blocking(move || files::folders(&at, &cwd, true)).await?;
-        let code = self.command(&order.command, &ws.join(&order.cwd), &shims, path).await?;
+        let code = self.command(&order.command, &ws.join(&order.cwd), &shims, path, order.limit).await?;
         let missing = self.bring(&ws, order.bring, entries).await?;
         self.send("end", |r| r.json(&End { code: Some(code), missing: missing.clone(), ..Default::default() })).await
     }
@@ -537,8 +538,8 @@ impl Running {
     }
 
     /// Runs `command` in `cwd`, with Loft's `shims` before `path`, sending its output as it comes, and ends all it started:
-    /// its exit code.
-    async fn command(&mut self, command: &[String], cwd: &Path, shims: &Path, path: Option<OsString>) -> Result<i32, Halt> {
+    /// its exit code. All of it is ended after `limit` seconds, also while Loft can't be reached.
+    async fn command(&mut self, command: &[String], cwd: &Path, shims: &Path, path: Option<OsString>, limit: Option<u64>) -> Result<i32, Halt> {
         let helper = self.helper.clone();
         // The user's own shell, for what their profile sets. Another kind doesn't read `START`.
         let shell = std::env::var("SHELL").ok().filter(|s| matches!(s.rsplit('/').next(), Some("zsh" | "bash" | "sh"))).unwrap_or_else(|| service::SHELL.into());
@@ -557,9 +558,25 @@ impl Running {
             })
         };
         let (mut child, root, file) = self.start(c).map_err(|e| Halt::Failed(format!("can't start it: {e}")))?;
+        // Beside the output, whose calls to Loft may take longer.
+        let late = Arc::new(AtomicBool::new(false));
+        let timer = limit.map(|seconds| {
+            let (id, late) = (self.id.clone(), late.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                late.store(true, Ordering::SeqCst);
+                let _ = tokio::task::spawn_blocking(move || os::end_tree(root, file, &id)).await;
+            })
+        });
         let status = self.output(&mut child, root, file).await;
+        if let Some(timer) = timer {
+            timer.abort();
+        }
         self.end(child, root, file).await;
         let status = status?;
+        if let Some(seconds) = limit.filter(|_| late.load(Ordering::SeqCst)) {
+            return Err(Halt::Failed(format!("a quick command is stopped after {seconds} seconds. Run it as a heavy job instead, without --quick")));
+        }
         Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
     }
 
