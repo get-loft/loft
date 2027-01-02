@@ -57,6 +57,14 @@ Then it downloads a Linux of Loft's own (Ubuntu, about 400 MB), shows a code to 
 
 It gets the same jobs as a Linux computer. Its log: `wsl -d Loft tail /home/loft/.local/share/loft-helper/helper.log`.
 
+### Jobs that want a graphics card
+
+An agent says so with `--gpu`, alone or with the other options:
+`loft-heavy --any-computer --gpu --folder game --bring game/out ./film.sh`. The job goes to a computer with a graphics card that has
+room: a Mac, or a [rented computer](#a-rented-computer) of a kind with one. Your own Linux and Windows computers count as having
+none. When none with a card has room, the job doesn't wait for one: it runs at once on any other it may run on, and its output says that it
+runs without a graphics card and will be slower. With `--mac` it runs on the computer named, card or not.
+
 ### A rented computer
 
 Loft can rent a computer, with or without a graphics card, for a pile of jobs, and delete it when they are done. This is off
@@ -77,9 +85,14 @@ price per hour of each, a monthly limit for all together, how many computers at 
 - **Which kind:** one without a graphics card suits tests and builds, which need processors, and usually costs less. Choose
   one with a graphics card for renders and other jobs that use it.
   To find one, type part of its name, its card, or its size (`16 CPUs`).
+- **With and without a card:** for jobs with `--gpu`, Loft rents the first kind on your list with a graphics card, for the
+  others the first without, and those don't go to a rented computer with a card. So put one of each on your list. With only kinds with a card, all
+  jobs use those. With only kinds without, or when none with a card can be rented, jobs with `--gpu` use the others. Each sort
+  counts only its own jobs to rent one. Those with `--gpu` also count while they run without a card: such a job stays where it is, and
+  the next ones go to the computer with a card. The number of computers, the prices and the limit are for both together.
 - **Jobs at once:** one for every 8 CPUs it has, and at least one: a computer with 32 CPUs runs 4. Your list shows it for each
   kind.
-- **Which computer:** the first kind on your list. When it isn't offered, costs more than you allow or isn't ready within
+- **Which computer:** the first kind on your list, for that sort of job. When it isn't offered, costs more than you allow or isn't ready within
   15 minutes, Loft deletes it and tries the next. When none works, the jobs go back to the queue, or end when no computer of yours
   has the programs they need. Both say why.
 - **Deleted:** each on its own, after 5 minutes with no job, at once when no job waits for it any more before it is ready, after 8 hours at most, a

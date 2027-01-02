@@ -413,6 +413,9 @@ pub fn ready(state: &AppState) -> Vec<HelperMac> {
     let mut macs = state.db.helper_macs().unwrap_or_default();
     let h = state.helpers.lock();
     macs.retain(|m| !m.paused && h.online.get(&m.id).is_some_and(|s| s.called && s.version == h.version));
+    for m in macs.iter_mut().filter(|m| m.rented()) {
+        (m.card, m.spared) = (rent::card(state, &m.id), !rent::runs(state, &m.id, false));
+    }
     macs
 }
 
