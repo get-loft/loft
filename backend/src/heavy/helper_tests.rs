@@ -1625,6 +1625,255 @@ async fn a_copy_unused_for_2_days_and_a_deleted_agent_s_workspace_go_from_that_m
     assert!(err.contains("Ran on Attic"), "its copy is made again: {err}");
 }
 
+/// A helper computer of kind `system` that can take jobs, played by the test: its id, name and key are `id`.
+async fn joins(st: &AppState, id: &str, system: &str) {
+    add(st, id);
+    let hash: String = sha2::Sha256::digest(id.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    st.db.save_helper_mac(id, id, system, &hash, &now()).unwrap();
+    assert_eq!(post(st, id, "/helper/hello", hello(json!([]))).await.0, 200);
+}
+
+/// The user moves job `id`: the answer's status, and why not.
+async fn moves_to(st: &AppState, id: &str, to: &str) -> (u16, String) {
+    let r = st.http.post(url(st, &format!("/api/heavy-jobs/{id}/move"))).json(&json!({ "to": to })).send().await.unwrap();
+    (r.status().as_u16(), r.json::<Value>().await.unwrap()["error"].as_str().unwrap_or_default().into())
+}
+
+/// Job `id`, which waits, as the page gets it.
+async fn waits(st: &AppState, id: &str) -> Value {
+    list(st).await["waiting"].as_array().unwrap().iter().find(|j| j["id"] == id).expect("it waits").clone()
+}
+
+/// Where the page lets the user move job `id`, each with why not.
+async fn offered(st: &AppState, id: &str) -> Vec<(String, String)> {
+    waits(st, id).await["moves"].as_array().unwrap().iter().map(|m| (m["to"].as_str().unwrap().into(), m["no"].as_str().unwrap_or_default().into())).collect()
+}
+
+/// What the agent in `ws` asks for with `--folder game`, and `more`.
+fn with_folder(ws: &Path, more: Value) -> Value {
+    let mut ask = json!({ "command": ["x"], "cwd": ws, "folder": "game" });
+    ask.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+    ask
+}
+
+/// [`setup`], with this Mac full.
+async fn full() -> (AppState, Agent, PathBuf, Fake) {
+    let (st, a, ws) = setup().await;
+    assert_eq!(set_at_once(&st, json!(1)).await, 200);
+    let busy = Fake::ask(&st, &a, "busy").await;
+    (st, a, ws, busy)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_moves_a_waiting_job_to_each_kind_of_computer_and_it_starts_there_at_once() {
+    let (st, a, ws, busy) = full().await;
+    let all = [("tower", "linux"), ("DEN", "windows"), ("Attic", "mac")];
+    for (name, system) in all {
+        joins(&st, name, system).await;
+    }
+    // Else it takes one by itself.
+    pause(&st, "Attic", true).await;
+    for (name, _) in all {
+        let mut job = Fake::asks(&st, &a, with_folder(&ws, json!({}))).await;
+        job.hears(|l| l["place"] == 1).await;
+        assert_eq!(waits(&st, &job.id).await["to"], ANY_MAC);
+        assert_eq!(moves_to(&st, &job.id, name).await, (200, String::new()));
+        if name == "Attic" {
+            assert_eq!((waits(&st, &job.id).await["to"].as_str(), running_on(&st, name)), (Some(name), 0), "it waits for the one that is paused");
+            pause(&st, name, false).await;
+        }
+        assert_eq!(running_on(&st, name), 1);
+        let mut told = vec![];
+        while !told.iter().any(|l: &Value| l["start"].is_string()) {
+            told.extend(job.told().await);
+        }
+        let note = json!({ "note": format!("The user moved this heavy job to {name}.") });
+        assert_eq!(told.iter().filter(|l| **l == note).count(), 1, "{told:?}");
+        let start = told.last().unwrap();
+        assert_eq!((&start["mac"], &start["there"]), (&json!(name), &json!(true)));
+        // What it sends and brings back is as its agent asked.
+        let order: Value = st.http.get(url(&st, &format!("/helper/jobs/{}", job.id))).bearer_auth(name).send().await.unwrap().json().await.unwrap();
+        assert_eq!((&order["folder"], &order["command"]), (&json!("game"), &json!(["x"])));
+    }
+
+    // And to this Mac, which is full: it waits, and starts here next.
+    pause(&st, "Attic", true).await;
+    let mut job = Fake::asks(&st, &a, with_folder(&ws, json!({ "mac": "attic" }))).await;
+    assert_eq!(waits(&st, &job.id).await["to"], "Attic");
+    assert_eq!(moves_to(&st, &job.id, HERE).await.0, 200);
+    job.hears(|l| l["place"] == 1 && l["mac"] == mac_name().as_str() && l["held"].is_null()).await;
+    let j = waits(&st, &job.id).await;
+    assert_eq!((&j["to"], &j["only"]), (&json!(HERE), &json!(mac_name())));
+    pause(&st, "Attic", false).await;
+    assert_eq!(running_on(&st, "Attic"), 0, "only here now");
+    busy.ends(&st, &a, 0).await;
+    let here = mac_name();
+    job.hears(|l| l["start"].is_string() && l["mac"] == here.as_str() && l["there"] == false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_moved_job_keeps_its_turn_and_loft_heavy_says_who_moved_it_and_where() {
+    let (st, a, ws, _busy) = full().await;
+    joins(&st, "tower", "linux").await;
+    pause(&st, "tower", true).await;
+    let mut first = heavy(&st, &a, &["--folder", "game", "x"]);
+    let said = listen(&mut first);
+    until("it to wait", 30, || said.lock().unwrap().contains("place 1 of 1")).await;
+    let id = st.heavy.queue().waiting()[0].clone();
+    let second = Fake::asks(&st, &a, with_folder(&ws, json!({}))).await;
+    let third = Fake::asks(&st, &a, with_folder(&ws, json!({}))).await;
+    let asked_at = waits(&st, &id).await["asked_at"].clone();
+    // The one asked for first is moved last.
+    for job in [&second.id, &id] {
+        assert_eq!(moves_to(&st, job, "tower").await.0, 200);
+    }
+    assert_eq!(st.heavy.queue().waiting(), [id.clone(), second.id.clone(), third.id.clone()]);
+    assert_eq!(waits(&st, &id).await["asked_at"], asked_at);
+    until("what it is told", 30, || said.lock().unwrap().contains("paused")).await;
+    let lines = said.lock().unwrap().clone();
+    assert!(lines.ends_with("\nThe user moved this heavy job to tower.\ntower is paused in Loft. This heavy job waits for it: place 1 of 3 in the queue.\n"), "{lines}");
+    // Chosen again, nothing changes and nothing is said.
+    assert_eq!(moves_to(&st, &id, "tower").await.0, 200);
+    pause(&st, "tower", false).await;
+    assert_eq!(running_on(&st, "tower"), 1);
+    assert_eq!(st.heavy.queue().waiting(), [second.id.clone(), third.id.clone()], "the first has the first turn");
+    assert_eq!(said.lock().unwrap().matches("The user moved").count(), 1);
+    first.kill().unwrap();
+    first.wait().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_isn_t_moved_where_it_can_t_run_and_the_page_says_why() {
+    let (st, a, ws, _busy) = full().await;
+    joins(&st, "Attic", "mac").await;
+    joins(&st, "tower", "linux").await;
+    // Loft's own rented one isn't offered.
+    joins(&st, "loft-rent-1", "linux").await;
+    let refused = async |id: &str, to: &str, why: &str| {
+        let before = waits(&st, id).await["to"].clone();
+        let (status, said) = moves_to(&st, id, to).await;
+        assert!(status == 409 && said.contains(why), "{to}: {status} {said}");
+        assert_eq!(waits(&st, id).await["to"], before);
+    };
+    let all = |here: &str, attic: &str, tower: &str, any: &str| [(HERE, here), ("Attic", attic), ("tower", tower), (ANY_MAC, any)].map(|(to, no)| (to.to_string(), no.to_string())).to_vec();
+
+    // No folder named, and an agent on Codex.
+    let none = "Its agent named no folder";
+    let plain = Fake::ask(&st, &a, "plain").await;
+    assert_eq!((waits(&st, &plain.id).await["to"].as_str(), offered(&st, &plain.id).await), (Some(HERE), all("", none, none, none)));
+    let codex = agent(&st, "Cody", "");
+    let codex = st.db.update_agent(&codex.id, |a| a.harness = crate::harness::CODEX.into()).unwrap().unwrap();
+    let cody = Fake::ask(&st, &codex, "cody").await;
+    let on = "Its agent is on Codex";
+    assert_eq!(offered(&st, &cody.id).await, all("", on, on, on));
+    for to in ["Attic", "tower", ANY_MAC] {
+        refused(&plain.id, to, none).await;
+        refused(&cody.id, to, on).await;
+    }
+    for to in [ANY_COMPUTER, "loft-rent-1", "nope", ""] {
+        refused(&plain.id, to, "no such computer").await;
+    }
+
+    // It was on Attic, which has no renderer. This Mac has none either.
+    let needs = with_folder(&ws, json!({ "needs": ["renderer"], "lacks_here": true, "missing_here": ["renderer"] }));
+    let job = Fake::asks(&st, &a, needs.clone()).await;
+    assert_eq!(running_on(&st, "Attic"), 1);
+    post(&st, "Attic", "/helper/hello", hello(json!([]))).await;
+    let second = Fake::asks(&st, &a, needs).await;
+    assert_eq!(offered(&st, &second.id).await, all("It has no renderer", "", "", ""));
+    refused(&second.id, HERE, "has no renderer").await;
+    assert_eq!(moves_to(&st, &second.id, "tower").await.0, 200);
+    assert_eq!(running_on(&st, "tower"), 1);
+    drop(second);
+    assert_eq!(post(&st, "Attic", &format!("/helper/jobs/{}/end/0", job.id), json!({ "code": null, "missing": [], "error": null, "lacks": ["renderer"] }).to_string()).await.0, 200);
+    let (here, was) = ("It has no renderer", "The job was there before and couldn't run");
+    assert_eq!(offered(&st, &job.id).await, all(here, was, "", ""));
+    refused(&job.id, "Attic", was).await;
+
+    // A job that named a computer and no folder can go back there.
+    pause(&st, "Attic", true).await;
+    let named = Fake::asks(&st, &a, json!({ "command": ["x"], "mac": "Attic" })).await;
+    assert_eq!(moves_to(&st, &named.id, HERE).await.0, 200);
+    assert_eq!(offered(&st, &named.id).await, all("", "", none, none));
+    assert_eq!(moves_to(&st, &named.id, "Attic").await.0, 200);
+
+    // Another site's page can't.
+    let other = st.http.post(url(&st, &format!("/api/heavy-jobs/{}/move", named.id))).header("sec-fetch-site", "cross-site").json(&json!({ "to": HERE })).send().await.unwrap();
+    assert_eq!(other.status(), 403);
+    assert_eq!(waits(&st, &named.id).await["to"], "Attic");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_moved_off_any_computer_never_starts_here_without_its_programs_nor_counts_for_renting() {
+    let (st, a, ws) = setup().await;
+    for (name, system) in [("Attic", "mac"), ("tower", "linux")] {
+        joins(&st, name, system).await;
+        pause(&st, name, true).await;
+    }
+    let mut job = Fake::asks(&st, &a, with_folder(&ws, json!({ "any": true, "needs": ["renderer"], "lacks_here": true, "missing_here": ["renderer"] }))).await;
+    assert_eq!((waits(&st, &job.id).await["to"].as_str(), for_rented(&st).len()), (Some(ANY_COMPUTER), 1));
+    for (to, counts) in [(ANY_MAC, 0), (ANY_COMPUTER, 1), ("tower", 0), (ANY_MAC, 0)] {
+        assert_eq!(moves_to(&st, &job.id, to).await.0, 200);
+        assert_eq!((waits(&st, &job.id).await["to"].as_str(), for_rented(&st).len()), (Some(to), counts), "this Mac has room, but no renderer");
+    }
+    // A Linux computer doesn't take one that is for any Mac now.
+    pause(&st, "tower", false).await;
+    assert_eq!(running_on(&st, "tower"), 0);
+    remove(&st, "Attic").await;
+    job.hears(|l| l["failed"].as_str().is_some_and(|w| w.contains("has no renderer, and there is no other computer left to try"))).await;
+    // With no other Mac left, that isn't offered.
+    pause(&st, "tower", true).await;
+    let job = Fake::asks(&st, &a, with_folder(&ws, json!({ "any": true, "needs": ["renderer"], "lacks_here": true, "missing_here": ["renderer"] }))).await;
+    let (status, why) = moves_to(&st, &job.id, ANY_MAC).await;
+    assert!(status == 409 && why.contains("This Mac has no renderer, and there is no other to try"), "{why}");
+    assert_eq!(waits(&st, &job.id).await["to"], ANY_COMPUTER);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_computers_with_one_name_a_job_goes_to_the_one_the_user_chose() {
+    let (st, a, ws, _busy) = full().await;
+    for (id, system) in [("one", "mac"), ("two", "linux")] {
+        joins(&st, id, system).await;
+        let hash: String = sha2::Sha256::digest(id.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        st.db.save_helper_mac(id, &mac_name(), system, &hash, &now()).unwrap();
+        pause(&st, id, true).await;
+    }
+    let job = Fake::asks(&st, &a, with_folder(&ws, json!({}))).await;
+    assert_eq!(moves_to(&st, &job.id, "one").await.0, 200);
+    pause(&st, "two", false).await;
+    assert_eq!((running_on(&st, "two"), waits(&st, &job.id).await["to"].as_str()), (0, Some("one")));
+    assert_eq!(moves_to(&st, &job.id, HERE).await.0, 200);
+    pause(&st, "one", false).await;
+    assert_eq!((running_on(&st, "one"), running_on(&st, "two")), (0, 0), "nor to one with this Mac's name");
+    assert_eq!(moves_to(&st, &job.id, "one").await.0, 200);
+    assert_eq!(running_on(&st, "one"), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_starts_ends_or_is_cancelled_as_the_user_moves_it_stays_as_it_is() {
+    let (st, a, ws, mut busy) = full().await;
+    joins(&st, "tower", "linux").await;
+    let gone = (409, "It no longer waits, so it stays as it is.".to_string());
+    assert_eq!(moves_to(&st, &busy.id, "tower").await, gone, "it runs");
+    for _ in 0..20 {
+        let mut job = Fake::asks(&st, &a, with_folder(&ws, json!({}))).await;
+        // This Mac gets room at the same moment.
+        let (moved, ()) = tokio::join!(moves_to(&st, &job.id, "tower"), busy.ends(&st, &a, 0));
+        let mut starts = vec![];
+        while starts.is_empty() {
+            starts.extend(job.told().await.into_iter().filter(|l| l["start"].is_string()));
+        }
+        let there = starts[0]["there"] == true;
+        assert_eq!((starts.len(), st.heavy.queue().live.len()), (1, 1));
+        assert_eq!(moved, if there { (200, String::new()) } else { gone.clone() });
+        // This Mac is full again for the next one.
+        busy = if there { Fake::ask(&st, &a, "busy").await } else { job };
+    }
+    let job = Fake::asks(&st, &a, with_folder(&ws, json!({}))).await;
+    assert_eq!(st.http.post(url(&st, &format!("/api/heavy-jobs/{}/cancel", job.id))).json(&json!({})).send().await.unwrap().status(), 200);
+    assert_eq!(moves_to(&st, &job.id, "tower").await, gone, "it was cancelled");
+}
+
 #[path = "rent_tests.rs"]
 mod on_a_rented_computer;
 
@@ -1659,6 +1908,8 @@ async fn a_quick_command_starts_at_once_on_a_full_mac_one_at_a_time_and_takes_no
     let mut two = heavy(&st, &a, &["--mac", "Attic", "--quick", "echo", "two"]);
     let next = listen(&mut two);
     until("the second to wait its turn", 30, || next.lock().unwrap().contains('\n')).await;
+    let second = st.heavy.queue().live.last().unwrap().job.id.clone();
+    assert_eq!(st.http.post(url(&st, &format!("/api/heavy-jobs/{second}/move"))).json(&json!({ "to": HERE })).send().await.unwrap().status(), 409, "it isn't the user's to move");
     assert_eq!(next.lock().unwrap().as_str(), "Another quick command runs on Attic now. This one waits its turn.\n");
     let v = list(&st).await;
     assert_eq!((v["running"].as_array().unwrap().len(), &v["running"][0]["quick"], &v["running"][1]["quick"]), (2, &json!(false), &json!(true)));

@@ -1515,6 +1515,8 @@ export const api = {
   removeHelper: (id: string) => req<{ ok: boolean }>("DELETE", `/helper-macs/${encodeURIComponent(id)}`),
   /** Cancels a heavy job that waits or runs; the answer comes once it ended. */
   cancelHeavyJob: (id: string) => req<{ ok: boolean }>("POST", `/heavy-jobs/${encodeURIComponent(id)}/cancel`, {}),
+  /** Moves a heavy job that waits to one of its `moves`. */
+  moveHeavyJob: (id: string, to: string) => req<{ ok: boolean }>("POST", `/heavy-jobs/${encodeURIComponent(id)}/move`, { to }),
   /** Whether a project has Loft CI, and the CI recipe on its base branch. */
   loftCiRecipe: (project: string) => req<import("./loftCi").CiRecipe>("GET", `/loft-ci/recipe?project=${encodeURIComponent(project)}`),
   /** A project's CI runs of the last 30 days: the time lost, its flaky checks and each command's usual time. */

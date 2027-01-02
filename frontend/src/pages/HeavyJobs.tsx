@@ -1,4 +1,4 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
@@ -17,6 +17,7 @@ import { SlotsField } from "../components/SlotsField";
 import { Chip, StateChip } from "../components/StateChip";
 import { Sticker } from "../components/Sticker";
 import { AddHelperMac } from "./AddHelperMac";
+import { MoveJob } from "./MoveJob";
 import { RentedComputers } from "./RentedComputers";
 import { CodeBlock } from "./agents/Components";
 
@@ -39,7 +40,7 @@ export function HeavyJobs() {
         {jobs ? <Computers jobs={jobs} onSaved={reload} /> : failed ? <p className="text-[12.5px] text-fg-3">Your computers show here once Loft can read its heavy jobs.</p> : <Loading what="your computers" />}
       </SettingsCard>
       {jobs ? jobs.rent && <RentedComputers rent={jobs.rent} onChanged={reload} /> : !failed && <SettingsCard id="heavy-rent" title="Rented computers" loading />}
-      <Jobs jobs={jobs} failed={failed} onCancelled={reload} onRetry={retry} />
+      <Jobs jobs={jobs} failed={failed} onChanged={reload} onRetry={retry} />
       {adding && jobs && <AddHelperMac jobs={jobs} onChanged={reload} onClose={() => setAdding(false)} />}
     </>
   );
@@ -140,15 +141,23 @@ function Computers({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void
   );
 }
 
-function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | null; failed: string | null; onCancelled: () => void; onRetry: () => void }) {
+function Jobs({ jobs, failed, onChanged, onRetry }: { jobs: HeavyJobsView | null; failed: string | null; onChanged: () => void; onRetry: () => void }) {
   const [error, setError] = useState<string | null>(null);
+  // The job whose menu is open.
+  const [moving, setMoving] = useState<HeavyJob | null>(null);
+  useEffect(() => {
+    if (!moving || !jobs || jobs.waiting.some((j) => j.id === moving.id)) return;
+    setMoving(null);
+    const is = jobs.running.some((j) => j.id === moving.id) ? "started" : jobs.finished.find((j) => j.id === moving.id)?.state === "cancelled" ? "was cancelled" : "ended";
+    setError(`${moving.agent_name}'s heavy job ${is} meanwhile, so it stays as it is.`);
+  }, [jobs, moving]);
   const now = useNow(1000, !!jobs && jobs.running.length + jobs.waiting.length > 0);
   const list = (title: string, rows: HeavyJob[]) =>
     rows.length > 0 && (
       <div>
         <h4 className="eyebrow">{title}</h4>
         <ul>
-          {rows.map((j, i) => <JobRow key={j.id} job={j} paused={waitsForPaused(j, jobs?.helpers ?? [])} place={i + 1} now={now} onError={setError} onCancelled={onCancelled} />)}
+          {rows.map((j, i) => <JobRow key={j.id} job={j} paused={waitsForPaused(j, jobs?.helpers ?? [])} place={i + 1} now={now} jobs={jobs!} moving={moving?.id === j.id} onMoving={(on) => setMoving(on ? j : null)} onError={setError} onChanged={onChanged} />)}
         </ul>
       </div>
     );
@@ -174,13 +183,13 @@ function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | nu
 }
 
 /** One job: the live dot or its place, its agent with its times, its command, its computer, and Cancel or how it ended. `paused`:
- *  the computer it waits for is. On a phone the computer is beside the agent, the times have a line of their own and the command wraps. */
-function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: HeavyJob; paused: boolean; place: number; now: number; onError: (why: string | null) => void; onCancelled: () => void }) {
+ *  the computer it waits for is. One that waits can be moved, `moving` while that menu is open. On a phone the computer is beside the agent, the times have a line of their own and the command wraps. */
+function JobRow({ job: j, jobs, paused, place, now, moving, onMoving, onError, onChanged }: { job: HeavyJob; jobs: HeavyJobsView; paused: boolean; place: number; now: number; moving: boolean; onMoving: (on: boolean) => void; onError: (why: string | null) => void; onChanged: () => void }) {
   const [asking, setAsking] = useState(false);
   const cancel = useAction();
   const live = j.state === "running" || j.state === "waiting";
   // One that never started has no computer.
-  const mac = j.state === "waiting" ? (j.only ? `Only ${j.only}` : j.any ? "Any computer" : "Any Mac") : j.started_at && j.mac;
+  const mac = j.state !== "waiting" && j.started_at && j.mac;
   const times = jobTimes(j, now);
   const stop = () =>
     cancel.run(async () => {
@@ -191,10 +200,10 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
         onError(`Couldn't cancel ${j.agent_name}'s ${jobTerm(j)}: ${errorText(e)}`);
       }
       setAsking(false);
-      onCancelled();
+      onChanged();
     });
   return (
-    <li className="flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:items-start max-sm:gap-2" data-heavy-job={j.state}>
+    <li className="flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:flex-wrap max-sm:items-start max-sm:gap-2" data-heavy-job={j.state}>
       <span className="flex h-6 w-5 shrink-0 items-center justify-center font-mono text-[11px] text-fg-3 tabular-nums">
         {j.state === "running" && <><LiveDot /><span className="sr-only">Running</span></>}
         {j.state === "waiting" && <><span className="sr-only">Place </span>{place}</>}
@@ -218,6 +227,7 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
         <div className="font-mono text-[12px] text-fg-2 sm:truncate max-sm:[overflow-wrap:anywhere]" title={j.command}>{j.command}</div>
         {paused && <div className="text-[12.5px] text-fg-3 [overflow-wrap:anywhere]">Waits for {j.only}, which is paused</div>}
       </div>
+      {j.state === "waiting" && <MoveJob job={j} jobs={jobs} open={moving} onOpen={onMoving} onError={onError} onMoved={onChanged} />}
       {mac && <Chip className="max-w-44 max-sm:hidden"><span className="truncate" title={mac}>{mac}</span></Chip>}
       {live ? (
         <button

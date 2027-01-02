@@ -13,6 +13,8 @@
 //!
 //! An agent on Codex runs its heavy jobs on this Mac only ([`only_here`]).
 //!
+//! The user can move a job that waits to another computer ([`move_route`]), within what [`moves`] allows.
+//!
 //! `loft-heavy <command>` is `loft heavy-job <command>` ([`cli`]), in the agent's own shell: it asks Loft for a place
 //! (`POST /heavy/<agent id>`), waits to be told to start, and then runs the command itself. So the folder, the
 //! environment, the output and the exit code are the command's own, and nothing goes through Loft. Only its priority is
@@ -100,7 +102,7 @@ pub struct Job {
     pub command: String,
     /// The Mac it runs on, this one until it goes to another.
     pub mac: String,
-    /// The Mac it asked for, if it did.
+    /// The one computer it may run on, if its agent named one or the user moved it to one.
     #[serde(default)]
     pub only: Option<String>,
     /// It may run on any computer ([`ANY`]).
@@ -196,6 +198,45 @@ struct Live {
     left: Vec<String>,
     /// It had its turn on a rented computer, or none could be rented: Loft rents no other for it.
     rented: bool,
+    /// Where its agent asked for it to run: [`HERE`], a helper's id, [`ANY_MAC`] or [`ANY_COMPUTER`].
+    asked: String,
+    /// Where the user moved it, likewise. By id, as two computers may have one name.
+    chosen: Option<String>,
+    /// Its agent is on Codex.
+    codex: bool,
+}
+
+const HERE: &str = "here";
+const ANY_MAC: &str = "any_mac";
+const ANY_COMPUTER: &str = "any";
+
+impl Live {
+    /// Whether it waits for helper `m` alone.
+    fn names(&self, m: &HelperMac) -> bool {
+        match &self.chosen {
+            Some(to) => *to == m.id,
+            None => self.job.only.as_ref() == Some(&m.name),
+        }
+    }
+
+    /// Whether it may run on this Mac.
+    fn may_here(&self) -> bool {
+        self.job.only.as_ref().is_none_or(|only| self.chosen.as_ref().map_or(*only == self.job.mac, |to| to == HERE))
+    }
+
+    /// Whether another computer can have what it needs: it names its folder, or its agent said it needs none.
+    fn travels(&self) -> bool {
+        self.want.folder.is_some() || self.asked == ANY_COMPUTER
+    }
+
+    /// Whether it waits for its programs rather than start here without them and fail.
+    fn needs_all(&self) -> bool {
+        self.job.any || self.chosen.is_some()
+    }
+
+    fn to(&self) -> &str {
+        self.chosen.as_ref().unwrap_or(&self.asked)
+    }
 }
 
 #[derive(Default)]
@@ -255,25 +296,29 @@ fn order(mut waiting: Vec<(String, String)>, mut served: HashMap<String, u64>, m
 /// Results may differ on a Linux computer, and a Mac's programs don't run there.
 fn fits(l: &Live, m: &HelperMac) -> bool {
     let may = match &l.job.only {
-        Some(only) => *only == m.name,
+        Some(_) => l.names(m),
         None if m.rented() => l.job.any && !l.rented,
-        None => l.job.any || (l.want.folder.is_some() && m.system == crate::helpers::MAC),
+        None => l.job.any || (l.travels() && m.system == crate::helpers::MAC),
     };
     may && !l.left.contains(&m.id)
 }
 
-/// The Mac with room for the job that waits: a helper of `macs` it [`fits`] first, then this one (`None`), which runs
-/// `here` at once, unless it lacks a program that another may have. Nothing when it has to wait. One for any computer never
-/// runs here without its programs: [`admit`] ends it when no other computer is left.
-fn place(q: &Queue, macs: &[HelperMac], here: usize, l: &Live) -> Option<Option<HelperMac>> {
+/// Whether helper `m` has room for job `l` now.
+fn room(q: &Queue, m: &HelperMac, l: &Live) -> bool {
     // Two jobs of an agent in one copy of a folder would undo each other's files.
     let shares = |o: &Live| o.job.agent_id == l.job.agent_id && o.want.folder.as_deref().zip(l.want.folder.as_deref()).is_some_and(|(a, b)| files::under(a, b) || files::under(b, a));
+    q.running(Some(&m.id)).count() < m.at_once as usize && !q.running(Some(&m.id)).any(shares)
+}
+
+/// The Mac with room for the job that waits: a helper of `macs` it [`fits`] first, then this one (`None`), which runs
+/// `here` at once, unless it lacks a program that another may have. Nothing when it has to wait. One for any computer, or
+/// that the user moved, never runs here without its programs: [`admit`] ends it when no other computer is left.
+fn place(q: &Queue, macs: &[HelperMac], here: usize, l: &Live) -> Option<Option<HelperMac>> {
     let mut others = macs.iter().filter(|m| fits(l, m));
-    let helper = others.clone().find(|m| q.running(Some(&m.id)).count() < m.at_once as usize && !q.running(Some(&m.id)).any(shares));
-    match helper {
+    match others.clone().find(|m| room(q, m, l)) {
         Some(m) => Some(Some(m.clone())),
         None => {
-            let may = l.job.only.as_ref().is_none_or(|only| *only == l.job.mac) && (!l.want.lacks_here || !(l.job.any || others.next().is_some()));
+            let may = l.may_here() && (!l.want.lacks_here || !(l.needs_all() || others.next().is_some()));
             (may && q.running(None).count() < here).then_some(None)
         }
     }
@@ -315,6 +360,45 @@ fn admit_quick(state: &AppState, q: &mut Queue, macs: &[HelperMac]) -> Vec<(Stri
     failed
 }
 
+/// A place the user can move a job to.
+#[derive(Serialize)]
+struct Move {
+    /// [`HERE`], a helper's id, [`ANY_MAC`] or [`ANY_COMPUTER`].
+    to: String,
+    name: String,
+    /// That one computer has room for it now.
+    room: bool,
+    /// Its agent asked for this.
+    asked: bool,
+    /// Why it can't go there.
+    no: Option<String>,
+}
+
+/// Where the user can move job `l`, which waits: this Mac, which runs `here` at once, each helper of theirs (`all`, of which
+/// `ready` can take jobs now), any Mac, and any computer if its agent allowed that.
+fn moves(q: &Queue, all: &[HelperMac], ready: &[HelperMac], here: usize, l: &Live) -> Vec<Move> {
+    let missing = l.want.missing_here.join(", ");
+    let stays = || if l.codex { "Its agent is on Codex".to_string() } else { "Its agent named no folder".to_string() };
+    let one = |to: &str, name: &str, room: bool, no: Option<String>| Move { to: to.into(), name: name.into(), room, asked: to == l.asked, no: no.filter(|_| to != l.to()) };
+    let mut out = vec![one(HERE, &l.job.mac, q.running(None).count() < here, l.want.lacks_here.then(|| format!("It has no {missing}")))];
+    let helpers = all.iter().filter(|m| !m.rented());
+    for m in helpers.clone() {
+        let no = if l.left.contains(&m.id) {
+            Some("The job was there before and couldn't run".into())
+        } else {
+            (!l.travels() && l.asked != m.id).then(stays)
+        };
+        out.push(one(&m.id, &m.name, ready.iter().any(|r| r.id == m.id) && room(q, m, l), no));
+    }
+    let another = helpers.clone().any(|m| m.system == crate::helpers::MAC && !l.left.contains(&m.id));
+    let no = if !l.travels() { Some(stays()) } else { (l.want.lacks_here && !another).then(|| format!("This Mac has no {missing}, and there is no other to try")) };
+    out.push(one(ANY_MAC, "any Mac", false, no));
+    if l.asked == ANY_COMPUTER {
+        out.push(one(ANY_COMPUTER, "any computer", false, None));
+    }
+    out
+}
+
 /// Starts the jobs that have room, with the settings as they are now, and tells the others their place when it changed.
 /// Called when a job is asked for or ends, and when a setting or a Helper Mac changes: clients are told to read the
 /// queue again.
@@ -340,22 +424,22 @@ pub fn admit(state: &AppState) {
     for (i, id) in waiting.iter().enumerate() {
         let Some(l) = q.at(id) else { continue };
         let mut held = None;
-        if let (Some(only), Ok(all)) = (l.job.only.as_ref().filter(|only| **only != l.job.mac), &all) {
-            if !all.iter().any(|m| m.name == *only) {
+        if let (Some(only), Ok(all)) = (l.job.only.as_ref().filter(|_| !l.may_here()), &all) {
+            if !all.iter().any(|m| l.names(m)) {
                 let why = remote::only_there(only);
                 let _ = l.tell.send(json!({ "failed": why }));
                 failed.push((id.clone(), why));
                 continue;
             }
-            if !macs.iter().any(|m| m.name == *only) {
-                held = Some(if all.iter().any(|m| m.name == *only && m.paused) { "paused" } else { "away" });
+            if !macs.iter().any(|m| l.names(m)) {
+                held = Some(if all.iter().any(|m| l.names(m) && m.paused) { "paused" } else { "away" });
             }
         }
         let others = macs.iter().any(|m| fits(l, m));
-        if l.job.any && l.want.lacks_here && !others && let Ok(all) = &all {
+        if l.job.only.is_none() && l.needs_all() && l.want.lacks_here && !others && let Ok(all) = &all {
             // One that is paused, away or updating may have them, or one that Loft rents.
             let there = all.iter().any(|m| !m.rented() && fits(l, m));
-            if !there && (l.rented || !crate::helpers::rent::on(state)) {
+            if !there && (!l.job.any || l.rented || !crate::helpers::rent::on(state)) {
                 let why = format!("{} has no {}, and there is no other computer left to try", l.job.mac, l.want.missing_here.join(", "));
                 let _ = l.tell.send(json!({ "failed": why }));
                 failed.push((id.clone(), why));
@@ -720,23 +804,29 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
     let asks = ask.needs.iter().filter(|p| may_run(&a, &ask.command, p)).cloned().collect();
     let ws = crate::agents::workspace(&state, &a.id);
     let codex = a.harness() == crate::harness::CODEX;
-    let (st, asked, any, quick) = (state.clone(), ask.mac.clone(), ask.any, ask.quick);
+    let (st, mac, any, quick) = (state.clone(), ask.mac.clone(), ask.any, ask.quick);
     let read = move || {
-        let mac = mac_name();
+        let here = mac_name();
         let only = if codex {
-            only_here(&mac, &ask)?;
+            only_here(&here, &ask)?;
             None
         } else {
-            asked.map(|name| named(&st, &mac, &name)).transpose()?
+            mac.map(|name| named(&st, &here, &name)).transpose()?
         };
-        if quick && only.as_ref() == Some(&mac) {
-            return Err(format!("{QUICK} is for a helper computer, and {mac} is this Mac: run the command without {COMMAND}"));
+        let asked = match &only {
+            Some(only) if *only != here => st.db.helper_macs().unwrap_or_default().into_iter().find(|m| m.name == *only).map_or(HERE.into(), |m| m.id),
+            None if ask.any => ANY_COMPUTER.into(),
+            None if ask.folder.is_some() => ANY_MAC.into(),
+            _ => HERE.to_string(),
+        };
+        if quick && only.as_ref() == Some(&here) {
+            return Err(format!("{QUICK} is for a helper computer, and {here} is this Mac: run the command without {COMMAND}"));
         }
         // The workspace is there once the agent ran.
         let _ = std::fs::create_dir_all(&ws);
-        Ok::<_, String>((Want { asks, ..wanted(&ws, &ask)? }, only, mac))
+        Ok::<_, String>((Want { asks, ..wanted(&ws, &ask)? }, only, asked, here))
     };
-    let (want, only, mac) = match tokio::task::spawn_blocking(read).await.map_err(anyhow::Error::from)? {
+    let (want, only, asked, mac) = match tokio::task::spawn_blocking(read).await.map_err(anyhow::Error::from)? {
         Ok(w) => w,
         Err(why) => return Ok(line(&json!({ "refused": format!("Not run: {why}.") })).into()),
     };
@@ -768,7 +858,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
     let seat = Seat { state: state.clone(), id: job.id.clone() };
     let link = remote::Link::default();
     let unread = link.unread.clone();
-    state.heavy.queue().live.push(Live { job, want, tell, told: (0, None), ending: false, link, left: vec![], rented: false });
+    state.heavy.queue().live.push(Live { job, want, tell, told: (0, None), ending: false, link, left: vec![], rented: false, asked, chosen: None, codex });
     admit(&state);
     let lines = tokio_stream::wrappers::UnboundedReceiverStream::new(told).map(move |v| {
         let _ = &seat;
@@ -818,17 +908,26 @@ pub async fn report_route(State(state): State<AppState>, UrlPath((agent_id, id))
 /// `GET /api/heavy-jobs`: this Mac's name (`mac`), how many run at once on it (`at_once`), the jobs `running`, those
 /// `waiting` in the order they start, and the last ones that ended (`finished`, latest first), each a [`Job`]; and the
 /// Helper Macs (`helpers`) and the Macs that ask to be one (`asks`), as [`crate::helpers::lists`] gives them, and the line
-/// that takes the helper off a Mac (`remove_line`); and what Loft rents (`rent`, [`crate::helpers::rent::view`]).
+/// that takes the helper off a Mac (`remove_line`); and what Loft rents (`rent`, [`crate::helpers::rent::view`]). One that
+/// waits also says where it may run now (`to`) and where the user can move it (`moves`, each a [`Move`]).
 pub async fn list_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let ended: Vec<Value> = state.db.ended_heavy_jobs(LISTED)?.iter().filter_map(|d| serde_json::from_str(d).ok()).map(shown).collect();
     let mac = tokio::task::spawn_blocking(mac_name).await.unwrap_or_default();
     let (helpers, asks) = crate::helpers::lists(&state)?;
     let rent = crate::helpers::rent::view(&state)?;
-    let mut q = state.heavy.queue();
+    let (all, at_once) = (state.db.helper_macs()?, state.settings.get().heavy_jobs);
+    let q = state.heavy.queue();
+    let ready = crate::helpers::ready(&state);
     let running: Vec<Value> = q.live.iter().filter(|l| l.job.state == "running").map(|l| l.job.json()).collect();
-    let waiting: Vec<Value> = q.waiting().iter().filter_map(|id| Some(q.at(id)?.job.json())).collect();
-    Ok(Json(json!({ "mac": mac, "at_once": state.settings.get().heavy_jobs, "running": running, "waiting": waiting, "finished": ended, "helpers": helpers, "asks": asks, "rent": rent, "remove_line": crate::helpers::REMOVE_LINE })))
+    let waits = |id: &String| {
+        let l = q.live.iter().find(|l| l.job.id == *id)?;
+        let mut job = l.job.json();
+        (job["to"], job["moves"]) = (json!(l.to()), json!(moves(&q, &all, &ready, at_once as usize, l)));
+        Some(job)
+    };
+    let waiting: Vec<Value> = q.waiting().iter().filter_map(waits).collect();
+    Ok(Json(json!({ "mac": mac, "at_once": at_once, "running": running, "waiting": waiting, "finished": ended, "helpers": helpers, "asks": asks, "rent": rent, "remove_line": crate::helpers::REMOVE_LINE })))
 }
 
 /// `POST /api/heavy-jobs/{id}/cancel`: the user cancels a job that waits or runs, and hears back once it
@@ -840,6 +939,36 @@ pub async fn cancel_route(State(state): State<AppState>, UrlPath(id): UrlPath<St
     while state.heavy.queue().at(&id).is_some() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct MoveTo {
+    to: String,
+}
+
+/// `POST /api/heavy-jobs/{id}/move {to}`: the user moves a job that waits to another place of its [`moves`]. It keeps its turn,
+/// and its command is told. 409 for one that no longer waits, or that can't go there.
+pub async fn move_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, Json(MoveTo { to }): Json<MoveTo>) -> ApiResult<Value> {
+    let refused = |why: String| ApiError(StatusCode::CONFLICT, why);
+    {
+        let mut q = state.heavy.queue();
+        // Read with the queue locked, as `admit` does.
+        let (all, here) = (state.db.helper_macs()?, state.settings.get().heavy_jobs as usize);
+        let job = q.live.iter().find(|l| l.job.id == id && l.job.state == "waiting" && !l.job.quick && !l.ending).ok_or_else(|| refused("It no longer waits, so it stays as it is.".into()))?;
+        let there = moves(&q, &all, &crate::helpers::ready(&state), here, job).into_iter().find(|m| m.to == to).ok_or_else(|| refused("There is no such computer to move it to.".into()))?;
+        if let Some(no) = there.no {
+            return Err(refused(format!("It can't go to {}. {no}.", there.name)));
+        }
+        let Some(l) = q.at(&id).filter(|l| l.to() != to) else { return Ok(Json(json!({ "ok": true }))) };
+        l.job.any = to == ANY_COMPUTER;
+        l.job.only = (![ANY_MAC, ANY_COMPUTER].contains(&to.as_str())).then(|| there.name.clone());
+        // Told anew what it waits for.
+        (l.chosen, l.told) = (Some(to), (0, None));
+        save(&state, &l.job);
+        let _ = l.tell.send(json!({ "note": format!("The user moved this heavy job to {}.", there.name) }));
+    }
+    admit(&state);
     Ok(Json(json!({ "ok": true })))
 }
 
