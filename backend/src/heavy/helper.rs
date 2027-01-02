@@ -458,9 +458,11 @@ impl Running {
         }
         let ws = self.helper.copies.workspace(&order.agent);
         let (copies, id, agent) = (self.helper.copies.clone(), self.id.clone(), order.agent.clone());
-        // A job with no folder may use any of them.
-        let uses = [order.folder.clone().unwrap_or_default(), order.cwd.clone()];
-        blocking(move || Ok(copies.begin(&id, &agent, uses))).await?;
+        // A job with no folder may use any of them. A quick command keeps none from being deleted.
+        if order.limit.is_none() {
+            let uses = [order.folder.clone().unwrap_or_default(), order.cwd.clone()];
+            blocking(move || Ok(copies.begin(&id, &agent, uses))).await?;
+        }
         let entries = Arc::new(order.entries);
         if let Some(folder) = order.folder.clone() {
             self.copy(&ws, folder, entries.clone()).await?;
@@ -558,13 +560,14 @@ impl Running {
             })
         };
         let (mut child, root, file) = self.start(c).map_err(|e| Halt::Failed(format!("can't start it: {e}")))?;
-        // Beside the output, whose calls to Loft may take longer.
+        // Beside the output, whose calls to Loft may take longer: a command that ended in time isn't late for that.
+        let pid = child.id();
         let late = Arc::new(AtomicBool::new(false));
         let timer = limit.map(|seconds| {
             let (id, late) = (self.id.clone(), late.clone());
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(seconds)).await;
-                late.store(true, Ordering::SeqCst);
+                late.store(!pid.is_none_or(has_ended), Ordering::SeqCst);
                 let _ = tokio::task::spawn_blocking(move || os::end_tree(root, file, &id)).await;
             })
         });
@@ -707,6 +710,15 @@ impl Running {
             self.send("results", |r| r.body(last.clone())).await?;
         }
         Ok(packed.await.map_err(anyhow::Error::from)??)
+    }
+}
+
+/// Whether child `pid` ended, also when that wasn't read yet, which this leaves to be read.
+fn has_ended(pid: u32) -> bool {
+    // SAFETY: a system call only, which fills `info`.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) != 0 || info.si_pid() != 0
     }
 }
 

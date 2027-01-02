@@ -1606,6 +1606,8 @@ async fn a_copy_unused_for_2_days_and_a_deleted_agent_s_workspace_go_from_that_m
     let b = agent(&st, "Bob", "");
     std::fs::create_dir_all(workspace(&st, &b.id).join("game")).unwrap();
     ran(&st, &b, &["--folder", "game", "true"]).await;
+    // A quick command, which names no folder, doesn't count as using them all.
+    assert_eq!(ran(&st, &a, &there_quick("true")).await.0, 0);
     // As if the film was used 2 days ago: it is gone once the helper looks, as it does when it starts.
     until("its last use to be noted", 30, || text(mac.folder.join("used.json")).contains(&b.id)).await;
     mac.child.kill().unwrap();
@@ -1953,6 +1955,23 @@ async fn a_quick_command_over_its_limit_is_stopped_with_all_it_started_also_whil
     assert!(out.status.code() == Some(1) && err.contains(": Attic lost its connection to Loft, so how this command ended isn't known. It is stopped there after "), "{err}");
     assert_eq!(under_way(&st), 0);
     until("it to be stopped there", 30, || started.iter().all(|p| !alive(*p))).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quick_command_that_ended_in_time_isn_t_stopped_for_its_last_output_reaching_loft_late() {
+    let (st, a, _) = setup().await;
+    let wire = Wire::new(&st).await;
+    let mac = attic_by(&st, "Attic", &wire.url()).await;
+    let c = heavy(&st, &a, &["--quick", "--mac", "Attic", "sh", "-c", "echo $$ > pid; while [ ! -f go ]; do sleep 0.05; done; echo done; exit 3"]);
+    let pid = pids(mac.copy(&a).join("pid"), 1).await[0];
+    wire.cut();
+    std::fs::write(mac.copy(&a).join("go"), "").unwrap();
+    tokio::time::sleep(LIMIT + Duration::from_secs(1)).await;
+    wire.restore(&st);
+    let out = ends(c).await;
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.code() == Some(3) && out.stdout == b"done\n" && !err.contains("is stopped after"), "{err}");
+    assert!(!alive(pid));
 }
 
 #[tokio::test(flavor = "multi_thread")]

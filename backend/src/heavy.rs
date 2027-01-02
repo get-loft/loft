@@ -466,6 +466,11 @@ pub fn running_on(state: &AppState, id: &str) -> usize {
     state.heavy.queue().running(Some(id)).count()
 }
 
+/// Whether anything runs on Helper Mac `id`, a quick command too.
+pub fn in_use(state: &AppState, id: &str) -> bool {
+    state.heavy.queue().live.iter().any(|l| l.job.state == "running" && l.job.helper.as_deref() == Some(id))
+}
+
 /// The jobs Loft may rent a computer for: since when each waits.
 pub fn for_rented(state: &AppState) -> Vec<String> {
     state.heavy.queue().live.iter().filter(|l| for_one(l)).map(|l| l.job.asked_at.clone()).collect()
