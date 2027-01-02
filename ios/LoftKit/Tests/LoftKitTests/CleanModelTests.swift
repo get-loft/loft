@@ -189,6 +189,7 @@ final class CleanModelTests: XCTestCase {
         XCTAssertEqual(type("other_loft"), "other Loft")
         XCTAssertEqual(type("loft_ci"), "Loft CI checkout")
         XCTAssertEqual(type("ci_output"), "CI output")
+        XCTAssertEqual(type("shared_git"), "shared git history")
         XCTAssertEqual(type("folder"), "folder")
     }
 }

@@ -2153,7 +2153,7 @@ fn on_started(state: &AppState, d: &Delivery) {
 
 /// The branch the agents put a PR's images on, as their prompt says (agents.rs). Loft makes it, never an agent:
 /// Claude Code's auto mode refuses them a new ref.
-const PR_ASSETS: &str = "pr-assets";
+pub(crate) const PR_ASSETS: &str = "pr-assets";
 
 /// [`make_pr_assets`] in the background, so a slow or absent GitHub doesn't hold the Start. A failure is only logged:
 /// the agents then describe what to check instead of posting an image. A plan kept in Loft has no PR, so nothing to make.

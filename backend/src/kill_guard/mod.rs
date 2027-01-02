@@ -33,6 +33,9 @@
 //! the hook refuses it at once, telling the agent to write the program literally, and anywhere else, or where the guard
 //! can't tell the folder, Loft asks the user.
 //!
+//! It refuses at once, without asking, a git command that changes a shared copy of a project's git history
+//! ([`crate::shared_git`]) and an `rm` or `mv` of anything in one: the clones that borrow from it would break.
+//!
 //! Its limits, which the prompt rule covers: it guards against honest mistakes, not an agent set on evading it. It
 //! reads shell text, so it doesn't see a script file the agent writes and runs, a command name a substitution makes
 //! (`$(which kill) 123`), Loft's functions unset or redefined (`unset -f kill`, `alias kill=...`), or other
@@ -81,8 +84,8 @@ pub fn hook() -> ! {
     // Loft gives every run a GIT_CEILING_DIRECTORIES (agents.rs), which claude passes on to this hook and the command.
     let ceiling: Vec<PathBuf> = std::env::var_os("GIT_CEILING_DIRECTORIES").map(|v| std::env::split_paths(&v).collect()).unwrap_or_default();
     let changes = outside_changes(&input, &ceiling);
-    if let Some(c) = changes.iter().find(|c| c.refused()) {
-        eprintln!("{}", refusal(c));
+    if let Some(why) = refusal(&changes, &ceiling) {
+        eprintln!("{why}");
         std::process::exit(2);
     }
     let unwatched = unwatched_in(&input);
@@ -110,10 +113,23 @@ const LOFT_DOWN: &str = "Loft didn't answer, so it can't tell whether this comma
 const WRITE_LITERALLY: &str = "write the program literally (a path or a command name, like `uv run python /path/to/script.py`), \
 with no variable, and no function that expands one.";
 
-/// What the agent reads when the hook refuses a program from a variable in its workspace, without asking the user.
-fn refusal(c: &Change) -> String {
+/// What the agent reads when the hook refuses one of `changes` without asking the user: a change to a shared copy of a
+/// project's git history, or a program from a variable in its workspace.
+fn refusal(changes: &[Change], ceiling: &[PathBuf]) -> Option<String> {
+    let storage = ceiling.first().map(|c| real(c.clone())).unwrap_or_default();
+    if let Some(c) = changes.iter().find(|c| !c.unchecked() && in_shared_git(&c.folder, &storage)) {
+        return Some(format!("Loft refused this command: `{}` changes {}, a shared copy of a project's git history. Every clone that borrows from it would break. Only Loft changes it: work in your own clone.", c.command, c.folder.display()));
+    }
+    let c = changes.iter().find(|c| c.refused())?;
     let command = c.command.strip_prefix(VARIABLE_HERE).unwrap_or_default().trim_start_matches(": ");
-    format!("Loft refused this command: `{command}` runs a program from a variable, which Loft can't check. Run it again, and {WRITE_LITERALLY}")
+    Some(format!("Loft refused this command: `{command}` runs a program from a variable, which Loft can't check. Run it again, and {WRITE_LITERALLY}"))
+}
+
+/// What the hook refuses `command` with, run in `cwd` by an agent whose workspaces are in `storage`.
+#[cfg(test)]
+pub(crate) fn refused(command: &str, cwd: &std::path::Path, storage: &std::path::Path) -> Option<String> {
+    let ceiling = [storage.to_path_buf()];
+    refusal(&outside_changes(&json!({ "cwd": cwd, "tool_input": { "command": command } }).to_string(), &ceiling), &ceiling)
 }
 
 /// The hook's answer that lets the command go on as it would and gives the agent `hint` next to its result.

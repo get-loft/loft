@@ -366,6 +366,10 @@ _Avoid_: Silent reply, no-op, quiet hours (those are when the heartbeat doesn't 
 An agent's private folder, outside the user's projects, where it keeps its own clone of each project, its `notes/`, `scratch/` and chat uploads. Only that agent works in it.
 _Avoid_: Sandbox, storage, folder (alone)
 
+**Shared history**:
+Loft's one copy of a GitHub project's git history, in its data folder, which the agents' clones borrow from, so each clone holds only what its agent made or fetched since. Loft makes it the first time an agent of the project runs and updates it at most once a day; it has every branch but `pr-assets`. Nothing in it is ever removed, also when a branch is deleted on GitHub, as a clone that borrows would break: it goes only whole, in Clean or the Sweep, once no clone borrows from it. Agents read it and the checkout guard refuses them any change.
+_Avoid_: Mirror, git cache, reference repo
+
 **Build output**:
 Folders in a workspace that a build or an install can recreate: dependencies (`node_modules`, `.venv`), compiled output (`target`, `.cargo-build`, `build`) and build caches. Loft may delete it; nothing else in a workspace is treated as rebuildable.
 _Avoid_: Junk, temp files
