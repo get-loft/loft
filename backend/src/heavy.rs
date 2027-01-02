@@ -70,10 +70,9 @@ pub const URL_VAR: &str = "LOFT_HEAVY_URL";
 pub const OPTIONS: [&str; 4] = ["--folder", "--bring", "--mac", "--needs"];
 /// The one that takes no value: the job may run on any computer, a Linux one too. Without it, only on a Mac.
 const ANY: &str = "--any-computer";
-/// Another that takes none: the job needs a graphics card that can draw (helpers/card.rs).
+/// Another that takes none: the job goes to a computer with a graphics card first. Only a wish: with no room on one, it runs
+/// on any other, and the job never waits for a card.
 const GPU: &str = "--gpu";
-/// What a computer without one lacks, as its agent and the user read it.
-const CARD: &str = "graphics card that can draw";
 /// The argument most programs say their version for.
 const VERSION: &str = "--version";
 /// Marks what a heavy job runs: the job's id, in its environment.
@@ -105,7 +104,7 @@ pub struct Job {
     /// It may run on any computer ([`ANY`]).
     #[serde(default)]
     pub any: bool,
-    /// It needs a graphics card that can draw ([`GPU`]).
+    /// It wants a graphics card ([`GPU`]).
     #[serde(default)]
     pub gpu: bool,
     /// The id of the Helper Mac it runs on; none for this Mac.
@@ -170,7 +169,7 @@ struct Want {
     cwd: String,
     folder: Option<String>,
     bring: Vec<String>,
-    /// The programs it needs, by name or whole path, and whether this Mac lacks any, or the [`CARD`] it needs, and which.
+    /// The programs it needs, by name or whole path, whether this Mac lacks any, and which.
     needs: Vec<String>,
     lacks_here: bool,
     missing_here: Vec<String>,
@@ -195,8 +194,9 @@ struct Live {
     left: Vec<String>,
     /// It had its turn on a rented computer, or none could be rented: Loft rents no other for it.
     rented: bool,
-    /// Why none could be rented.
-    unrented: Option<String>,
+    /// It waits or runs without the graphics card it wants, and Loft may still rent one with a card for such jobs. Each that runs
+    /// sets that off once: it stays where it is, so a second one would only cost money.
+    card: bool,
     /// Where its agent asked for it to run: [`HERE`], a helper's id, [`ANY_MAC`] or [`ANY_COMPUTER`].
     asked: String,
     /// Where the user moved it, likewise. By id, as two computers may have one name.
@@ -228,9 +228,9 @@ impl Live {
         self.want.folder.is_some() || self.asked == ANY_COMPUTER
     }
 
-    /// Whether it waits for what it needs rather than start here without that and fail.
+    /// Whether it waits for its programs rather than start here without them and fail.
     fn needs_all(&self) -> bool {
-        self.job.any || self.job.gpu || self.chosen.is_some()
+        self.job.any || self.chosen.is_some()
     }
 
     fn to(&self) -> &str {
@@ -292,20 +292,14 @@ fn order(mut waiting: Vec<(String, String)>, mut served: HashMap<String, u64>, m
 }
 
 /// Whether the job may go to helper `m`: the one it asked for, or any when it says so, else a Mac when it names its folder.
-/// Never one whose card is known not to draw, when it needs that.
 /// Results may differ on a Linux computer, and a Mac's programs don't run there.
 fn fits(l: &Live, m: &HelperMac) -> bool {
     let may = match &l.job.only {
         Some(_) => l.names(m),
-        None if m.rented() => l.job.any && !l.rented,
+        None if m.rented() => l.job.any && !l.rented && (l.job.gpu || !m.spared),
         None => l.job.any || (l.travels() && m.system == crate::helpers::MAC),
     };
-    may && !l.left.contains(&m.id) && !blind(l, m)
-}
-
-/// Whether job `l` needs a card that can draw, and helper `m` said it has none. All that are ready said so or not.
-fn blind(l: &Live, m: &HelperMac) -> bool {
-    l.job.gpu && m.gpu == Some(false)
+    may && !l.left.contains(&m.id)
 }
 
 /// Whether helper `m` has room for job `l` now.
@@ -317,16 +311,14 @@ fn room(q: &Queue, m: &HelperMac, l: &Live) -> bool {
 
 /// The Mac with room for the job that waits: a helper of `macs` it [`fits`] first, then this one (`None`), which runs
 /// `here` at once, unless it lacks a program that another may have. Nothing when it has to wait. One for any computer, or
-/// that the user moved, or that needs a card, never runs here without what it needs: [`admit`] ends it when no other computer
-/// is left. A rented one with a card comes last for a job that needs none, as it would cost money for longer, and only when
-/// no job that needs the card can start there.
+/// that the user moved, never runs here without its programs: [`admit`] ends it when no other computer is left. One that wants
+/// a graphics card takes a helper without one last, after this Mac, which has one.
 fn place(q: &Queue, macs: &[HelperMac], here: usize, l: &Live) -> Option<Option<HelperMac>> {
-    let others: Vec<&HelperMac> = macs.iter().filter(|m| fits(l, m)).collect();
-    let (last, first): (Vec<&HelperMac>, Vec<&HelperMac>) = others.iter().partition(|m| !l.job.gpu && m.rented() && m.gpu == Some(true));
-    let free = |some: Vec<&HelperMac>| some.into_iter().find(|m| room(q, m, l)).map(|m| Some(m.clone()));
-    let may = l.may_here() && (!l.want.lacks_here || !(l.needs_all() || !others.is_empty()));
-    let drawn = |m: &HelperMac| q.live.iter().any(|o| o.job.gpu && o.job.state == "waiting" && !o.ending && fits(o, m) && room(q, m, o));
-    free(first).or_else(|| (may && q.running(None).count() < here).then_some(None)).or_else(|| free(last.into_iter().filter(|m| !drawn(m)).collect()))
+    let mut others = macs.iter().filter(|m| fits(l, m));
+    let free = |card: bool| others.clone().find(|m| (!l.job.gpu || m.card == card) && room(q, m, l)).map(|m| Some(m.clone()));
+    let (first, last) = (free(true), free(false));
+    let may = l.may_here() && (!l.want.lacks_here || !(l.needs_all() || others.next().is_some()));
+    first.or_else(|| (may && q.running(None).count() < here).then_some(None)).or(last)
 }
 
 /// A place the user can move a job to.
@@ -354,14 +346,12 @@ fn moves(q: &Queue, all: &[HelperMac], ready: &[HelperMac], here: usize, l: &Liv
     for m in helpers.clone() {
         let no = if l.left.contains(&m.id) {
             Some("The job was there before and couldn't run".into())
-        } else if blind(l, m) {
-            Some(format!("It has no {CARD}"))
         } else {
             (!l.travels() && l.asked != m.id).then(stays)
         };
         out.push(one(&m.id, &m.name, ready.iter().any(|r| r.id == m.id) && room(q, m, l), no));
     }
-    let another = helpers.clone().any(|m| m.system == crate::helpers::MAC && !l.left.contains(&m.id) && !blind(l, m));
+    let another = helpers.clone().any(|m| m.system == crate::helpers::MAC && !l.left.contains(&m.id));
     let no = if !l.travels() { Some(stays()) } else { (l.want.lacks_here && !another).then(|| format!("This Mac has no {missing}, and there is no other to try")) };
     out.push(one(ANY_MAC, "any Mac", false, no));
     if l.asked == ANY_COMPUTER {
@@ -386,7 +376,11 @@ pub fn admit(state: &AppState) {
         let Some(l) = q.at(&id) else { break };
         l.job.state = "running".into();
         l.job.started_at = Some(now());
+        l.card = l.card && mac.as_ref().is_some_and(|m| !m.card);
         if let Some(m) = mac {
+            if l.job.gpu && !m.card {
+                let _ = l.tell.send(json!({ "note": format!("This heavy job runs without a graphics card, on {}, so it will be slower.", m.name) }));
+            }
             (l.job.mac, l.job.helper) = (m.name, Some(m.id));
         }
         save(state, &l.job);
@@ -396,7 +390,7 @@ pub fn admit(state: &AppState) {
     }
     let waiting = q.waiting();
     let of = waiting.len();
-    let all = crate::helpers::all(state);
+    let all = state.db.helper_macs();
     let mut failed = vec![];
     for (i, id) in waiting.iter().enumerate() {
         let Some(l) = q.at(id) else { continue };
@@ -408,19 +402,13 @@ pub fn admit(state: &AppState) {
                 failed.push((id.clone(), why));
                 continue;
             }
-            if all.iter().filter(|m| l.names(m)).all(|m| blind(l, m)) {
-                let why = format!("{only} has no {CARD}, and this job may run only there");
-                let _ = l.tell.send(json!({ "failed": why }));
-                failed.push((id.clone(), why));
-                continue;
-            }
             if !macs.iter().any(|m| l.names(m)) {
                 held = Some(if all.iter().any(|m| l.names(m) && m.paused) { "paused" } else { "away" });
             }
         }
         let others = macs.iter().any(|m| fits(l, m));
         if l.job.only.is_none() && l.needs_all() && l.want.lacks_here && !others && let Ok(all) = &all {
-            // One that is paused, away or updating may have it all, or one that Loft rents.
+            // One that is paused, away or updating may have them, or one that Loft rents.
             let there = all.iter().any(|m| !m.rented() && fits(l, m));
             if !there && (!l.job.any || l.rented || !crate::helpers::rent::on(state)) {
                 let why = format!("{} has no {}, and there is no other computer left to try", l.job.mac, l.want.missing_here.join(", "));
@@ -449,20 +437,29 @@ pub fn running_on(state: &AppState, id: &str) -> usize {
     state.heavy.queue().running(Some(id)).count()
 }
 
-/// The jobs Loft may rent a computer for: since when each waits, and whether it needs a card.
-pub fn for_rented(state: &AppState) -> Vec<(String, bool)> {
-    state.heavy.queue().live.iter().filter(|l| for_one(l)).map(|l| (l.job.asked_at.clone(), l.job.gpu)).collect()
+/// The jobs Loft may rent a computer for, with a card or not (`card`): since when each waits, or runs without the card it wants.
+pub fn for_rented(state: &AppState, card: bool) -> Vec<String> {
+    state.heavy.queue().live.iter().filter(|l| l.card == card && (for_one(l) || runs_without(l))).map(|l| l.job.asked_at.clone()).collect()
+}
+
+fn runs_without(l: &Live) -> bool {
+    l.card && l.job.any && l.job.state == "running" && !l.ending
+}
+
+/// One with a card was `rented`, or none could be: those that run without set off no other. Those that wait count with the jobs
+/// that want none when it couldn't, so a card is never what they wait for.
+pub fn card_tried(state: &AppState, rented: bool) {
+    state.heavy.queue().live.iter_mut().filter(|l| !rented || runs_without(l)).for_each(|l| l.card = false);
 }
 
 fn for_one(l: &Live) -> bool {
     l.job.state == "waiting" && !l.ending && l.job.any && !l.rented
 }
 
-/// No computer could be rented for the jobs that wait for one and need a card, or don't (`gpu`): they wait for the others, or
-/// end when none has what they need.
-pub fn not_rented(state: &AppState, gpu: bool, why: &str) {
-    for l in state.heavy.queue().live.iter_mut().filter(|l| for_one(l) && l.job.gpu == gpu) {
-        (l.rented, l.told, l.unrented) = (true, (0, None), Some(why.into()));
+/// No computer could be rented for the jobs that wait for any: they wait for the others, or end when none has what they need.
+pub fn not_rented(state: &AppState, why: &str) {
+    for l in state.heavy.queue().live.iter_mut().filter(|l| for_one(l) && !l.card) {
+        (l.rented, l.told) = (true, (0, None));
         let _ = l.tell.send(json!({ "note": format!("Loft couldn't rent a computer for this job: {why}.") }));
     }
     admit(state);
@@ -797,15 +794,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
         };
         // The workspace is there once the agent ran.
         let _ = std::fs::create_dir_all(&ws);
-        let mut want = Want { asks, ..wanted(&ws, &ask)? };
-        if gpu && !crate::helpers::draws_here(&st) {
-            if only.as_ref() == Some(&here) {
-                return Err(format!("{here} has no {CARD}"));
-            }
-            want.lacks_here = true;
-            want.missing_here.push(CARD.into());
-        }
-        Ok::<_, String>((want, only, asked, here))
+        Ok::<_, String>((Want { asks, ..wanted(&ws, &ask)? }, only, asked, here))
     };
     let (want, only, asked, mac) = match tokio::task::spawn_blocking(read).await.map_err(anyhow::Error::from)? {
         Ok(w) => w,
@@ -839,7 +828,7 @@ pub async fn ask_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath
     let seat = Seat { state: state.clone(), id: job.id.clone() };
     let link = remote::Link::default();
     let unread = link.unread.clone();
-    state.heavy.queue().live.push(Live { job, want, tell, told: (0, None), ending: false, link, left: vec![], rented: false, unrented: None, asked, chosen: None, codex });
+    state.heavy.queue().live.push(Live { job, want, tell, told: (0, None), ending: false, link, left: vec![], rented: false, card: gpu, asked, chosen: None, codex });
     admit(&state);
     let lines = tokio_stream::wrappers::UnboundedReceiverStream::new(told).map(move |v| {
         let _ = &seat;
@@ -890,15 +879,14 @@ pub async fn report_route(State(state): State<AppState>, UrlPath((agent_id, id))
 /// `waiting` in the order they start, and the last ones that ended (`finished`, latest first), each a [`Job`]; and the
 /// Helper Macs (`helpers`) and the Macs that ask to be one (`asks`), as [`crate::helpers::lists`] gives them, and the line
 /// that takes the helper off a Mac (`remove_line`); and what Loft rents (`rent`, [`crate::helpers::rent::view`]). One that
-/// waits also says where it may run now (`to`), where the user can move it (`moves`, each a [`Move`]), and as its `why` why Loft
-/// couldn't rent a computer for it.
+/// waits also says where it may run now (`to`) and where the user can move it (`moves`, each a [`Move`]).
 pub async fn list_route(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Value> {
     crate::guard::same_site_read(&headers)?;
     let ended: Vec<Value> = state.db.ended_heavy_jobs(LISTED)?.iter().filter_map(|d| serde_json::from_str(d).ok()).map(shown).collect();
     let mac = tokio::task::spawn_blocking(mac_name).await.unwrap_or_default();
     let (helpers, asks) = crate::helpers::lists(&state)?;
     let rent = crate::helpers::rent::view(&state)?;
-    let (all, at_once) = (crate::helpers::all(&state)?, state.settings.get().heavy_jobs);
+    let (all, at_once) = (state.db.helper_macs()?, state.settings.get().heavy_jobs);
     let q = state.heavy.queue();
     let ready = crate::helpers::ready(&state);
     let running: Vec<Value> = q.live.iter().filter(|l| l.job.state == "running").map(|l| l.job.json()).collect();
@@ -906,7 +894,6 @@ pub async fn list_route(State(state): State<AppState>, headers: HeaderMap) -> Ap
         let l = q.live.iter().find(|l| l.job.id == *id)?;
         let mut job = l.job.json();
         (job["to"], job["moves"]) = (json!(l.to()), json!(moves(&q, &all, &ready, at_once as usize, l)));
-        job["why"] = json!(l.unrented.as_ref().filter(|_| l.job.any).map(|why| format!("Loft couldn't rent a computer for it: {why}")));
         Some(job)
     };
     let waiting: Vec<Value> = q.waiting().iter().filter_map(waits).collect();
@@ -937,7 +924,7 @@ pub async fn move_route(State(state): State<AppState>, UrlPath(id): UrlPath<Stri
     {
         let mut q = state.heavy.queue();
         // Read with the queue locked, as `admit` does.
-        let (all, here) = (crate::helpers::all(&state)?, state.settings.get().heavy_jobs as usize);
+        let (all, here) = (state.db.helper_macs()?, state.settings.get().heavy_jobs as usize);
         let job = q.live.iter().find(|l| l.job.id == id && l.job.state == "waiting" && !l.ending).ok_or_else(|| refused("It no longer waits, so it stays as it is.".into()))?;
         let there = moves(&q, &all, &crate::helpers::ready(&state), here, job).into_iter().find(|m| m.to == to).ok_or_else(|| refused("There is no such computer to move it to.".into()))?;
         if let Some(no) = there.no {
@@ -1005,7 +992,7 @@ Runs a long, heavy command when a Mac has room for it.
   --mac     the one Mac, or Linux computer, it may run on, by name
   --needs   a program it needs besides the command's own; may be given again
   --any-computer  it may run on any computer, a Linux one too; without it, only on a Mac
-  --gpu     it needs a graphics card: it runs only where that can draw (Vulkan, or Metal on a Mac)";
+  --gpu     it is faster with a graphics card: it goes to a computer with one first, and runs without when none has room";
 
     /// Takes `loft-heavy`'s own options off the front of `args`: what it asks Loft, or None when they are wrong.
     pub(super) fn options(args: &mut Vec<String>) -> Option<Value> {

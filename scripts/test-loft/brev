@@ -12,7 +12,7 @@ case "$1 $2" in
   "search --json")
     [ ! -e ../no-gpu-list ] || { echo 'no list of graphics cards' >&2; exit 1; }
     k() { printf '{"type":"%s","arch":"%s","gpu_name":"L4","gpu_count":1,"vram_per_gpu_gb":24,"vcpus":8,"ram_gb":32,"price_per_hour":%s}' "$@"; }
-    echo "[$(k small x86_64 2.5),$(k none x86_64 1),$(k none-too x86_64 1),$(k slow x86_64 1),$(k no-key x86_64 1),$(k wrong-key x86_64 1),$(k blind x86_64 3),$(k dear x86_64 9),$(k arm arm64 0.5)]" ;;
+    echo "[$(k small x86_64 2.5),$(k none x86_64 1),$(k none-too x86_64 1),$(k slow x86_64 1),$(k no-key x86_64 1),$(k wrong-key x86_64 1),$(k dear x86_64 9),$(k arm arm64 0.5)]" ;;
   "search cpu")
     [ ! -e ../no-cpu-list ] || { echo 'no list of processors' >&2; exit 1; }
     k() { printf '{"type":"%s","arch":"%s","gpu_name":"-","gpu_count":0,"vram_per_gpu_gb":0,"vcpus":%s,"ram_gb":%s,"price_per_hour":%s}' "$@"; }
@@ -35,8 +35,6 @@ case "$1 $2" in
           *) run=$(cat "$script") ;;
         esac
         mkdir -p "$home"
-        # What its ssh says of its graphics card, which `blind` has too.
-        case $4 in cpu-*|blind) echo no ;; *) echo yes ;; esac > "../draws-$2"
         # Only that home, never one of this machine's.
         (sleep 0.5; HOME=$home bash -c "$(printf '%s' "$run" | sed 's| /home/\*||')") > /dev/null 2>&1 &
         echo RUNNING > "$2" ;;

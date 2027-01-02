@@ -84,7 +84,7 @@ On a throwaway Linux computer, `scripts/test-linux-helper.sh <loft program>` doe
 computer is a folder in `brev/homes/`, and `scripts/test-loft/ssh` runs there what Loft sends it, as this user, with
 the test Loft's own program. Its kinds say what they do: `small` starts, `none` and `none-too` are refused, `slow` never
 starts, `no-key` and `wrong-key` start but their start-up script leaves no key or a wrong one, `dear` costs $9 an hour and `arm`
-can't run Loft's helper, so it isn't offered. `blind` starts, but its graphics card can't draw, so no `--gpu` job goes there. `cpu-8` and `cpu-16` have no graphics card and start as `small` does; `cpu-arm` is
+can't run Loft's helper, so it isn't offered. `cpu-8` and `cpu-16` have no graphics card and start as `small` does; `cpu-arm` is
 their `arm`.
 
 - `touch brev/keeps`: it deletes no computer. `rm` it to have it do so again.

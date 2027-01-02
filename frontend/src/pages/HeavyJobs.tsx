@@ -2,7 +2,7 @@ import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, helperTerm, jobResult, jobTimes, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, systemName, waitNotes, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
+import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, helperTerm, jobResult, jobTimes, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, systemName, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -223,7 +223,6 @@ function JobRow({ job: j, jobs, paused, place, now, moving, onMoving, onError, o
         </div>
         <div className="font-mono text-[12px] text-fg-2 sm:truncate max-sm:[overflow-wrap:anywhere]" title={j.command}>{j.command}</div>
         {paused && <div className="text-[12.5px] text-fg-3 [overflow-wrap:anywhere]">Waits for {j.only}, which is paused</div>}
-        {waitNotes(j).map((n) => <div key={n} className="text-[12.5px] text-fg-3 [overflow-wrap:anywhere]">{n}</div>)}
       </div>
       {j.state === "waiting" && <MoveJob job={j} jobs={jobs} open={moving} onOpen={onMoving} onError={onError} onMoved={onChanged} />}
       {mac && <Chip className="max-w-44 max-sm:hidden"><span className="truncate" title={mac}>{mac}</span></Chip>}

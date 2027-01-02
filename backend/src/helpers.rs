@@ -48,7 +48,6 @@ use crate::db::{HelperMac, now};
 use crate::state::{AppState, Event};
 use crate::updater::BUILT_FROM;
 
-pub mod card;
 mod linux;
 pub mod rent;
 pub use linux::{MAC, sweep};
@@ -117,8 +116,6 @@ struct Seen {
 struct Inner {
     asks: Vec<Ask>,
     online: HashMap<String, Seen>,
-    /// Whether the graphics card of each can draw, as it last said: also of one that is offline now.
-    cards: HashMap<String, bool>,
     /// The version Helper Macs are to have and the program that is it: [`BUILT_FROM`] and the one that runs. Tests give
     /// others, as an update of Loft does, and shorten [`RETRY`].
     version: String,
@@ -134,22 +131,12 @@ pub struct Helpers {
     /// [`CODE_LASTS`]; tests shorten it.
     lasts: Duration,
     started: SystemTime,
-    /// Whether this Mac's graphics card can draw, once asked. Tests say it.
-    pub card: std::sync::OnceLock<bool>,
 }
 
 impl Default for Helpers {
     fn default() -> Self {
-        let inner = Inner { asks: vec![], online: HashMap::new(), cards: HashMap::new(), version: BUILT_FROM.into(), program: std::env::current_exe().unwrap_or_default(), retry: RETRY, linux: Default::default() };
-        Helpers { inner: Mutex::new(inner), lasts: CODE_LASTS, started: SystemTime::now(), card: Default::default() }
-    }
-}
-
-impl Inner {
-    /// Helper Mac `id` was removed.
-    fn forget(&mut self, id: &str) {
-        self.online.remove(id);
-        self.cards.remove(id);
+        let inner = Inner { asks: vec![], online: HashMap::new(), version: BUILT_FROM.into(), program: std::env::current_exe().unwrap_or_default(), retry: RETRY, linux: Default::default() };
+        Helpers { inner: Mutex::new(inner), lasts: CODE_LASTS, started: SystemTime::now() }
     }
 }
 
@@ -377,20 +364,16 @@ struct Hello {
     /// The agents it has a workspace of.
     #[serde(default)]
     agents: Vec<String>,
-    /// Whether its graphics card can draw (card.rs).
-    #[serde(default)]
-    gpu: bool,
 }
 
-/// `POST /helper/hello {version, jobs, wait, failed, agents, gpu}`: a Helper Mac is there. Answers with the ids of the heavy jobs it
+/// `POST /helper/hello {version, jobs, wait, failed, agents}`: a Helper Mac is there. Answers with the ids of the heavy jobs it
 /// is to `start` and to `stop`, the version it is to `update` to, null when it isn't to, and those of its agents that are
 /// `gone`: deleted here, so their workspaces there go too.
 async fn hello_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, Json(hello): Json<Hello>) -> ApiResult<Value> {
     let (news, save) = {
         let mut h = state.helpers.lock();
-        let card = h.cards.insert(mac.id.clone(), hello.gpu);
         let before = h.online.get(&mac.id);
-        let news = card != Some(hello.gpu) || hello.failed.is_some() || before.is_none_or(|s| s.version != hello.version || !s.called);
+        let news = hello.failed.is_some() || before.is_none_or(|s| s.version != hello.version || !s.called);
         let saved = before.map(|s| s.saved).filter(|s| !news && s.elapsed() < SAVED);
         let failed = match &hello.failed {
             Some(why) => Some((one_line(why, 300), Instant::now())),
@@ -425,24 +408,14 @@ fn update_to(state: &AppState, mac: &HelperMac) -> Option<String> {
     linux::program(state, &mac.system).is_ok().then_some(version)
 }
 
-/// The Helper Macs, each with what it last said of its graphics card.
-pub fn all(state: &AppState) -> anyhow::Result<Vec<HelperMac>> {
-    let mut macs = state.db.helper_macs()?;
-    let h = state.helpers.lock();
-    macs.iter_mut().for_each(|m| m.gpu = h.cards.get(&m.id).copied());
-    Ok(macs)
-}
-
-/// Whether this Mac's graphics card can draw. The first time it is tested, which may take a while.
-pub fn draws_here(state: &AppState) -> bool {
-    *state.helpers.card.get_or_init(card::draws)
-}
-
 /// The Helper Macs that can take heavy jobs now: online, with this Loft's version, and not paused.
 pub fn ready(state: &AppState) -> Vec<HelperMac> {
-    let mut macs = all(state).unwrap_or_default();
+    let mut macs = state.db.helper_macs().unwrap_or_default();
     let h = state.helpers.lock();
     macs.retain(|m| !m.paused && h.online.get(&m.id).is_some_and(|s| s.called && s.version == h.version));
+    for m in macs.iter_mut().filter(|m| m.rented()) {
+        (m.card, m.spared) = (rent::card(state, &m.id), !rent::runs(state, &m.id, false));
+    }
     macs
 }
 
@@ -601,7 +574,7 @@ pub async fn put_route(State(state): State<AppState>, UrlPath(id): UrlPath<Strin
 /// queue, and it cleans itself up at its next call.
 pub async fn remove_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Value> {
     let mac = state.db.remove_helper_mac(&id, &now())?.ok_or_else(not_found)?;
-    state.helpers.lock().forget(&id);
+    state.helpers.lock().online.remove(&id);
     linux::sweep(&state);
     // To its end, also when the page that asked is gone.
     tokio::spawn(async move { crate::heavy::remote::removed(&state, &mac, "was removed from Loft").await }).await.map_err(anyhow::Error::from)?;

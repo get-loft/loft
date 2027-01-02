@@ -260,6 +260,7 @@ fn another(l: &Live) -> &'static str {
 fn elsewhere(state: &AppState, l: &mut Live, why: &str) {
     l.rented |= l.job.helper.as_ref().is_some_and(|h| h.starts_with(crate::helpers::rent::NAME));
     l.left.extend(l.job.helper.take());
+    l.card = l.job.gpu && !l.rented;
     (l.job.state, l.job.mac, l.job.started_at, l.job.ran_at, l.told) = ("waiting".into(), super::mac_name(), None, None, (0, None));
     l.link = Link { unread: l.link.unread.clone(), ..Default::default() };
     super::save(state, &l.job);

@@ -22,9 +22,11 @@ pub struct HelperMac {
     pub paused: bool,
     /// `mac`, `linux`, or `windows` for a Windows PC, whose helper runs in WSL.
     pub system: String,
-    /// Whether its graphics card can draw, as it said when it last connected. None when it didn't since Loft started: only
-    /// [`crate::helpers::all`] knows it, as it isn't kept in the db.
-    pub gpu: Option<bool>,
+    /// Whether it has a graphics card, for heavy jobs with `--gpu`: a Mac has one, and [`crate::helpers::ready`] says it of a
+    /// rented one. The user's own Linux and Windows computers count as having none.
+    pub card: bool,
+    /// Only jobs with `--gpu` go to it: it is rented for its card, and Loft may rent one without a card for the others.
+    pub spared: bool,
 }
 
 impl HelperMac {
@@ -53,7 +55,8 @@ pub struct Rental {
 }
 
 fn helper_mac(r: &rusqlite::Row) -> rusqlite::Result<HelperMac> {
-    Ok(HelperMac { id: r.get(0)?, name: r.get(1)?, at_once: r.get(2)?, last_seen_at: r.get(3)?, paused: r.get(4)?, system: r.get(5)?, gpu: None })
+    let system: String = r.get(5)?;
+    Ok(HelperMac { id: r.get(0)?, name: r.get(1)?, at_once: r.get(2)?, last_seen_at: r.get(3)?, paused: r.get(4)?, card: system == crate::helpers::MAC, system, spared: false })
 }
 
 #[derive(Clone)]

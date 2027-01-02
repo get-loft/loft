@@ -57,6 +57,14 @@ Then it downloads a Linux of Loft's own (Ubuntu, about 400 MB), shows a code to 
 
 It gets the same jobs as a Linux computer. Its log: `wsl -d Loft tail /home/loft/.local/share/loft-helper/helper.log`.
 
+### Jobs that want a graphics card
+
+An agent says so with `--gpu`, alone or with the other options:
+`loft-heavy --any-computer --gpu --folder game --bring game/out ./film.sh`. The job goes to a computer with a graphics card that has
+room: a Mac, or a [rented computer](#a-rented-computer) of a kind with one. Your own Linux and Windows computers count as having
+none. When none with a card has room, the job doesn't wait for one: it runs at once on any other it may run on, and its output says that it
+runs without a graphics card and will be slower. With `--mac` it runs on the computer named, card or not.
+
 ### A rented computer
 
 Loft can rent a computer, with or without a graphics card, for a pile of jobs, and delete it when they are done. This is off
@@ -77,14 +85,14 @@ price per hour of each, a monthly limit for all together, how many computers at 
 - **Which kind:** one without a graphics card suits tests and builds, which need processors, and usually costs less. Choose
   one with a graphics card for renders and other jobs that use it.
   To find one, type part of its name, its card, or its size (`16 CPUs`).
-- **Jobs that need a graphics card** (`loft-heavy --gpu`) get only kinds with one, in your list's order, and the others only kinds
-  without, as long as your list has any: put at least one of each on it. Each sort has a pile of its own, so 2 jobs of one and 3 of the other
-  aren't 5 to wait for. The number of computers, the prices and the limit are for both together. A job without `--gpu` goes to a
-  rented computer with a card only when no other has room and no job that needs the card can start there. When the card of a rented computer turns out not to draw, Loft deletes
-  it, tries the next kind, and doesn't rent that kind for such jobs again for a day.
+- **With and without a card:** for jobs with `--gpu`, Loft rents the first kind on your list with a graphics card, for the
+  others the first without, and those don't go to a rented computer with a card. So put one of each on your list. With only kinds with a card, all
+  jobs use those. With only kinds without, or when none with a card can be rented, jobs with `--gpu` use the others. Each sort
+  counts only its own jobs to rent one. Those with `--gpu` also count while they run without a card: such a job stays where it is, and
+  the next ones go to the computer with a card. The number of computers, the prices and the limit are for both together.
 - **Jobs at once:** one for every 8 CPUs it has, and at least one: a computer with 32 CPUs runs 4. Your list shows it for each
   kind.
-- **Which computer:** the first kind on your list. When it isn't offered, costs more than you allow or isn't ready within
+- **Which computer:** the first kind on your list, for that sort of job. When it isn't offered, costs more than you allow or isn't ready within
   15 minutes, Loft deletes it and tries the next. When none works, the jobs go back to the queue, or end when no computer of yours
   has the programs they need. Both say why.
 - **Deleted:** each on its own, after 5 minutes with no job, at once when no job waits for it any more before it is ready, after 8 hours at most, a
@@ -102,17 +110,6 @@ price per hour of each, a monthly limit for all together, how many computers at 
 - **Programs:** it starts empty, and a job goes only where its command's program and those it names with `--needs` are there
   already. So a job for it installs what it needs in the same `sh -c` as its command, and doesn't name that with `--needs`:
   `loft-heavy --any-computer --folder game --bring game/out sh -c 'command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg) && ffmpeg -i game/in.mov game/out/film.mp4'`.
-
-## Jobs that need a graphics card
-
-An agent says so with `--gpu`, alone or with the other options:
-`loft-heavy --any-computer --gpu --folder game --bring game/out ./film.sh`. Loft runs the job only on a computer whose card can
-draw, and when its agent named one that can't, the job ends and says so.
-
-Each computer tests that itself when its helper starts, by using the card: with Metal on a Mac, else with Vulkan, for which it needs
-`python3`. Drawing with the processor (llvmpipe) doesn't count, nor does a card that only computes: on a Windows PC `nvidia-smi`
-may work in Loft's Linux while nothing there can draw. The helper's log says what it found. After you repaired a driver, restart
-that computer, or its helper. `libvulkan1`, which most programs need to draw, may be missing: the job installs it.
 
 ## Move a waiting job
 

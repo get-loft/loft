@@ -13,8 +13,6 @@ export type HeavyJob = {
   only: string | null;
   /** It may run on any computer, a Linux one too. */
   any?: boolean;
-  /** It needs a graphics card that can draw. */
-  gpu?: boolean;
   /** The Helper Mac it runs on, or ran on: null for this Mac. */
   helper: string | null;
   /** `finished`: its command ended, with `exit_code`. */
@@ -26,8 +24,6 @@ export type HeavyJob = {
   ran_at?: string | null;
   ended_at: string | null;
   exit_code: number | null;
-  /** While it waits: why Loft couldn't rent a computer for it. Once it ended: why. */
-  why?: string | null;
   /** While it waits: where it may run, the `to` of one of `moves`, which is where the user can move it. */
   to?: string;
   moves?: Move[];
@@ -39,9 +35,6 @@ export type Move = { to: string; name: string; room: boolean; asked: boolean; no
 
 /** Where a job that waits may run, in a few words. */
 export const mayRunOn = (j: HeavyJob) => (j.only ? `Only ${j.only}` : j.any ? "Any computer" : j.to === "here" ? `Only ${j.mac}` : "Any Mac");
-
-/** What else to know of a job that waits: that it needs a graphics card, and why Loft rented none for it. */
-export const waitNotes = (j: HeavyJob) => (j.state === "waiting" ? [j.gpu ? "Needs a graphics card" : "", j.why ?? ""].filter(Boolean) : []);
 
 /** "Any Mac" for "any Mac"; a computer's own name stays as it is. */
 export const sentence = (name: string) => name.replace(/^any /, "Any ");

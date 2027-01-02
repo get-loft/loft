@@ -85,8 +85,6 @@ struct Helper {
     url: String,
     key: String,
     folder: PathBuf,
-    /// Whether this Mac's graphics card can draw, tested as it starts: a repaired driver counts after a restart.
-    gpu: bool,
     /// The jobs it has, each with the way to stop it.
     jobs: Mutex<HashMap<String, watch::Sender<bool>>>,
     copies: Arc<Copies>,
@@ -130,9 +128,7 @@ pub fn run(url: String, key: String, folder: &Path) -> ! {
         let http = reqwest::Client::builder().read_timeout(Duration::from_secs(60)).connect_timeout(EVERY).dns_resolver(super::dns::Dns).build()?;
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
         let copies = Arc::new(Copies::open(&folder));
-        let gpu = crate::helpers::card::draws();
-        println!("{} its graphics card {} draw", now(), if gpu { "can" } else { "can't" });
-        anyhow::Ok((rt, Helper { http, url, key, folder, gpu, copies, jobs: Default::default(), update: Default::default(), news: Notify::new() }))
+        anyhow::Ok((rt, Helper { http, url, key, folder, copies, jobs: Default::default(), update: Default::default(), news: Notify::new() }))
     })();
     match started {
         Ok((rt, helper)) => rt.block_on(Arc::new(helper).call()),
@@ -220,7 +216,7 @@ impl Helper {
         loop {
             let has: Vec<String> = self.jobs.lock().unwrap().keys().cloned().collect();
             let failed = self.update.lock().unwrap().failed.clone();
-            let hello = self.http.post(format!("{}/helper/hello", self.url)).bearer_auth(&self.key).timeout(EVERY * 2).json(&json!({ "version": BUILT_FROM, "jobs": has, "wait": wait, "failed": failed, "agents": self.copies.agents(), "gpu": self.gpu }));
+            let hello = self.http.post(format!("{}/helper/hello", self.url)).bearer_auth(&self.key).timeout(EVERY * 2).json(&json!({ "version": BUILT_FROM, "jobs": has, "wait": wait, "failed": failed, "agents": self.copies.agents() }));
             let sent = tokio::select! {
                 sent = hello.send() => sent,
                 // Loft gives its place away once it hears.

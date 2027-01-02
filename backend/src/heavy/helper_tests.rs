@@ -220,6 +220,44 @@ async fn a_job_for_any_computer_goes_to_a_linux_one_with_room_and_says_so() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_wants_a_graphics_card_goes_to_one_with_room_and_else_runs_without() {
+    let (st, a, _) = setup().await;
+    assert_eq!(set_at_once(&st, json!(1)).await, 200);
+    let tower = tower(&st).await;
+    let wants = ["--any-computer", "--gpu", "true"];
+    let without = "This heavy job runs without a graphics card, on tower, so it will be slower.\n";
+    let (code, _, err) = ran(&st, &a, &wants).await;
+    assert!(code == 0 && err.starts_with(&format!("Ran on {} in ", mac_name())) && err.lines().count() == 1, "this Mac has a card, tower counts as having none: {err}");
+    assert_eq!(list(&st).await["finished"][0]["gpu"], true);
+    // None with a card has room: it doesn't wait for one.
+    let full = heavy(&st, &a, &["sleep", "45"]);
+    until("this Mac to be full", 30, || st.heavy.queue().running(None).count() == 1).await;
+    let (code, _, err) = ran(&st, &a, &wants).await;
+    assert!(code == 0 && err.starts_with(&format!("{without}Ran on tower in ")), "{err}");
+    // None at all has: it takes the first that has, here the one without.
+    let mut busy = heavy(&st, &a, &["--mac", "tower", "sleep", "45"]);
+    until("tower to be full", 30, || running_on(&st, &tower.id) == 1).await;
+    let mut waits = heavy(&st, &a, &wants);
+    let said = listen(&mut waits);
+    until("it to wait", 30, || said.lock().unwrap().contains('\n')).await;
+    assert_eq!(said.lock().unwrap().as_str(), "Waiting for room on any computer: place 1 of 1 in the queue of heavy jobs.\n");
+    busy.kill().unwrap();
+    busy.wait().unwrap();
+    assert_eq!(ends(waits).await.status.code(), Some(0));
+    assert!(said.lock().unwrap().contains(&format!("{without}Ran on tower in ")), "{}", said.lock().unwrap());
+    // Another Mac has a card too.
+    let _attic = attic(&st, "Attic").await;
+    let (_, _, err) = ran(&st, &a, &wants).await;
+    assert!(err.starts_with("Ran on Attic in "), "{err}");
+    // The one it names, card or not.
+    let (code, _, err) = ran(&st, &a, &["--gpu", "--mac", "tower", "true"]).await;
+    assert!(code == 0 && err.starts_with(&format!("{without}Ran on tower in ")), "{err}");
+    let mut full = full;
+    full.kill().unwrap();
+    full.wait().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_job_for_any_computer_goes_where_its_programs_are_and_ends_when_no_computer_has_them() {
     let (st, a, _) = setup().await;
     let job = ["--any-computer", "--folder", "game", "--needs", "renderer", "sh", "-c", "renderer"];
@@ -1811,10 +1849,10 @@ async fn a_job_moved_off_any_computer_never_starts_here_without_its_programs_nor
         pause(&st, name, true).await;
     }
     let mut job = Fake::asks(&st, &a, with_folder(&ws, json!({ "any": true, "needs": ["renderer"], "lacks_here": true, "missing_here": ["renderer"] }))).await;
-    assert_eq!((waits(&st, &job.id).await["to"].as_str(), for_rented(&st).len()), (Some(ANY_COMPUTER), 1));
+    assert_eq!((waits(&st, &job.id).await["to"].as_str(), for_rented(&st, false).len()), (Some(ANY_COMPUTER), 1));
     for (to, counts) in [(ANY_MAC, 0), (ANY_COMPUTER, 1), ("tower", 0), (ANY_MAC, 0)] {
         assert_eq!(moves_to(&st, &job.id, to).await.0, 200);
-        assert_eq!((waits(&st, &job.id).await["to"].as_str(), for_rented(&st).len()), (Some(to), counts), "this Mac has room, but no renderer");
+        assert_eq!((waits(&st, &job.id).await["to"].as_str(), for_rented(&st, false).len()), (Some(to), counts), "this Mac has room, but no renderer");
     }
     // A Linux computer doesn't take one that is for any Mac now.
     pause(&st, "tower", false).await;
@@ -1876,43 +1914,3 @@ async fn a_job_that_starts_ends_or_is_cancelled_as_the_user_moves_it_stays_as_it
 
 #[path = "rent_tests.rs"]
 mod on_a_rented_computer;
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_job_that_needs_a_card_runs_only_where_that_can_draw() {
-    let (st, a, _) = setup().await;
-    st.helpers.card.set(false).unwrap();
-    let card = async |id: &str, gpu: bool| post(&st, id, "/helper/hello", json!({ "version": crate::updater::BUILT_FROM, "jobs": [], "gpu": gpu }).to_string()).await;
-    let here = mac_name();
-    // Not here, which its agent hears at once.
-    assert_eq!(ran(&st, &a, &["--gpu", "--mac", &here, "true"]).await, (126, String::new(), format!("Not run: {here} has no graphics card that can draw.\n")));
-    let none = (1, String::new(), format!("Not run: {here} has no graphics card that can draw, and there is no other computer left to try.\n"));
-    assert_eq!(ran(&st, &a, &["--gpu", "true"]).await, none);
-    add(&st, "Attic");
-    card("Attic", false).await;
-    assert_eq!(ran(&st, &a, &["--folder", "game", "--gpu", "true"]).await, none);
-    let only = |name: &str| format!("Not run: {name} has no graphics card that can draw, and this job may run only there.\n");
-    assert_eq!(ran(&st, &a, &["--mac", "Attic", "--gpu", "true"]).await, (1, String::new(), only("Attic")));
-
-    // One that never connected may have one: the job waits until it says so. The user can't move it where it can't run.
-    add(&st, "Tower");
-    let waits = heavy(&st, &a, &["--mac", "Tower", "--folder", "game", "--gpu", "true"]);
-    until("it to wait", 30, || st.heavy.queue().waiting().len() == 1).await;
-    let job = list(&st).await["waiting"][0].clone();
-    assert_eq!(job["gpu"], true);
-    let no = |to: &str| job["moves"].as_array().unwrap().iter().find(|m| m["to"] == to).unwrap()["no"].clone();
-    assert_eq!((no(HERE), no("Attic"), no("Tower")), (json!("It has no graphics card that can draw"), json!("It has no graphics card that can draw"), Value::Null));
-    card("Tower", false).await;
-    let out = ends(waits).await;
-    assert!(out.status.code() == Some(1) && String::from_utf8_lossy(&out.stderr).ends_with(&only("Tower")), "{out:?}");
-
-    // Its driver was repaired: known once it connects again.
-    card("Attic", true).await;
-    let c = heavy(&st, &a, &["--folder", "game", "--gpu", "x"]);
-    until("it to start there", 30, || running_on(&st, "Attic") == 1).await;
-    end_child(c);
-}
-
-fn end_child(mut c: Child) {
-    c.kill().unwrap();
-    c.wait().unwrap();
-}
