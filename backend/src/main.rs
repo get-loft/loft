@@ -76,6 +76,7 @@ mod schedule;
 mod sessions;
 mod settings;
 mod setup;
+mod shared_git;
 mod signing;
 mod skip_checks;
 mod simulator;
@@ -200,6 +201,7 @@ fn api_routes() -> Router<AppState> {
         .route("/heavy-jobs", get(heavy::list_route))
         .route("/heavy-jobs/kinds", get(helpers::rent::kinds_route))
         .route("/heavy-jobs/{id}/cancel", post(heavy::cancel_route))
+        .route("/heavy-jobs/{id}/move", post(heavy::move_route))
         .route("/helper-macs/line", get(helpers::line_route))
         .route("/helper-macs/asks/{id}", post(helpers::answer_route))
         .route("/helper-macs/{id}", put(helpers::put_route).delete(helpers::remove_route))
@@ -396,6 +398,7 @@ async fn serve() -> anyhow::Result<()> {
         needs_you: Arc::new(Default::default()),
         ci: Arc::new(Default::default()),
         heavy: Arc::new(Default::default()),
+        shared_git: Arc::new(Default::default()),
         helpers: Arc::new(Default::default()),
         rent: Arc::new(Default::default()),
         claude_models: Arc::new(Default::default()),
@@ -403,6 +406,8 @@ async fn serve() -> anyhow::Result<()> {
     // Needs you says why, until the move happens.
     state.rt.lock().unwrap().workspaces_not_moved = not_moved;
     setup::ensure_loft(&state);
+    // Before any run: a clone that borrows from a shared copy reads nothing until its path is right.
+    shared_git::repoint(&state);
     // A CI run left running by the Loft before this one never ends: its processes are ended, and it is an error.
     loft_ci::interrupted(&state);
     // Nor does a heavy job.

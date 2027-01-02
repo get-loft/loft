@@ -82,7 +82,7 @@ _Avoid_: Stuck, failed, paused
 
 **Waiting** (ticket):
 A ticket its Dev reported, with `wait_ticket`, as unable to go on until an issue closes or another agent answers. Its Delivery keeps running and shows "waiting on …" with the reason, not a stall. The wait ends when that issue closes, when that agent sends the Dev a needs-action message that names no ticket, or when the user or any agent sends the Dev a message that names the ticket (an FYI only from that agent): Loft then wakes the Dev on it. It ends too when the Dev goes on by itself and submits the ticket or reports it as started. The Dev may take another ready ticket meanwhile. A ticket can also wait for the user's answer: whoever is on its step (the Dev, or a reviewer in review or in the final round) asked the user a question with `update_issue` (`blocked`, the question in `error`). It's in Needs you, the Delivery shows "waiting for your answer to …", and only the answer ends that wait and wakes that agent on the step.
-_Avoid_: Blocked (a ticket's blockers are set when it's published; `blocked` is only the status its Loft issue shows while a question is open), parked
+_Avoid_: Blocked (a ticket's blockers are its links on GitHub, read again before it's handed out; `blocked` is only the status its Loft issue shows while a question is open), parked
 
 **Waiting for CI** (ticket):
 A ticket in review whose reviewers have all passed, so only its CI is left: its CI on GitHub, its CI run in a project with Loft CI, or both. Loft follows the CI itself and closes the ticket when it is green, or opens a Change round of its own when it fails, after re-running the failed jobs on GitHub once. No agent works on it meanwhile: the Delivery shows it as waiting for CI, not as running or stalled, and as waiting for Loft CI when only its CI run is left.
@@ -217,16 +217,20 @@ Another Mac of the user's, approved by them, that runs heavy jobs for this Loft.
 _Avoid_: Worker, runner, node, second Loft, remote machine
 
 **Helper computer**:
-Any computer of the user's, approved by them, that runs heavy jobs for this Loft: a Helper Mac, a Linux computer, or a Windows PC, whose jobs run in a Linux of Loft's own inside Windows (WSL). Say Helper Mac only for a Mac, and "Linux computer" or "Windows PC" when it matters that it is one. Those two get a job only when the job's agent says it may run on any computer, or names that one.
+Any computer of the user's, approved by them, that runs heavy jobs for this Loft: a Helper Mac, a Linux computer, or a Windows PC, whose jobs run in a Linux of Loft's own inside Windows (WSL). Say Helper Mac only for a Mac, and "Linux computer" or "Windows PC" when it matters that it is one. Those two get a job only when the job's agent says it may run on any computer, or names that one, or the user moves the job there.
 _Avoid_: Worker, runner, node, server, remote machine, helper (alone, in what the user reads: that is Loft's program there)
 
 **Rented computer**:
-A Linux computer Loft rents from a provider (NVIDIA Brev) when enough heavy jobs that may run on any computer wait, and deletes when they are done. Off until the user turns it on and sets what it may cost. It isn't the user's, so it isn't a helper computer in what the user reads, and it reaches nothing of Loft but what a helper calls.
+A Linux computer Loft rents from a provider (NVIDIA Brev) when enough heavy jobs that may run on any computer wait, and deletes when they are done. Loft may have several at the same time, up to the number the user chose. Off until the user turns it on and sets what it may cost. It isn't the user's, so it isn't a helper computer in what the user reads, and it reaches nothing of Loft but what a helper calls.
 _Avoid_: Cloud machine, instance, server, VM, rental
 
 **Heavy job**:
-A long command an agent gives to Loft, such as a render or a game test, which Loft runs on the Mac that has room, this one or a Helper Mac, or on any computer, a rented one too, when its agent allows that, or on the one its agent named. Each runs only so many at once and the others wait their turn. A CI run isn't one.
+A long command an agent gives to Loft, such as a render or a game test, which Loft runs on the Mac that has room, this one or a Helper Mac, or on any computer, a rented one too, when its agent allows that, or on the one its agent named. The user can move one that waits. Each runs only so many at once and the others wait their turn. A CI run isn't one.
 _Avoid_: Task, remote run, job (alone)
+
+**Quick command**:
+A short command an agent runs on a helper computer it names, such as a look at its free disk. It starts at once beside the heavy jobs, takes no place from them, and is stopped after 60 seconds. One runs at a time on each computer.
+_Avoid_: Quick job, small job
 
 **Sticker**:
 An agent's face: a small vector drawing, stored on the agent, that Loft shows wherever the agent appears. The agent draws it itself, from its role, its instructions and its project. Projects have no sticker.
@@ -365,6 +369,10 @@ _Avoid_: Silent reply, no-op, quiet hours (those are when the heartbeat doesn't 
 **Workspace**:
 An agent's private folder, outside the user's projects, where it keeps its own clone of each project, its `notes/`, `scratch/` and chat uploads. Only that agent works in it.
 _Avoid_: Sandbox, storage, folder (alone)
+
+**Shared history**:
+Loft's one copy of a GitHub project's git history, in its data folder, which the agents' clones borrow from, so each clone holds only what its agent made or fetched since. Loft makes it the first time an agent of the project runs and updates it at most once a day; it has every branch but `pr-assets`. Nothing in it is ever removed, also when a branch is deleted on GitHub, as a clone that borrows would break: it goes only whole, in Clean or the Sweep, once no clone borrows from it. Agents read it and the checkout guard refuses them any change.
+_Avoid_: Mirror, git cache, reference repo
 
 **Build output**:
 Folders in a workspace that a build or an install can recreate: dependencies (`node_modules`, `.venv`), compiled output (`target`, `.cargo-build`, `build`) and build caches. Loft may delete it; nothing else in a workspace is treated as rebuildable.

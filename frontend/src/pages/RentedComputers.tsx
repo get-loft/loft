@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowUp, X } from "lucide-react";
+import { createPortal } from "react-dom";
+import { ArrowDown, ArrowUp, Plus, X } from "lucide-react";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { dollars, kindText, rentedState, rentRefused, type Rent, type RentKind, type RentSettings } from "../lib/heavyJobs";
+import { dollars, kindText, rentedState, rentRefused, type HeavyJob, type Rent, type RentKind, type RentSettings } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -11,14 +12,17 @@ import { Dialog } from "../components/Dialog";
 import { SettingsCard } from "../components/SettingsCard";
 import { StateChip } from "../components/StateChip";
 import { Switch } from "../components/Toggle";
+import { RentKindPicker } from "./RentKindPicker";
 
 const FOCUS = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
 
-/** Rented computers: on or off, what Loft rents now and what it costs, and what was spent this month. */
-export function RentedComputers({ rent, onChanged }: { rent: Rent; onChanged: () => void }) {
+/** Rented computers: on or off, what Loft rents now, what it costs and which of the `running` jobs it has, and what was spent this
+ *  month. */
+export function RentedComputers({ rent, running, onChanged }: { rent: Rent; running: HeavyJob[]; onChanged: () => void }) {
   const [editing, setEditing] = useState<"edit" | "on" | null>(null);
   const save = useAction();
   const { settings: s, computers } = rent;
+  const atOnce = s.computers ?? 1;
   const chosen = s.kinds.length > 0 && s.price > 0 && s.month > 0;
   const now = useNow(1000, computers.length > 0);
   // What was spent grows with no news from the server.
@@ -53,6 +57,9 @@ export function RentedComputers({ rent, onChanged }: { rent: Rent; onChanged: ()
                   <StateChip {...rentedState(r)} />
                 </div>
                 <div className="font-mono text-[12px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{`${r.kind} · ${dollars(r.price)} an hour · ${fmtSpan(hours * 3600)} · ${dollars(hours * r.price)}`}</div>
+                {running.filter((j) => j.helper === r.name).map((j) => (
+                  <div key={j.id} className="truncate font-mono text-[12px] text-fg-2" title={j.command}>{j.agent_name} · {j.command}</div>
+                ))}
                 {r.stuck && <p className="text-[12.5px] text-bad [overflow-wrap:anywhere]">It may still cost money. Loft goes on trying, or delete it in Brev. {r.stuck}</p>}
               </li>
             );
@@ -66,7 +73,7 @@ export function RentedComputers({ rent, onChanged }: { rent: Rent; onChanged: ()
             Spent this month: <span className="font-mono tabular-nums">{dollars(rent.spent)}{s.month > 0 && ` of ${dollars(s.month)}`}</span>
           </p>
           <p className="text-fg-3">
-            {chosen ? `Up to ${dollars(s.price)} an hour, when ${s.jobs === 1 ? "1 job waits" : `${s.jobs} jobs wait`} or one has for ${s.minutes} min.` : "Choose which computers Loft may rent, and what they may cost."}
+            {chosen ? `Up to ${atOnce > 1 ? `${atOnce} at a time, ${dollars(s.price)} an hour each and ${dollars(atOnce * s.price)} together` : `${dollars(s.price)} an hour`}, when ${s.jobs === 1 ? "1 job waits" : `${s.jobs} jobs wait`} or one has for ${s.minutes} min.` : "Choose which computers Loft may rent, and what they may cost."}
           </p>
         </div>
         <button type="button" className={cx("btn shrink-0 max-sm:h-11 max-sm:w-full max-sm:justify-center", FOCUS)} aria-label={chosen ? "Change what Loft may rent" : "Set up rented computers"} onClick={() => setEditing("edit")}>{chosen ? "Change" : "Set up"}</button>
@@ -77,8 +84,9 @@ export function RentedComputers({ rent, onChanged }: { rent: Rent; onChanged: ()
 }
 
 const FIELDS = [
-  { key: "price", label: "Highest price per hour", unit: "$", hint: "A computer that costs more isn't rented." },
-  { key: "month", label: "Monthly limit", unit: "$", hint: "Loft deletes the computer when it is reached." },
+  { key: "price", label: "Highest price per hour", unit: "$", hint: "For each computer. One that costs more isn't rented." },
+  { key: "month", label: "Monthly limit", unit: "$", hint: "For all of them together. Loft deletes them when it is reached." },
+  { key: "computers", label: "Computers at the same time", unit: "", hint: "From 1 to 5." },
   { key: "jobs", label: "Jobs to wait for", unit: "", hint: "Loft rents one when this many wait." },
   { key: "minutes", label: "Longest wait", unit: "min", hint: "Then it rents one for fewer jobs too." },
 ] as const;
@@ -86,7 +94,7 @@ const FIELDS = [
 /** What Loft may rent: the kinds in order of preference, and the limits. `on`: saving turns renting on, or leaves it on. */
 function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings; on: boolean; onSaved: () => void; onClose: () => void }) {
   const [kinds, setKinds] = useState(settings.kinds);
-  const [draft, setDraft] = useState(() => Object.fromEntries(FIELDS.map(({ key }) => [key, settings[key] ? String(settings[key]) : ""])) as Record<(typeof FIELDS)[number]["key"], string>);
+  const [draft, setDraft] = useState(() => Object.fromEntries(FIELDS.map(({ key }) => [key, settings[key] ? String(settings[key]) : key === "computers" ? "1" : ""])) as Record<(typeof FIELDS)[number]["key"], string>);
   const [offered, setOffered] = useState<{ kinds: RentKind[]; partial?: boolean; problem: string | null } | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const load = useCallback(() => {
@@ -94,10 +102,12 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
     api.rentKinds().then(setOffered, (e) => setFailed(errorText(e)));
   }, []);
   useEffect(load, [load]);
+  const [adding, setAdding] = useState(false);
   const save = useAction();
-  const most = Number(draft.price) || Infinity;
+  const most = Number(draft.price) || null;
+  const together = most && !rentRefused(draft.computers, "1", "1") ? ` Together they cost up to ${dollars(most * Number(draft.computers))} an hour.` : "";
   // After a move or a removal the button pressed may be off or gone: the focus goes on in the row the user is at, or to
-  // the menu once none is left.
+  // the button that adds one once none is left.
   const area = useRef<HTMLDivElement>(null);
   const goesTo = useRef<{ row: number; button: number } | null>(null);
   useEffect(() => {
@@ -106,7 +116,7 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
     if (!to) return;
     const buttons = area.current?.querySelectorAll("li")[to.row]?.querySelectorAll("button");
     // Up is off in the first row, Down in the last: then the other of the two.
-    (buttons ? (buttons[to.button].disabled ? buttons[1 - to.button] : buttons[to.button]) : area.current?.querySelector<HTMLElement>("select, button"))?.focus();
+    (buttons ? (buttons[to.button].disabled ? buttons[1 - to.button] : buttons[to.button]) : area.current?.querySelector("button"))?.focus();
   }, [kinds]);
   const move = (i: number, by: number) => {
     goesTo.current = { row: i + by, button: by < 0 ? 0 : 1 };
@@ -117,10 +127,10 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
     setKinds(kinds.filter((_, n) => n !== i));
   };
   const submit = () => {
-    const refused = rentRefused(draft.jobs, draft.minutes);
+    const refused = rentRefused(draft.computers, draft.jobs, draft.minutes);
     if (refused) return save.setError(refused);
     return save.run(async () => {
-      await api.saveRent({ on, kinds, price: Number(draft.price), month: Number(draft.month), jobs: Number(draft.jobs), minutes: Number(draft.minutes) });
+      await api.saveRent({ on, kinds, price: Number(draft.price), month: Number(draft.month), computers: Number(draft.computers), jobs: Number(draft.jobs), minutes: Number(draft.minutes) });
       onSaved();
       onClose();
     });
@@ -145,8 +155,8 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
                   <span className="w-5 shrink-0 text-center font-mono text-[11px] text-fg-3 tabular-nums">{i + 1}</span>
                   <div className="min-w-0 flex-1">
                     <div className="text-[13px] [overflow-wrap:anywhere]">{k ? kindText(k) : kind}</div>
-                    <div className="font-mono text-[11.5px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{k ? `${kind} · ${dollars(k.price)} an hour` : offered && !offered.partial && "Not offered now"}</div>
-                    {k && k.price > most && <div className="text-[12px] text-warn">Over your highest price</div>}
+                    <div className="font-mono text-[11.5px] text-fg-3 tabular-nums [overflow-wrap:anywhere]">{k ? `${kind} · ${dollars(k.price)} an hour · ${k.at_once} ${k.at_once === 1 ? "job" : "jobs"} at once` : offered && !offered.partial && "Not offered now"}</div>
+                    {k && most && k.price > most && <div className="text-[12px] text-warn">Over your highest price</div>}
                   </div>
                   <button type="button" className={icon} aria-label={`Move ${kind} up`} disabled={i === 0} onClick={() => move(i, -1)}><ArrowUp className="size-3.5" /></button>
                   <button type="button" className={icon} aria-label={`Move ${kind} down`} disabled={last} onClick={() => move(i, 1)}><ArrowDown className="size-3.5" /></button>
@@ -159,19 +169,21 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
         {failed ? (
           <ErrorLine error={`Couldn't read what can be rented: ${failed}`} onRetry={load} />
         ) : offered ? (
-          <select className={cx("input max-sm:h-11", FOCUS)} aria-label="Add a kind of computer" value="" onChange={(e) => setKinds([...kinds, e.target.value])}>
-            <option value="">Add a kind…</option>
-            {[false, true].map((card) => {
-              const some = offered.kinds.filter((k) => k.gpus > 0 === card && k.price <= most && !kinds.includes(k.kind));
-              return some.length > 0 && (
-                <optgroup key={String(card)} label={card ? "With a graphics card" : "Without a graphics card"}>
-                  {some.map((k) => <option key={k.kind} value={k.kind}>{`${dollars(k.price)} · ${kindText(k, "")} · ${k.kind}`}</option>)}
-                </optgroup>
-              );
-            })}
-          </select>
+          <button type="button" className={cx("btn max-sm:h-11 max-sm:w-full max-sm:justify-center", FOCUS)} aria-haspopup="dialog" onClick={() => setAdding(true)}><Plus className="size-3.5" /> Add a kind…</button>
         ) : (
           <div className="skeleton h-10 rounded-lg" aria-busy="true" aria-label="Loading what can be rented" />
+        )}
+        {adding && offered && createPortal(
+          <RentKindPicker
+            kinds={offered.kinds.filter((k) => (!most || k.price <= most) && !kinds.includes(k.kind))}
+            most={most}
+            onClose={() => setAdding(false)}
+            onPick={(kind) => {
+              setKinds([...kinds, kind]);
+              setAdding(false);
+            }}
+          />,
+          document.body,
         )}
         <p className="text-[12px] text-fg-3">Loft rents the first one. When it isn't offered or doesn't start, it tries the next.</p>
       </div>
@@ -194,7 +206,7 @@ function RentDialog({ settings, on, onSaved, onClose }: { settings: RentSettings
               />
               {unit !== "$" && unit}
             </span>
-            <span className="block text-[12px] text-fg-3">{hint}</span>
+            <span className="block text-[12px] text-fg-3">{hint}{key === "computers" && together}</span>
           </label>
         ))}
       </div>

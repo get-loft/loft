@@ -1,8 +1,8 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, helperTerm, jobResult, jobTimes, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, systemName, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
+import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, helperTerm, jobResult, jobTerm, jobTimes, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, systemName, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -17,6 +17,7 @@ import { SlotsField } from "../components/SlotsField";
 import { Chip, StateChip } from "../components/StateChip";
 import { Sticker } from "../components/Sticker";
 import { AddHelperMac } from "./AddHelperMac";
+import { MoveJob } from "./MoveJob";
 import { RentedComputers } from "./RentedComputers";
 import { CodeBlock } from "./agents/Components";
 
@@ -38,8 +39,8 @@ export function HeavyJobs() {
       >
         {jobs ? <Computers jobs={jobs} onSaved={reload} /> : failed ? <p className="text-[12.5px] text-fg-3">Your computers show here once Loft can read its heavy jobs.</p> : <Loading what="your computers" />}
       </SettingsCard>
-      {jobs ? jobs.rent && <RentedComputers rent={jobs.rent} onChanged={reload} /> : !failed && <SettingsCard id="heavy-rent" title="Rented computers" loading />}
-      <Jobs jobs={jobs} failed={failed} onCancelled={reload} onRetry={retry} />
+      {jobs ? jobs.rent && <RentedComputers rent={jobs.rent} running={jobs.running} onChanged={reload} /> : !failed && <SettingsCard id="heavy-rent" title="Rented computers" loading />}
+      <Jobs jobs={jobs} failed={failed} onChanged={reload} onRetry={retry} />
       {adding && jobs && <AddHelperMac jobs={jobs} onChanged={reload} onClose={() => setAdding(false)} />}
     </>
   );
@@ -126,43 +127,69 @@ function ComputerRow({ jobs, name, chip, sub, runs, atOnce, save: send, onSaved,
 function Computers({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
   // "Last seen 3h ago" goes on.
   useNow(30_000, jobs.helpers.some((m) => m.state === "offline"));
-  const here = jobs.running.filter((j) => !j.helper);
+  // A quick command takes no place, so it isn't among a computer's jobs.
+  const placed = jobs.running.filter((j) => !j.quick);
+  const here = placed.filter((j) => !j.helper);
   return (
     <ul>
       <ComputerRow jobs={jobs} name={jobs.mac} chip={<Chip className="font-normal">This Mac</Chip>} sub={runningLine(here.length)} runs={here} atOnce={jobs.at_once} save={api.saveHeavyJobs} onSaved={onSaved} />
       {jobs.helpers.map((m) => {
         const is = helperState(m);
-        return <ComputerRow key={m.id} jobs={jobs} name={m.name} chip={<><Chip className="font-normal">{systemName(m.system)}</Chip><StateChip {...is} /></>} sub={is.sub} runs={jobs.running.filter((j) => j.helper === m.id)} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} helper={m} />;
+        return <ComputerRow key={m.id} jobs={jobs} name={m.name} chip={<><Chip className="font-normal">{systemName(m.system)}</Chip><StateChip {...is} /></>} sub={is.sub} runs={placed.filter((j) => j.helper === m.id)} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} helper={m} />;
       })}
     </ul>
   );
 }
 
-function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | null; failed: string | null; onCancelled: () => void; onRetry: () => void }) {
+function Jobs({ jobs, failed, onChanged, onRetry }: { jobs: HeavyJobsView | null; failed: string | null; onChanged: () => void; onRetry: () => void }) {
   const [error, setError] = useState<string | null>(null);
+  // The job whose menu is open.
+  const [moving, setMoving] = useState<HeavyJob | null>(null);
+  useEffect(() => {
+    if (!moving || !jobs || jobs.waiting.some((j) => j.id === moving.id)) return;
+    setMoving(null);
+    const is = jobs.running.some((j) => j.id === moving.id) ? "started" : jobs.finished.find((j) => j.id === moving.id)?.state === "cancelled" ? "was cancelled" : "ended";
+    setError(`${moving.agent_name}'s heavy job ${is} meanwhile, so it stays as it is.`);
+  }, [jobs, moving]);
+  const line = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (error) line.current?.scrollIntoView?.({ block: "nearest" });
+  }, [error]);
+  const all = useRef<HTMLDivElement>(null);
+  // The job whose row has the focus, or its menu or question, read before this render may take that row away: the focus
+  // then goes to the job's new row.
+  const had = moving?.id ?? (all.current?.contains(document.activeElement) ? document.activeElement!.closest<HTMLElement>("[data-job-id]")?.dataset.jobId : undefined);
+  useLayoutEffect(() => {
+    if (!had || document.activeElement !== document.body) return;
+    const row = [...all.current!.querySelectorAll<HTMLElement>("[data-job-id]")].find((r) => r.dataset.jobId === had);
+    (row ?? all.current!).focus({ preventScroll: true });
+  });
   const now = useNow(1000, !!jobs && jobs.running.length + jobs.waiting.length > 0);
   const list = (title: string, rows: HeavyJob[]) =>
     rows.length > 0 && (
       <div>
         <h4 className="eyebrow">{title}</h4>
         <ul>
-          {rows.map((j, i) => <JobRow key={j.id} job={j} paused={waitsForPaused(j, jobs?.helpers ?? [])} place={i + 1} now={now} onError={setError} onCancelled={onCancelled} />)}
+          {rows.map((j, i) => <JobRow key={j.id} job={j} paused={waitsForPaused(j, jobs?.helpers ?? [])} place={i + 1} now={now} jobs={jobs!} moving={moving?.id === j.id} onMoving={(on) => setMoving(on ? j : null)} onError={setError} onChanged={onChanged} />)}
         </ul>
       </div>
     );
   return (
-    <SettingsCard id="heavy-jobs" title="Jobs" error={error}>
+    <SettingsCard id="heavy-jobs" title="Jobs">
       {failed ? (
         <ErrorLine error={`Couldn't read the heavy jobs: ${failed}`} onRetry={onRetry} className="max-sm:[&_button]:h-11" />
       ) : !jobs ? (
         <Loading what="the heavy jobs" />
-      ) : jobs.running.length + jobs.waiting.length + jobs.finished.length === 0 ? (
-        <p className="text-[12.5px] text-fg-3">
-          No heavy job yet. A heavy job is a long command an agent gives to Loft, such as a render or a game test. Loft runs it on a computer that has room, and it shows here while it runs or waits.
-        </p>
       ) : (
-        <div className="space-y-4">
+        <div ref={all} tabIndex={-1} role="group" aria-label="Heavy jobs" className="space-y-4 outline-none">
+          {jobs.running.length + jobs.waiting.length + jobs.finished.length === 0 && (
+            <p className="text-[12.5px] text-fg-3">
+              No heavy job yet. A heavy job is a long command an agent gives to Loft, such as a render or a game test. Loft runs it on a computer that has room, and it shows here while it runs or waits.
+            </p>
+          )}
           {list(`Running · ${jobs.running.length}`, jobs.running)}
+          {/* Beside the jobs that wait, as the card's top may be far off the screen. */}
+          {error && <div ref={line} className="scroll-my-20"><ErrorLine error={error} className="[overflow-wrap:anywhere]" /></div>}
           {list(`Waiting · ${jobs.waiting.length}`, jobs.waiting)}
           {list("Finished", jobs.finished.slice(0, FINISHED_SHOWN))}
         </div>
@@ -172,13 +199,13 @@ function Jobs({ jobs, failed, onCancelled, onRetry }: { jobs: HeavyJobsView | nu
 }
 
 /** One job: the live dot or its place, its agent with its times, its command, its computer, and Cancel or how it ended. `paused`:
- *  the computer it waits for is. On a phone the computer is beside the agent, the times have a line of their own and the command wraps. */
-function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: HeavyJob; paused: boolean; place: number; now: number; onError: (why: string | null) => void; onCancelled: () => void }) {
+ *  the computer it waits for is. One that waits can be moved, `moving` while that menu is open. On a phone the computer is beside the agent, the times have a line of their own and the command wraps. */
+function JobRow({ job: j, jobs, paused, place, now, moving, onMoving, onError, onChanged }: { job: HeavyJob; jobs: HeavyJobsView; paused: boolean; place: number; now: number; moving: boolean; onMoving: (on: boolean) => void; onError: (why: string | null) => void; onChanged: () => void }) {
   const [asking, setAsking] = useState(false);
   const cancel = useAction();
   const live = j.state === "running" || j.state === "waiting";
   // One that never started has no computer.
-  const mac = j.state === "waiting" ? (j.only ? `Only ${j.only}` : j.any ? "Any computer" : "Any Mac") : j.started_at && j.mac;
+  const mac = j.state !== "waiting" && j.started_at && j.mac;
   const times = jobTimes(j, now);
   const stop = () =>
     cancel.run(async () => {
@@ -186,13 +213,13 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
       try {
         await api.cancelHeavyJob(j.id);
       } catch (e) {
-        onError(`Couldn't cancel ${j.agent_name}'s heavy job: ${errorText(e)}`);
+        onError(`Couldn't cancel ${j.agent_name}'s ${jobTerm(j)}: ${errorText(e)}`);
       }
       setAsking(false);
-      onCancelled();
+      onChanged();
     });
   return (
-    <li className="flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:items-start max-sm:gap-2" data-heavy-job={j.state}>
+    <li className={cx("flex items-center gap-2.5 border-t border-line py-2.5 text-[13.5px] first:border-0 max-sm:flex-wrap max-sm:items-start max-sm:gap-2", FOCUS)} tabIndex={-1} data-heavy-job={j.state} data-job-id={j.id}>
       <span className="flex h-6 w-5 shrink-0 items-center justify-center font-mono text-[11px] text-fg-3 tabular-nums">
         {j.state === "running" && <><LiveDot /><span className="sr-only">Running</span></>}
         {j.state === "waiting" && <><span className="sr-only">Place </span>{place}</>}
@@ -201,6 +228,7 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
       <div className="min-w-0 flex-1">
         <div className="[overflow-wrap:anywhere]">
           {j.agent_name}
+          {j.quick && <Chip className="ml-1.5 font-normal">Quick</Chip>}
           <span className="font-mono text-[11px] text-fg-3 tabular-nums">
             {mac && <span className="sm:hidden">{` ·\u00a0${mac}`}</span>}
             {times.length > 0 && (
@@ -215,12 +243,13 @@ function JobRow({ job: j, paused, place, now, onError, onCancelled }: { job: Hea
         <div className="font-mono text-[12px] text-fg-2 sm:truncate max-sm:[overflow-wrap:anywhere]" title={j.command}>{j.command}</div>
         {paused && <div className="text-[12.5px] text-fg-3 [overflow-wrap:anywhere]">Waits for {j.only}, which is paused</div>}
       </div>
+      {j.state === "waiting" && <MoveJob job={j} jobs={jobs} open={moving} onOpen={onMoving} onError={onError} onMoved={onChanged} />}
       {mac && <Chip className="max-w-44 max-sm:hidden"><span className="truncate" title={mac}>{mac}</span></Chip>}
       {live ? (
         <button
           type="button"
           className={cx("btn-ghost hit-44 shrink-0 max-sm:h-11", FOCUS, cancel.busy && "animate-breathe disabled:opacity-100")}
-          aria-label={`Cancel ${j.agent_name}'s heavy job`}
+          aria-label={`Cancel ${j.agent_name}'s ${jobTerm(j)}`}
           aria-busy={cancel.busy}
           disabled={cancel.busy}
           onClick={() => (j.state === "running" ? setAsking(true) : void stop())}
@@ -299,17 +328,17 @@ function RemoveDialog({ mac, line, onRemoved, onClose }: { mac: HelperMac; line:
 const WHERE = { mac: "that Mac's Terminal", linux: "that computer's terminal", windows: "that PC's PowerShell" };
 
 function CancelDialog({ job, now, pending, onConfirm, onClose }: { job: HeavyJob; now: number; pending: boolean; onConfirm: () => void; onClose: () => void }) {
-  const title = "Cancel this heavy job?";
+  const title = `Cancel this ${jobTerm(job)}?`;
   const ready = !job.helper || !!job.ran_at;
   const since = fmtSpan((now - Date.parse((job.ran_at ?? job.started_at)!)) / 1000);
   return (
     <Dialog title={title} onClose={onClose} size="lg" className="space-y-3 p-5">
       <h3 className="text-[16px] font-medium tracking-[-0.01em]">{title}</h3>
-      <p className="text-[13px] text-fg-2">{job.agent_name}'s job has {ready ? "run" : "been getting ready"} for {since} on {job.mac}. It stops now, and its work so far is lost.</p>
+      <p className="text-[13px] text-fg-2">{job.agent_name}'s {job.quick ? "command" : "job"} has {ready ? "run" : "been getting ready"} for {since} on {job.mac}. It stops now, and its work so far is lost.</p>
       <code className="block whitespace-pre-wrap rounded-xl border border-line bg-ink-950 p-3 font-mono text-[12.5px] leading-[1.6] text-fg [overflow-wrap:anywhere]">{job.command}</code>
       <div className="flex justify-end gap-2 pt-1.5">
         <button type="button" className={cx("btn-ghost max-sm:h-11", FOCUS)} onClick={onClose}>Keep running</button>
-        <button type="button" className={cx("btn text-bad max-sm:h-11", FOCUS, pending && "animate-breathe disabled:opacity-100")} disabled={pending} aria-busy={pending} onClick={onConfirm}>Cancel job</button>
+        <button type="button" className={cx("btn text-bad max-sm:h-11", FOCUS, pending && "animate-breathe disabled:opacity-100")} disabled={pending} aria-busy={pending} onClick={onConfirm}>{job.quick ? "Cancel command" : "Cancel job"}</button>
       </div>
     </Dialog>
   );

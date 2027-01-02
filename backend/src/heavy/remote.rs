@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::files::{self, Entry, Kind, Unpack};
-use super::{Live, Want, ended};
+use super::{LIMIT, Live, Want, ended};
 use crate::api::{ApiError, ApiResult};
 use crate::db::HelperMac;
 use crate::state::AppState;
@@ -82,6 +82,9 @@ pub(super) struct Order {
     pub(super) entries: Vec<Entry>,
     /// Why the folder can't be sent.
     pub(super) error: Option<String>,
+    /// After how many seconds the command is stopped: only a quick one is.
+    #[serde(default)]
+    pub(super) limit: Option<u64>,
 }
 
 /// How a job ended on the Helper Mac: the command's exit code and what it was to bring back but didn't make, or why it
@@ -133,8 +136,9 @@ pub async fn orders(state: &AppState, mac: &HelperMac, jobs: &[String], wait: bo
         {
             let mut q = state.heavy.queue();
             stop.retain(|id| !q.live.iter().any(|l| l.job.id == *id && on(l, mac) && !l.ending));
-            // None starts before those are gone: one Loft gave up on may still be writing in the same folder.
-            for l in q.live.iter_mut().filter(|l| stop.is_empty() && on(l, mac) && !l.ending && !jobs.contains(&l.job.id)) {
+            // None starts before those are gone: one Loft gave up on may still be writing in the same folder. A quick command
+            // has no folder and doesn't wait.
+            for l in q.live.iter_mut().filter(|l| (stop.is_empty() || l.job.quick) && on(l, mac) && !l.ending && !jobs.contains(&l.job.id)) {
                 l.link.sent = true;
                 start.push(l.job.id.clone());
             }
@@ -169,19 +173,23 @@ fn has(state: &AppState, mac: &HelperMac, jobs: &[String]) {
 }
 
 /// The Helper Macs `macs` stopped calling, as seen at `now`: their jobs go on there, and Loft waits. A cancelled one is
-/// over, and is stopped when that Mac calls again.
+/// over, and is stopped when that Mac calls again. So is a quick command, which that Mac stops by itself.
 pub fn lost(state: &AppState, macs: &[String], now: Instant) {
     let mut over = vec![];
     for l in state.heavy.queue().live.iter_mut().filter(|l| l.job.state == "running" && !l.link.done && l.job.helper.as_ref().is_some_and(|h| macs.contains(h))) {
         if l.ending {
-            over.push(l.job.id.clone());
+            over.push((l.job.id.clone(), "cancelled", None, None));
+        } else if l.job.quick {
+            let why = format!("{} lost its connection to Loft, so how this command ended isn't known. It is stopped there after {} seconds at most", l.job.mac, LIMIT.as_secs());
+            let _ = l.tell.send(json!({ "failed": why }));
+            over.push((l.job.id.clone(), "finished", Some(1), Some(why)));
         } else {
             l.link.lost = Some(now);
             let _ = l.tell.send(json!({ "note": format!("{} lost its connection to Loft. The job goes on there, and Loft waits {} for it.", l.job.mac, waits()) }));
         }
     }
-    for id in over {
-        ended(state, &id, "cancelled", None, None);
+    for (id, how, code, why) in over {
+        ended(state, &id, how, code, why);
     }
 }
 
@@ -232,7 +240,7 @@ pub async fn removed(state: &AppState, mac: &HelperMac, how: &str) {
     for l in state.heavy.queue().live.iter_mut().filter(|l| l.link.gone && l.job.helper.as_deref() == Some(&mac.id)) {
         if l.ending {
             over.push((l.job.id.clone(), "cancelled", None, None));
-        } else if l.job.only.is_some() && !others.iter().any(|m| m.name == mac.name) {
+        } else if l.job.only.is_some() && !others.iter().any(|m| l.names(m)) {
             let why = only_there(&mac.name);
             let _ = l.tell.send(json!({ "failed": why }));
             over.push((l.job.id.clone(), "finished", Some(1), Some(why)));
@@ -260,6 +268,7 @@ fn another(l: &Live) -> &'static str {
 fn elsewhere(state: &AppState, l: &mut Live, why: &str) {
     l.rented |= l.job.helper.as_ref().is_some_and(|h| h.starts_with(crate::helpers::rent::NAME));
     l.left.extend(l.job.helper.take());
+    l.card = l.job.gpu && !l.rented;
     (l.job.state, l.job.mac, l.job.started_at, l.job.ran_at, l.told) = ("waiting".into(), super::mac_name(), None, None, (0, None));
     l.link = Link { unread: l.link.unread.clone(), ..Default::default() };
     super::save(state, &l.job);
@@ -295,13 +304,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
 /// `GET /helper/jobs/{id}`: the [`Order`].
 async fn job_route(State(state): State<AppState>, Extension(mac): Extension<HelperMac>, UrlPath(id): UrlPath<String>) -> ApiResult<Order> {
     let (ws, agent, want) = wants(&state, &mac, &id)?;
+    let limit = live(&state, &mac, &id, |l| l.job.quick.then(|| LIMIT.as_secs()))?;
     let folder = want.folder.clone();
     let listed = blocking(move || folder.map_or(Ok(vec![]), |f| files::walk(&ws, &f))).await?;
     let (entries, error) = match listed {
         Ok(entries) => (entries, None),
         Err(e) => (vec![], Some(format!("{e:#}"))),
     };
-    Ok(Json(Order { agent, command: want.command, cwd: want.cwd, folder: want.folder, bring: want.bring, needs: want.needs, entries, error }))
+    Ok(Json(Order { agent, command: want.command, cwd: want.cwd, folder: want.folder, bring: want.bring, needs: want.needs, entries, error, limit }))
 }
 
 /// The agent's workspace, for a Helper Mac that asks about `paths`: all must be in the folder job `id` sends.

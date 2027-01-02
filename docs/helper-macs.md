@@ -25,8 +25,8 @@ An x86_64 Linux computer joins the same way: choose **Linux** and paste the line
 systemd, as Ubuntu, Debian, Fedora and most others have, and `rustup` on the main Mac, which builds the program for it.
 The first time that takes a few minutes, and the terminal waits. The helper starts with the computer, before you log in.
 
-A job goes there when its agent says it may run on any computer (`loft-heavy --any-computer`), or names that one. You can
-ask for either: "run the game test on tower". All others stay on your Macs, as the programs there are Linux ones and what
+A job goes there when its agent says it may run on any computer (`loft-heavy --any-computer`), or names that one, or when you
+[move it there](#move-a-waiting-job). You can ask for either: "run the game test on tower". All others stay on your Macs, as the programs there are Linux ones and what
 they make may differ. `~/.local/share/loft-helper/helper.log` is its log.
 
 ### A Windows PC
@@ -57,6 +57,14 @@ Then it downloads a Linux of Loft's own (Ubuntu, about 400 MB), shows a code to 
 
 It gets the same jobs as a Linux computer. Its log: `wsl -d Loft tail /home/loft/.local/share/loft-helper/helper.log`.
 
+### Jobs that want a graphics card
+
+An agent says so with `--gpu`, alone or with the other options:
+`loft-heavy --any-computer --gpu --folder game --bring game/out ./film.sh`. The job goes to a computer with a graphics card that has
+room: a Mac, or a [rented computer](#a-rented-computer) of a kind with one. Your own Linux and Windows computers count as having
+none. When none with a card has room, the job doesn't wait for one: it runs at once on any other it may run on, and its output says that it
+runs without a graphics card and will be slower. With `--mac` it runs on the computer named, card or not.
+
 ### A rented computer
 
 Loft can rent a computer, with or without a graphics card, for a pile of jobs, and delete it when they are done. This is off
@@ -65,17 +73,29 @@ install its command line tool on the main Mac and log in with `brev login`. The 
 Linux computer.
 
 In **Settings › Heavy jobs › Rented computers**, choose the kinds of computer in the order you prefer them, the highest
-price per hour, a monthly limit, how many jobs to wait for (5) and the longest wait (15 minutes). Then turn it on.
+price per hour of each, a monthly limit for all together, how many computers at the same time (1 to 5, and 1 until you change it), how many jobs to wait for (5) and the longest wait (15 minutes). Then turn it on.
 
 - **Which jobs:** those that wait and may run on any computer (`loft-heavy --any-computer`). While there is room on your own
-  computers they run there, and nothing is rented. One is rented at a time.
+  computers they run there, and nothing is rented.
+- **How many:** while as many jobs still wait, or one for as long, once the rented computer is ready and full, Loft rents the next, up
+  to your number. It starts one at a time, and only when an hour of each, the new one too, is left of the monthly limit. When
+  it can't rent one more, the jobs wait for the computers there are. Lower the number and no job is cut: Loft rents no more, and
+  those over it go once they are idle. Jobs of one agent that share a folder run one after the other on a
+  computer, and Loft rents no other for them while it has a free place: to run side by side, they need folders of their own.
 - **Which kind:** one without a graphics card suits tests and builds, which need processors, and usually costs less. Choose
   one with a graphics card for renders and other jobs that use it.
-- **Jobs at once:** one for every 8 CPUs it has, and at least one: a computer with 32 CPUs runs 4.
-- **Which computer:** the first kind on your list. When it isn't offered, costs more than you allow or isn't ready within
+  To find one, type part of its name, its card, or its size (`16 CPUs`).
+- **With and without a card:** for jobs with `--gpu`, Loft rents the first kind on your list with a graphics card, for the
+  others the first without, and those don't go to a rented computer with a card. So put one of each on your list. With only kinds with a card, all
+  jobs use those. With only kinds without, or when none with a card can be rented, jobs with `--gpu` use the others. Each sort
+  counts only its own jobs to rent one. Those with `--gpu` also count while they run without a card: such a job stays where it is, and
+  the next ones go to the computer with a card. The number of computers, the prices and the limit are for both together.
+- **Jobs at once:** one for every 8 CPUs it has, and at least one: a computer with 32 CPUs runs 4. Your list shows it for each
+  kind.
+- **Which computer:** the first kind on your list, for that sort of job. When it isn't offered, costs more than you allow or isn't ready within
   15 minutes, Loft deletes it and tries the next. When none works, the jobs go back to the queue, or end when no computer of yours
   has the programs they need. Both say why.
-- **Deleted:** after 5 minutes with no job, at once when no job waits for it any more before it is ready, after 8 hours at most, a
+- **Deleted:** each on its own, after 5 minutes with no job, at once when no job waits for it any more before it is ready, after 8 hours at most, a
   little before the monthly limit is reached, when you turn renting off and when Loft restarts. A job it still had goes back to the queue. Loft asks Brev until the computer is gone, and
   **Needs you** says so when it still isn't after 10 minutes: it may still cost money, so look for it in Brev.
 - **While your Mac is off or asleep, or Loft isn't running, nothing deletes it.** Loft does so once it runs again.
@@ -90,6 +110,25 @@ price per hour, a monthly limit, how many jobs to wait for (5) and the longest w
 - **Programs:** it starts empty, and a job goes only where its command's program and those it names with `--needs` are there
   already. So a job for it installs what it needs in the same `sh -c` as its command, and doesn't name that with `--needs`:
   `loft-heavy --any-computer --folder game --bring game/out sh -c 'command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg) && ffmpeg -i game/in.mov game/out/film.mp4'`.
+
+## Move a waiting job
+
+In **Settings › Heavy jobs › Jobs**, a job that waits says where it may run, such as "Any Mac" or "Only tower". Press that to
+choose another place: this Mac, one of your other computers, or any Mac. The menu says which have room now. The job keeps its
+turn and starts at once when there is room, and its agent reads in the job's output that you moved it and to where.
+
+- **Its agent may have had a reason** for its choice, such as times it compares. The menu marks that choice, so you can go
+  back to it. "Any computer" is there only for a job whose agent allowed it.
+- **A paused or offline computer** can be chosen: the job waits for it.
+- **A Linux computer or a Windows PC** asks you first, unless the agent allowed any computer or named that one: the job's programs must be there, its
+  results may differ from a Mac's, and what it brings back replaces the agent's files.
+- **When a program is missing** on the one computer you chose, the job fails, as when its agent names one. Loft doesn't let you
+  choose this Mac when it already knows that a program is missing here.
+- **When the one computer you chose goes away** while the job is there, for more than 5 minutes, the job fails: it may run nowhere else.
+- **Not every job can go everywhere:** one whose agent named no folder, or is on Codex, runs on the main Mac only, and a job never goes
+  back to a computer that it lost or that lacked a program. The menu says so. A job for any computer needs no folder.
+
+A job that runs or gets ready can't be moved: cancel it instead.
 
 ## What a job may touch there
 
@@ -123,6 +162,12 @@ the main Mac.
   clone above the project ignores it, and nothing was copied either: work on a clone of the project then. When the project isn't
   in a git clone, run only its `rsync`, with an `--exclude` for each private file in place of `--exclude-from=-`.
 - **Programs:** agents may install what their jobs need. What needs your password or a click there, they ask you for.
+- **Quick commands:** for what takes seconds, such as looking at the free disk or deleting old job folders, an agent runs
+  `loft-heavy --quick --mac 'Attic' df -h`. It starts at once, beside the heavy jobs, and takes no place from them. After 60
+  seconds it is stopped with all it started, and its agent is told to run it as a heavy job. One runs at a time on each
+  computer, and the next waits for it. It follows the same permission rules, and may touch what a job may. It gets no files of
+  the main Mac and brings none back. When that computer is paused, offline or updating, it ends at once and says so. Installing
+  a program stays a heavy job. **Settings › Heavy jobs** marks it **Quick** while it runs and once it ended.
 - **Sleep:** the Mac is kept awake while it runs a job, on battery too, and sleeps as usual otherwise. Closing the lid or
   choosing Sleep still puts it to sleep.
 
