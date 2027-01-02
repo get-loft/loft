@@ -72,7 +72,8 @@ price per hour of each, a monthly limit for all together, how many computers at 
 - **How many:** while as many jobs still wait, or one for as long, once the rented computer is ready and full, Loft rents the next, up
   to your number. It starts one at a time, and only when an hour of each, the new one too, is left of the monthly limit. When
   it can't rent one more, the jobs wait for the computers there are. Lower the number and no job is cut: Loft rents no more, and
-  those over it go once they are idle.
+  those over it go once they are idle. Jobs of one agent that share a folder run one after the other on a
+  computer, and Loft rents no other for them while it has a free place: to run side by side, they need folders of their own.
 - **Which kind:** one without a graphics card suits tests and builds, which need processors, and usually costs less. Choose
   one with a graphics card for renders and other jobs that use it.
   To find one, type part of its name, its card, or its size (`16 CPUs`).
