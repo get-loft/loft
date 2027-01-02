@@ -101,9 +101,11 @@ impl Rig {
     fn told(&self, start: &str, name: &str) -> std::process::Output {
         let p = crate::agents::system_prompt(&self.st, &self.agent);
         let command = p.split('`').find(|c| c.starts_with(start)).unwrap_or_else(|| panic!("no command {start}"));
-        let quoted = |p: &Path| p.to_str().unwrap().to_string();
-        let command = command.replace("<copy>", &quoted(&self.copy())).replace("<url>", &format!("file://{}", quoted(&self.github))).replace("<clone>", &quoted(&self.ws().join(name)));
-        crate::sys::command("bash").arg("-c").arg(command).current_dir(self.ws()).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap()
+        let path = |p: &Path| crate::sys::forward_slashes(p);
+        // `file:///C:/…` on Windows.
+        let url = format!("file:///{}", path(&self.github).trim_start_matches('/'));
+        let command = command.replace("<copy>", &path(&self.copy())).replace("<url>", &url).replace("<clone>", &path(&self.ws().join(name)));
+        crate::sys::command(crate::sys::program("bash")).arg("-c").arg(command).current_dir(self.ws()).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap()
     }
 
     fn cloned(&self, name: &str) -> PathBuf {
@@ -249,8 +251,10 @@ async fn a_branch_deleted_or_force_pushed_on_github_stays_whole_for_a_clone_that
     assert!(clone.join("b").is_file());
 }
 
+/// Its GitHub is a folder named like the url: a Unix path, as in the git check's own tests.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-async fn the_git_check_and_the_daily_cleanup_work_on_a_clone_that_borrows() {
+async fn the_git_check_works_on_a_clone_that_borrows() {
     let r = rig();
     r.update().await.unwrap();
     let clone = r.cloned("demo");
@@ -265,11 +269,18 @@ async fn the_git_check_and_the_daily_cleanup_work_on_a_clone_that_borrows() {
     let c = check().await;
     assert_eq!((c.state, c.lines), ("unsafe", vec!["1 commit not pushed (kept)".to_string()]));
     sh(&clone, &["branch", "-D", "kept"]);
-    let mine = commit(&clone, "mine", 7);
+    commit(&clone, "mine", 7);
     let c = check().await;
     assert_eq!((c.state, c.lines), ("unsafe", vec!["1 commit not pushed (main)".to_string()]));
+}
 
-    assert_eq!(crate::git_gc::gc(&storage, &r.agent.id, "demo", crate::git_gc::TIMEOUT).await, crate::git_gc::Gc::Done);
+#[tokio::test(flavor = "multi_thread")]
+async fn the_daily_cleanup_works_on_a_clone_that_borrows() {
+    let r = rig();
+    r.update().await.unwrap();
+    let clone = r.cloned("demo");
+    let mine = commit(&clone, "mine", 7);
+    assert_eq!(crate::git_gc::gc(&r.st.cfg.storage_dir, &r.agent.id, "demo", crate::git_gc::TIMEOUT).await, crate::git_gc::Gc::Done);
     assert!(has(&clone, &mine) && has(&clone, &r.main));
     sh(&clone, &["fsck", "--full"]);
     let size = bytes(&clone.join(".git/objects"));
@@ -349,7 +360,8 @@ async fn clones_that_borrow_keep_working_when_lofts_data_folder_moved() {
     std::fs::create_dir_all(&own).unwrap();
     sh(&own, &["init", "-q"]);
     let own = own.join(".git/objects").to_str().unwrap().to_string();
-    std::fs::write(&alternates, format!("/was/loft-1a2b3c4d/shared-git/lender+demo.git/objects\n{own}\n")).unwrap();
+    let was = crate::sys::forward_slashes(&r.others.with_file_name("was"));
+    std::fs::write(&alternates, format!("{was}/loft-1a2b3c4d/shared-git/lender+demo.git/objects\n{own}\n")).unwrap();
     assert!(!has(&clone, &r.main), "broken by the move");
     repoint(&r.st);
     assert!(has(&clone, &r.main));
@@ -357,8 +369,8 @@ async fn clones_that_borrow_keep_working_when_lofts_data_folder_moved() {
     let text = std::fs::read_to_string(&alternates).unwrap();
     assert_eq!(text, format!("{}\n{own}\n", crate::sys::forward_slashes(&r.copy().join("objects"))));
     // One with no copy here, or that isn't a shared copy, stays as written.
-    let odd = "/was/shared-git/lender+other.git/objects\n/was/elsewhere/lender+demo.git/objects\n";
-    std::fs::write(&alternates, odd).unwrap();
+    let odd = format!("{was}/shared-git/lender+other.git/objects\n{was}/elsewhere/lender+demo.git/objects\n");
+    std::fs::write(&alternates, &odd).unwrap();
     repoint(&r.st);
     assert_eq!(std::fs::read_to_string(&alternates).unwrap(), odd);
 }
