@@ -1,9 +1,10 @@
 //! Rented computers (ADR 0014): when enough heavy jobs that may run on any computer wait, Loft rents one with NVIDIA Brev's
 //! command line tool, runs them there and deletes it. Off until the user turns it on (`settings.rent`).
 //!
-//! One at a time: [`watcher`] sees that jobs wait ([`due`]), rents one ([`rent`]), and keeps it until it has nothing to do,
-//! its time is up or the month's limit is reached ([`keep`]). A kind that isn't offered, is refused or doesn't start in time
-//! is followed by the next one the user chose.
+//! [`watcher`] sees that jobs wait ([`due`]) and rents one ([`rent`]). Each is then kept on its own until it has nothing to do,
+//! its time is up or the month's limit, which is for all together, is reached ([`keep`]). While jobs still wait, it rents the
+//! next, up to the number the user chose, but starts one at a time. A kind that isn't offered, is refused or doesn't start in
+//! time is followed by the next one the user chose.
 //!
 //! It is a Linux helper like any other (helpers.rs), but not the user's, and it isn't on their Tailscale network. So Loft
 //! connects to it, over the ssh that Brev set up, and that connection brings one port there to a listener here which serves
@@ -292,7 +293,10 @@ fn over(state: &AppState, r: &Rental) -> Option<String> {
 
 // ---- one rented computer, from start to end --------------------------------
 
-/// Rents computers for the jobs that wait, one at a time, for as long as Loft runs.
+/// A rented computer that is ready, and the task that keeps it: that ends when its deletion begins.
+type Kept = (JoinHandle<()>, Rental);
+
+/// Rents computers for the jobs that wait, for as long as Loft runs. It starts one at a time.
 pub async fn watcher(state: AppState) {
     match rentals(&state, Utc::now()) {
         Ok(left) => {
@@ -303,19 +307,31 @@ pub async fn watcher(state: AppState) {
         // With no list of them, none is rented.
         Err(e) => return tracing::error!("rented computers can't be read, so none is rented or deleted: {e}"),
     }
+    let mut kept: Vec<Kept> = vec![];
+    // When renting one more failed: the jobs asked for until then wait for the computers there are, and no other is rented
+    // for them as long as one is there.
+    let mut tried = None;
     loop {
         tokio::time::sleep(state.rent.times.tick).await;
-        if !due(&state) {
+        kept.retain(|(task, _)| !task.is_finished());
+        if kept.is_empty() {
+            tried = None;
+        }
+        if !due(&state, &kept, tried) {
             continue;
         }
         *state.rent.failed.lock().unwrap() = None;
-        match rent(&state).await {
-            Ok((r, line)) => keep(&state, r, line).await,
-            // Nobody wants one any more.
-            Err(_) if !wanted(&state) => {}
+        match rent(&state, &kept).await {
+            Ok((r, line)) => kept.push((tokio::spawn(keep(state.clone(), r.clone(), line)), r)),
+            // Nobody wants one any more, or the user lowered the number.
+            Err(why) if why.is_empty() || !wanted(&state) => {}
             Err(why) => {
                 tracing::warn!("no computer rented: {why}");
-                heavy::not_rented(&state, &why);
+                if kept.iter().all(|(task, _)| task.is_finished()) {
+                    heavy::not_rented(&state, &why);
+                } else {
+                    tried = Some(Utc::now());
+                }
                 *state.rent.failed.lock().unwrap() = Some(why);
                 super::changed(&state);
             }
@@ -328,16 +344,26 @@ fn wanted(state: &AppState) -> bool {
     on(state) && !heavy::for_rented(state).is_empty()
 }
 
-/// Whether enough jobs wait, or one has for long enough.
-fn due(state: &AppState) -> bool {
+/// Whether one more may be rented beside those `kept`, and enough jobs wait, or one has for long enough. Jobs asked for until
+/// `tried` don't count.
+fn due(state: &AppState, kept: &[Kept], tried: Option<DateTime<Utc>>) -> bool {
     let rent = state.settings.get().rent;
-    let waiting = heavy::for_rented(state);
-    let longest = waiting.iter().map(|at| when(at)).min();
-    on(state) && longest.is_some_and(|since| waiting.len() >= rent.jobs as usize || (Utc::now() - since).num_minutes() >= rent.minutes.into())
+    if !on(state) || kept.len() >= rent.computers as usize {
+        return false;
+    }
+    let waiting: Vec<_> = heavy::for_rented(state).iter().map(|at| when(at)).filter(|at| tried.is_none_or(|t| *at > t)).collect();
+    let Some(longest) = waiting.iter().min() else { return false };
+    if waiting.len() < rent.jobs as usize && (Utc::now() - longest).num_minutes() < rent.minutes.into() {
+        return false;
+    }
+    // Each must be full: jobs can wait beside a free place, as two of an agent in one folder never run together. And one that
+    // lost its connection may have room for them once it is back.
+    let ready = super::ready(state);
+    kept.iter().all(|(_, r)| ready.iter().any(|m| m.id == r.name && heavy::running_on(state, &r.name) >= m.at_once as usize))
 }
 
-/// Rents the first kind the user allows that starts, or says why none did.
-async fn rent(state: &AppState) -> Result<(Rental, Line), String> {
+/// Rents the first kind the user allows that starts, beside those `kept`, or says why none did.
+async fn rent(state: &AppState, kept: &[Kept]) -> Result<(Rental, Line), String> {
     if let Some((name, ..)) = state.rent.stuck.lock().unwrap().first() {
         return Err(format!("{name}, rented before, couldn't be deleted yet"));
     }
@@ -353,7 +379,8 @@ async fn rent(state: &AppState) -> Result<(Rental, Line), String> {
     for kind in state.settings.get().rent.kinds {
         // Read again each time: the one before may have cost something, and the user may have changed their mind.
         let limits = state.settings.get().rent;
-        if !wanted(state) {
+        let others: Vec<f64> = kept.iter().filter(|(task, _)| !task.is_finished()).map(|(_, r)| r.price).collect();
+        if !wanted(state) || others.len() >= limits.computers as usize {
             break;
         }
         let Some(found) = offered.iter().find(|k| k.kind == kind) else {
@@ -366,8 +393,10 @@ async fn rent(state: &AppState) -> Result<(Rental, Line), String> {
             continue;
         }
         let now = Utc::now();
-        if spent(&rentals(state, now).map_err(|e| e.to_string())?, now) + price > limits.month {
-            why.push(format!("less than an hour of {kind} is left of this month's limit"));
+        // An hour of each.
+        if spent(&rentals(state, now).map_err(|e| e.to_string())?, now) + others.iter().sum::<f64>() + price > limits.month {
+            let more = if others.is_empty() { "" } else { " and of those already rented" };
+            why.push(format!("less than an hour of {kind}{more} is left of this month's limit"));
             continue;
         }
         let mut r = Rental { name: format!("{NAME}{}", &super::random_key()[..8]), org: org.clone(), kind: kind.clone(), price, created_at: crate::db::now(), state: "starting".into(), seen: false, gone_at: None };
@@ -463,13 +492,13 @@ async fn install(state: &AppState, name: &str, program: &[u8]) -> bool {
 }
 
 /// Keeps `r` for as long as it has jobs and may go on, then deletes it.
-async fn keep(state: &AppState, r: Rental, line: Line) {
+async fn keep(state: AppState, r: Rental, line: Line) {
     let mut busy = Instant::now();
     let why = loop {
-        if heavy::running_on(state, &r.name) > 0 {
+        if heavy::running_on(&state, &r.name) > 0 {
             busy = Instant::now();
         }
-        if let Some(why) = over(state, &r) {
+        if let Some(why) = over(&state, &r) {
             break why;
         }
         if busy.elapsed() >= state.rent.times.idle {
@@ -477,7 +506,7 @@ async fn keep(state: &AppState, r: Rental, line: Line) {
         }
         tokio::time::sleep(state.rent.times.tick).await;
     };
-    tokio::spawn(delete(state.clone(), r, Some(line), why));
+    tokio::spawn(delete(state, r, Some(line), why));
 }
 
 /// Deletes `r` and asks the provider until it no longer lists it. Its key stops working at once, and its jobs go back to the

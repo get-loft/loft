@@ -178,7 +178,7 @@ async fn it_reaches_only_what_a_helper_calls_with_its_own_key() {
     assert!(p.asked().is_empty());
     since(15);
     assert!(ends(one).await.status.success(), "alone, it is rented for after 15 minutes");
-    let base = format!("http://127.0.0.1:{}", text(p.at("port")).trim());
+    let base = format!("http://127.0.0.1:{}", text(p.at(&format!("port-{}", p.there()[0]))).trim());
     let key = text(p.at("homes").join(&p.there()[0]).join(".local/share/loft-helper/key")).trim().to_string();
     let call = async |method: &str, path: &str, key: &str| {
         let r = st.http.request(method.parse().unwrap(), format!("{base}{path}")).bearer_auth(key).header("content-type", "application/json").body(r#"{"version":"x"}"#).send().await.unwrap();
@@ -460,6 +460,136 @@ async fn it_is_deleted_when_its_time_is_up_and_when_the_user_turns_renting_off()
     }
 }
 
+/// How many jobs run on each rented computer, the one rented first first.
+async fn there(st: &AppState) -> Vec<(String, usize)> {
+    let v = view(st).await;
+    v["computers"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).map(|n| (n.clone(), running_on(st, &n))).collect()
+}
+
+/// Waits until the rented computers run `jobs`, in the order they were rented.
+async fn run(st: &AppState, jobs: &[usize]) -> Vec<String> {
+    for _ in 0..600 {
+        let now = there(st).await;
+        if now.iter().map(|c| c.1).collect::<Vec<_>>() == jobs {
+            return now.into_iter().map(|c| c.0).collect();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not {jobs:?}: {}", view(st).await);
+}
+
+const SLEEPS: [&str; 3] = ["--any-computer", "sleep", "60"];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_is_rented_once_the_first_is_full_and_enough_jobs_wait_and_each_goes_by_itself() {
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(times()).await;
+    assert_eq!(turn(&st, json!({ "jobs": 3, "computers": 2, "kinds": ["cpu-16"] })).await, 200);
+    let jobs = |n: usize| (0..n).map(|_| heavy(&st, &a, &SLEEPS)).collect::<Vec<_>>();
+    let mut all = jobs(4);
+    // It takes 2, and the 2 that wait are too few.
+    let [first] = run(&st, &[2]).await.try_into().unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(p.asked().len(), 1, "the pile never rents two where one is enough");
+    all.extend(jobs(1));
+    let [_, second] = run(&st, &[2, 2]).await.try_into().unwrap();
+    // Never more than the number chosen, and lowering it cuts none.
+    all.extend(jobs(3));
+    until("4 to wait", 30, || for_rented(&st).len() == 4).await;
+    assert_eq!(turn(&st, json!({ "jobs": 3, "computers": 1, "kinds": ["cpu-16"] })).await, 200);
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!((there(&st).await, p.asked().len()), (vec![(first.clone(), 2), (second.clone(), 2)], 2));
+
+    // The first has nothing to do any more: it goes, and the jobs on the second go on.
+    let ids = |on: Option<&str>| st.heavy.queue().live.iter().filter(|l| l.job.any && l.job.helper.as_deref() == on).map(|l| l.job.id.clone()).collect::<Vec<_>>();
+    let stay = ids(Some(&second));
+    for id in ids(None).into_iter().chain(ids(Some(&first))) {
+        cancel(&st, &id, "enough");
+    }
+    assert_eq!(run(&st, &[2]).await, [second.clone()]);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((ids(Some(&second)), p.there()), (stay, vec![second]));
+    // Turned off, all go.
+    assert_eq!(turn(&st, json!({ "on": false })).await, 200);
+    gone(&st).await;
+    assert!(p.there().is_empty());
+    end(full);
+    all.into_iter().for_each(end);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_second_is_rented_for_jobs_in_one_folder_while_the_first_has_a_free_place() {
+    let p = Provider::new();
+    let (st, a, ws, full) = p.loft(times()).await;
+    std::fs::create_dir_all(ws.join("game")).unwrap();
+    assert_eq!(turn(&st, json!({ "jobs": 1, "computers": 2, "kinds": ["cpu-16"] })).await, 200);
+    let mut all: Vec<Child> = (0..3).map(|_| heavy(&st, &a, &["--any-computer", "--folder", "game", "sleep", "60"])).collect();
+    // It has 2 places, but runs one job of the folder at a time.
+    run(&st, &[1]).await;
+    until("2 to wait", 30, || for_rented(&st).len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!((there(&st).await.len(), p.asked().len()), (1, 1));
+    // A job without a folder takes the other place: now it is full, and the jobs that wait get a second.
+    all.push(heavy(&st, &a, &SLEEPS));
+    run(&st, &[2, 1]).await;
+    end(full);
+    all.into_iter().for_each(end);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_hour_of_each_must_be_left_of_the_month_to_rent_one_more_and_all_go_at_its_limit() {
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(times()).await;
+    // Two cost $5 an hour, three $7.50.
+    assert_eq!(turn(&st, json!({ "jobs": 1, "computers": 3, "month": 7 })).await, 200);
+    let all: Vec<Child> = (0..3).map(|_| heavy(&st, &a, &SLEEPS)).collect();
+    run(&st, &[1, 1]).await;
+    let why = "less than an hour of small and of those already rented is left of this month's limit";
+    for _ in 0..200 {
+        if view(&st).await["failed"] == why {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!((&view(&st).await["failed"], p.asked().len(), for_rented(&st).len()), (&json!(why), 2, 1));
+    let past = (chrono::Utc::now() - chrono::Duration::seconds(5)).to_rfc3339();
+    st.db.save_rental(&crate::db::Rental { name: "loft-rent-old".into(), org: "films".into(), kind: "small".into(), price: 80_000.0, created_at: past, state: "gone".into(), seen: true, gone_at: Some(now()) }).unwrap();
+    gone(&st).await;
+    assert_eq!((p.there().len(), p.asked().len()), (0, 2));
+    end(full);
+    all.into_iter().for_each(end);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_no_second_can_be_rented_the_jobs_wait_for_the_first() {
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(times()).await;
+    assert_eq!(turn(&st, json!({ "jobs": 1, "computers": 2 })).await, 200);
+    let on_first = heavy(&st, &a, &SLEEPS);
+    let [first] = run(&st, &[1]).await.try_into().unwrap();
+    assert_eq!(turn(&st, json!({ "jobs": 2, "computers": 2, "kinds": ["none"] })).await, 200);
+    let mut waits = heavy(&st, &a, &["--any-computer", "pwd", "-P"]);
+    let said = listen(&mut waits);
+    until("it to wait", 30, || for_rented(&st).len() == 1).await;
+    // As if only the rented one had its program: with no computer left to try, it would end.
+    st.heavy.queue().live.iter_mut().filter(|l| l.job.state == "waiting").for_each(|l| l.want.lacks_here = true);
+    let other = heavy(&st, &a, &SLEEPS);
+    until("both to wait", 30, || for_rented(&st).len() == 2).await;
+    until("the second to be refused", 30, || p.asked() == ["small", "none"]).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(view(&st).await["failed"].as_str().unwrap().contains("no capacity for none"));
+    assert_eq!((p.asked().len(), run(&st, &[1]).await, for_rented(&st).len()), (2, vec![first.clone()], 2), "no other is asked for again, and nothing ended");
+    // Jobs asked for since then count.
+    let more: Vec<Child> = (0..2).map(|_| heavy(&st, &a, &SLEEPS)).collect();
+    until("one more to be asked for", 30, || p.asked().len() == 3).await;
+    let id = st.heavy.queue().running(Some(&first)).next().unwrap().job.id.clone();
+    cancel(&st, &id, "enough");
+    let done = ends(waits).await;
+    assert!(done.status.success() && String::from_utf8_lossy(&done.stdout).contains(&first), "{}", said.lock().unwrap());
+    end(full);
+    [on_first, other].into_iter().chain(more).for_each(end);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_settings_say_what_is_missing_and_the_page_gets_the_kinds_there_are() {
     let p = Provider::new();
@@ -467,10 +597,17 @@ async fn the_settings_say_what_is_missing_and_the_page_gets_the_kinds_there_are(
     st.rent = p.rent(times());
     let (st, ..) = setup_with(st).await;
     let rent = crate::settings::Rent::default();
-    assert_eq!((rent.on, rent.jobs, rent.minutes), (false, 5, 15));
+    assert_eq!((rent.on, rent.computers, rent.jobs, rent.minutes), (false, 1, 5, 15));
     for bad in [json!({ "kinds": [] }), json!({ "price": 0 }), json!({ "month": 0 }), json!({ "month": -1 }), json!({ "jobs": 0 }), json!({ "minutes": 0 }), json!({ "kinds": ["--org"] }), json!({ "jobs": 1.5 })] {
         assert_eq!(turn(&st, bad.clone()).await, 400, "{bad}");
     }
+    let put = async |rent: Value| st.http.put(url(&st, "/api/settings")).json(&json!({ "rent": rent })).send().await.unwrap().text().await.unwrap();
+    for bad in [json!(0), json!(6), json!(-1), json!(1.5), Value::Null] {
+        assert!(put(json!({ "computers": bad })).await.contains("Computers at the same time must be a whole number from 1 to 5"), "{bad}");
+    }
+    assert_eq!((turn(&st, json!({ "on": false, "computers": 5 })).await, st.settings.get().rent.computers), (200, 5));
+    assert_eq!(crate::settings::Store::load(st.settings.dir()).unwrap().get().rent.computers, 5, "read back");
+    assert_eq!((turn(&st, json!({ "on": false })).await, st.settings.get().rent.computers), (200, 1), "a page that doesn't know it");
     let kinds = async || st.http.get(url(&st, "/api/heavy-jobs/kinds")).send().await.unwrap().json::<Value>().await.unwrap();
     let all = kinds().await;
     assert_eq!((&all["problem"], &all["partial"]), (&Value::Null, &json!(false)));

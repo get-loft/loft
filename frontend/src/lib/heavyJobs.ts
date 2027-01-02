@@ -9,7 +9,7 @@ export type HeavyJob = {
   command: string;
   /** The Mac it runs on, or ran on. */
   mac: string;
-  /** The Mac it asked for, if it did. */
+  /** The one computer it may run on, by name, if its agent or the user chose one. */
   only: string | null;
   /** It may run on any computer, a Linux one too. */
   any?: boolean;
@@ -24,7 +24,30 @@ export type HeavyJob = {
   ran_at?: string | null;
   ended_at: string | null;
   exit_code: number | null;
+  /** While it waits: where it may run, the `to` of one of `moves`, which is where the user can move it. */
+  to?: string;
+  moves?: Move[];
 };
+
+/** A place the user can move a job that waits to. `to`: `here` for this Mac, a helper's id, `any_mac`, or `any` for any computer.
+ *  `room`: that one computer has room for it now. `asked`: its agent chose this. `no`: why it can't go there. */
+export type Move = { to: string; name: string; room: boolean; asked: boolean; no: string | null };
+
+/** Where a job that waits may run, in a few words. */
+export const mayRunOn = (j: HeavyJob) => (j.only ? `Only ${j.only}` : j.any ? "Any computer" : j.to === "here" ? `Only ${j.mac}` : "Any Mac");
+
+/** "Any Mac" for "any Mac"; a computer's own name stays as it is. */
+export const sentence = (name: string) => name.replace(/^any /, "Any ");
+
+/** What a place to move to is and whether it has room, or why the job can't go there. */
+export function moveNote(m: Move, jobs: HeavyJobsView): string {
+  if (m.to === "any_mac" || m.to === "any") return m.no ?? "The first with room";
+  const helper = jobs.helpers.find((h) => h.id === m.to);
+  const kind = helper ? systemName(helper.system) : "This Mac";
+  if (m.no) return `${kind} · ${m.no}`;
+  const state = helper ? helperState(helper).word : "Online";
+  return `${kind} · ${state !== "Online" ? `${state}, the job waits for it` : m.room ? "Has room now" : "No room now"}`;
+}
 
 /** A computer's kind. */
 export type System = "mac" | "linux" | "windows";
@@ -47,8 +70,9 @@ export type HelperAsk = { id: string; name: string; system: System; state: "wait
 export type HeavyJobsView = { mac: string; at_once: number; running: HeavyJob[]; waiting: HeavyJob[]; finished: HeavyJob[]; helpers: HelperMac[]; asks: HelperAsk[]; remove_line: string; rent?: Rent };
 
 /** Whether Loft rents a computer for heavy jobs that wait, and which: the `kinds` allowed, the preferred one first, the highest
- *  `price` per hour and the most in a `month`, in dollars (0: not chosen yet), and how many `jobs` it waits for, or `minutes`. */
-export type RentSettings = { on: boolean; kinds: string[]; price: number; month: number; jobs: number; minutes: number };
+ *  `price` per hour of each and the most in a `month` for all, in dollars (0: not chosen yet), how many `computers` at the same time
+ *  (missing from older servers, which rent one), and how many `jobs` it waits for, or `minutes`. */
+export type RentSettings = { on: boolean; kinds: string[]; price: number; month: number; computers?: number; jobs: number; minutes: number };
 
 /** A computer Loft rents. `stuck`: why it can't be deleted, once that takes too long. */
 export type Rented = { name: string; kind: string; price: number; created_at: string; state: "starting" | "running" | "deleting"; stuck: string | null };
@@ -119,8 +143,9 @@ export const MAX_AT_ONCE = 16;
 export const AT_ONCE_REFUSED = `Jobs at once must be a whole number from 1 to ${MAX_AT_ONCE}`;
 
 /** Why these limits of rented computers, as typed, can't be saved, as the server says it (settings.rs). */
-export function rentRefused(jobs: string, minutes: string): string | null {
+export function rentRefused(computers: string, jobs: string, minutes: string): string | null {
   const whole = (typed: string, most: number) => (parseSlots(typed) ?? Infinity) <= most;
+  if (!whole(computers, 5)) return "Computers at the same time must be a whole number from 1 to 5";
   if (!whole(jobs, 100)) return "Jobs to wait for must be a whole number from 1 to 100";
   return whole(minutes, 1440) ? null : "The longest wait must be a whole number of minutes from 1 to 1440";
 }

@@ -488,6 +488,138 @@ test("a job that waits for a paused Mac says so under its command", async () => 
   assert.deepEqual(under(), [undefined, undefined, undefined]);
 });
 
+const place = (to: string, name: string, more: object = {}) => ({ to, name, room: false, asked: false, no: null, ...more });
+/** Fern's job, which waits for any Mac, and where it can go. */
+const MOVES = [place("here", "Studio"), place("m1", "Attic MacBook", { room: true }), place("m2", "tower", { room: true }), place("m3", "DEN"), place("m4", "Old Mini", { no: "The job was there before and couldn't run" }), place("any_mac", "any Mac", { asked: true })];
+const HELPERS = [helper("m1", "Attic MacBook"), helper("m2", "tower", { system: "linux" }), helper("m3", "DEN", { system: "windows", state: "offline" }), helper("m4", "Old Mini", { paused: true })];
+const FERN = { ...WAITS[0], to: "any_mac", moves: MOVES };
+const menu = () => document.querySelector<HTMLElement>("[role=menu]");
+const items = () => [...menu()!.querySelectorAll<HTMLElement>("[role=menuitemradio]")];
+const item = (name: string) => items().find((i) => i.querySelector("span > span")!.textContent === name)!;
+const mover = (c: { jobs: () => HTMLElement }, who = "Fern") => c.jobs().querySelector<HTMLElement>(`button[aria-label$="move ${who}'s heavy job"]`)!;
+const inMenu = (k: string) => act(async () => void document.activeElement!.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true })));
+const focused = () => document.activeElement!.querySelector("span > span")?.textContent;
+/** What the page sends, and the server takes. */
+function takes() {
+  const sent: any[] = [];
+  api.moveHeavyJob = async (id: string, to: string) => {
+    sent.push([id, to]);
+    const m = MOVES.find((x) => x.to === to)!;
+    line = { ...line, waiting: line.waiting.map((j: any) => (j.id === id ? { ...j, to, only: to === "any_mac" ? null : m.name } : j)) };
+    return { ok: true };
+  };
+  return sent;
+}
+
+test("a waiting job's menu has each computer with its state, marks where it waits, and a choice moves it", async () => {
+  serve(queue({ running: [RUNS], waiting: [FERN], helpers: HELPERS }));
+  const sent = takes();
+  const c = await render();
+  assert.equal(c.jobs().querySelectorAll("[aria-haspopup=menu]").length, 1, "one that runs has none");
+  await press(mover(c));
+  assert.match(menu()!.textContent!, /^The job keeps its turn, and Fern is told\. Times and results may differ on another computer\. On one that lacks a program it needs, it fails\./);
+  assert.deepEqual(items().map((i) => [...i.querySelectorAll("span > span")].map((s) => s.textContent)), [
+    ["Studio", "This Mac · No room now"],
+    ["Attic MacBook", "Mac · Has room now"],
+    ["tower", "Linux · Has room now"],
+    ["DEN", "Windows · Offline, the job waits for it"],
+    ["Old Mini", "Mac · The job was there before and couldn't run"],
+    ["Any Mac", "The first with room · Fern's choice"],
+  ]);
+  assert.deepEqual(items().filter((i) => i.getAttribute("aria-checked") === "true"), [item("Any Mac")]);
+  assert.equal(item("Old Mini").getAttribute("aria-disabled"), "true");
+  await press(item("Old Mini"));
+  assert.ok(menu(), "one it can't go to isn't chosen");
+  await press(item("Attic MacBook"));
+  assert.deepEqual([sent, menu(), dialog(), mover(c).textContent], [[["w1", "m1"]], null, null, "Only Attic MacBook"]);
+  await press(mover(c));
+  await press(item("Attic MacBook"));
+  assert.deepEqual([sent.length, menu()], [1, null], "where it waits already, nothing is sent");
+});
+
+test("the keyboard alone moves a job: the menu opens on where it waits, the arrows go round, Esc gives the focus back", async () => {
+  serve(queue({ waiting: [FERN], helpers: HELPERS }));
+  const sent = takes();
+  const c = await render();
+  await press(mover(c));
+  assert.equal(focused(), "Any Mac");
+  for (const [k, at] of [["ArrowDown", "Studio"], ["ArrowDown", "Attic MacBook"], ["End", "Any Mac"], ["ArrowUp", "Old Mini"], ["Home", "Studio"], ["ArrowUp", "Any Mac"]]) {
+    await inMenu(k);
+    assert.equal(focused(), at, k);
+  }
+  // The server says something changed meanwhile: the menu and the focus stay.
+  await moved();
+  assert.equal(focused(), "Any Mac");
+  await inMenu("Escape");
+  assert.deepEqual([menu(), document.activeElement, sent], [null, mover(c), []]);
+});
+
+test("a Linux computer or a Windows PC asks first, unless the job's agent allowed any computer", async () => {
+  serve(queue({ waiting: [FERN], helpers: HELPERS }));
+  const sent = takes();
+  const c = await render();
+  await press(mover(c));
+  await press(item("DEN"));
+  assert.match(dialog()!.textContent!, /^Move it to DEN\?DEN is a Windows PC, where jobs run on Linux\. Fern didn't say this job may run there\.The job's programs must be there, or it fails\.Its results may differ from a Mac's\.What it brings back replaces Fern's files\./);
+  await press(inDialog("Back"));
+  assert.deepEqual([dialog(), sent, items().length], [null, [], 6], "back in the menu");
+  await press(item("tower"));
+  assert.match(dialog()!.textContent!, /tower is a Linux computer\./);
+  await press(inDialog("Move job"));
+  assert.deepEqual([sent, dialog(), menu(), mover(c).textContent], [[["w1", "m2"]], null, null, "Only tower"]);
+
+  line = { ...line, waiting: [{ ...FERN, any: true, to: "any", moves: [...MOVES.slice(0, 5), place("any_mac", "any Mac"), place("any", "any computer", { asked: true })] }] };
+  await moved();
+  assert.equal(mover(c).textContent, "Any computer");
+  await press(mover(c));
+  assert.equal(items().at(-1)!.textContent, "Any computerThe first with room · Fern's choice");
+  await press(item("tower"));
+  assert.deepEqual([dialog(), sent.length], [null, 2]);
+
+  line = { ...line, waiting: [{ ...FERN, to: "here", only: "Studio", moves: MOVES.map((m) => ({ ...m, asked: m.to === "m2" })) }] };
+  await moved();
+  await press(mover(c));
+  await press(item("tower"));
+  assert.deepEqual([dialog(), sent.length], [null, 3], "nor to go back to the one its agent named");
+});
+
+test("a job that started, ended or was cancelled while its menu or its question was open stays as it is, and the page says so", async () => {
+  const c = await (serve(queue()), render());
+  const sent = takes();
+  const says = () => c.jobs().querySelector("[role=alert]")?.textContent;
+  for (const [after, word] of [
+    [{ running: [{ ...FERN, state: "running", started_at: ago(0) }] }, "started"],
+    [{ finished: [{ ...FERN, state: "cancelled", ended_at: ago(0) }] }, "was cancelled"],
+    [{ finished: [{ ...FERN, state: "finished", exit_code: 0, started_at: ago(0), ended_at: ago(0) }] }, "ended"],
+  ] as const) {
+    line = queue({ waiting: [FERN], helpers: HELPERS });
+    await moved();
+    await press(mover(c));
+    assert.equal(says(), undefined);
+    if (word === "started") await press(item("tower"));
+    line = queue({ helpers: HELPERS, ...after });
+    await moved();
+    assert.deepEqual([menu(), dialog(), says()], [null, null, `Fern's heavy job ${word} meanwhile, so it stays as it is.`]);
+  }
+  // Loft knew first.
+  line = queue({ waiting: [FERN], helpers: HELPERS });
+  await moved();
+  api.moveHeavyJob = async () => Promise.reject(new Error("It no longer waits, so it stays as it is."));
+  await press(mover(c));
+  await press(item("Attic MacBook"));
+  assert.equal(says(), "Couldn't move Fern's heavy job. It no longer waits, so it stays as it is.");
+  assert.deepEqual(sent, []);
+});
+
+test("a job that can run only on this Mac says so, and why each other place isn't for it", async () => {
+  const no = "Its agent named no folder";
+  serve(queue({ waiting: [{ ...FERN, to: "here", moves: [place("here", "Studio", { room: true, asked: true }), place("m1", "Attic MacBook", { no }), place("any_mac", "any Mac", { no })] }], helpers: HELPERS }));
+  const c = await render();
+  assert.equal(mover(c).textContent, "Only Studio");
+  await press(mover(c));
+  assert.deepEqual(items().map((i) => [i.textContent, i.getAttribute("aria-disabled")]), [["StudioThis Mac · Has room now · Fern's choice", null], ["Attic MacBookMac · Its agent named no folder", "true"], ["Any MacIts agent named no folder", "true"]]);
+});
+
 test("a Windows PC and a Linux computer are paused, resumed, removed and given a number as a Mac is", async () => {
   serve(queue({ helpers: [helper("m2", "tower", { system: "linux" }), helper("m3", "DEN", { system: "windows" })] }));
   const c = await render();
@@ -591,7 +723,7 @@ test("Heavy jobs is right after This Mac, and off a Mac it isn't listed and its 
   await act(async () => void (await reloadInfo()));
 });
 
-const RENT = { on: false, kinds: [], price: 0, month: 0, jobs: 5, minutes: 15 };
+const RENT = { on: false, kinds: [], price: 0, month: 0, computers: 1, jobs: 5, minutes: 15 };
 const KINDS = [
   { kind: "n1-standard-1", gpu: "-", gpus: 0, vram_gb: 0, cpus: 1, ram_gb: 3.75, price: 0.06, at_once: 1 },
   { kind: "n2d-standard-16", gpu: "-", gpus: 0, vram_gb: 0, cpus: 16, ram_gb: 64, price: 0.54, at_once: 2 },
@@ -646,7 +778,7 @@ test("renting is off, and turning it on first asks which computers in which orde
   await press(dialog()!.querySelector<HTMLElement>("[aria-label='Move a10-large up']")!);
   await put(field("Monthly limit"), "40");
   await press(inDialog("Turn on"));
-  assert.deepEqual(saved, [{ on: true, kinds: ["a10-large", "g2-standard-8"], price: 3, month: 40, jobs: 5, minutes: 15 }]);
+  assert.deepEqual(saved, [{ on: true, kinds: ["a10-large", "g2-standard-8"], price: 3, month: 40, computers: 1, jobs: 5, minutes: 15 }]);
   assert.equal(dialog(), null);
   assert.equal(on().getAttribute("aria-checked"), "true");
   assert.match(card(c.div).textContent!, /\$0\.00 of \$40\.00Up to \$3\.00 an hour, when 5 jobs wait or one has for 15 min\.Change/);
@@ -667,6 +799,29 @@ test("a rented computer shows its state, price, time and cost, and one that can'
   ]);
   assert.match(card(c.div).textContent!, /Loft couldn't rent a computer the last time: a10-large: no capacity\./);
   assert.match(card(c.div).textContent!, /Spent this month: \$7\.46 of \$40\.00/);
+});
+
+test("several at the same time: what they may cost together, and the jobs each has", async () => {
+  const one = (n: number) => ({ name: `loft-rent-${n}`, kind: "a10-large", price: 2.5, created_at: ago(60), state: "running", stuck: null });
+  const saved = rents({ on: true, kinds: ["a10-large"], price: 3, month: 40 }, { computers: [one(1), one(2)] });
+  const on = (id: string, helper: string) => ({ ...RUNS, id, command: `render ${id}`, mac: helper, helper });
+  serve({ ...line, running: [on("a", "loft-rent-1"), on("b", "loft-rent-2"), on("c", "loft-rent-2")] });
+  const c = await render();
+  assert.deepEqual([...card(c.div).querySelectorAll("li")].map((li) => li.textContent!.match(/Kiln Dev · render \w/g)), [["Kiln Dev · render a"], ["Kiln Dev · render b", "Kiln Dev · render c"]]);
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
+  const hint = (label: string) => field(label).closest("label")!.lastElementChild!.textContent;
+  assert.deepEqual([hint("Highest price"), hint("Monthly limit")], ["For each computer. One that costs more isn't rented.", "For all of them together. Loft deletes them when it is reached."]);
+  assert.equal(hint("Computers at the same time"), "From 1 to 5. Together they cost up to $3.00 an hour.");
+  await put(field("Computers at the same time"), "6");
+  assert.equal(hint("Computers at the same time"), "From 1 to 5.");
+  await put(field("Computers at the same time"), "2");
+  assert.equal(hint("Computers at the same time"), "From 1 to 5. Together they cost up to $6.00 an hour.");
+  await press(inDialog("Save"));
+  assert.equal(saved[0].computers, 2);
+  assert.match(card(c.div).textContent!, /Up to 2 at a time, \$3\.00 an hour each and \$6\.00 together, when 5 jobs wait or one has for 15 min\./);
+  // An older server rents one.
+  rents({ kinds: ["a10-large"], price: 3, month: 40, computers: undefined });
+  assert.match(card((await render()).div).textContent!, /Up to \$3\.00 an hour, when/);
 });
 
 test("when one list of kinds can't be read the others can be chosen, and a chosen one that's missing isn't called not offered", async () => {
@@ -702,6 +857,7 @@ test("a number of jobs or minutes that isn't whole or fits no limit is refused i
   const c = await render();
   await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
   for (const [name, good, most, says] of [
+    ["Computers at the same time", "1", "5", "Computers at the same time must be a whole number from 1 to 5"],
     ["Jobs to wait for", "5", "100", "Jobs to wait for must be a whole number from 1 to 100"],
     ["Longest wait", "15", "1440", "The longest wait must be a whole number of minutes from 1 to 1440"],
   ]) {
