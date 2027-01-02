@@ -518,6 +518,25 @@ async fn a_second_is_rented_once_the_first_is_full_and_enough_jobs_wait_and_each
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_second_is_rented_for_jobs_in_one_folder_while_the_first_has_a_free_place() {
+    let p = Provider::new();
+    let (st, a, ws, full) = p.loft(times()).await;
+    std::fs::create_dir_all(ws.join("game")).unwrap();
+    assert_eq!(turn(&st, json!({ "jobs": 1, "computers": 2, "kinds": ["cpu-16"] })).await, 200);
+    let mut all: Vec<Child> = (0..3).map(|_| heavy(&st, &a, &["--any-computer", "--folder", "game", "sleep", "60"])).collect();
+    // It has 2 places, but runs one job of the folder at a time.
+    run(&st, &[1]).await;
+    until("2 to wait", 30, || for_rented(&st).len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!((there(&st).await.len(), p.asked().len()), (1, 1));
+    // A job without a folder takes the other place: now it is full, and the jobs that wait get a second.
+    all.push(heavy(&st, &a, &SLEEPS));
+    run(&st, &[2, 1]).await;
+    end(full);
+    all.into_iter().for_each(end);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_hour_of_each_must_be_left_of_the_month_to_rent_one_more_and_all_go_at_its_limit() {
     let p = Provider::new();
     let (st, a, _, full) = p.loft(times()).await;
