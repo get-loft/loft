@@ -1149,9 +1149,10 @@ fn slug_of(path: &str) -> Option<String> {
 /// Where a remote lives, for whether commits pushed to it outlast the deletion.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Remote {
-    /// On another machine, or a local path outside agent storage.
+    /// On another machine, or a local path outside agent storage that is no Shared history.
     Elsewhere,
-    /// A local path inside agent storage.
+    /// A local path inside agent storage, or a Shared history ([`crate::shared_git`]): Loft drops a branch GitHub doesn't
+    /// have from it, and deletes it once unused.
     Inside,
     /// A local path that isn't there.
     Missing,
@@ -1177,7 +1178,7 @@ fn remotes(repo: &Path, dirs: &GitDirs, goes: &Path) -> Option<Vec<(String, Remo
 }
 
 /// Where the remote at `url` lives: a local path (plain, relative to `repo`, or `file://`) is inside `goes` (agent storage) or
-/// missing; anything else (`https://`, `ssh://`, `host:path`) is elsewhere.
+/// the shared copies next to it, or missing; anything else (`https://`, `ssh://`, `host:path`) is elsewhere.
 fn remote_at(repo: &Path, url: &str, goes: &Path) -> Remote {
     let path = if let Some(p) = url.strip_prefix("file://") {
         p
@@ -1191,6 +1192,7 @@ fn remote_at(repo: &Path, url: &str, goes: &Path) -> Remote {
     };
     match repo.join(path).canonical() {
         Ok(p) if crate::sys::within(&p, goes) => Remote::Inside,
+        Ok(p) if goes.parent().is_some_and(|data| crate::sys::within(&p, &data.join(crate::shared_git::FOLDER))) => Remote::Inside,
         Ok(_) => Remote::Elsewhere,
         Err(_) => Remote::Missing,
     }

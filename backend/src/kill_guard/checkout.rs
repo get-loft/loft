@@ -1362,11 +1362,22 @@ pub(super) fn env_chdir(prefix: &[String]) -> Vec<&str> {
     found
 }
 
+/// Whether the real path `folder` is in the shared copies of projects' git history ([`crate::shared_git`]), next to the real
+/// path `storage` of the agents' workspaces. None is when Loft didn't run the command.
+pub(super) fn in_shared_git(folder: &Path, storage: &Path) -> bool {
+    storage.is_absolute() && storage.parent().is_some_and(|data| crate::sys::within(folder, &data.join(crate::shared_git::FOLDER)))
+}
+
 /// The folders one command (not a `cd`, a shell or an `eval`) changes, run in `dirs`.
 /// `lost` is set when git names a folder with no literal start (`git -C $X reset`): see `git_changes`.
 pub(super) fn command_folders(name: &str, args: &[String], live: &[bool], vars: &[&String], dirs: &mut Dirs, lost: &mut bool) -> Vec<PathBuf> {
     match name {
         "git" => git_changes(dirs, vars, args, live, lost),
+        // Of files, only the shared copies of projects' git history are looked after: clones break without them.
+        "rm" | "rmdir" | "unlink" | "mv" => {
+            let named = args.iter().filter(|a| !a.starts_with('-')).filter_map(|a| dirs.at(a));
+            named.filter(|p| in_shared_git(&real(p.clone()), &dirs.storage)).collect()
+        }
         tool @ ("cargo" | "npm" | "pnpm" | "yarn" | "bun") => {
             let (dir_flags, subs): (&[&str], _) = match tool {
                 "cargo" => (&["--manifest-path"], CARGO_CHANGES),

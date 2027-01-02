@@ -1116,19 +1116,19 @@ impl From<Refusal> for ApiError {
 /// Where the checkout fetches from: the project folder's `origin`, through `https` with Loft's token when it is on
 /// GitHub and Loft has one.
 #[derive(Clone)]
-struct Remote {
+pub(crate) struct Remote {
     /// The project whose checkout it is.
     project: String,
-    url: String,
+    pub(crate) url: String,
     token: Option<String>,
     /// The GitHub repo the `origin` is, whatever `url` the checkout fetches it from.
     slug: Option<String>,
 }
 
-/// Runs git in Loft's checkout `dir` with [`crate::repos::SAFE_GIT`], never prompting, with the token for github.com
+/// Runs git in Loft's checkout `dir` (or a shared copy of its history, [`crate::shared_git`]) with [`crate::repos::SAFE_GIT`], never prompting, with the token for github.com
 /// in the environment (so it never shows in the process list or lands in the checkout's config): its trimmed output,
 /// or what git said.
-async fn git(dir: &Path, remote: &Remote, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn git(dir: &Path, remote: &Remote, args: &[&str]) -> Result<String, String> {
     let mut cmd = crate::sys::async_command("git");
     // A transfer that stalls gives up, and one that takes too long ends: a hung git would hold the checkout's lock, and
     // a CI slot and its project's turn, forever. Ended too when what awaits it stops (a cancelled run's setup).
@@ -1277,7 +1277,7 @@ async fn told_on(state: &AppState, project: &str) -> Result<bool, String> {
 }
 
 /// The project folder's `origin`, as the checkout fetches it.
-async fn remote_of(state: &AppState, project: &str) -> Result<Remote, Refusal> {
+pub(crate) async fn remote_of(state: &AppState, project: &str) -> Result<Remote, Refusal> {
     let dir = crate::repos::project_dir(state, project).filter(|d| d.is_dir()).ok_or_else(|| Refusal::Bad(format!("There's no project {project} in the projects folder.")))?;
     if !crate::repos::own_git_dir(&dir) {
         return Err(Refusal::Bad(format!("The project folder {} isn't a git repo of its own.", dir.display())));
@@ -1288,7 +1288,7 @@ async fn remote_of(state: &AppState, project: &str) -> Result<Remote, Refusal> {
 
 /// Where the checkout fetches the `origin` `url` from: a GitHub repo from `https://github.com/<slug>.git` with the
 /// `token`, or, with `git_base` (LOFT_GITHUB_GIT_URL, the Test-Loft kit), from `<git_base>/<slug>.git` without one.
-fn remote_for(project: &str, url: &str, git_base: Option<&Path>, token: impl FnOnce() -> Option<String>) -> Remote {
+pub(crate) fn remote_for(project: &str, url: &str, git_base: Option<&Path>, token: impl FnOnce() -> Option<String>) -> Remote {
     let slug = crate::repos::github_slug(url);
     let (url, token) = match (&slug, git_base) {
         (Some(slug), Some(base)) => (base.join(format!("{slug}.git")).to_string_lossy().into_owned(), None),
