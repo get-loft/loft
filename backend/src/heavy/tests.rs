@@ -297,11 +297,15 @@ pub(crate) struct Fake {
 
 impl Fake {
     pub(crate) async fn ask(st: &AppState, a: &Agent, command: &str) -> Fake {
+        Fake::asks(st, a, json!({ "command": [command] })).await
+    }
+
+    async fn asks(st: &AppState, a: &Agent, ask: Value) -> Fake {
         let before: Vec<String> = st.heavy.queue().live.iter().map(|l| l.job.id.clone()).collect();
         // Its answer stays open, so its connection is never one of `st.http`'s: that client's pool sometimes gave it to
         // the next request too, which then waited forever for this answer to end.
         let own = reqwest::Client::builder().pool_max_idle_per_host(0).build().unwrap();
-        let answer = own.post(url(st, &format!("/heavy/{}", a.id))).json(&json!({ "command": [command] })).send().await.unwrap();
+        let answer = own.post(url(st, &format!("/heavy/{}", a.id))).json(&ask).send().await.unwrap();
         assert_eq!(answer.status(), 200);
         let id = st.heavy.queue().live.iter().map(|l| l.job.id.clone()).find(|id| !before.contains(id)).unwrap();
         Fake { answer, id }
