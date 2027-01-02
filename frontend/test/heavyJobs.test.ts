@@ -488,6 +488,14 @@ test("a job that waits for a paused Mac says so under its command", async () => 
   assert.deepEqual(under(), [undefined, undefined, undefined]);
 });
 
+test("a job that waits says that it needs a graphics card, and why none could be rented for it", async () => {
+  const why = "Loft couldn't rent a computer for it: none of the kinds on your list has a graphics card";
+  serve(queue({ waiting: [{ ...WAITS[0], gpu: true, why }, { ...WAITS[1], gpu: true }, { ...WAITS[1], id: "w3" }], finished: [ended("e1", 5, { state: "cancelled", gpu: true, why: "the user cancelled it" })] }));
+  const c = await render();
+  const under = [...c.jobs().querySelectorAll("li")].map((li) => [...li.querySelector(".flex-1")!.children].slice(2).map((d) => d.textContent));
+  assert.deepEqual(under, [["Needs a graphics card", why], ["Needs a graphics card"], [], []]);
+});
+
 const place = (to: string, name: string, more: object = {}) => ({ to, name, room: false, asked: false, no: null, ...more });
 /** Fern's job, which waits for any Mac, and where it can go. */
 const MOVES = [place("here", "Studio"), place("m1", "Attic MacBook", { room: true }), place("m2", "tower", { room: true }), place("m3", "DEN"), place("m4", "Old Mini", { no: "The job was there before and couldn't run" }), place("any_mac", "any Mac", { asked: true })];

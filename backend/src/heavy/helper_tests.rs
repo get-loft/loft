@@ -1876,3 +1876,43 @@ async fn a_job_that_starts_ends_or_is_cancelled_as_the_user_moves_it_stays_as_it
 
 #[path = "rent_tests.rs"]
 mod on_a_rented_computer;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_needs_a_card_runs_only_where_that_can_draw() {
+    let (st, a, _) = setup().await;
+    st.helpers.card.set(false).unwrap();
+    let card = async |id: &str, gpu: bool| post(&st, id, "/helper/hello", json!({ "version": crate::updater::BUILT_FROM, "jobs": [], "gpu": gpu }).to_string()).await;
+    let here = mac_name();
+    // Not here, which its agent hears at once.
+    assert_eq!(ran(&st, &a, &["--gpu", "--mac", &here, "true"]).await, (126, String::new(), format!("Not run: {here} has no graphics card that can draw.\n")));
+    let none = (1, String::new(), format!("Not run: {here} has no graphics card that can draw, and there is no other computer left to try.\n"));
+    assert_eq!(ran(&st, &a, &["--gpu", "true"]).await, none);
+    add(&st, "Attic");
+    card("Attic", false).await;
+    assert_eq!(ran(&st, &a, &["--folder", "game", "--gpu", "true"]).await, none);
+    let only = |name: &str| format!("Not run: {name} has no graphics card that can draw, and this job may run only there.\n");
+    assert_eq!(ran(&st, &a, &["--mac", "Attic", "--gpu", "true"]).await, (1, String::new(), only("Attic")));
+
+    // One that never connected may have one: the job waits until it says so. The user can't move it where it can't run.
+    add(&st, "Tower");
+    let waits = heavy(&st, &a, &["--mac", "Tower", "--folder", "game", "--gpu", "true"]);
+    until("it to wait", 30, || st.heavy.queue().waiting().len() == 1).await;
+    let job = list(&st).await["waiting"][0].clone();
+    assert_eq!(job["gpu"], true);
+    let no = |to: &str| job["moves"].as_array().unwrap().iter().find(|m| m["to"] == to).unwrap()["no"].clone();
+    assert_eq!((no(HERE), no("Attic"), no("Tower")), (json!("It has no graphics card that can draw"), json!("It has no graphics card that can draw"), Value::Null));
+    card("Tower", false).await;
+    let out = ends(waits).await;
+    assert!(out.status.code() == Some(1) && String::from_utf8_lossy(&out.stderr).ends_with(&only("Tower")), "{out:?}");
+
+    // Its driver was repaired: known once it connects again.
+    card("Attic", true).await;
+    let c = heavy(&st, &a, &["--folder", "game", "--gpu", "x"]);
+    until("it to start there", 30, || running_on(&st, "Attic") == 1).await;
+    end_child(c);
+}
+
+fn end_child(mut c: Child) {
+    c.kill().unwrap();
+    c.wait().unwrap();
+}

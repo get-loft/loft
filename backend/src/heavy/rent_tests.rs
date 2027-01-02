@@ -541,6 +541,88 @@ async fn an_hour_of_each_must_be_left_of_the_month_to_rent_one_more_and_all_go_a
     all.into_iter().for_each(end);
 }
 
+const DRAWS: [&str; 4] = ["--any-computer", "--gpu", "sleep", "60"];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn jobs_that_need_a_card_and_the_others_each_get_kinds_of_their_own() {
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(times()).await;
+    st.helpers.card.set(false).unwrap();
+    assert_eq!(turn(&st, json!({ "jobs": 2, "computers": 4, "kinds": ["cpu-8", "blind", "small"] })).await, 200);
+    // One of each: neither pile is 2.
+    let mut all = vec![heavy(&st, &a, &SLEEPS), heavy(&st, &a, &DRAWS)];
+    until("both to wait", 30, || for_rented(&st).len() == 2).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(p.asked().is_empty());
+    // The card of the first kind that has one can't draw: no such job goes there, and it is deleted.
+    all.push(heavy(&st, &a, &DRAWS));
+    let [small] = run(&st, &[1]).await.try_into().unwrap();
+    assert_eq!(p.asked(), ["blind", "small"]);
+    let on = |name: &str| st.heavy.queue().running(Some(name)).map(|l| l.job.gpu).collect::<Vec<_>>();
+    assert_eq!((on(&small), for_rented(&st).len()), (vec![true], 2));
+    // For the others, the kind without a card.
+    all.push(heavy(&st, &a, &SLEEPS));
+    let [_, cpu] = run(&st, &[1, 1]).await.try_into().unwrap();
+    assert_eq!((p.asked(), on(&cpu)), (vec!["blind".into(), "small".into(), "cpu-8".into()], vec![false]));
+    // One more with a card: the kind whose card couldn't draw isn't rented again.
+    all.push(heavy(&st, &a, &DRAWS));
+    run(&st, &[1, 1, 1]).await;
+    assert_eq!(p.asked(), ["blind", "small", "cpu-8", "small"]);
+    end(full);
+    all.into_iter().for_each(end);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn with_no_kind_with_a_card_a_job_that_needs_one_says_so_and_waits_for_the_others() {
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(times()).await;
+    st.helpers.card.set(true).unwrap();
+    assert_eq!(turn(&st, json!({ "jobs": 1, "kinds": ["cpu-8"] })).await, 200);
+    let mut c = heavy(&st, &a, &["--any-computer", "--gpu", "echo", "drawn"]);
+    let said = listen(&mut c);
+    let why = "none of the kinds on your list has a graphics card";
+    until("it to be told", 30, || said.lock().unwrap().contains(&format!("Loft couldn't rent a computer for this job: {why}."))).await;
+    assert_eq!(list(&st).await["waiting"][0]["why"], format!("Loft couldn't rent a computer for it: {why}"));
+    // One without a card, rented for another job, isn't for it.
+    let other = heavy(&st, &a, &SLEEPS);
+    run(&st, &[1]).await;
+    let id = st.heavy.queue().live.iter().find(|l| l.job.helper.is_some()).unwrap().job.id.clone();
+    cancel(&st, &id, "enough");
+    run(&st, &[0]).await;
+    assert_eq!((p.asked(), st.heavy.queue().waiting().len()), (vec!["cpu-8".to_string()], 1));
+    end(full);
+    assert_eq!(ends(c).await.stdout, b"drawn\n", "this Mac has a card and room");
+    end(other);
+
+    // Where no computer can run it, it ends.
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(times()).await;
+    st.helpers.card.set(false).unwrap();
+    assert_eq!(turn(&st, json!({ "jobs": 1, "kinds": ["cpu-8"] })).await, 200);
+    let (code, _, err) = ran(&st, &a, &["--any-computer", "--gpu", "true"]).await;
+    assert!(code == 1 && err.contains(why) && err.ends_with("has no graphics card that can draw, and there is no other computer left to try.\n"), "{err}");
+    end(full);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_that_needs_no_card_leaves_a_rented_one_alone_while_another_computer_has_room() {
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(times()).await;
+    st.helpers.card.set(false).unwrap();
+    assert_eq!(turn(&st, json!({ "jobs": 1, "kinds": ["small"] })).await, 200);
+    let drew = heavy(&st, &a, &DRAWS);
+    let [card] = run(&st, &[1]).await.try_into().unwrap();
+    assert_eq!(set_at_once(&st, json!(2)).await, 200);
+    st.db.set_helper_mac_at_once(&card, 3).unwrap();
+    let here = heavy(&st, &a, &SLEEPS);
+    until("it to run here", 30, || st.heavy.queue().running(None).count() == 2).await;
+    // Only once all others are full.
+    let there = heavy(&st, &a, &SLEEPS);
+    run(&st, &[2]).await;
+    end(full);
+    [drew, here, there].into_iter().for_each(end);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn when_no_second_can_be_rented_the_jobs_wait_for_the_first() {
     let p = Provider::new();
@@ -592,13 +674,13 @@ async fn the_settings_say_what_is_missing_and_the_page_gets_the_kinds_there_are(
     let kinds = async || st.http.get(url(&st, "/api/heavy-jobs/kinds")).send().await.unwrap().json::<Value>().await.unwrap();
     let all = kinds().await;
     assert_eq!((&all["problem"], &all["partial"]), (&Value::Null, &json!(false)));
-    assert_eq!(all["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["cpu-8", "cpu-16", "none", "none-too", "slow", "no-key", "wrong-key", "small", "dear"], "the cheapest first, with and without a graphics card, and only x86_64");
+    assert_eq!(all["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["cpu-8", "cpu-16", "none", "none-too", "slow", "no-key", "wrong-key", "small", "blind", "dear"], "the cheapest first, with and without a graphics card, and only x86_64");
     assert_eq!(all["kinds"][1], json!({ "kind": "cpu-16", "gpu": "-", "gpus": 0.0, "vram_gb": 0.0, "cpus": 16.0, "ram_gb": 64.0, "price": 0.54, "at_once": 2 }));
     assert_eq!(all["kinds"][7], json!({ "kind": "small", "gpu": "L4", "gpus": 1.0, "vram_gb": 24.0, "cpus": 8.0, "ram_gb": 32.0, "price": 2.5, "at_once": 1 }));
     // One list that can't be read doesn't hide the other.
     for (file, first, n, problem) in [
         ("no-gpu-list", "cpu-8", 2, "Loft couldn't read the kinds with a graphics card: Brev's tool said: no list of graphics cards"),
-        ("no-cpu-list", "none", 7, "Loft couldn't read the kinds without a graphics card: Brev's tool said: no list of processors"),
+        ("no-cpu-list", "none", 8, "Loft couldn't read the kinds without a graphics card: Brev's tool said: no list of processors"),
     ] {
         p.set(file, true);
         let some = kinds().await;

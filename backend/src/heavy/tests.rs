@@ -801,7 +801,7 @@ perl -e '$SIG{TERM} = "IGNORE"; open F, ">>pids"; print F "$$\n"; close F; sleep
         // One whose PID is another process's by now: that one is left alone.
         let mut other = command("/bin/sleep").arg("45").process_group(0).spawn().unwrap();
         let job = |id: &str, state: &str, root: Option<Root>, file: Option<File>| {
-            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), only: None, any: false, helper: None, state: state.into(), asked_at: now(), started_at: None, ran_at: None, ended_at: None, exit_code: None, why: None, root, file };
+            let j = Job { id: id.into(), agent_id: a.id.clone(), agent_name: "Ann".into(), group: "".into(), command: id.into(), mac: "Mini".into(), only: None, any: false, gpu: false, helper: None, state: state.into(), asked_at: now(), started_at: None, ran_at: None, ended_at: None, exit_code: None, why: None, root, file };
             save(&st, &j);
         };
         // Loft stopped before it was told the process: the file is enough.

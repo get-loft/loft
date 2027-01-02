@@ -10,7 +10,7 @@ for a; do
 done
 [ -z "$port" ] || echo "$port" > "$d/port-$name"
 [ -e "$d/there/$name" ] && [ -e "$d/port-$name" ] || exit 255
-export HOME="$d/homes/$name" SHELL=/bin/bash
+export HOME="$d/homes/$name" SHELL=/bin/bash LOFT_GPU="$(cat "$d/draws-$name")"
 mkdir -p "$HOME" && cd "$HOME" || exit 255
 # A Mac has no setsid.
 command -v setsid >/dev/null || last=$(printf '%s' "$last" | sed 's/setsid nohup/nohup/')

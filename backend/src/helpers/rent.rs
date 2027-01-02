@@ -6,6 +6,9 @@
 //! next, up to the number the user chose, but starts one at a time. A kind that isn't offered, is refused or doesn't start in
 //! time is followed by the next one the user chose.
 //!
+//! Jobs that need a graphics card (`--gpu`) and the others are two sorts: each has a pile of its own, and kinds of its own on
+//! the user's list ([`sorts`]).
+//!
 //! It is a Linux helper like any other (helpers.rs), but not the user's, and it isn't on their Tailscale network. So Loft
 //! connects to it, over the ssh that Brev set up, and that connection brings one port there to a listener here which serves
 //! only what a helper calls with its key ([`super::keyed`], [`Line`]). Nothing says that what answers that ssh is the computer
@@ -17,6 +20,7 @@
 //! lists it ([`delete`]). A Loft that starts deletes any the one before it left: their jobs ended with it. Loft only
 //! ever touches the ones it wrote down.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -88,6 +92,9 @@ pub struct Times {
 /// How long the provider's tool may take to answer.
 const ANSWERS: Duration = Duration::from_secs(120);
 
+/// How long a kind whose card couldn't draw isn't rented again for jobs that need one.
+const BLIND: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Deleting takes the provider some minutes, which cost too: it starts this long before the month's limit.
 const MARGIN: Duration = Duration::from_secs(10 * 60);
 
@@ -107,11 +114,15 @@ pub struct Rent {
     failed: Mutex<Option<String>>,
     /// The ones that couldn't be deleted for too long: their name, since when and what the provider's tool last said.
     stuck: Mutex<Vec<(String, String, String)>>,
+    /// Whether each kind offered since Loft started has a graphics card: one that isn't offered now isn't in the provider's list.
+    cards: Mutex<HashMap<String, bool>>,
+    /// The kinds rented for a card that couldn't draw, and when ([`BLIND`]).
+    blind: Mutex<HashMap<String, Instant>>,
 }
 
 impl Default for Rent {
     fn default() -> Self {
-        Rent { brev: None, ssh: None, times: Times::default(), failed: Default::default(), stuck: Default::default() }
+        Rent { brev: None, ssh: None, times: Times::default(), failed: Default::default(), stuck: Default::default(), cards: Default::default(), blind: Default::default() }
     }
 }
 
@@ -211,6 +222,7 @@ async fn offered(state: &AppState) -> Result<(Vec<Kind>, Option<String>), String
     };
     all.retain(|k: &Kind| k.arch == "x86_64" && k.price_per_hour > 0.0);
     all.sort_by(|a, b| a.price_per_hour.total_cmp(&b.price_per_hour));
+    state.rent.cards.lock().unwrap().extend(all.iter().map(|k| (k.kind.clone(), k.gpu_count > 0.0)));
     Ok((all, problem))
 }
 
@@ -308,61 +320,83 @@ pub async fn watcher(state: AppState) {
         Err(e) => return tracing::error!("rented computers can't be read, so none is rented or deleted: {e}"),
     }
     let mut kept: Vec<Kept> = vec![];
-    // When renting one more failed: the jobs asked for until then wait for the computers there are, and no other is rented
-    // for them as long as one is there.
-    let mut tried = None;
+    // When renting one more failed, for the jobs without and with a card: those asked for until then wait for the computers
+    // there are that can run them, and no other is rented for them as long as one is there.
+    let mut tried = [None; 2];
     loop {
         tokio::time::sleep(state.rent.times.tick).await;
-        kept.retain(|(task, _)| !task.is_finished());
-        if kept.is_empty() {
-            tried = None;
-        }
-        if !due(&state, &kept, tried) {
-            continue;
-        }
-        *state.rent.failed.lock().unwrap() = None;
-        match rent(&state, &kept).await {
-            Ok((r, line)) => kept.push((tokio::spawn(keep(state.clone(), r.clone(), line)), r)),
-            // Nobody wants one any more, or the user lowered the number.
-            Err(why) if why.is_empty() || !wanted(&state) => {}
-            Err(why) => {
-                tracing::warn!("no computer rented: {why}");
-                if kept.iter().all(|(task, _)| task.is_finished()) {
-                    heavy::not_rented(&state, &why);
-                } else {
-                    tried = Some(Utc::now());
+        // Those that need a card first: the others may run on it too.
+        for gpu in [true, false] {
+            kept.retain(|(task, _)| !task.is_finished());
+            let tried = &mut tried[usize::from(gpu)];
+            if !kept.iter().any(|(_, r)| runs(&state, r, gpu)) {
+                *tried = None;
+            }
+            if !due(&state, &kept, *tried, gpu) {
+                continue;
+            }
+            *state.rent.failed.lock().unwrap() = None;
+            match rent(&state, &kept, gpu).await {
+                Ok((r, line)) => kept.push((tokio::spawn(keep(state.clone(), r.clone(), line)), r)),
+                // Nobody wants one any more, or the user lowered the number.
+                Err(why) if why.is_empty() || !wanted(&state, gpu) => {}
+                Err(why) => {
+                    tracing::warn!("no computer rented: {why}");
+                    if kept.iter().any(|(task, r)| !task.is_finished() && runs(&state, r, gpu)) {
+                        *tried = Some(Utc::now());
+                    } else {
+                        heavy::not_rented(&state, gpu, &why);
+                    }
+                    *state.rent.failed.lock().unwrap() = Some(why);
+                    super::changed(&state);
                 }
-                *state.rent.failed.lock().unwrap() = Some(why);
-                super::changed(&state);
             }
         }
     }
 }
 
-/// Whether there is a job to rent one for.
-fn wanted(state: &AppState) -> bool {
-    on(state) && !heavy::for_rented(state).is_empty()
+/// Since when each job waits that Loft may rent a computer for, of those that need a card, or don't.
+fn waiting(state: &AppState, gpu: bool) -> Vec<DateTime<Utc>> {
+    heavy::for_rented(state).iter().filter(|(_, needs)| *needs == gpu).map(|(at, _)| when(at)).collect()
 }
 
-/// Whether one more may be rented beside those `kept`, and enough jobs wait, or one has for long enough. Jobs asked for until
-/// `tried` don't count.
-fn due(state: &AppState, kept: &[Kept], tried: Option<DateTime<Utc>>) -> bool {
+/// Whether there is such a job to rent one for.
+fn wanted(state: &AppState, gpu: bool) -> bool {
+    on(state) && !waiting(state, gpu).is_empty()
+}
+
+/// Whether rented computer `r`, which is ready, can run such jobs.
+fn runs(state: &AppState, r: &Rental, gpu: bool) -> bool {
+    !gpu || state.helpers.lock().cards.get(&r.name) == Some(&true)
+}
+
+/// The kinds of the user's `list` to rent for jobs that need a card, or don't: only those with one, or without. Without any
+/// kind that has none, the others get one with a card. A kind Loft never saw offered (`cards`) is in both: it isn't now either.
+fn sorts(list: Vec<String>, cards: &HashMap<String, bool>, gpu: bool) -> Vec<String> {
+    let without = list.iter().any(|k| cards.get(k) == Some(&false));
+    list.into_iter().filter(|k| cards.get(k).is_none_or(|card| *card == gpu || !(gpu || without))).collect()
+}
+
+/// Whether one more may be rented beside those `kept`, and enough jobs that need a card, or don't, wait, or one has for long
+/// enough. Jobs asked for until `tried` don't count.
+fn due(state: &AppState, kept: &[Kept], tried: Option<DateTime<Utc>>, gpu: bool) -> bool {
     let rent = state.settings.get().rent;
     if !on(state) || kept.len() >= rent.computers as usize {
         return false;
     }
-    let waiting: Vec<_> = heavy::for_rented(state).iter().map(|at| when(at)).filter(|at| tried.is_none_or(|t| *at > t)).collect();
+    let waiting: Vec<_> = waiting(state, gpu).into_iter().filter(|at| tried.is_none_or(|t| *at > t)).collect();
     let Some(longest) = waiting.iter().min() else { return false };
     if waiting.len() < rent.jobs as usize && (Utc::now() - longest).num_minutes() < rent.minutes.into() {
         return false;
     }
     // One that lost its connection may have room for them once it is back.
     let ready = super::ready(state);
-    kept.iter().all(|(_, r)| ready.iter().any(|m| m.id == r.name))
+    kept.iter().filter(|(_, r)| runs(state, r, gpu)).all(|(_, r)| ready.iter().any(|m| m.id == r.name))
 }
 
-/// Rents the first kind the user allows that starts, beside those `kept`, or says why none did.
-async fn rent(state: &AppState, kept: &[Kept]) -> Result<(Rental, Line), String> {
+/// Rents the first kind the user allows for jobs that need a card, or don't, that starts, beside those `kept`, or says why
+/// none did.
+async fn rent(state: &AppState, kept: &[Kept], gpu: bool) -> Result<(Rental, Line), String> {
     if let Some((name, ..)) = state.rent.stuck.lock().unwrap().first() {
         return Err(format!("{name}, rented before, couldn't be deleted yet"));
     }
@@ -374,18 +408,26 @@ async fn rent(state: &AppState, kept: &[Kept]) -> Result<(Rental, Line), String>
         tokio::time::sleep(state.rent.times.tick).await;
     }
     let (org, (offered, problem)) = (org(state).await?, offered(state).await?);
+    let kinds = sorts(state.settings.get().rent.kinds, &state.rent.cards.lock().unwrap(), gpu);
+    if kinds.is_empty() {
+        return Err("none of the kinds on your list has a graphics card".into());
+    }
     let mut why = vec![];
-    for kind in state.settings.get().rent.kinds {
+    for kind in kinds {
         // Read again each time: the one before may have cost something, and the user may have changed their mind.
         let limits = state.settings.get().rent;
         let others: Vec<f64> = kept.iter().filter(|(task, _)| !task.is_finished()).map(|(_, r)| r.price).collect();
-        if !wanted(state) || others.len() >= limits.computers as usize {
+        if !wanted(state, gpu) || others.len() >= limits.computers as usize {
             break;
         }
         let Some(found) = offered.iter().find(|k| k.kind == kind) else {
             why.push(problem.as_ref().map_or_else(|| format!("{kind} isn't offered now"), |p| format!("{kind} isn't in what Loft could read. {p}")));
             continue;
         };
+        if gpu && state.rent.blind.lock().unwrap().get(&kind).is_some_and(|at| at.elapsed() < BLIND) {
+            why.push(format!("{kind} has a graphics card that couldn't draw when Loft last rented it"));
+            continue;
+        }
         let price = found.price_per_hour;
         if price > limits.price {
             why.push(format!("{kind} costs ${price:.2} an hour now, over your highest price"));
@@ -402,7 +444,7 @@ async fn rent(state: &AppState, kept: &[Kept]) -> Result<(Rental, Line), String>
         // Not asked for unless it is written down.
         state.db.save_rental(&r).map_err(|e| e.to_string())?;
         super::changed(state);
-        let started = tokio::time::timeout(state.rent.times.start, start(state, &mut r, found.at_once())).await;
+        let started = tokio::time::timeout(state.rent.times.start, start(state, &mut r, found.at_once(), gpu)).await;
         let failed = match started {
             Ok(Ok(line)) => return Ok((r, line)),
             Ok(Err(e)) => e,
@@ -414,8 +456,8 @@ async fn rent(state: &AppState, kept: &[Kept]) -> Result<(Rental, Line), String>
     Err(why.join("; "))
 }
 
-/// Has the provider start `r` and joins it to this Loft, to run `at_once` jobs at once.
-async fn start(state: &AppState, r: &mut Rental, at_once: u32) -> Result<Line, String> {
+/// Has the provider start `r` and joins it to this Loft, to run `at_once` jobs at once that need a card, or don't.
+async fn start(state: &AppState, r: &mut Rental, at_once: u32, gpu: bool) -> Result<Line, String> {
     let tick = state.rent.times.tick;
     let key = super::random_key();
     let script = script(state, &r.name);
@@ -427,7 +469,7 @@ async fn start(state: &AppState, r: &mut Rental, at_once: u32) -> Result<Line, S
         if let Some(why) = over(state, r) {
             return Err(why);
         }
-        if !wanted(state) {
+        if !wanted(state, gpu) {
             return Err("no job waits for it any more".into());
         }
         match listed(state, r).await.ok().flatten().as_deref() {
@@ -442,18 +484,17 @@ async fn start(state: &AppState, r: &mut Rental, at_once: u32) -> Result<Line, S
     let program = linux::program(state, linux::LINUX).map_err(|_| "Loft's helper for Linux isn't there any more")?;
     let program = tokio::fs::read(program).await.map_err(|e| e.to_string())?;
     state.db.save_helper_mac(&r.name, &r.name, linux::LINUX, &super::hash(&key), &now()).map_err(|e| e.to_string())?;
-    state.db.set_helper_mac_at_once(&r.name, at_once).map_err(|e| e.to_string())?;
+    // No job before its card was looked at.
+    state.db.set_helper_mac_at_once(&r.name, 0).map_err(|e| e.to_string())?;
     let mut sent = false;
     loop {
-        // Read before whether it joined: one that did may have taken the last job that waited, and is then in use.
-        let wanted = wanted(state);
         if super::ready(state).iter().any(|m| m.id == r.name) {
             break;
         }
         if let Some(why) = over(state, r) {
             return Err(why);
         }
-        if !wanted {
+        if !wanted(state, gpu) {
             return Err("no job waits for it any more".into());
         }
         // Again until it answers and has its key: both may take a while after the computer started.
@@ -462,9 +503,15 @@ async fn start(state: &AppState, r: &mut Rental, at_once: u32) -> Result<Line, S
         }
         tokio::time::sleep(tick).await;
     }
+    if !runs(state, r, gpu) {
+        state.rent.blind.lock().unwrap().insert(r.kind.clone(), Instant::now());
+        return Err("its graphics card can't draw".into());
+    }
+    state.db.set_helper_mac_at_once(&r.name, at_once).map_err(|e| e.to_string())?;
     r.state = "running".into();
     save(state, r);
     super::changed(state);
+    heavy::admit(state);
     Ok(line)
 }
 
@@ -518,7 +565,7 @@ async fn delete(state: AppState, mut r: Rental, line: Option<Line>, why: String)
     let _ = std::fs::remove_file(script(&state, &r.name));
     match state.db.remove_helper_mac(&r.name, &now()) {
         Ok(Some(mac)) => {
-            state.helpers.lock().online.remove(&r.name);
+            state.helpers.lock().forget(&r.name);
             linux::sweep(&state);
             heavy::remote::removed(&state, &mac, &format!("was deleted: {why}")).await;
         }
