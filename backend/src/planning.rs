@@ -15256,6 +15256,33 @@ pub(crate) mod tests {
         assert!(st.db.get_delivery(slug, 51).unwrap().is_none());
     }
 
+    /// The Lead can't set a Delivery that doesn't count going again: its ticket moves only once the user answers, also
+    /// when the Dev that asked is deleted.
+    #[tokio::test]
+    async fn a_ticket_waiting_for_the_users_answer_isnt_reassigned_until_the_answer_even_with_its_dev_deleted() {
+        let st = state();
+        let fake = own_fake(&st);
+        let slug = "octo/ask-move";
+        let (dev, _) = building(&st, &fake, "ask-move", &["qa"]).await;
+        let lead = busy(&st, "Lofty", "ask-move", "lead");
+        let second = busy(&st, "Second", "ask-move", "dev");
+        asks(&st, &dev, "Which store?").await;
+        let reassign = || tool(&st, &lead, "assign_ticket", json!({ "ticket": 41, "dev": "Second", "reassign": true }));
+
+        let err = reassign().await.unwrap_err();
+        assert!(err.contains("waits for the user's answer"), "{err}");
+        st.db.delete_agent(&dev.id).unwrap();
+        assert!(reassign().await.unwrap_err().contains("waits for the user's answer"));
+        assert!(woken(&st, &second).is_empty());
+        assert_eq!(questions(&st).len(), 1, "still in Needs you");
+
+        answer(&st, &questions(&st)[0], "The first.").await;
+        assert_eq!(delivery(&st, slug).stall_reason, "wait_gone");
+        reassign().await.unwrap();
+        let d = delivery(&st, slug);
+        assert_eq!((d.state.as_str(), d.ticket(41).unwrap().agent.as_str(), woken(&st, &second).len()), ("running", second.id.as_str(), 1));
+    }
+
     #[tokio::test]
     async fn a_refused_start_names_the_deliveries_that_count_and_how_many_wait_for_the_user() {
         let st = state();

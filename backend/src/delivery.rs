@@ -2816,9 +2816,13 @@ fn builder(state: &AppState, d: &Delivery, fallback: &str) -> Option<crate::db::
 /// The UI grill running on `d`'s spec, or on one of its tickets, or on its standalone ticket (`grill::ui_grill_on`), with
 /// the agent running it: Start delivery waits for it. As `(agent id, name)`.
 fn ui_grill(state: &AppState, d: &Delivery) -> Option<(String, String)> {
-    let s = if d.local { crate::grill::ui_grill_on(state, "", 0, &d.spec_id) } else { crate::grill::ui_grill_on(state, &d.repo, d.spec, "") }?;
+    let s = ui_grill_session(state, d)?;
     let name = state.db.get_agent(&s.agent_id).ok().flatten().map_or_else(|| "the Designer".to_string(), |a| a.name);
     Some((s.agent_id, name))
+}
+
+fn ui_grill_session(state: &AppState, d: &Delivery) -> Option<crate::grill::Session> {
+    if d.local { crate::grill::ui_grill_on(state, "", 0, &d.spec_id) } else { crate::grill::ui_grill_on(state, &d.repo, d.spec, "") }
 }
 
 /// The UI grill that keeps `d` from starting: its spec's, while it runs. With the LoftFlow's Design step on, none
@@ -3139,6 +3143,11 @@ async fn assign(state: &AppState, me: &crate::db::Agent, args: &Value) -> Result
             ("started", _) => "already with a Dev (pass `reassign: true` to move it to another)".to_string(),
             _ => "already with a Dev".to_string(),
         }));
+    }
+    // Its Delivery doesn't count as running meanwhile (ADR 0006): only the user's answer sets it going again. That works
+    // with the Dev deleted too: the Delivery then stalls, and the ticket can move.
+    if reassign && asking(&d, Some(n), "dev").is_some() {
+        return Err(format!("{name} waits for the user's answer to its Dev's question, so it can't be reassigned: it goes on with that answer."));
     }
     let d = if reassign { d } else { Box::pin(follow_blockers(state, d, Some(n))).await };
     let t = d.ticket(n).ok_or("The ticket left the Delivery record.")?;
@@ -3730,7 +3739,7 @@ pub fn mcp_tools() -> Vec<Value> {
         "inputSchema": { "type": "object", "properties": {
             "ticket": { "type": ["integer", "string"], "description": "The ticket's GitHub issue number, or its Loft issue id in a plan kept in Loft." },
             "dev": { "type": "string", "description": "The Dev's name." },
-            "reassign": { "type": "boolean", "description": "true to move a ticket that is already started (or back with its Dev for changes) to another Dev, keeping its commits and rounds. Refused while it's under review." }
+            "reassign": { "type": "boolean", "description": "true to move a ticket that is already started (or back with its Dev for changes) to another Dev, keeping its commits and rounds. Refused while it's under review or waits for the user's answer." }
         }, "required": ["ticket", "dev"] }
     }), json!({
         "name": "submit_ticket",
@@ -4100,8 +4109,9 @@ fn only_waits_for_user(state: &AppState, all: &[Delivery], d: &Delivery) -> bool
 }
 
 /// Whether ticket `t` of `d` waits for the user (its answer, its decision after too many Change rounds, or its approval
-/// of a design), or is blocked by a ticket that does, in `d` or in another Delivery under way. `seen` holds the tickets
-/// already looked at, so links in a loop end.
+/// of a design), or is blocked by a ticket that does, in `d` or in another Delivery under way. Not one whose Dev reported
+/// a wait itself ([`wait`]), which an agent can end, nor one whose design the Designer is working on: its UI grill has no
+/// round open for the user. `seen` holds the tickets already looked at, so links in a loop end.
 fn held_by_user<'a>(state: &AppState, all: &'a [Delivery], d: &'a Delivery, t: &'a DeliveryTicket, seen: &mut Vec<(&'a str, i64, i64)>) -> bool {
     let key = (d.repo.as_str(), d.spec, t.number);
     if seen.contains(&key) {
@@ -4111,10 +4121,10 @@ fn held_by_user<'a>(state: &AppState, all: &'a [Delivery], d: &'a Delivery, t: &
     match t.state.as_str() {
         "needs_human" => true,
         "review" => waits_for_answers(d, t),
-        "started" => t.wait_for == WAIT_USER || held_outside(state, all, &t.wait_for, seen),
+        "started" => t.wait_for == WAIT_USER,
+        "open" if waits_for_design(state, d, t, &DesignFacts::of(state, d)) => ui_grill_session(state, d).is_none_or(|s| crate::grill::open_round(&s).is_some()),
         "open" => {
-            waits_for_design(state, d, t, &DesignFacts::of(state, d))
-                || t.blocked_by.iter().filter_map(|n| d.ticket(*n)).any(|b| held_by_user(state, all, d, b, seen))
+            t.blocked_by.iter().filter_map(|n| d.ticket(*n)).any(|b| held_by_user(state, all, d, b, seen))
                 || t.waiting_on.iter().any(|w| held_outside(state, all, w, seen))
         }
         _ => false,
@@ -12424,13 +12434,11 @@ mod tests {
         set(10, &|d| d.questions.push(question(Some(11), "security")));
         assert!(waits(10));
 
-        // #21 is blocked by #11, in another Delivery, and its Dev may have said so itself. A loop of links ends.
+        // #21 is blocked by #11, in another Delivery. A wait its Dev reported itself counts. A loop of links ends.
         set(20, &|d| d.ticket_mut(21).unwrap().waiting_on = vec![format!("{repo}#11")]);
         assert!(waits(20));
         set(20, &|d| (d.ticket_mut(21).unwrap().state, d.ticket_mut(21).unwrap().waiting_on, d.ticket_mut(21).unwrap().wait_for) = ("started".into(), vec![], format!("{repo}#11")));
-        assert!(waits(20));
-        set(20, &|d| d.ticket_mut(21).unwrap().wait_for = "octo/elsewhere#3".into());
-        assert!(!waits(20), "an issue no Delivery has");
+        assert!(!waits(20), "its Dev can go on when it likes");
         set(20, &|d| (d.ticket_mut(21).unwrap().state, d.ticket_mut(21).unwrap().wait_for, d.ticket_mut(21).unwrap().waiting_on) = ("open".into(), String::new(), vec![format!("{repo}#21")]));
         assert!(!waits(20));
 
@@ -12467,6 +12475,25 @@ mod tests {
         assert!(!waits(), "the Design step is off");
         design_step_on(&st, "prio");
         assert!(waits());
+
+        // Its UI grill: it counts while the Designer works, and not while a round waits for the user.
+        let iris = crate::tasks::tests::agent(&st, "Iris");
+        let grill = |status: &str, rounds: Value| {
+            let g = json!({ "id": "g1", "agent_id": iris.id, "topic": "screens", "status": status, "kind": "ui", "rounds": rounds, "spec": { "repo": repo, "number": 10, "title": "Screens", "url": "" }, "created_at": "2026-12-08", "updated_at": "2026-12-08" });
+            st.db.save_grill(&serde_json::from_value(g).unwrap()).unwrap();
+        };
+        let round = |sent: Value| json!([{ "index": 1, "questions": [], "posted_at": "2026-12-08", "sent_at": sent }]);
+        grill("preparing", json!([]));
+        assert!(!waits(), "the Designer prepares the first round");
+        update(&st, repo, 10, |d| d.ticket_mut(12).unwrap().state = "needs_human".into()).unwrap();
+        assert!(!waits(), "also with its other ticket waiting for the user");
+        update(&st, repo, 10, |d| d.ticket_mut(12).unwrap().state = "open".into()).unwrap();
+        grill("active", round(Value::Null));
+        assert!(waits(), "the round is the user's");
+        grill("active", round(json!("2026-12-08")));
+        assert!(!waits(), "sent back: the Designer's turn");
+        grill("ended", round(json!("2026-12-08")));
+        assert!(waits(), "no grill, no design");
         update(&st, repo, 10, |d| d.design = Some(crate::db::Design { dir: "/m".into(), mockups: vec![], tickets: vec![11], by: "iris".into(), attached_at: crate::db::now(), grill: None, before: vec![], branch_made: false })).unwrap();
         assert!(!waits(), "approved: #11 is ready");
     }
