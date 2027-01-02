@@ -2,7 +2,7 @@ import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { api } from "../lib/api";
 import { cx } from "../lib/format";
-import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, helperTerm, jobResult, jobTimes, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, systemName, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
+import { AT_ONCE_REFUSED, FINISHED_SHOWN, helperState, helperTerm, jobResult, jobTerm, jobTimes, MAX_AT_ONCE, REMOVE_ON_WINDOWS, runningLine, systemName, waitsForPaused, type HeavyJob, type HeavyJobsView, type HelperMac } from "../lib/heavyJobs";
 import { fmtSpan } from "../lib/time";
 import { errorText, useAction } from "../lib/useAction";
 import { useNow } from "../lib/useNow";
@@ -127,13 +127,15 @@ function ComputerRow({ jobs, name, chip, sub, runs, atOnce, save: send, onSaved,
 function Computers({ jobs, onSaved }: { jobs: HeavyJobsView; onSaved: () => void }) {
   // "Last seen 3h ago" goes on.
   useNow(30_000, jobs.helpers.some((m) => m.state === "offline"));
-  const here = jobs.running.filter((j) => !j.helper);
+  // A quick command takes no place, so it isn't among a computer's jobs.
+  const placed = jobs.running.filter((j) => !j.quick);
+  const here = placed.filter((j) => !j.helper);
   return (
     <ul>
       <ComputerRow jobs={jobs} name={jobs.mac} chip={<Chip className="font-normal">This Mac</Chip>} sub={runningLine(here.length)} runs={here} atOnce={jobs.at_once} save={api.saveHeavyJobs} onSaved={onSaved} />
       {jobs.helpers.map((m) => {
         const is = helperState(m);
-        return <ComputerRow key={m.id} jobs={jobs} name={m.name} chip={<><Chip className="font-normal">{systemName(m.system)}</Chip><StateChip {...is} /></>} sub={is.sub} runs={jobs.running.filter((j) => j.helper === m.id)} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} helper={m} />;
+        return <ComputerRow key={m.id} jobs={jobs} name={m.name} chip={<><Chip className="font-normal">{systemName(m.system)}</Chip><StateChip {...is} /></>} sub={is.sub} runs={placed.filter((j) => j.helper === m.id)} atOnce={m.at_once} save={(n) => api.saveHelper(m.id, n)} onSaved={onSaved} helper={m} />;
       })}
     </ul>
   );
@@ -195,7 +197,7 @@ function JobRow({ job: j, jobs, paused, place, now, moving, onMoving, onError, o
       try {
         await api.cancelHeavyJob(j.id);
       } catch (e) {
-        onError(`Couldn't cancel ${j.agent_name}'s heavy job: ${errorText(e)}`);
+        onError(`Couldn't cancel ${j.agent_name}'s ${jobTerm(j)}: ${errorText(e)}`);
       }
       setAsking(false);
       onChanged();
@@ -210,6 +212,7 @@ function JobRow({ job: j, jobs, paused, place, now, moving, onMoving, onError, o
       <div className="min-w-0 flex-1">
         <div className="[overflow-wrap:anywhere]">
           {j.agent_name}
+          {j.quick && <Chip className="ml-1.5 font-normal">Quick</Chip>}
           <span className="font-mono text-[11px] text-fg-3 tabular-nums">
             {mac && <span className="sm:hidden">{` ·\u00a0${mac}`}</span>}
             {times.length > 0 && (
@@ -230,7 +233,7 @@ function JobRow({ job: j, jobs, paused, place, now, moving, onMoving, onError, o
         <button
           type="button"
           className={cx("btn-ghost hit-44 shrink-0 max-sm:h-11", FOCUS, cancel.busy && "animate-breathe disabled:opacity-100")}
-          aria-label={`Cancel ${j.agent_name}'s heavy job`}
+          aria-label={`Cancel ${j.agent_name}'s ${jobTerm(j)}`}
           aria-busy={cancel.busy}
           disabled={cancel.busy}
           onClick={() => (j.state === "running" ? setAsking(true) : void stop())}
@@ -309,17 +312,17 @@ function RemoveDialog({ mac, line, onRemoved, onClose }: { mac: HelperMac; line:
 const WHERE = { mac: "that Mac's Terminal", linux: "that computer's terminal", windows: "that PC's PowerShell" };
 
 function CancelDialog({ job, now, pending, onConfirm, onClose }: { job: HeavyJob; now: number; pending: boolean; onConfirm: () => void; onClose: () => void }) {
-  const title = "Cancel this heavy job?";
+  const title = `Cancel this ${jobTerm(job)}?`;
   const ready = !job.helper || !!job.ran_at;
   const since = fmtSpan((now - Date.parse((job.ran_at ?? job.started_at)!)) / 1000);
   return (
     <Dialog title={title} onClose={onClose} size="lg" className="space-y-3 p-5">
       <h3 className="text-[16px] font-medium tracking-[-0.01em]">{title}</h3>
-      <p className="text-[13px] text-fg-2">{job.agent_name}'s job has {ready ? "run" : "been getting ready"} for {since} on {job.mac}. It stops now, and its work so far is lost.</p>
+      <p className="text-[13px] text-fg-2">{job.agent_name}'s {job.quick ? "command" : "job"} has {ready ? "run" : "been getting ready"} for {since} on {job.mac}. It stops now, and its work so far is lost.</p>
       <code className="block whitespace-pre-wrap rounded-xl border border-line bg-ink-950 p-3 font-mono text-[12.5px] leading-[1.6] text-fg [overflow-wrap:anywhere]">{job.command}</code>
       <div className="flex justify-end gap-2 pt-1.5">
         <button type="button" className={cx("btn-ghost max-sm:h-11", FOCUS)} onClick={onClose}>Keep running</button>
-        <button type="button" className={cx("btn text-bad max-sm:h-11", FOCUS, pending && "animate-breathe disabled:opacity-100")} disabled={pending} aria-busy={pending} onClick={onConfirm}>Cancel job</button>
+        <button type="button" className={cx("btn text-bad max-sm:h-11", FOCUS, pending && "animate-breathe disabled:opacity-100")} disabled={pending} aria-busy={pending} onClick={onConfirm}>{job.quick ? "Cancel command" : "Cancel job"}</button>
       </div>
     </Dialog>
   );
