@@ -72,14 +72,15 @@ price per hour of each, a monthly limit for all together, how many computers at 
 - **How many:** while as many jobs still wait, or one for as long, once the rented computer is ready and full, Loft rents the next, up
   to your number. It starts one at a time, and only when an hour of each, the new one too, is left of the monthly limit. When
   it can't rent one more, the jobs wait for the computers there are. Lower the number and no job is cut: Loft rents no more, and
-  those over it go once they are idle.
+  those over it go once they are idle. Jobs of one agent that share a folder run one after the other on a
+  computer, and Loft rents no other for them while it has a free place: to run side by side, they need folders of their own.
 - **Which kind:** one without a graphics card suits tests and builds, which need processors, and usually costs less. Choose
   one with a graphics card for renders and other jobs that use it.
   To find one, type part of its name, its card, or its size (`16 CPUs`).
 - **Jobs that need a graphics card** (`loft-heavy --gpu`) get only kinds with one, in your list's order, and the others only kinds
   without, as long as your list has any: put at least one of each on it. Each sort has a pile of its own, so 2 jobs of one and 3 of the other
   aren't 5 to wait for. The number of computers, the prices and the limit are for both together. A job without `--gpu` goes to a
-  rented computer with a card only when no other has room and no job that needs the card waits for it. When the card of a rented computer turns out not to draw, Loft deletes
+  rented computer with a card only when no other has room and no job that needs the card can start there. When the card of a rented computer turns out not to draw, Loft deletes
   it, tries the next kind, and doesn't rent that kind for such jobs again for a day.
 - **Jobs at once:** one for every 8 CPUs it has, and at least one: a computer with 32 CPUs runs 4. Your list shows it for each
   kind.

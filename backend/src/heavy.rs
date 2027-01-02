@@ -319,13 +319,13 @@ fn room(q: &Queue, m: &HelperMac, l: &Live) -> bool {
 /// `here` at once, unless it lacks a program that another may have. Nothing when it has to wait. One for any computer, or
 /// that the user moved, or that needs a card, never runs here without what it needs: [`admit`] ends it when no other computer
 /// is left. A rented one with a card comes last for a job that needs none, as it would cost money for longer, and only when
-/// no job that needs the card waits for it.
+/// no job that needs the card can start there.
 fn place(q: &Queue, macs: &[HelperMac], here: usize, l: &Live) -> Option<Option<HelperMac>> {
     let others: Vec<&HelperMac> = macs.iter().filter(|m| fits(l, m)).collect();
     let (last, first): (Vec<&HelperMac>, Vec<&HelperMac>) = others.iter().partition(|m| !l.job.gpu && m.rented() && m.gpu == Some(true));
     let free = |some: Vec<&HelperMac>| some.into_iter().find(|m| room(q, m, l)).map(|m| Some(m.clone()));
     let may = l.may_here() && (!l.want.lacks_here || !(l.needs_all() || !others.is_empty()));
-    let drawn = |m: &HelperMac| q.live.iter().any(|o| o.job.gpu && o.job.state == "waiting" && !o.ending && fits(o, m));
+    let drawn = |m: &HelperMac| q.live.iter().any(|o| o.job.gpu && o.job.state == "waiting" && !o.ending && fits(o, m) && room(q, m, o));
     free(first).or_else(|| (may && q.running(None).count() < here).then_some(None)).or_else(|| free(last.into_iter().filter(|m| !drawn(m)).collect()))
 }
 
