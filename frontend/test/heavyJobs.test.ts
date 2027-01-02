@@ -723,7 +723,7 @@ test("Heavy jobs is right after This Mac, and off a Mac it isn't listed and its 
   await act(async () => void (await reloadInfo()));
 });
 
-const RENT = { on: false, kinds: [], price: 0, month: 0, jobs: 5, minutes: 15 };
+const RENT = { on: false, kinds: [], price: 0, month: 0, computers: 1, jobs: 5, minutes: 15 };
 const KINDS = [
   { kind: "n1-standard-1", gpu: "-", gpus: 0, vram_gb: 0, cpus: 1, ram_gb: 3.75, price: 0.06, at_once: 1 },
   { kind: "n2d-standard-16", gpu: "-", gpus: 0, vram_gb: 0, cpus: 16, ram_gb: 64, price: 0.54, at_once: 2 },
@@ -778,7 +778,7 @@ test("renting is off, and turning it on first asks which computers in which orde
   await press(dialog()!.querySelector<HTMLElement>("[aria-label='Move a10-large up']")!);
   await put(field("Monthly limit"), "40");
   await press(inDialog("Turn on"));
-  assert.deepEqual(saved, [{ on: true, kinds: ["a10-large", "g2-standard-8"], price: 3, month: 40, jobs: 5, minutes: 15 }]);
+  assert.deepEqual(saved, [{ on: true, kinds: ["a10-large", "g2-standard-8"], price: 3, month: 40, computers: 1, jobs: 5, minutes: 15 }]);
   assert.equal(dialog(), null);
   assert.equal(on().getAttribute("aria-checked"), "true");
   assert.match(card(c.div).textContent!, /\$0\.00 of \$40\.00Up to \$3\.00 an hour, when 5 jobs wait or one has for 15 min\.Change/);
@@ -799,6 +799,29 @@ test("a rented computer shows its state, price, time and cost, and one that can'
   ]);
   assert.match(card(c.div).textContent!, /Loft couldn't rent a computer the last time: a10-large: no capacity\./);
   assert.match(card(c.div).textContent!, /Spent this month: \$7\.46 of \$40\.00/);
+});
+
+test("several at the same time: what they may cost together, and the jobs each has", async () => {
+  const one = (n: number) => ({ name: `loft-rent-${n}`, kind: "a10-large", price: 2.5, created_at: ago(60), state: "running", stuck: null });
+  const saved = rents({ on: true, kinds: ["a10-large"], price: 3, month: 40 }, { computers: [one(1), one(2)] });
+  const on = (id: string, helper: string) => ({ ...RUNS, id, command: `render ${id}`, mac: helper, helper });
+  serve({ ...line, running: [on("a", "loft-rent-1"), on("b", "loft-rent-2"), on("c", "loft-rent-2")] });
+  const c = await render();
+  assert.deepEqual([...card(c.div).querySelectorAll("li")].map((li) => li.textContent!.match(/Kiln Dev · render \w/g)), [["Kiln Dev · render a"], ["Kiln Dev · render b", "Kiln Dev · render c"]]);
+  await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
+  const hint = (label: string) => field(label).closest("label")!.lastElementChild!.textContent;
+  assert.deepEqual([hint("Highest price"), hint("Monthly limit")], ["For each computer. One that costs more isn't rented.", "For all of them together. Loft deletes them when it is reached."]);
+  assert.equal(hint("Computers at the same time"), "From 1 to 5. Together they cost up to $3.00 an hour.");
+  await put(field("Computers at the same time"), "6");
+  assert.equal(hint("Computers at the same time"), "From 1 to 5.");
+  await put(field("Computers at the same time"), "2");
+  assert.equal(hint("Computers at the same time"), "From 1 to 5. Together they cost up to $6.00 an hour.");
+  await press(inDialog("Save"));
+  assert.equal(saved[0].computers, 2);
+  assert.match(card(c.div).textContent!, /Up to 2 at a time, \$3\.00 an hour each and \$6\.00 together, when 5 jobs wait or one has for 15 min\./);
+  // An older server rents one.
+  rents({ kinds: ["a10-large"], price: 3, month: 40, computers: undefined });
+  assert.match(card((await render()).div).textContent!, /Up to \$3\.00 an hour, when/);
 });
 
 test("when one list of kinds can't be read the others can be chosen, and a chosen one that's missing isn't called not offered", async () => {
@@ -834,6 +857,7 @@ test("a number of jobs or minutes that isn't whole or fits no limit is refused i
   const c = await render();
   await press(card(c.div).querySelector<HTMLElement>("[aria-label='Change what Loft may rent']")!);
   for (const [name, good, most, says] of [
+    ["Computers at the same time", "1", "5", "Computers at the same time must be a whole number from 1 to 5"],
     ["Jobs to wait for", "5", "100", "Jobs to wait for must be a whole number from 1 to 100"],
     ["Longest wait", "15", "1440", "The longest wait must be a whole number of minutes from 1 to 1440"],
   ]) {
