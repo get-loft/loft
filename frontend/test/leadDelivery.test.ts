@@ -49,5 +49,6 @@ test("the Lead option starts off, saves a change and shows a refusal and the log
   assert.match(div.textContent!, /user: turned on/);
   assert.equal(div.querySelectorAll("input[type=number]").length, 3);
   assert.equal((div.querySelector("input[type=number]") as HTMLInputElement).max, "6");
+  assert.match(div.textContent!, /Deliveries running at once1 to 10\. One that only waits for you doesn't count\./);
   assert.equal(changeText(view().options, view({ resumes_per_day: 10 }).options), "resumes per day: 6 → 10");
 });

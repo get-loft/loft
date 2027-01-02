@@ -266,6 +266,27 @@ test("Cancel takes a waiting job out at once, and asks first for one that runs",
   assert.match(dialog()!.textContent!, /Kiln Dev's job has been getting ready for 41m on Attic MacBook\. It stops now/);
 });
 
+test("a quick command is marked while it runs and among the finished, takes no place on its computer, and can be cancelled", async () => {
+  const film = job("r1", "Kiln Dev", "blender -b shot_04.blend -a", { state: "running", started_at: ago(41), helper: "h1", mac: "Attic", ran_at: ago(40) });
+  const quick = job("q1", "Fern", "df -h", { state: "running", started_at: ago(0), helper: "h1", mac: "Attic", only: "Attic", ran_at: ago(0), quick: true });
+  const cancelled: string[] = [];
+  api.cancelHeavyJob = async (id: string) => void cancelled.push(id);
+  serve(queue({ running: [film, quick], finished: [ended("old", 0, { state: "finished", exit_code: 0, quick: true })], helpers: [helper("h1", "Attic", { running: 1 })] }));
+  const c = await render();
+  assert.deepEqual(c.rows().map(([, name, command, chips]) => [name, command, chips]), [
+    ["Kiln Dev", "blender -b shot_04.blend -a", "Attic"],
+    ["Fern", "df -h", "Quick, Attic"],
+    ["Moss", "ffmpeg -i old.mov", "Quick, Studio, Done"],
+  ]);
+  const attic = c.macs().querySelectorAll("li")[1].textContent!;
+  assert.ok(attic.includes("1 running") && attic.includes("shot_04") && !attic.includes("df -h"), attic);
+
+  await press(c.jobs().querySelector<HTMLButtonElement>(`button[aria-label="Cancel Fern's quick command"]`)!);
+  assert.ok(dialog()!.textContent!.startsWith("Cancel this quick command?Fern's command has run for "), dialog()!.textContent!);
+  await press(inDialog("Cancel command"));
+  assert.deepEqual(cancelled, ["q1"]);
+});
+
 test("a Cancel that fails says why in the card and changes nothing", async () => {
   serve(queue({ running: [RUNS] }));
   const c = await render();

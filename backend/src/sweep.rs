@@ -87,6 +87,10 @@
 //! row too, ticked unless its ticket is open, and goes in the same sweep once it isn't.
 //! A symlink planted in Loft CI's folder is never followed: nothing it leads to is listed or deleted.
 //!
+//! The shared copies of projects' git history ([`crate::shared_git`]) live in Loft's data folder too. Clean all lists each
+//! with its size, among the clones, unticked, and locked while a clone borrows from it. A sweep of all agents removes one
+//! no clone borrows from once no agent of its project ran for the clone days. Git cleanup never goes in one.
+//!
 //! Neither follows a symlink or removes anything outside the agent's own workspace in `agent-local-storage/`,
 //! so Loft's own checkout stays; on Windows a junction counts as a symlink, and a file in use is left, with the rest
 //! of its folder removed, for the next run. Each run writes a log of what it removed, skipped and why, and the last one
@@ -241,7 +245,8 @@ pub struct Item {
     /// "transcripts" (the agent's sessions but its current one: `path` is its transcripts folder, which stays) or
     /// "other_loft" (another Loft's data folder on this machine, whose `agent` is empty: Clean all only, never ticked)
     /// or "loft_ci" (Loft CI's checkout of a project) or "ci_output" (the files a CI run kept), whose `agent` is empty:
-    /// Clean all only, [`loft_ci_item`].
+    /// Clean all only, [`loft_ci_item`]; or "shared_git" (the shared copy of a project's git history), the same way,
+    /// [`shared_git_item`].
     pub kind: &'static str,
     pub bytes: u64,
     /// Its newest file's change.
@@ -537,7 +542,7 @@ pub async fn preview(axum::extract::State(state): axum::extract::State<AppState>
         items.extend(others);
         seen.add(s);
         let st = state.clone();
-        let (checkouts, s) = tokio::task::spawn_blocking(move || shown(|| crate::loft_ci::clean_items(&st).into_iter().map(loft_ci_item).collect::<Vec<_>>())).await.unwrap_or_default();
+        let (checkouts, s) = tokio::task::spawn_blocking(move || shown(|| crate::loft_ci::clean_items(&st).into_iter().map(loft_ci_item).chain(crate::shared_git::clean_items(&st).into_iter().map(shared_git_item)).collect::<Vec<_>>())).await.unwrap_or_default();
         items.extend(checkouts);
         seen.add(s);
     }
@@ -984,6 +989,27 @@ fn clean_loft_ci(st: &AppState, rt: &tokio::runtime::Handle, path: PathBuf, log:
     }
 }
 
+/// What Clean all shows for the shared copy of a project's git history: owned by no agent, never ticked, locked while a clone
+/// borrows from it. Blocking.
+fn shared_git_item(c: crate::shared_git::Copy) -> Item {
+    let mut i = item("", crate::shared_git::rel(&c.path), c.path);
+    (i.kind, i.ticked) = ("shared_git", false);
+    i.name = format!("Shared git history of {}", c.slug);
+    i.note = if c.unfinished { "Loft stopped before it was whole. No clone uses it.".into() } else { "Agents' clones borrow from it instead of each holding it all. Loft makes it again when an agent of the project runs.".into() };
+    i.blocked = c.blocked.unwrap_or_default();
+    i
+}
+
+/// Removes into `log` the shared copy the user ticked in Clean all, unless a clone borrows from it now. Blocking.
+fn clean_shared_git(st: &AppState, path: PathBuf, log: &mut Log) {
+    let rel = crate::shared_git::rel(&path);
+    let (bytes, command) = (size(&path), rm_command(&path));
+    match crate::shared_git::remove(st, &path) {
+        Ok(()) => log.push(Line { agent: String::new(), path, rel, bytes, error: None, command, done: String::new(), anyway: None }),
+        Err(why) => log.skipped.push(skip("", &rel, &format!("kept: {why}"))),
+    }
+}
+
 /// `items` with the git check run on each clone and worktree of an agent that isn't working, and on each top-level
 /// folder that holds git repos: a safe one can be ticked, any other is locked with what the check found. With `defer`,
 /// a clone or worktree isn't checked here, as there may be dozens and a check takes seconds: it comes back locked
@@ -1142,6 +1168,15 @@ pub async fn clean(axum::extract::State(state): axum::extract::State<AppState>, 
                     log.skipped.push(skip("", &crate::loft_ci::rel(&path), "not in this agent's workspace"));
                 } else {
                     clean_loft_ci(&st, &rt, path, &mut log);
+                }
+                show(&st, &log);
+                continue;
+            }
+            if crate::shared_git::is_listed(&st, &path) {
+                if b.agent.is_some() {
+                    log.skipped.push(skip("", &crate::shared_git::rel(&path), "not in this agent's workspace"));
+                } else {
+                    clean_shared_git(&st, path, &mut log);
                 }
                 show(&st, &log);
                 continue;
@@ -1408,7 +1443,8 @@ pub async fn run(state: &AppState, what: Option<&str>, only: Option<&str>, ticke
         if only.is_none() {
             let (lines, skipped) = rt.block_on(crate::loft_ci::sweep(&st, chrono::Utc::now()));
             log.skipped.extend(skipped);
-            for l in lines {
+            // The shared copies last: the clones that borrowed from them may have gone above.
+            for l in lines.into_iter().chain(crate::shared_git::sweep(&st, clone_idle)) {
                 log.push(l);
                 show(&log);
             }
@@ -1476,7 +1512,7 @@ pub fn loft_warn(s: &crate::settings::Settings) -> u64 {
 }
 
 /// Settings → Disk's categories of what Loft keeps on disk, in the order a tie keeps: the agents' Simulator devices
-/// (the Mac only), clones and worktrees, `scratch/`, transcripts, the embedding models, other Lofts' data, Xcode's
+/// (the Mac only), clones and worktrees with the shared copies they borrow from, `scratch/`, transcripts, the embedding models, other Lofts' data, Xcode's
 /// DerivedData of agents' builds (the Mac only), build output, Loft CI's checkouts and CI outputs, and `notes/` with `uploads/`.
 pub const CATEGORIES: [&str; 10] = ["devices", "clones", "scratch", "transcripts", "models", "other_lofts", "derived", "build", "loft_ci", "notes"];
 
@@ -1522,7 +1558,7 @@ pub(crate) fn category(i: &Item) -> &'static str {
         "loft_ci" | "ci_output" => "loft_ci",
         "mockups" => "",
         _ if i.rel.starts_with("scratch/") => "scratch",
-        "clone" | "worktree" => "clones",
+        "clone" | "worktree" | "shared_git" => "clones",
         _ if i.rel == "notes" || i.rel.starts_with("notes/") || i.rel == "uploads" => "notes",
         "build" => "build",
         "folder" if i.holds_repos => "clones",
@@ -1591,6 +1627,7 @@ async fn loft_disk(state: &AppState) -> (LoftDisk, Shown) {
                 items.extend(other_lofts(&l, &mine).into_iter().map(other_loft_item));
             }
             items.extend(crate::loft_ci::clean_items(&st).into_iter().map(loft_ci_item));
+            items.extend(crate::shared_git::clean_items(&st).into_iter().map(shared_git_item));
             let models = st.cfg.lofts.as_ref().map_or(0, |l| size(&l.join("models")));
             totals(&items, models, st.cfg.simulator, st.cfg.derived_data.is_some())
         })
@@ -2057,7 +2094,8 @@ pub(crate) fn lent(root: &Path) -> Lent {
     l
 }
 
-fn walk_lent(root: &Path) -> Lent {
+/// [`lent`], read now.
+pub(crate) fn walk_lent(root: &Path) -> Lent {
     let repos = subdirs(root).flat_map(|(_, ws)| crate::git_check::repos_under(&ws, usize::MAX).unwrap_or_default());
     let mut out = vec![];
     for repo in repos {
@@ -2904,6 +2942,15 @@ fn find_clones(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             find_clones(&path, depth - 1, out);
         }
     }
+}
+
+/// The git clones in every agent's workspace in `storage`, as deep as [`find_clones`] looks for them.
+pub(crate) fn workspace_clones(storage: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    for (_, ws) in subdirs(storage) {
+        find_clones(&ws, DEPTH, &mut found);
+    }
+    found
 }
 
 /// One kind of build output: a `folder` (a name, or a path like `ios/build`, where a `*` stands for any one folder:

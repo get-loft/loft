@@ -547,7 +547,7 @@ async fn install(state: &AppState, name: &str, program: &[u8]) -> bool {
 async fn keep(state: AppState, r: Rental, line: Line) {
     let mut busy = Instant::now();
     let why = loop {
-        if heavy::running_on(&state, &r.name) > 0 {
+        if heavy::in_use(&state, &r.name) {
             busy = Instant::now();
         }
         if let Some(why) = over(&state, &r) {

@@ -263,6 +263,23 @@ async fn one_that_joins_and_takes_the_last_waiting_job_is_kept_until_that_ends()
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_isn_t_deleted_under_a_quick_command() {
+    let p = Provider::new();
+    let (st, a, _, full) = p.loft(times()).await;
+    assert_eq!(turn(&st, json!({ "jobs": 1 })).await, 200);
+    let job = heavy(&st, &a, &["--any-computer", "sh", "-c", "touch started; while [ ! -f go ]; do sleep 0.05; done"]);
+    until("the job to start there", 60, || p.there().iter().any(|n| running_on(&st, n) == 1)).await;
+    let name = p.there()[0].clone();
+    // It runs on after the last job ended, for longer than one with nothing to do is kept.
+    let quick = heavy(&st, &a, &["--quick", "--mac", &name, "sh", "-c", "touch go; sleep 3; echo whole"]);
+    let (job, quick) = (ends(job).await, ends(quick).await);
+    assert!(job.status.success(), "{job:?}");
+    assert!(quick.status.success() && quick.stdout == b"whole\n", "{quick:?}");
+    gone(&st).await;
+    end(full);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn one_without_a_graphics_card_runs_a_job_for_every_8_cpus_but_never_two_on_one_folder() {
     let p = Provider::new();
     // The list that has it is enough.

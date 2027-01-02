@@ -161,6 +161,12 @@ the main Mac.
   clone above the project ignores it, and nothing was copied either: work on a clone of the project then. When the project isn't
   in a git clone, run only its `rsync`, with an `--exclude` for each private file in place of `--exclude-from=-`.
 - **Programs:** agents may install what their jobs need. What needs your password or a click there, they ask you for.
+- **Quick commands:** for what takes seconds, such as looking at the free disk or deleting old job folders, an agent runs
+  `loft-heavy --quick --mac 'Attic' df -h`. It starts at once, beside the heavy jobs, and takes no place from them. After 60
+  seconds it is stopped with all it started, and its agent is told to run it as a heavy job. One runs at a time on each
+  computer, and the next waits for it. It follows the same permission rules, and may touch what a job may. It gets no files of
+  the main Mac and brings none back. When that computer is paused, offline or updating, it ends at once and says so. Installing
+  a program stays a heavy job. **Settings › Heavy jobs** marks it **Quick** while it runs and once it ended.
 - **Sleep:** the Mac is kept awake while it runs a job, on battery too, and sleeps as usual otherwise. Closing the lid or
   choosing Sleep still puts it to sleep.
 

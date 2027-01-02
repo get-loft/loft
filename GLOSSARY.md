@@ -228,6 +228,10 @@ _Avoid_: Cloud machine, instance, server, VM, rental
 A long command an agent gives to Loft, such as a render or a game test, which Loft runs on the Mac that has room, this one or a Helper Mac, or on any computer, a rented one too, when its agent allows that, or on the one its agent named. The user can move one that waits. Each runs only so many at once and the others wait their turn. A CI run isn't one.
 _Avoid_: Task, remote run, job (alone)
 
+**Quick command**:
+A short command an agent runs on a helper computer it names, such as a look at its free disk. It starts at once beside the heavy jobs, takes no place from them, and is stopped after 60 seconds. One runs at a time on each computer.
+_Avoid_: Quick job, small job
+
 **Sticker**:
 An agent's face: a small vector drawing, stored on the agent, that Loft shows wherever the agent appears. The agent draws it itself, from its role, its instructions and its project. Projects have no sticker.
 _Avoid_: Avatar (kept only in API names), icon, picture
@@ -365,6 +369,10 @@ _Avoid_: Silent reply, no-op, quiet hours (those are when the heartbeat doesn't 
 **Workspace**:
 An agent's private folder, outside the user's projects, where it keeps its own clone of each project, its `notes/`, `scratch/` and chat uploads. Only that agent works in it.
 _Avoid_: Sandbox, storage, folder (alone)
+
+**Shared history**:
+Loft's one copy of a GitHub project's git history, in its data folder, which the agents' clones borrow from, so each clone holds only what its agent made or fetched since. Loft makes it the first time an agent of the project runs and updates it at most once a day; it has every branch but `pr-assets`. Nothing in it is ever removed, also when a branch is deleted on GitHub, as a clone that borrows would break: it goes only whole, in Clean or the Sweep, once no clone borrows from it. Agents read it and the checkout guard refuses them any change.
+_Avoid_: Mirror, git cache, reference repo
 
 **Build output**:
 Folders in a workspace that a build or an install can recreate: dependencies (`node_modules`, `.venv`), compiled output (`target`, `.cargo-build`, `build`) and build caches. Loft may delete it; nothing else in a workspace is treated as rebuildable.

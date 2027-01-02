@@ -419,6 +419,23 @@ pub fn ready(state: &AppState) -> Vec<HelperMac> {
     macs
 }
 
+/// Why no helper computer called `name` can take a command now.
+pub fn not_ready(state: &AppState, name: &str) -> String {
+    let all = state.db.helper_macs().unwrap_or_default();
+    let named: Vec<&HelperMac> = all.iter().filter(|m| m.name == name).collect();
+    let h = state.helpers.lock();
+    let why = if named.is_empty() {
+        "was removed from Loft"
+    } else if named.iter().any(|m| m.paused) {
+        "is paused in Loft"
+    } else if named.iter().any(|m| h.online.get(&m.id).is_some_and(|s| s.called && s.version != h.version)) {
+        "is updating its Loft helper. Try again in a minute"
+    } else {
+        "isn't connected to Loft now"
+    };
+    format!("{name} {why}")
+}
+
 /// Takes the Helper Macs that stopped calling off the online ones, and gives up those gone for too long.
 pub async fn watcher(state: AppState) {
     let mut tick = tokio::time::interval(Duration::from_secs(5));
